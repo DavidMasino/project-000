@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+node_modules/
+.DS_Store
+dist/
+build/
+coverage/
+
+# Local archives, audit dumps, and non-canonical exports (never commit)
+_audit/
+_to_delete/
+Claude outputs/
+exports/
+reviews/codex/
+.srt-tmp/
