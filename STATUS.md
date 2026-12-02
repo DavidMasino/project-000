@@ -4,7 +4,7 @@
 **Phase:** v2.0 Lean OS — T02 Init CLI + `srt` Sandbox (In Review)
 
 ## 2-Sentence Coffee Brief
-T01 (lean Two-Layer v2.0 OS) is merged on `main` at `370807a`. T02 on `feat/t02-init-cli-and-srt` adds a zero-dependency `project000 init`/`check` CLI with 8 passing tests, a verified `srt` 0.0.83 sandbox config, and gitignored 1-line `.handoff/` briefs — awaiting Codex 1-round review and David's merge GO.
+T01 (lean Two-Layer v2.0 OS) is merged on `main` at `370807a`. T02 on `feat/t02-init-cli-and-srt` adds a zero-dependency `project000 init`/`check` CLI with 14 passing tests, a verified `srt` 0.0.83 sandbox config, and gitignored 1-line `.handoff/` briefs — awaiting Codex 1-round review and David's merge GO.
 
 ## Studio Portfolio Map
 - **Project 000 + Mission Studio** *(Priority #1 Now)* — Lean Multi-AI OS (`project000 init`) + Built-in Visual Cockpit (`project000 studio`).

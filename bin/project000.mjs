@@ -7,10 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const TEMPLATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'project-template');
+// Canonical allowlist: only these files are ever copied, so stray files in project-template/ never leak.
+const TEMPLATE_MANIFEST = ['.gitignore', 'AGENTS.md', 'CLAUDE.md', 'DECISIONS.md', 'GEMINI.md', 'PROFILE.md', 'README.md', 'SECURITY.md', 'STATUS.md', 'TASKS.md'];
 const LAYER1 = ['AGENTS.md', 'PROFILE.md', 'STATUS.md', 'TASKS.md', 'GEMINI.md', 'CLAUDE.md'];
 const LAYER2 = ['SECURITY.md', 'DECISIONS.md'];
 const LAYER1_MAX_LINES = 200;
 const GITIGNORE_REQUIRED = ['.env', '.env.*', '.handoff/'];
+const GIT_IGNORE_PROBES = ['.env', '.env.local', '.handoff/probe.md']; // synthetic paths, never created
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
 const HELP = `project000 — Project 000 v2.0 CLI
 
@@ -20,8 +24,8 @@ Usage:
   project000 --help
 
 Commands:
-  init    Copy project-template/ into <target-dir>, substituting <Project Name> and YYYY-MM-DD.
-          Existing files are never overwritten unless --force is passed.
+  init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name> and YYYY-MM-DD.
+          Existing files are never overwritten unless --force is passed; symlinks are never followed.
           --dry-run makes zero filesystem writes.
   check   Verify Project 000 v2.0 hygiene (Layer 1/2 files, Layer 1 <= ${LAYER1_MAX_LINES} lines,
           .gitignore rules, no tracked .env or .handoff/ files). Exits 0 on PASS, 1 on FAIL.`;
@@ -31,14 +35,25 @@ function fail(msg) {
   return 1;
 }
 
-function listFiles(dir, base = dir) {
-  const out = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...listFiles(full, base));
-    else if (entry.isFile()) out.push(path.relative(base, full));
+function lstatOrNull(p) {
+  try {
+    return fs.lstatSync(p);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    throw err;
   }
-  return out.sort();
+}
+
+function isRegularFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isInside(child, parent) {
+  return child === parent || child.startsWith(parent + path.sep);
 }
 
 function init(argv) {
@@ -56,44 +71,74 @@ function init(argv) {
   if (positionals.length !== 1) return fail('init requires exactly one <target-dir>. See --help.');
   const name = (values.name ?? '').trim();
   if (!name) return fail('--name "<Project Name>" is required and must not be empty.');
-  if (!fs.existsSync(TEMPLATE_DIR)) return fail(`template not found: ${TEMPLATE_DIR}`);
+
+  for (const rel of TEMPLATE_MANIFEST) {
+    if (!lstatOrNull(path.join(TEMPLATE_DIR, rel))?.isFile()) {
+      return fail(`template file missing or not a regular file: project-template/${rel}`);
+    }
+  }
 
   const target = path.resolve(positionals[0]);
-  if (fs.existsSync(target) && !fs.statSync(target).isDirectory()) {
-    return fail(`target exists and is not a directory: ${target}`);
-  }
+  const targetStat = lstatOrNull(target);
+  if (targetStat?.isSymbolicLink()) return fail(`target is a symlink (refusing to follow): ${target}`);
+  if (targetStat && !targetStat.isDirectory()) return fail(`target exists and is not a directory: ${target}`);
 
   const dryRun = Boolean(values['dry-run']);
   const force = Boolean(values.force);
   const today = new Date().toISOString().slice(0, 10);
+
+  if (!dryRun) fs.mkdirSync(target, { recursive: true });
+  const realTarget = targetStat || !dryRun ? fs.realpathSync(target) : null;
+
+  // Pre-scan every destination before writing anything: no symlinks, no escapes from <target-dir>.
+  const plan = [];
+  for (const rel of TEMPLATE_MANIFEST) {
+    const dest = path.join(target, rel);
+    const st = lstatOrNull(dest);
+    if (st?.isSymbolicLink()) return fail(`refusing to write through symlink: ${rel}`);
+    if (realTarget && !isInside(fs.realpathSync(path.dirname(dest)), realTarget)) {
+      return fail(`destination escapes target dir: ${rel}`);
+    }
+    plan.push({ rel, dest, exists: Boolean(st) });
+  }
+
   let created = 0;
   let skipped = 0;
-
-  try {
-    for (const rel of listFiles(TEMPLATE_DIR)) {
-      const dest = path.join(target, rel);
-      const exists = fs.existsSync(dest);
-      if (exists && !force) {
-        skipped++;
-        console.log(`${dryRun ? 'DRY-RUN SKIP' : 'SKIP'}  ${rel} (already exists)`);
-        continue;
-      }
-      created++;
-      const verb = exists ? 'OVERWRITE' : 'CREATE';
-      if (dryRun) {
-        console.log(`DRY-RUN ${verb}  ${rel}`);
-        continue;
-      }
-      const content = fs
-        .readFileSync(path.join(TEMPLATE_DIR, rel), 'utf8')
-        .replaceAll('<Project Name>', () => name)
-        .replaceAll('YYYY-MM-DD', () => today);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, content);
-      console.log(`${verb}  ${rel}`);
+  for (const { rel, dest, exists } of plan) {
+    if (dryRun) {
+      const verb = exists ? (force ? 'OVERWRITE' : 'SKIP') : 'CREATE';
+      if (verb === 'SKIP') skipped++;
+      else created++;
+      console.log(`DRY-RUN ${verb}  ${rel}${verb === 'SKIP' ? ' (already exists)' : ''}`);
+      continue;
     }
-  } catch (err) {
-    return fail(`init failed: ${err.message}`);
+    const content = fs
+      .readFileSync(path.join(TEMPLATE_DIR, rel), 'utf8')
+      .replaceAll('<Project Name>', () => name)
+      .replaceAll('YYYY-MM-DD', () => today);
+    try {
+      if (force) {
+        // O_NOFOLLOW: a symlink swapped in after the pre-scan fails with ELOOP instead of being followed.
+        const fd = fs.openSync(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | O_NOFOLLOW, 0o644);
+        try {
+          fs.writeFileSync(fd, content);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        fs.writeFileSync(dest, content, { flag: 'wx' }); // exclusive create: never overwrites (no TOCTOU)
+      }
+    } catch (err) {
+      if (!force && err.code === 'EEXIST') {
+        skipped++;
+        console.log(`SKIP  ${rel} (already exists)`);
+        continue;
+      }
+      if (err.code === 'ELOOP') return fail(`refusing to write through symlink: ${rel}`);
+      return fail(`init failed on ${rel}: ${err.message}`);
+    }
+    created++;
+    console.log(`${exists ? 'OVERWRITE' : 'CREATE'}  ${rel}`);
   }
 
   console.log(`\n${dryRun ? 'DRY-RUN ' : ''}Created: ${created} · Skipped: ${skipped}  →  ${target}`);
@@ -105,9 +150,29 @@ function countLines(file) {
   return (text.match(/\n/g) ?? []).length; // same as `wc -l`
 }
 
-function git(cwd, args) {
-  const res = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
-  return res.error || res.status !== 0 ? null : res.stdout;
+// Returns { missing, negated } for GITIGNORE_REQUIRED, honoring later `!` negation rules.
+function gitignoreGaps(text) {
+  const norm = (p) => p.replace(/^\/|^\*\*\//, '').replace(/\/$/, '');
+  const ignored = new Map(GITIGNORE_REQUIRED.map((r) => [r, false]));
+  const negated = new Set();
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const neg = line.startsWith('!');
+    const pattern = norm(neg ? line.slice(1) : line);
+    for (const rule of GITIGNORE_REQUIRED) {
+      if (norm(rule) !== pattern) continue;
+      ignored.set(rule, !neg);
+      if (neg) negated.add(rule);
+      else negated.delete(rule);
+    }
+  }
+  const missing = GITIGNORE_REQUIRED.filter((r) => !ignored.get(r));
+  return { missing, negated: missing.filter((r) => negated.has(r)) };
+}
+
+function firstLine(s) {
+  return (s ?? '').trim().split('\n')[0] || 'unknown error';
 }
 
 function check(argv) {
@@ -119,7 +184,7 @@ function check(argv) {
 
   const results = [];
   const record = (ok, label) => results.push({ ok, label });
-  const has = (f) => fs.existsSync(path.join(target, f));
+  const has = (f) => isRegularFile(path.join(target, f));
 
   const missing1 = LAYER1.filter((f) => !has(f));
   record(missing1.length === 0, `Layer 1 files present${missing1.length ? ` — missing: ${missing1.join(', ')}` : ''}`);
@@ -131,20 +196,34 @@ function check(argv) {
   record(total <= LAYER1_MAX_LINES, `Layer 1 total lines: ${total} (limit ${LAYER1_MAX_LINES})`);
 
   if (has('.gitignore')) {
-    const rules = new Set(fs.readFileSync(path.join(target, '.gitignore'), 'utf8').split(/\r?\n/).map((l) => l.trim()));
-    const absent = GITIGNORE_REQUIRED.filter((r) => !rules.has(r));
-    record(absent.length === 0, `.gitignore has ${GITIGNORE_REQUIRED.join(', ')}${absent.length ? ` — missing: ${absent.join(', ')}` : ''}`);
+    const { missing, negated } = gitignoreGaps(fs.readFileSync(path.join(target, '.gitignore'), 'utf8'));
+    let detail = '';
+    if (missing.length) detail = ` — missing: ${missing.join(', ')}${negated.length ? ` (negated by later rule: ${negated.join(', ')})` : ''}`;
+    record(missing.length === 0, `.gitignore has ${GITIGNORE_REQUIRED.join(', ')}${detail}`);
   } else {
-    record(false, '.gitignore exists — missing file');
+    record(false, '.gitignore exists — missing or not a regular file');
   }
 
-  let gitNote = 'INFO  Not a Git repo — tracked-file checks skipped';
-  if (git(target, ['rev-parse', '--is-inside-work-tree'])?.trim() === 'true') {
-    const tracked = git(target, ['ls-files', '-z']);
-    if (tracked === null) {
-      record(false, 'git ls-files failed');
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  const git = (args) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env });
+  let gitNote = null;
+  const rp = git(['rev-parse', '--is-inside-work-tree']);
+  if (rp.error) {
+    record(false, 'Git binary unavailable — cannot verify tracked files');
+  } else if (rp.status !== 0) {
+    if (/not a git repository/i.test(rp.stderr) && !lstatOrNull(path.join(target, '.git'))) {
+      gitNote = 'INFO  Not a Git repo — tracked-file checks skipped';
     } else {
-      const files = tracked.split('\0').filter(Boolean);
+      record(false, `Git error — cannot verify tracked files: ${firstLine(rp.stderr)}`);
+    }
+  } else if (rp.stdout.trim() !== 'true') {
+    record(false, 'Git: target is not inside a work tree — cannot verify tracked files');
+  } else {
+    const ls = git(['ls-files', '-z']);
+    if (ls.error || ls.status !== 0) {
+      record(false, `git ls-files failed: ${firstLine(ls.stderr || ls.error?.message)}`);
+    } else {
+      const files = ls.stdout.split('\0').filter(Boolean);
       const envs = files.filter((f) => {
         const b = path.posix.basename(f);
         return (b === '.env' || b.startsWith('.env.')) && b !== '.env.example';
@@ -153,7 +232,17 @@ function check(argv) {
       record(envs.length === 0, `Zero tracked .env files${envs.length ? ` — found: ${envs.join(', ')}` : ''}`);
       record(handoffs.length === 0, `Zero tracked .handoff/ files${handoffs.length ? ` — found: ${handoffs.join(', ')}` : ''}`);
     }
-    gitNote = null;
+    const notIgnored = [];
+    const errors = [];
+    for (const probe of GIT_IGNORE_PROBES) {
+      const ci = git(['check-ignore', '--no-index', '-q', probe]);
+      if (ci.status === 1) notIgnored.push(probe);
+      else if (ci.error || ci.status !== 0) errors.push(`${probe}: ${firstLine(ci.stderr || ci.error?.message)}`);
+    }
+    let detail = '';
+    if (notIgnored.length) detail += ` — NOT ignored: ${notIgnored.join(', ')}`;
+    if (errors.length) detail += ` — git check-ignore error: ${errors.join('; ')}`;
+    record(!notIgnored.length && !errors.length, `Git confirms ignored: ${GIT_IGNORE_PROBES.join(', ')}${detail}`);
   }
 
   console.log(`Project 000 check  →  ${target}\n`);
@@ -170,8 +259,12 @@ function main(argv) {
     console.log(HELP);
     return 0;
   }
-  if (cmd === 'init') return init(rest);
-  if (cmd === 'check') return check(rest);
+  try {
+    if (cmd === 'init') return init(rest);
+    if (cmd === 'check') return check(rest);
+  } catch (err) {
+    return fail(err.message);
+  }
   return fail(`unknown command: ${cmd}. See --help.`);
 }
 

@@ -6,16 +6,18 @@
   },
   "filesystem": {
     "denyRead": [
+      "/Users/**/.env",
+      "/Users/**/.env.*",
+      "**/.env",
+      "**/.env.*",
       "~/.ssh",
       "~/.aws",
       "~/.config/gh",
-      "~/.gnupg",
-      "**/.env",
-      "**/.env.*"
+      "~/.gnupg"
     ],
     "allowRead": [],
     "allowWrite": [".", "/tmp", "/private/tmp"],
-    "denyWrite": [".env", ".git/hooks"]
+    "denyWrite": [".env", "**/.env", "**/.env.*", ".git/hooks"]
   },
   "allowAppleEvents": false
 }

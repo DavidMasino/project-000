@@ -7,7 +7,7 @@
   - [x] `.handoff/` gitignored + 1-Line Handoffs law in `AGENTS.md` (root + template)
   - [x] `srt` 0.0.83 verified; `srt/srt-settings.example.json` + `srt/README.md`
   - [x] Zero-dependency `bin/project000.mjs` (`init` + `check`) + `package.json`
-  - [x] `tests/init.test.mjs` (8 tests, `node --test`)
+  - [x] `tests/init.test.mjs` (14 tests, `node --test`)
   - [ ] Codex 1-round review → PASS
   - [ ] David approves merge to `main`
 
