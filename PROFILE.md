@@ -15,4 +15,5 @@
 ## Answer Shape for Checkpoints & Decisions
 - Start with the plain-English bottom line.
 - Present concrete options with a clear recommended choice when a decision is needed.
+- When guiding hands-on clicks or commands, give **ONE exact step at a time** (3–4 short lines max: exact app, button, and folder) so there is zero overload.
 - End with one clear next step (never dump 10 open questions at once).

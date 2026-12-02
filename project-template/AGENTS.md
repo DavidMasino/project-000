@@ -5,7 +5,7 @@
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).
 
 ## Two-Layer Brain
-- **Layer 1 (Always-On):** `AGENTS.md`, `STATUS.md`, `TASKS.md` (+ David's `PROFILE.md` tone).
+- **Layer 1 (Always-On):** `AGENTS.md`, `PROFILE.md`, `STATUS.md`, `TASKS.md` (+ thin adapters `GEMINI.md` / `CLAUDE.md`).
 - **Layer 2 (On-Demand):** `SECURITY.md`, `DECISIONS.md`, `README.md`.
 
 ## Crew Lanes
@@ -19,5 +19,5 @@ Declare surface, model (or unavailable), and role, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
 
 ## Boundaries
-- Follow `SECURITY.md` unweakened (zero secrets, explicit spend gate, OS sandboxing).
+- Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).
 - Adaptive path, fixed North Star: pivot cleanly only on verified evidence.

@@ -6,7 +6,7 @@
 
 ## Two-Layer Brain (Keep Context Light)
 
-- **Layer 1 · Always-On (read on Message #1):** `AGENTS.md`, `PROFILE.md`, `STATUS.md`, `TASKS.md`.
+- **Layer 1 · Always-On (read on Message #1):** `AGENTS.md`, `PROFILE.md`, `STATUS.md`, `TASKS.md` (+ thin adapters `GEMINI.md` / `CLAUDE.md`).
 - **Layer 2 · On-Demand (read ONLY when the active task needs it):** `SECURITY.md`, `DECISIONS.md`, `CONSTITUTION.md`, `.agents/skills/*/SKILL.md`.
 
 ## Standing 3-LLM Crew (Stay in Your Lane)
@@ -18,7 +18,7 @@
 | **Builder** | **Claude Code** *(visible session)* | Implementing approved tasks, running tests, returning clean diffs & command receipts | Planning rewrites, pushing to remotes, or spending without GO |
 | **Reviewer** | **Codex** | **1-Round** independent review of the builder's diff (bugs, safety, bloat, missing proof) → crisp PASS / FAIL | Editing repo files, rewriting briefs, or multi-round nitpick loops |
 
-*Adaptive Builder Rule:* For small, obvious low-risk steps, David may explicitly authorize Antigravity to execute directly; independent review is then noted as self-verified or sent to Codex.
+*Adaptive Builder Rule:* For small, obvious low-risk steps, David may explicitly authorize Antigravity to execute directly; verification is then explicitly labeled `Self-verified (no independent review)` or routed to Codex for independent review.
 
 ## Session Start (Mandatory Read-Only Check)
 
