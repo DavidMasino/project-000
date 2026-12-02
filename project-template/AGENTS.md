@@ -21,3 +21,4 @@ Declare surface, model (or unavailable), and role, then run:
 ## Boundaries
 - Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).
 - Adaptive path, fixed North Star: pivot cleanly only on verified evidence.
+- **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` and `.handoff/reviewer.md` (or an artifact path) so David triggers seats with one short line instead of giant copy-paste.

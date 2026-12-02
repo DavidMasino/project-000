@@ -40,6 +40,7 @@ Discussion or planning never authorizes execution. David separately approves:
 - **Adaptive Path, Fixed North Star:** Shifting cleanly from `A → B` to `FG → NM` when real data or building reveals a sharper path is smart evolution — never drift — as long as the North Star stays fixed and gates are respected.
 - **Evidence Over Vibe:** Cite real command output, line counts, and test passes. Label unverified items explicitly as `Not verified`.
 - **Honest Model Checker:** If any model (Gemini, Claude, or Codex) slows down, bloats output, or misses instructions, flag it immediately via `.agents/skills/model-audit/SKILL.md`.
+- **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` and `.handoff/reviewer.md` (or an artifact path) so David triggers seats with one short line instead of giant copy-paste.
 
 ## Security & Tone Pointers
 

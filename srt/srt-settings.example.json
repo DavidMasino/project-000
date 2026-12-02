@@ -1,0 +1,21 @@
+{
+  "network": {
+    "allowedDomains": [],
+    "deniedDomains": [],
+    "allowLocalBinding": false
+  },
+  "filesystem": {
+    "denyRead": [
+      "~/.ssh",
+      "~/.aws",
+      "~/.config/gh",
+      "~/.gnupg",
+      "**/.env",
+      "**/.env.*"
+    ],
+    "allowRead": [],
+    "allowWrite": [".", "/tmp", "/private/tmp"],
+    "denyWrite": [".env", ".git/hooks"]
+  },
+  "allowAppleEvents": false
+}

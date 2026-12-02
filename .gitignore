@@ -14,3 +14,6 @@ Claude outputs/
 exports/
 reviews/codex/
 .srt-tmp/
+
+# 1-line handoff briefs (local only, never commit)
+.handoff/

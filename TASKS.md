@@ -1,16 +1,19 @@
 # Project 000 — Active Task
 
-## T01 · Project 000 v2.0 Lean OS Reset & Live 3-LLM Stress Test
-- **Status:** Ready to Merge (`feat/p000-v2-lean-os`)
-- **Owner:** Claude Code (Builder) · Antigravity (Architect & Model Auditor) · Codex (1-Round Reviewer) · David (Final GO)
+## T02 · Init CLI, `srt` Sandbox & 1-Line Handoffs
+- **Status:** In Review (`feat/t02-init-cli-and-srt`)
+- **Owner:** Claude Code (Builder) · Antigravity (Architect) · Codex (1-Round Reviewer) · David (Final GO)
 - **Checklist:**
-  - [x] Protect `.gitignore` (`_audit/`, `Claude outputs/`, `exports/`, `_to_delete/`, `reviews/codex/`)
-  - [x] Freeze legacy v0.4.2 baseline in Commit #1 (`904ab0e`) on `main`
-  - [x] Build lean Layer 1 + Layer 2 + `.agents/skills/` + `project-template/` on `feat/p000-v2-lean-os`
-  - [x] Codex 1-round independent review completed + all 3 blockers resolved
-  - [x] Antigravity 3-LLM Model Scorecard completed
+  - [x] `.handoff/` gitignored + 1-Line Handoffs law in `AGENTS.md` (root + template)
+  - [x] `srt` 0.0.83 verified; `srt/srt-settings.example.json` + `srt/README.md`
+  - [x] Zero-dependency `bin/project000.mjs` (`init` + `check`) + `package.json`
+  - [x] `tests/init.test.mjs` (8 tests, `node --test`)
+  - [ ] Codex 1-round review → PASS
   - [ ] David approves merge to `main`
 
+## Done
+- **T01 · v2.0 Lean OS Reset & 3-LLM Stress Test** — merged to `main` at `370807a`.
+
 ## Up Next (Not Authorized Yet)
-- **T02 · Folder Cleanup, OS Sandbox & Init CLI:** Rename folder to clean `~/code/project-000`, verify `srt` sandbox config, and build the lightweight `project000 init` scaffolder.
+- **Folder Rename:** Move repo to clean `~/code/project-000` (carried over from original T02 scope).
 - **T03 · Child-Project Rollout:** Stamp `project000 init` onto Solquante Intelligence Lab and Crew Inventory.

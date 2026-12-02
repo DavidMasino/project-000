@@ -1,10 +1,10 @@
 # Project 000 — Current Status
 
 **Last Updated:** 2026-12-02
-**Phase:** v2.0 Lean OS Activation (Step 1 — Codex Blockers Resolved, Ready to Merge)
+**Phase:** v2.0 Lean OS — T02 Init CLI + `srt` Sandbox (In Review)
 
 ## 2-Sentence Coffee Brief
-Project 000's legacy v0.4.2 history is safely archived in Commit #1 (`904ab0e`) on `main`, and the new ultra-lean Two-Layer v2.0 OS on `feat/p000-v2-lean-os` passed its first live 3-LLM crew test with all Codex review blockers fixed cleanly. Next up: David's final GO to merge into `main`, rename the repo folder cleanly (`project-000`), and wire `srt` + `project000 init`.
+T01 (lean Two-Layer v2.0 OS) is merged on `main` at `370807a`. T02 on `feat/t02-init-cli-and-srt` adds a zero-dependency `project000 init`/`check` CLI with 8 passing tests, a verified `srt` 0.0.83 sandbox config, and gitignored 1-line `.handoff/` briefs — awaiting Codex 1-round review and David's merge GO.
 
 ## Studio Portfolio Map
 - **Project 000 + Mission Studio** *(Priority #1 Now)* — Lean Multi-AI OS (`project000 init`) + Built-in Visual Cockpit (`project000 studio`).
