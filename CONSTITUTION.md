@@ -1,27 +1,19 @@
-# Constitution
+# Project 000 — Constitution
 
 ## Mission
-
-Project 000 standardizes how projects are discovered, evaluated, documented, built, reviewed, and improved by a coordinated human + AI team.
+Project 000 standardizes how projects are discovered, challenged, planned, built, independently reviewed, and shipped by a coordinated human + multi-AI team — keeping speed high, context lean, and quality verifiable.
 
 ## Motto
-
 Build systems that build better systems.
 
-## Principles
+## Core Principles
+- **Small kernel, big leverage:** Keep always-on instructions under ~200 lines so every fresh AI chat starts sharp instead of drowning in bureaucracy.
+- **Git repo over chat memory:** Chats are fast scratchpads; the repository holds canonical truth.
+- **Evidence over vibe:** Derive state from real commands, diffs, and tests — never from memory.
+- **Small reviewable steps:** Build on branches, cap independent review at 1 crisp round, and ship iteratively.
+- **Adaptive path, fixed North Star:** Pivot lanes cleanly when verified evidence reveals a better route.
+- **Security by design:** Protect secrets, enforce OS sandboxing (`srt`), and gate spending explicitly.
+- **Real projects improve the OS:** Return hard-won lessons from Solquante, Crew Inventory, and other builds back into Project 000.
 
-- Preserve the full vision, but start with a small operating kernel.
-- Keep chats flexible and creative; keep repos durable and reviewable.
-- Make decisions explicit before they become assumptions.
-- Prefer evidence, tests, and source files over memory or vibe.
-- Keep work small enough to review.
-- Treat security as a design requirement, not an afterthought.
-- Let real projects test the system, then return lessons to the blueprint.
-
-## What Project 000 Is
-
-Project 000 is the parent operating blueprint. It defines shared operating rules, file conventions, AI team roles, decision gates, review loops, and reusable templates for future projects.
-
-## What Project 000 Is Not
-
-Project 000 is not a website, app, automation system, Figma workspace, Obsidian vault, or product repo. It is not the canonical source for every child project's product details. It is the operating kernel that helps those projects become clear, buildable, reviewable, and improvable.
+## Scope
+Project 000 is the shared operating system (`project000 init`) and its built-in visual cockpit (**Mission Studio**, `project000 studio`). Child-project business logic, data, and secrets live strictly inside each child project's own repository.
