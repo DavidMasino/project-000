@@ -1,10 +1,10 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-02
-**Phase:** v2.0 Lean OS — T03 Child-Project Rollout (In Review)
+**Last Updated:** 2026-12-03
+**Phase:** v2.0 Lean OS — T03 Complete · Ready for Next Lane
 
 ## 2-Sentence Coffee Brief
-T01 (`370807a`), T02 (`5833766`: zero-dependency `init`/`check` CLI + 14 tests + `srt` 0.0.83 + `.handoff/`), and the clean `~/code/project-000` rename are all landed on `main`. T03 on `feat/t03-child-rollout` stamps and upgrades Project 000 v2.0 onto Crew Inventory and Solquante Intelligence Lab with `project000 check` PASS across all 3 repos — awaiting Codex 1-round review and David's commit/merge GO.
+T01 (`370807a`), T02 (`5833766`: zero-dependency `init`/`check` CLI + 14 tests + `srt` 0.0.83 + `.handoff/` + `~/code/project-000` rename), and T03 (`d94d7c8`: v2.0 rollout onto `crew-inventory` at `8e73fb4` and `solquante-mvp` at `712e64b`, all 3 repos 7/7 `project000 check` PASS) are all landed on `main`. Next up is David's pick between **Solquante Phase 1** (Main Rocket) and **T04 · Mission Studio** (`project000 studio`).
 
 ## Studio Portfolio Map
 - **Project 000 + Mission Studio** *(Priority #1 Now)* — Lean Multi-AI OS (`project000 init`) + Built-in Visual Cockpit (`project000 studio`).
