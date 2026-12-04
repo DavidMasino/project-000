@@ -23,6 +23,7 @@ Usage:
   project000 check [target-dir]
   project000 run <target-dir> --brief <file> --branch <feat/...> [options]
   project000 logs [target-dir] [--limit <n>]
+  project000 sync [target-dir] [--no-prune]
   project000 --help
 
 Commands:
@@ -43,8 +44,13 @@ Commands:
           --pr                    On PASS only: commit, push, and open a GitHub PR via gh (.env/.handoff refused).
           --allow-dirty           Allow starting with uncommitted changes.
           --dry-run               Print the plan only: zero Git/file writes, zero claude/codex/gh calls.
+          --no-sync               Skip auto-sync (by default a fresh branch on a clean tree first fetches origin
+                                  and fast-forwards main/master so it starts from the latest origin/main).
           Every real run appends one JSON line to <target-dir>/.handoff/runs.jsonl.
-  logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).`;
+  logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).
+  sync    Post-merge cleanup at the repo root: fetch origin, switch to main/master, fast-forward it (never
+          force/merge), and safely delete (git branch -d) merged local branches. Refuses dirty trees.
+          --no-prune              Skip deleting merged local branches.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -278,9 +284,10 @@ async function main(argv) {
   try {
     if (cmd === 'init') return init(rest);
     if (cmd === 'check') return check(rest);
-    if (cmd === 'run' || cmd === 'logs') {
+    if (cmd === 'run' || cmd === 'logs' || cmd === 'sync') {
       // Lazy import keeps init/check fully standalone (no lib/ needed for them).
-      const { runSwitchboard, showLogs } = await import('../lib/runner.mjs');
+      const { runSwitchboard, showLogs, syncRepo } = await import('../lib/runner.mjs');
+      if (cmd === 'sync') return syncRepo(rest);
       return cmd === 'run' ? runSwitchboard(rest) : showLogs(rest);
     }
   } catch (err) {
