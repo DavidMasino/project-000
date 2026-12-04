@@ -1,5 +1,6 @@
 # Project 000 — Operating Rules
 
+**OS Version:** v2.1
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
@@ -7,7 +8,7 @@
 ## Two-Layer Brain (Keep Context Light)
 
 - **Layer 1 · Always-On (read on Message #1):** `AGENTS.md`, `PROFILE.md`, `STATUS.md`, `TASKS.md` (+ thin adapters `GEMINI.md` / `CLAUDE.md`).
-- **Layer 2 · On-Demand (read ONLY when the active task needs it):** `SECURITY.md`, `DECISIONS.md`, `CONSTITUTION.md`, `.agents/skills/*/SKILL.md`.
+- **Layer 2 · On-Demand (read ONLY when the active task needs it):** `SECURITY.md`, `DECISIONS.md`, `CONSTITUTION.md`, `WORKBOOK.md`, `presets/document-style/`, `.agents/skills/*/SKILL.md`.
 
 ## Standing 3-LLM Crew (Stay in Your Lane)
 
