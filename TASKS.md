@@ -1,17 +1,18 @@
 # Project 000 — Active Task
 
-## T04.1 · 30-Second PR Learning Card & Big-Repo Hash Cap
-- **Status:** In Review (`feat/t04-1-learning-card`)
+## T04.2 · Auto-Sync (project000 sync) & Reviewer Error Diagnostics
+- **Status:** In Review (`feat/t04-2-auto-sync`)
 - **Owner:** Claude Code (Builder) · Antigravity (Architect) · Codex (1-Round Reviewer) · David (Final GO)
 - **Checklist:**
-  - [x] `lib/runner.mjs`: `parseLearningCard` + `LEARNING_*` builder markers → top of `--pr` body + `learning` in `.handoff/runs.jsonl`
-  - [x] `lib/runner.mjs`: tamper snapshot hashes heavy ignored dirs (`node_modules/`, `data/`, `dist/`, …) and ignored files > 5 MiB by metadata only
-  - [x] `tests/run.test.mjs`: parser, `--pr` card e2e, and hash-cap tests
-  - [x] `STATUS.md` / `TASKS.md` / `DECISIONS.md` closeout after PR #1
+  - [x] `project000 sync [target-dir] [--no-prune]`: fetch origin, ff-only `main`/`master`, safe `git branch -d` of merged branches
+  - [x] `project000 run`: auto-fast-forward `main` from `origin` before creating a fresh branch on a clean tree (`--no-sync` to skip)
+  - [x] Reviewer errors surface the real `codex` error line in `ISSUE` (benign cache warnings skipped)
+  - [x] `tests/run.test.mjs`: sync, run auto-sync / `--no-sync`, and reviewer-diagnostics tests
   - [ ] Codex 1-round review → PASS
   - [ ] David approves merge to `main`
 
 ## Done
+- **T04.1 · 30-Second PR Learning Card & Big-Repo Hash Cap** — merged on `main` at `ec432ae` (PR #2).
 - **T04 · CLI Switchboard v1 (project000 run), Sandbox Adapter & Run Logbook** — merged on `main` at `01afe16` (PR #1).
 - **T03 · Child-Project Rollout (Crew Inventory + Solquante)** — merged on `main` at `d94d7c8`.
 - **T02 · Init CLI, `srt` Sandbox, 1-Line Handoffs & `~/code/project-000` Rename** — merged at `5833766`.

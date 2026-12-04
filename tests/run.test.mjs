@@ -278,6 +278,7 @@ test('run --dry-run prints the plan with zero Git/file writes and zero CLI calls
   assert.match(res.stdout, /max rounds {2}2/);
   assert.match(res.stdout, /test cmd {4}npm test/);
   assert.match(res.stdout, /PR mode {5}enabled/);
+  assert.match(res.stdout, /auto-sync {3}enabled \(when clean \+ fresh branch \+ origin\)/);
   assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
   assert.equal(s.g(['branch', '--list', 'feat/dry']), '');
   assert.equal(fs.existsSync(path.join(s.repo, '.handoff')), false);
@@ -553,4 +554,85 @@ test('big-repo hash cap: heavy-dir / oversized ignored files hashed by metadata 
     sameStatEdit(rel, 'BBBB');
     assert.notEqual(hash(), prev, `${rel} content edit detected`);
   }
+});
+
+// Remote `main` advances via a simulated PR merge of feat/old (made in a second clone) while the local repo sits on feat/old.
+function remoteMergeScenario(s) {
+  const remote = path.join(s.base, 'remote.git');
+  s.g(['init', '-q', '--bare', '-b', 'main', remote], s.base);
+  s.g(['remote', 'add', 'origin', remote]);
+  s.g(['push', '-q', '-u', 'origin', 'main']);
+  const oldMain = s.g(['rev-parse', 'main']);
+  s.g(['checkout', '-q', '-b', 'feat/old']);
+  fs.writeFileSync(path.join(s.repo, 'old.txt'), 'old\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'old feature']);
+  s.g(['push', '-q', 'origin', 'feat/old']);
+  const other = path.join(s.base, 'other');
+  s.g(['clone', '-q', remote, other], s.base);
+  s.g(['merge', '-q', '--no-ff', 'origin/feat/old', '-m', 'Merge pull request #9'], other);
+  s.g(['push', '-q', 'origin', 'main'], other);
+  return { remote, oldMain, remoteMain: s.g(['rev-parse', 'main'], other) };
+}
+
+test('sync: fast-forwards main to origin/main, prunes merged feat/old, keeps unmerged feat/wip, refuses dirty tree', () => {
+  const s = setup();
+  const { oldMain, remoteMain } = remoteMergeScenario(s);
+  s.g(['checkout', '-q', '-b', 'feat/wip', oldMain]);
+  fs.writeFileSync(path.join(s.repo, 'wip.txt'), 'wip\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'wip']);
+  s.g(['checkout', '-q', 'feat/old']);
+
+  fs.writeFileSync(path.join(s.repo, 'dirty.txt'), 'x\n');
+  const dirty = s.cli('sync', s.repo);
+  assert.equal(dirty.status, 1);
+  assert.match(dirty.stderr, /uncommitted changes exist/);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/old');
+  fs.rmSync(path.join(s.repo, 'dirty.txt'));
+
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(s.g(['rev-parse', 'main']), remoteMain);
+  assert.equal(s.g(['branch', '--list', 'feat/old']), '');
+  assert.match(s.g(['branch', '--list', 'feat/wip']), /feat\/wip/);
+  assert.match(res.stdout, /^SYNC {3}main at [0-9a-f]+ · pruned 1 merged branch\(es\)$/m);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+test('run auto-sync: fresh branch starts from the new origin/main; --no-sync skips fetch + fast-forward', () => {
+  const s = setup();
+  const { remoteMain } = remoteMergeScenario(s);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/new', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^SYNC {4}fast-forwarded main from origin\/main$/m);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/new');
+  assert.equal(s.g(['rev-parse', 'HEAD']), remoteMain);
+  assert.equal(s.g(['rev-parse', 'main']), remoteMain);
+
+  const n = setup();
+  const sc = remoteMergeScenario(n);
+  const featOld = n.g(['rev-parse', 'feat/old']);
+  const dry = n.cli('run', n.repo, '--brief', n.brief, '--branch', 'feat/nosync', '--sandbox', 'none', '--no-sync', '--dry-run');
+  assert.match(dry.stdout, /auto-sync {3}disabled \(--no-sync\)/);
+  const skip = n.cli('run', n.repo, '--brief', n.brief, '--branch', 'feat/nosync', '--sandbox', 'none', '--no-sync');
+  assert.equal(skip.status, 0, skip.stdout + skip.stderr);
+  assert.doesNotMatch(skip.stdout, /^SYNC/m);
+  assert.equal(n.g(['rev-parse', 'HEAD']), featOld, 'branched off the current feat/old, not origin/main');
+  assert.equal(n.g(['rev-parse', 'main']), sc.oldMain, 'local main untouched');
+  assert.equal(n.g(['rev-parse', 'refs/remotes/origin/main']), sc.oldMain, 'never fetched');
+});
+
+test('reviewer error diagnostics: codex exit 1 surfaces ERROR: model_not_found (benign cache warnings skipped) in ISSUE', () => {
+  const s = setup({
+    codex: `console.error('WARN codex_core::models_manager::cache: failed to load models cache: error decoding');
+console.error('ERROR: model_not_found');
+console.error('WARN failed to renew cache TTL: error');
+process.exit(1);`,
+  });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rev-err', '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
+  assert.equal(s.runs()[0].verdict, 'NEEDS_DAVID');
 });
