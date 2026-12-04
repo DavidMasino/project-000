@@ -21,6 +21,8 @@ const HELP = `project000 — Project 000 v2.0 CLI
 Usage:
   project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force]
   project000 check [target-dir]
+  project000 run <target-dir> --brief <file> --branch <feat/...> [options]
+  project000 logs [target-dir] [--limit <n>]
   project000 --help
 
 Commands:
@@ -28,7 +30,21 @@ Commands:
           Existing files are never overwritten unless --force is passed; symlinks are never followed.
           --dry-run makes zero filesystem writes.
   check   Verify Project 000 v2.0 hygiene (Layer 1/2 files, Layer 1 <= ${LAYER1_MAX_LINES} lines,
-          .gitignore rules, no tracked .env or .handoff/ files). Exits 0 on PASS, 1 on FAIL.`;
+          .gitignore rules, no tracked .env or .handoff/ files). Exits 0 on PASS, 1 on FAIL.
+  run     Switchboard v1: Builder (claude -p) → sandboxed check + --test-cmd → Reviewer (codex exec -s read-only),
+          repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
+          --brief <file>          Required. Approved Builder brief (Markdown).
+          --branch <name>         Required. Feature branch (main/master/HEAD forbidden).
+          --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
+          --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2).
+          --sandbox <mode>        auto | srt | none (default auto).
+          --model-review <model>  Passed as -m <model> to codex exec.
+          --title <text>          Commit/PR title (default "chore: <branch>").
+          --pr                    On PASS only: commit, push, and open a GitHub PR via gh (.env/.handoff refused).
+          --allow-dirty           Allow starting with uncommitted changes.
+          --dry-run               Print the plan only: zero Git/file writes, zero claude/codex/gh calls.
+          Every real run appends one JSON line to <target-dir>/.handoff/runs.jsonl.
+  logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -253,7 +269,7 @@ function check(argv) {
   return failed ? 1 : 0;
 }
 
-function main(argv) {
+async function main(argv) {
   const [cmd, ...rest] = argv;
   if (!cmd || ['--help', '-h', 'help'].includes(cmd) || rest.includes('--help') || rest.includes('-h')) {
     console.log(HELP);
@@ -262,10 +278,15 @@ function main(argv) {
   try {
     if (cmd === 'init') return init(rest);
     if (cmd === 'check') return check(rest);
+    if (cmd === 'run' || cmd === 'logs') {
+      // Lazy import keeps init/check fully standalone (no lib/ needed for them).
+      const { runSwitchboard, showLogs } = await import('../lib/runner.mjs');
+      return cmd === 'run' ? runSwitchboard(rest) : showLogs(rest);
+    }
   } catch (err) {
     return fail(err.message);
   }
   return fail(`unknown command: ${cmd}. See --help.`);
 }
 
-process.exitCode = main(process.argv.slice(2));
+process.exitCode = await main(process.argv.slice(2));

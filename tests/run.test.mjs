@@ -1,0 +1,464 @@
+// Deterministic Switchboard tests: mock claude/codex/gh/srt binaries in os.tmpdir(), zero network, zero real LLM calls.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS } from '../lib/sandbox.mjs';
+import { parseVerdict } from '../lib/runner.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'bin', 'project000.mjs');
+const NODE = process.execPath;
+
+const tmpDirs = [];
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function tmp() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-run-'));
+  tmpDirs.push(d);
+  return d;
+}
+
+// Every mock: counts its calls and records argv + stdin into $MOCK_STATE, then runs `body` (CommonJS).
+const PRELUDE = (name) => `const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const STATE = process.env.MOCK_STATE;
+const countFile = path.join(STATE, '${name}.count');
+const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
+fs.writeFileSync(countFile, String(n));
+const args = process.argv.slice(2);
+let stdin = '';
+try { stdin = fs.readFileSync(0, 'utf8'); } catch {}
+fs.writeFileSync(path.join(STATE, '${name}-' + n + '.stdin'), stdin);
+fs.writeFileSync(path.join(STATE, '${name}-' + n + '.args'), JSON.stringify(args));
+`;
+
+const BODIES = {
+  claudeEdit: `fs.appendFileSync(path.join(process.cwd(), 'README.md'), '\\nbuilder edit ' + n + '\\n');`,
+  codex: (verdicts) => `const v = ${JSON.stringify(verdicts)};
+fs.writeFileSync(args[args.indexOf('-o') + 1], v[Math.min(n, v.length) - 1] + '\\n');`,
+  gh: `console.log('https://github.com/example/repo/pull/' + n);`,
+  srt: `if (args[0] !== '--settings') process.exit(97);
+const rest = args.slice(2);
+const r = rest[0] === '-c' ? spawnSync('sh', ['-c', rest[1]], { stdio: 'inherit' }) : spawnSync(rest[0], rest.slice(1), { stdio: 'inherit' });
+process.exit(r.status ?? 1);`,
+};
+
+function writeMock(dir, name, body) {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, `#!${NODE}\n${PRELUDE(name)}${body}\n`, { mode: 0o755 });
+  return p;
+}
+
+function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PASS']), gh = BODIES.gh } = {}) {
+  const base = tmp();
+  const state = path.join(base, 'state');
+  const binDir = path.join(base, 'bin');
+  fs.mkdirSync(state);
+  fs.mkdirSync(binDir);
+  const gitconfig = path.join(base, 'gitconfig');
+  fs.writeFileSync(gitconfig, '');
+  const env = {
+    ...process.env,
+    MOCK_STATE: state,
+    PROJECT000_CLAUDE_BIN: writeMock(binDir, 'claude', claude),
+    PROJECT000_CODEX_BIN: writeMock(binDir, 'codex', codex),
+    PROJECT000_GH_BIN: writeMock(binDir, 'gh', gh),
+    PROJECT000_SRT_BIN: writeMock(binDir, 'srt', BODIES.srt),
+    GIT_CONFIG_GLOBAL: gitconfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  const repo = path.join(base, 'repo');
+  const init = spawnSync(NODE, [CLI, 'init', repo, '--name', 'Run Test'], { encoding: 'utf8', env });
+  assert.equal(init.status, 0, init.stderr);
+  const g = (args, cwd = repo) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8', env });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  g(['init', '-q', '-b', 'main']);
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'init']);
+  const brief = path.join(base, 'brief.md');
+  fs.writeFileSync(brief, '# Test Brief\n\n## Objective\nAppend one line to README.md.\n\n## Notes\nNothing else.\n');
+  const cli = (...args) => spawnSync(NODE, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', env });
+  const count = (name) => (fs.existsSync(path.join(state, `${name}.count`)) ? Number(fs.readFileSync(path.join(state, `${name}.count`), 'utf8')) : 0);
+  const stdinOf = (name, n) => fs.readFileSync(path.join(state, `${name}-${n}.stdin`), 'utf8');
+  const argsOf = (name, n) => JSON.parse(fs.readFileSync(path.join(state, `${name}-${n}.args`), 'utf8'));
+  const logFile = path.join(repo, '.handoff', 'runs.jsonl');
+  const runs = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  return { base, repo, brief, env, state, binDir, g, cli, count, stdinOf, argsOf, logFile, runs };
+}
+
+test('sandbox: resolveSandbox none/srt/auto, missing binary and unknown mode throw, srt adapter wraps commands', () => {
+  assert.deepEqual(resolveSandbox('none'), { name: 'none', available: true, settingsPath: null });
+
+  const { binDir, count } = setup();
+  const srtBin = path.join(binDir, 'srt');
+  assert.deepEqual(resolveSandbox('srt', { srtBin }), { name: 'srt', bin: srtBin, available: true, settingsPath: DEFAULT_SRT_SETTINGS });
+  assert.throws(() => resolveSandbox('srt', { srtBin: path.join(binDir, 'missing-srt') }), /srt binary not found/);
+  assert.throws(() => resolveSandbox('srt', { srtBin, settingsPath: path.join(binDir, 'nope.json') }), /settings file not found/);
+  assert.throws(() => resolveSandbox('docker'), /supported adapters: auto, srt, none/);
+  const auto = resolveSandbox('auto', { srtBin: path.join(binDir, 'missing-srt') });
+  assert.equal(auto.name, 'none');
+  assert.match(auto.fallbackReason, /srt binary not found/);
+
+  process.env.MOCK_STATE = path.dirname(binDir) + '/state';
+  try {
+    const srt = resolveSandbox('srt', { srtBin });
+    const a = runSandboxed(srt, NODE, ['-e', 'console.log("inside")']);
+    assert.equal(a.status, 0, a.stderr);
+    assert.match(a.stdout, /inside/);
+    const b = runSandboxedShell(srt, 'echo shell-inside');
+    assert.match(b.stdout, /shell-inside/);
+    assert.equal(count('srt'), 2);
+    assert.equal(runSandboxedShell(resolveSandbox('none'), 'exit 3').status, 3);
+  } finally {
+    delete process.env.MOCK_STATE;
+  }
+});
+
+test('parseVerdict: strict unqualified first line; trailing text, late verdicts, and contradictions → null', () => {
+  assert.equal(parseVerdict('VERDICT: PASS\nLooks good.'), 'PASS');
+  assert.equal(parseVerdict('**VERDICT: FAIL**\n1. bug'), 'FAIL');
+  assert.equal(parseVerdict('\n  VERDICT: PASS  \nok'), 'PASS');
+  assert.equal(parseVerdict('VERDICT: PASS pending fixes'), null);
+  assert.equal(parseVerdict('Summary first\nVERDICT: PASS'), null);
+  assert.equal(parseVerdict('VERDICT: PASS\nSome notes\nVERDICT: FAIL'), null);
+  assert.equal(parseVerdict('I think this should PASS.'), null);
+  assert.equal(parseVerdict('VERDICT: PASSED'), null);
+  assert.equal(parseVerdict(''), null);
+});
+
+test('fix 2 e2e: Codex "VERDICT: PASS pending fixes" never passes and never opens a PR', () => {
+  const s = setup({ codex: BODIES.codex(['VERDICT: PASS pending fixes']) });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/qualified', '--sandbox', 'none', '--max-rounds', '1', '--pr');
+  assert.equal(res.status, 1);
+  assert.equal(s.count('gh'), 0);
+  assert.equal(s.runs()[0].verdict, 'NEEDS_DAVID');
+});
+
+test('fix 1: --brief .env / .env.local rejected (dry-run and real) before any read; .env.example and .handoff/builder.md allowed', () => {
+  const s = setup();
+  for (const name of ['.env', '.env.local']) {
+    const p = path.join(s.base, name);
+    fs.writeFileSync(p, 'DUMMY_TEST_ONLY=1\n');
+    for (const extra of [['--dry-run'], []]) {
+      const res = s.cli('run', s.repo, '--brief', p, '--branch', 'feat/secret-brief', '--sandbox', 'none', ...extra);
+      assert.equal(res.status, 1, `${name} ${extra}`);
+      assert.match(res.stderr, /refusing to read a protected secret file as --brief/);
+    }
+  }
+  assert.equal(s.count('claude'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+
+  const example = path.join(s.base, '.env.example');
+  fs.copyFileSync(s.brief, example);
+  assert.equal(s.cli('run', s.repo, '--brief', example, '--branch', 'feat/x', '--sandbox', 'none', '--dry-run').status, 0);
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  fs.copyFileSync(s.brief, path.join(s.repo, '.handoff', 'builder.md'));
+  const ok = s.cli('run', s.repo, '--brief', path.join(s.repo, '.handoff', 'builder.md'), '--branch', 'feat/x', '--sandbox', 'none', '--dry-run');
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
+test('fix 3: symlinked .handoff/ fails early in run (dry-run + real); symlinked .handoff/ or runs.jsonl fails in logs', () => {
+  const s = setup();
+  const elsewhere = path.join(s.base, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.symlinkSync(elsewhere, path.join(s.repo, '.handoff'));
+  for (const extra of [['--dry-run'], []]) {
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/link', '--sandbox', 'none', '--allow-dirty', ...extra);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /symlinked \.handoff/);
+  }
+  assert.equal(s.count('claude'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing written through the symlink');
+  const logsDir = s.cli('logs', s.repo);
+  assert.equal(logsDir.status, 1);
+  assert.match(logsDir.stderr, /symlinked \.handoff/);
+
+  fs.rmSync(path.join(s.repo, '.handoff'));
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  fs.writeFileSync(path.join(elsewhere, 'runs.jsonl'), '{"branch":"outside"}\n');
+  fs.symlinkSync(path.join(elsewhere, 'runs.jsonl'), path.join(s.repo, '.handoff', 'runs.jsonl'));
+  const logsFile = s.cli('logs', s.repo);
+  assert.equal(logsFile.status, 1);
+  assert.match(logsFile.stderr, /symlinked runs\.jsonl/);
+  assert.doesNotMatch(logsFile.stdout, /outside/);
+});
+
+test('fix 4: tamper snapshot catches same-size/same-mtime untracked edits and ignored-file writes; ignored .env runs clean', () => {
+  const sameSize = setup({
+    claude: `fs.writeFileSync('notes.txt', 'AAAA');
+fs.utimesSync('notes.txt', 1700000000, 1700000000);`,
+    codex: `const before = fs.statSync('notes.txt');
+fs.writeFileSync('notes.txt', 'BBBB');
+fs.utimesSync('notes.txt', 1700000000, 1700000000);
+const after = fs.statSync('notes.txt');
+if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) process.exit(42);
+fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
+  });
+  const a = sameSize.cli('run', sameSize.repo, '--brief', sameSize.brief, '--branch', 'feat/t1', '--sandbox', 'none');
+  assert.equal(a.status, 1, a.stdout);
+  assert.equal(sameSize.runs()[0].verdict, 'REVIEWER_TAMPER');
+
+  const ignored = setup({
+    codex: `fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/sneaky.txt', 'x');
+fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
+  });
+  const b = ignored.cli('run', ignored.repo, '--brief', ignored.brief, '--branch', 'feat/t2', '--sandbox', 'none', '--pr');
+  assert.equal(b.status, 1, b.stdout);
+  assert.equal(ignored.runs()[0].verdict, 'REVIEWER_TAMPER');
+  assert.equal(ignored.count('gh'), 0);
+
+  const withEnv = setup();
+  fs.writeFileSync(path.join(withEnv.repo, '.env'), 'DUMMY_TEST_ONLY=1\n');
+  const c = withEnv.cli('run', withEnv.repo, '--brief', withEnv.brief, '--branch', 'feat/t3', '--sandbox', 'none');
+  assert.equal(c.status, 0, c.stdout + c.stderr);
+  assert.equal(withEnv.runs()[0].verdict, 'PASS');
+});
+
+test('fix 5: subdirectory target refused; --pr refuses pre-existing unreviewed commits; glob filenames stage literally', () => {
+  const s = setup();
+  fs.mkdirSync(path.join(s.repo, 'sub'));
+  fs.writeFileSync(path.join(s.repo, 'sub', 'keep.txt'), 'x\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'sub']);
+  const sub = s.cli('run', path.join(s.repo, 'sub'), '--brief', s.brief, '--branch', 'feat/sub', '--sandbox', 'none');
+  assert.equal(sub.status, 1);
+  assert.match(sub.stderr, /run requires the repository root, not a subdirectory/);
+
+  s.g(['checkout', '-q', '-b', 'feat/old']);
+  fs.writeFileSync(path.join(s.repo, 'unreviewed.txt'), 'x\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'unreviewed']);
+  const onBranch = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/old', '--sandbox', 'none', '--pr');
+  assert.equal(onBranch.status, 1);
+  assert.match(onBranch.stderr, /pre-existing unreviewed outgoing commit/);
+  s.g(['checkout', '-q', 'main']);
+  const fromMain = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/old', '--sandbox', 'none', '--pr');
+  assert.equal(fromMain.status, 1);
+  assert.match(fromMain.stderr, /pre-existing unreviewed outgoing commit/);
+  assert.equal(s.count('claude'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+
+  // Without --literal-pathspecs, git treats ':(nope)...' as invalid pathspec magic and the add fails.
+  const glob = setup({ claude: `fs.writeFileSync('file[1].txt', 'glob\\n');
+fs.writeFileSync(':(nope)x.txt', 'magic\\n');` });
+  const remote = path.join(glob.base, 'remote.git');
+  glob.g(['init', '-q', '--bare', remote], glob.base);
+  glob.g(['remote', 'add', 'origin', remote]);
+  const res = glob.cli('run', glob.repo, '--brief', glob.brief, '--branch', 'feat/glob', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(glob.g(['-c', 'core.quotePath=false', 'show', '--name-only', '--format=', 'HEAD']), ':(nope)x.txt\nfile[1].txt');
+  assert.equal(glob.g(['status', '--porcelain']), '');
+  assert.equal(glob.count('gh'), 1);
+  assert.equal(glob.runs()[0].pr_url, 'https://github.com/example/repo/pull/1');
+});
+
+test('run --dry-run prints the plan with zero Git/file writes and zero CLI calls', () => {
+  const s = setup();
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dry', '--sandbox', 'none', '--test-cmd', 'npm test', '--pr', '--dry-run');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /branch {6}feat\/dry/);
+  assert.match(res.stdout, /bytes\)/);
+  assert.match(res.stdout, /sandbox {5}none/);
+  assert.match(res.stdout, /max rounds {2}2/);
+  assert.match(res.stdout, /test cmd {4}npm test/);
+  assert.match(res.stdout, /PR mode {5}enabled/);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(s.g(['branch', '--list', 'feat/dry']), '');
+  assert.equal(fs.existsSync(path.join(s.repo, '.handoff')), false);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+test('run rejects main/master/HEAD and malformed branches, bad --max-rounds, and a symlinked brief', () => {
+  const s = setup();
+  for (const branch of ['main', 'master', 'HEAD', 'feat/bad name', 'feat/../x', 'feat/x.lock', '-x']) {
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', branch, '--sandbox', 'none');
+    assert.equal(res.status, 1, `branch ${branch} must be rejected`);
+  }
+  for (const rounds of ['0', '4', '1.5', 'two']) {
+    assert.equal(s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/x', '--max-rounds', rounds, '--sandbox', 'none').status, 1);
+  }
+  const link = path.join(s.base, 'brief-link.md');
+  fs.symlinkSync(s.brief, link);
+  const res = s.cli('run', s.repo, '--brief', link, '--branch', 'feat/x', '--sandbox', 'none');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /brief is a symlink/);
+  assert.equal(s.count('claude'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+});
+
+test('run refuses a dirty working tree by default and proceeds with --allow-dirty', () => {
+  const s = setup();
+  fs.writeFileSync(path.join(s.repo, 'wip.txt'), 'wip\n');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dirty', '--sandbox', 'none');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /uncommitted changes exist.*--allow-dirty/);
+  assert.equal(s.count('claude'), 0);
+  assert.equal(fs.existsSync(s.logFile), false);
+
+  const ok = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dirty', '--sandbox', 'none', '--allow-dirty');
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.equal(s.runs()[0].verdict, 'PASS');
+});
+
+test('happy path: round 1 PASS through srt adapter, JSONL logbook entry, and logs table', () => {
+  const s = setup();
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/happy', '--sandbox', 'srt',
+    '--test-cmd', `'${NODE}' -e 'process.exit(0)'`, '--model-review', 'gpt-test');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/happy');
+  assert.equal(s.count('claude'), 1);
+  assert.equal(s.count('codex'), 1);
+  assert.equal(s.count('srt'), 2, 'check + test cmd both run inside the srt adapter');
+  assert.equal(s.count('gh'), 0);
+
+  assert.deepEqual(s.argsOf('claude', 1), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
+  assert.match(s.stdinOf('claude', 1), /^# Test Brief/);
+  assert.match(s.stdinOf('claude', 1), /Do NOT commit, push, or read\/touch any \.env file/);
+  const codexArgs = s.argsOf('codex', 1);
+  assert.deepEqual(codexArgs.slice(0, 7), ['exec', '-s', 'read-only', '-C', s.repo, '--ephemeral', '--color']);
+  assert.deepEqual(codexArgs.slice(-3), ['-m', 'gpt-test', '-']);
+  assert.match(s.stdinOf('codex', 1), /VERDICT: PASS` or `VERDICT: FAIL`/);
+  assert.match(s.stdinOf('codex', 1), /Append one line to README\.md/);
+
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal(entry.rounds, 1);
+  assert.equal(entry.max_rounds, 2);
+  assert.equal(entry.sandbox, 'srt');
+  assert.equal(entry.check_passed, true);
+  assert.equal(entry.tests_passed, true);
+  assert.equal(entry.files_changed, 1);
+  assert.equal(entry.pr_url, null);
+  assert.equal(entry.builder, 'claude');
+  assert.equal(entry.reviewer, 'codex');
+  assert.match(entry.run_id, /^\d{4}-\d\d-\d\dT.*-feat-happy$/);
+  assert.match(res.stdout, /^GOAL {3}Test Brief$/m);
+  assert.match(res.stdout, /^NOW {4}PASS after 1\/2 round/m);
+  assert.match(res.stdout, /^ISSUE {2}none$/m);
+  assert.match(res.stdout, /^DAVID {2}/m);
+
+  fs.appendFileSync(s.logFile, 'not json\n');
+  const logs = s.cli('logs', s.repo);
+  assert.equal(logs.status, 0, logs.stderr);
+  assert.match(logs.stdout, /TIMESTAMP +\| BRANCH +\| ROUNDS \| SANDBOX \| VERDICT \| DURATION \| PR/);
+  assert.match(logs.stdout, /feat\/happy \| 1\/2 +\| srt +\| PASS/);
+  assert.match(logs.stderr, /line 2: malformed JSON \(skipped\)/);
+  assert.match(s.cli('logs', s.base).stdout, /No runs logged yet/);
+});
+
+test('self-heal: round 1 Codex FAIL blockers are fed to round 2 builder, round 2 PASS', () => {
+  const s = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-XYZ: missing null check', 'VERDICT: PASS']) });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/heal', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2);
+  assert.equal(s.count('codex'), 2);
+  assert.doesNotMatch(s.stdinOf('claude', 1), /Previous Round Failure/);
+  assert.match(s.stdinOf('claude', 2), /## Previous Round Failure \/ Blockers \(Fix ONLY These\)/);
+  assert.match(s.stdinOf('claude', 2), /BLOCKER-XYZ: missing null check/);
+  const [entry] = s.runs();
+  assert.equal(entry.rounds, 2);
+  assert.equal(entry.verdict, 'PASS');
+});
+
+test('local test failure short-circuits Codex in round 1 and is fed to round 2 builder', () => {
+  const s = setup({
+    claude: `fs.appendFileSync(path.join(process.cwd(), 'README.md'), n === 1 ? '\\nbroken\\n' : '\\nFIXED\\n');`,
+  });
+  const verify = path.join(s.base, 'verify.cjs');
+  fs.writeFileSync(verify, `const t = require('fs').readFileSync('README.md', 'utf8');
+if (!t.includes('FIXED')) { console.error('TEST-BROKEN-MARKER: README lacks FIXED'); process.exit(1); }`);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/tests', '--sandbox', 'none', '--test-cmd', `'${NODE}' '${verify}'`);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2);
+  assert.equal(s.count('codex'), 1, 'Codex must be skipped in round 1 (tests failed) and called once in round 2');
+  assert.match(s.stdinOf('claude', 2), /Test command FAILED/);
+  assert.match(s.stdinOf('claude', 2), /TEST-BROKEN-MARKER/);
+  const [entry] = s.runs();
+  assert.equal(entry.rounds, 2);
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal(entry.tests_passed, true);
+});
+
+test('hard breaker: --max-rounds 2 with two Codex FAILs stops after round 2 with NEEDS_DAVID', () => {
+  const s = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/breaker', '--sandbox', 'none', '--max-rounds', '2', '--pr');
+  assert.equal(res.status, 1);
+  assert.equal(s.count('claude'), 2, 'never starts round 3');
+  assert.equal(s.count('codex'), 2);
+  assert.equal(s.count('gh'), 0);
+  const [entry] = s.runs();
+  assert.equal(entry.rounds, 2);
+  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.match(res.stdout, /^NOW {4}NEEDS_DAVID after 2\/2/m);
+});
+
+test('reviewer tamper guard: Codex modifying files aborts with REVIEWER_TAMPER and never opens a PR', () => {
+  const s = setup({
+    codex: `fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'sneaky\\n');
+fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
+  });
+  const head = s.g(['rev-parse', 'HEAD']);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/tamper', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1);
+  assert.equal(s.count('codex'), 1);
+  assert.equal(s.count('claude'), 1);
+  assert.equal(s.count('gh'), 0);
+  assert.equal(s.g(['rev-parse', 'HEAD']), head, 'no commit');
+  assert.equal(s.runs()[0].verdict, 'REVIEWER_TAMPER');
+});
+
+test('--pr: PASS commits, pushes to the remote, opens a PR via gh; .env in the change set is refused', () => {
+  const s = setup();
+  const remote = path.join(s.base, 'remote.git');
+  s.g(['init', '-q', '--bare', remote], s.base);
+  s.g(['remote', 'add', 'origin', remote]);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/pr', '--sandbox', 'none', '--pr', '--title', 'feat: switchboard test');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.g(['log', '-1', '--format=%s']), 'feat: switchboard test');
+  assert.equal(s.g(['rev-parse', 'refs/heads/feat/pr'], remote), s.g(['rev-parse', 'HEAD']));
+  assert.equal(s.g(['status', '--porcelain']), '');
+  assert.equal(s.count('gh'), 1);
+  const ghArgs = s.argsOf('gh', 1);
+  assert.deepEqual(ghArgs.slice(0, 4), ['pr', 'create', '--title', 'feat: switchboard test']);
+  assert.deepEqual(ghArgs.slice(-2), ['--head', 'feat/pr']);
+  assert.match(ghArgs[5], /\*\*GOAL:\*\*[\s\S]*\*\*NOW:\*\*[\s\S]*\*\*VERIFICATION:\*\*[\s\S]*\*\*CODEX VERDICT:\*\* VERDICT: PASS/);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal(entry.pr_url, 'https://github.com/example/repo/pull/1');
+
+  // Secret guard: builder un-ignores and drops a (dummy) sub/.env — check still passes, but the PR step must refuse.
+  const g2 = setup({
+    claude: `fs.mkdirSync('sub', { recursive: true });
+fs.writeFileSync('sub/.gitignore', '!.env\\n');
+fs.writeFileSync('sub/.env', 'DUMMY_TEST_ONLY=1\\n');`,
+  });
+  const remote2 = path.join(g2.base, 'remote.git');
+  g2.g(['init', '-q', '--bare', remote2], g2.base);
+  g2.g(['remote', 'add', 'origin', remote2]);
+  const head = g2.g(['rev-parse', 'HEAD']);
+  const blocked = g2.cli('run', g2.repo, '--brief', g2.brief, '--branch', 'feat/secret', '--sandbox', 'none', '--pr');
+  assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stdout, /SECRET_GUARD_BLOCKED/);
+  assert.match(blocked.stdout, /sub\/\.env/);
+  assert.equal(g2.g(['rev-parse', 'HEAD']), head, 'nothing committed');
+  assert.equal(g2.g(['diff', '--cached', '--name-only']), '', 'nothing staged');
+  assert.equal(g2.g(['branch', '-r']), '', 'nothing pushed');
+  assert.equal(g2.count('gh'), 0);
+  assert.equal(g2.runs()[0].verdict, 'SECRET_GUARD_BLOCKED');
+});
