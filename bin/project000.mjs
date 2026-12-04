@@ -8,7 +8,21 @@ import { parseArgs } from 'node:util';
 
 const TEMPLATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'project-template');
 // Canonical allowlist: only these files are ever copied, so stray files in project-template/ never leak.
-const TEMPLATE_MANIFEST = ['.gitignore', 'AGENTS.md', 'CLAUDE.md', 'DECISIONS.md', 'GEMINI.md', 'PROFILE.md', 'README.md', 'SECURITY.md', 'STATUS.md', 'TASKS.md'];
+const TEMPLATE_MANIFEST = [
+  '.github/pull_request_template.md',
+  '.gitignore',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'DECISIONS.md',
+  'GEMINI.md',
+  'PROFILE.md',
+  'README.md',
+  'SECURITY.md',
+  'STATUS.md',
+  'TASKS.md',
+  'WORKBOOK.md',
+];
+const OS_VERSION = '2.1';
 const LAYER1 = ['AGENTS.md', 'PROFILE.md', 'STATUS.md', 'TASKS.md', 'GEMINI.md', 'CLAUDE.md'];
 const LAYER2 = ['SECURITY.md', 'DECISIONS.md'];
 const LAYER1_MAX_LINES = 200;
@@ -16,11 +30,11 @@ const GITIGNORE_REQUIRED = ['.env', '.env.*', '.handoff/'];
 const GIT_IGNORE_PROBES = ['.env', '.env.local', '.handoff/probe.md']; // synthetic paths, never created
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
-const HELP = `project000 — Project 000 v2.0 CLI
+const HELP = `project000 — Project 000 v2.1 CLI
 
 Usage:
   project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force]
-  project000 check [target-dir]
+  project000 check [target-dir] [--strict]
   project000 run <target-dir> --brief <file> --branch <feat/...> [options]
   project000 logs [target-dir] [--limit <n>]
   project000 sync [target-dir] [--no-prune]
@@ -30,8 +44,9 @@ Commands:
   init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name> and YYYY-MM-DD.
           Existing files are never overwritten unless --force is passed; symlinks are never followed.
           --dry-run makes zero filesystem writes.
-  check   Verify Project 000 v2.0 hygiene (Layer 1/2 files, Layer 1 <= ${LAYER1_MAX_LINES} lines,
+  check   Verify Project 000 v${OS_VERSION} hygiene (Layer 1/2 files, Layer 1 <= ${LAYER1_MAX_LINES} lines,
           .gitignore rules, no tracked .env or .handoff/ files). Exits 0 on PASS, 1 on FAIL.
+          --strict                Escalate WARN checks (OS version drift, missing WORKBOOK.md) to FAIL.
   run     Switchboard v1: Builder (claude -p) → sandboxed check + --test-cmd → Reviewer (codex exec -s read-only),
           repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
           --brief <file>          Required. Approved Builder brief (Markdown).
@@ -78,6 +93,23 @@ function isInside(child, parent) {
   return child === parent || child.startsWith(parent + path.sep);
 }
 
+// Walks every parent segment of a nested manifest path; returns an error message or null. Never creates anything.
+function checkAncestorDirs(target, rel, realTarget) {
+  const dir = path.dirname(rel);
+  if (dir === '.') return null;
+  let cur = target;
+  let partial = '';
+  for (const seg of dir.split('/')) {
+    cur = path.join(cur, seg);
+    partial = partial ? `${partial}/${seg}` : seg;
+    const st = lstatOrNull(cur);
+    if (st?.isSymbolicLink()) return `refusing to write through symlink: ${partial}`;
+    if (st && !st.isDirectory()) return `parent path is not a directory: ${partial}`;
+    if (st && realTarget && !isInside(fs.realpathSync(cur), realTarget)) return `destination escapes target dir: ${rel}`;
+  }
+  return null;
+}
+
 function init(argv) {
   let parsed;
   try {
@@ -95,6 +127,12 @@ function init(argv) {
   if (!name) return fail('--name "<Project Name>" is required and must not be empty.');
 
   for (const rel of TEMPLATE_MANIFEST) {
+    const segs = path.dirname(rel) === '.' ? [] : path.dirname(rel).split('/');
+    for (let i = 1; i <= segs.length; i++) {
+      if (lstatOrNull(path.join(TEMPLATE_DIR, ...segs.slice(0, i)))?.isSymbolicLink()) {
+        return fail(`template path is a symlink: project-template/${segs.slice(0, i).join('/')}`);
+      }
+    }
     if (!lstatOrNull(path.join(TEMPLATE_DIR, rel))?.isFile()) {
       return fail(`template file missing or not a regular file: project-template/${rel}`);
     }
@@ -115,10 +153,13 @@ function init(argv) {
   // Pre-scan every destination before writing anything: no symlinks, no escapes from <target-dir>.
   const plan = [];
   for (const rel of TEMPLATE_MANIFEST) {
+    const ancestorErr = checkAncestorDirs(target, rel, realTarget);
+    if (ancestorErr) return fail(ancestorErr);
     const dest = path.join(target, rel);
     const st = lstatOrNull(dest);
     if (st?.isSymbolicLink()) return fail(`refusing to write through symlink: ${rel}`);
-    if (realTarget && !isInside(fs.realpathSync(path.dirname(dest)), realTarget)) {
+    if (st?.isDirectory()) return fail(`destination exists and is a directory: ${rel}`);
+    if (realTarget && lstatOrNull(path.dirname(dest)) && !isInside(fs.realpathSync(path.dirname(dest)), realTarget)) {
       return fail(`destination escapes target dir: ${rel}`);
     }
     plan.push({ rel, dest, exists: Boolean(st) });
@@ -138,6 +179,11 @@ function init(argv) {
       .readFileSync(path.join(TEMPLATE_DIR, rel), 'utf8')
       .replaceAll('<Project Name>', () => name)
       .replaceAll('YYYY-MM-DD', () => today);
+    // Re-check parents right before writing (blocks a symlink swapped in after the pre-scan), then create them.
+    const ancestorErr = checkAncestorDirs(target, rel, realTarget);
+    if (ancestorErr) return fail(ancestorErr);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    if (!isInside(fs.realpathSync(path.dirname(dest)), realTarget)) return fail(`destination escapes target dir: ${rel}`);
     try {
       if (force) {
         // O_NOFOLLOW: a symlink swapped in after the pre-scan fails with ELOOP instead of being followed.
@@ -198,14 +244,23 @@ function firstLine(s) {
 }
 
 function check(argv) {
-  if (argv.length > 1) return fail('check takes at most one [target-dir]. See --help.');
-  const target = path.resolve(argv[0] ?? '.');
+  let parsed;
+  try {
+    parsed = parseArgs({ args: argv, allowPositionals: true, options: { strict: { type: 'boolean' } } });
+  } catch (err) {
+    return fail(err.message);
+  }
+  const { values, positionals } = parsed;
+  if (positionals.length > 1) return fail('check takes at most one [target-dir]. See --help.');
+  const strict = Boolean(values.strict);
+  const target = path.resolve(positionals[0] ?? '.');
   if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
     return fail(`target is not a directory: ${target}`);
   }
 
   const results = [];
-  const record = (ok, label) => results.push({ ok, label });
+  const record = (ok, label) => results.push({ status: ok ? 'PASS' : 'FAIL', label });
+  const warn = (label) => results.push({ status: strict ? 'FAIL' : 'WARN', label }); // --strict escalates to FAIL
   const has = (f) => isRegularFile(path.join(target, f));
 
   const missing1 = LAYER1.filter((f) => !has(f));
@@ -213,6 +268,17 @@ function check(argv) {
 
   const missing2 = LAYER2.filter((f) => !has(f));
   record(missing2.length === 0, `Layer 2 files present${missing2.length ? ` — missing: ${missing2.join(', ')}` : ''}`);
+
+  if (has('WORKBOOK.md')) record(true, 'WORKBOOK.md present');
+  else warn('WORKBOOK.md missing (recommended in v2.1; required with --strict)');
+
+  if (has('AGENTS.md')) {
+    const m = fs.readFileSync(path.join(target, 'AGENTS.md'), 'utf8').match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m);
+    const found = m?.[1];
+    if (found && (found === OS_VERSION || found.startsWith(`${OS_VERSION}.`))) record(true, `OS Version: v${OS_VERSION} (current)`);
+    else if (found) warn(`OS Version: v${found} (latest is v${OS_VERSION}; upgrade template files)`);
+    else warn(`OS Version: unstamped (legacy v2.0; latest is v${OS_VERSION})`);
+  }
 
   const total = LAYER1.filter(has).reduce((sum, f) => sum + countLines(path.join(target, f)), 0);
   record(total <= LAYER1_MAX_LINES, `Layer 1 total lines: ${total} (limit ${LAYER1_MAX_LINES})`);
@@ -268,10 +334,13 @@ function check(argv) {
   }
 
   console.log(`Project 000 check  →  ${target}\n`);
-  for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}`);
+  for (const r of results) console.log(`${r.status}  ${r.label}`);
   if (gitNote) console.log(gitNote);
-  const failed = results.filter((r) => !r.ok).length;
-  console.log(`\nRESULT: ${failed ? `FAIL (${failed} of ${results.length} checks failed)` : `PASS (${results.length} checks)`}`);
+  const failed = results.filter((r) => r.status === 'FAIL').length;
+  const warnings = results.filter((r) => r.status === 'WARN').length;
+  const hardCount = results.length - warnings;
+  const warnNote = warnings ? `, ${warnings} warning${warnings === 1 ? '' : 's'}` : '';
+  console.log(`\nRESULT: ${failed ? `FAIL (${failed} of ${hardCount} checks failed${warnNote})` : `PASS (${hardCount} checks${warnNote})`}`);
   return failed ? 1 : 0;
 }
 

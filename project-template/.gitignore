@@ -11,3 +11,6 @@ build/
 coverage/
 .srt-tmp/
 .handoff/
+
+# Generated Word/PDF exports (non-canonical, never commit)
+exports/
