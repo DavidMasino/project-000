@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/VERSION-v2.0.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.0.0" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/TESTS-14%2F14%20PASS-10B981?style=flat-square&labelColor=0F172A" alt="14/14 Tests Pass" />
+  <img src="https://img.shields.io/badge/TESTS-30%2F30%20PASS-10B981?style=flat-square&labelColor=0F172A" alt="30/30 Tests Pass" />
   <img src="https://img.shields.io/badge/SANDBOX-SRT%200.0.83-64748B?style=flat-square&labelColor=0F172A" alt="srt 0.0.83 Sandbox" />
 </p>
 
@@ -43,7 +43,16 @@ node bin/project000.mjs init ../my-app --name "My App"
 # 3. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore rules, zero tracked .env / .handoff)
 node bin/project000.mjs check ../my-app
 
-# 4. Run the full built-in test suite
+# 4. Preview a Switchboard run: claude → sandboxed check/tests → codex read-only review (zero writes, zero CLI calls)
+node bin/project000.mjs run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --dry-run
+
+# 5. Run it for real (hard 2-round breaker; add --pr to commit/push/open a PR on Codex PASS only)
+node bin/project000.mjs run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test"
+
+# 6. Review the run logbook (.handoff/runs.jsonl)
+node bin/project000.mjs logs ../my-app
+
+# 7. Run the full built-in test suite
 npm test
 ```
 
@@ -85,7 +94,8 @@ RESULT: PASS (7 checks)
 | `SECURITY.md` | **Layer 2** *(On-Demand)* | Non-negotiable secrets, spending, Git safety, and `srt` sandbox rules |
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `tests/` | **Tooling** | Zero-dependency `init` / `check` CLI and 14-test `node:test` suite |
+| `bin/project000.mjs` / `tests/` | **Tooling** | Zero-dependency `init` / `check` / `run` / `logs` CLI and `node:test` suite |
+| `lib/` | **Tooling** | Switchboard runner (`runner.mjs`) and pluggable OS sandbox adapter (`sandbox.mjs`: `srt` / `none`) |
 | `srt/` | **Tooling** | Verified `srt` 0.0.83 OS-sandbox example config and guide |
 | `project-template/` | **Starter Kit** | Canonical 10-file template stamped onto every child project |
 | `archive/` & `reviews/` | **Evidence** | Historical preservation records (read-only) |
@@ -96,6 +106,6 @@ RESULT: PASS (7 checks)
 
 | Repository | OS Version | Lane |
 | :--- | :---: | :--- |
-| **`project-000`** | `v2.0` | Core Multi-AI OS, CLI (`14/14` tests), and **Mission Studio** cockpit |
+| **`project-000`** | `v2.0` | Core Multi-AI OS, CLI (`30/30` tests), and **Mission Studio** cockpit |
 | **`solquante-mvp`** | `v2.0` | On-chain market intelligence & wallet research lab *(51 days live collection)* |
 | **`crew-inventory`** | `v2.0` | Mobile-first yacht crew PWA *(quick-win launch)* |
