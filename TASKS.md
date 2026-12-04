@@ -1,17 +1,18 @@
 # Project 000 — Active Task
 
-## T04 · CLI Switchboard v1 (`project000 run`) & Run Logbook
-- **Status:** In Review (`feat/t04-cli-switchboard`)
+## T04.1 · 30-Second PR Learning Card & Big-Repo Hash Cap
+- **Status:** In Review (`feat/t04-1-learning-card`)
 - **Owner:** Claude Code (Builder) · Antigravity (Architect) · Codex (1-Round Reviewer) · David (Final GO)
 - **Checklist:**
-  - [x] `lib/sandbox.mjs`: pluggable OS sandbox adapter (`srt` / `none`, cross-platform ready)
-  - [x] `lib/runner.mjs` + `bin/project000.mjs`: `run` relay (`claude` → `srt` checks/tests → `codex exec -s read-only` → optional `--pr`) + `.handoff/runs.jsonl` logbook + `logs`
-  - [x] `tests/run.test.mjs`: deterministic mock-runner test suite (`node --test`) + all 14 existing `tests/init.test.mjs` passing
-  - [x] `PROFILE.md` (+ template) copy-paste fenced block rule & `README.md` CLI docs updated
+  - [x] `lib/runner.mjs`: `parseLearningCard` + `LEARNING_*` builder markers → top of `--pr` body + `learning` in `.handoff/runs.jsonl`
+  - [x] `lib/runner.mjs`: tamper snapshot hashes heavy ignored dirs (`node_modules/`, `data/`, `dist/`, …) and ignored files > 5 MiB by metadata only
+  - [x] `tests/run.test.mjs`: parser, `--pr` card e2e, and hash-cap tests
+  - [x] `STATUS.md` / `TASKS.md` / `DECISIONS.md` closeout after PR #1
   - [ ] Codex 1-round review → PASS
   - [ ] David approves merge to `main`
 
 ## Done
+- **T04 · CLI Switchboard v1 (project000 run), Sandbox Adapter & Run Logbook** — merged on `main` at `01afe16` (PR #1).
 - **T03 · Child-Project Rollout (Crew Inventory + Solquante)** — merged on `main` at `d94d7c8`.
 - **T02 · Init CLI, `srt` Sandbox, 1-Line Handoffs & `~/code/project-000` Rename** — merged at `5833766`.
 - **T01 · v2.0 Lean OS Reset & 3-LLM Stress Test** — merged at `370807a`.

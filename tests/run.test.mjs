@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS } from '../lib/sandbox.mjs';
-import { parseVerdict } from '../lib/runner.mjs';
+import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -461,4 +461,96 @@ fs.writeFileSync('sub/.env', 'DUMMY_TEST_ONLY=1\\n');`,
   assert.equal(g2.g(['branch', '-r']), '', 'nothing pushed');
   assert.equal(g2.count('gh'), 0);
   assert.equal(g2.runs()[0].verdict, 'SECRET_GUARD_BLOCKED');
+});
+
+test('parseLearningCard: 4 fields (bold/bullets), last occurrence wins, >240 chars truncated, absent → null', () => {
+  const card = parseLearningCard(`Done.
+- **LEARNING_WHAT:** Added a cache.
+* LEARNING_HOW: **Stores results   in a Map.**
+LEARNING_WHY: first why
+learning_why: Avoids repeat work.
+LEARNING_WATCH:   Memory grows unbounded.  `);
+  assert.deepEqual(card, { what: 'Added a cache.', how: 'Stores results in a Map.', why: 'Avoids repeat work.', watch: 'Memory grows unbounded.' });
+  assert.deepEqual(parseLearningCard('LEARNING_WHY: only why\r\n'), { what: null, how: null, why: 'only why', watch: null });
+  const long = parseLearningCard(`LEARNING_WHAT: ${'x'.repeat(300)}`);
+  assert.equal(long.what.length, 240);
+  assert.ok(long.what.endsWith('…'));
+  assert.equal(parseLearningCard('no markers here\nVERDICT: PASS'), null);
+  assert.equal(parseLearningCard(''), null);
+  assert.equal(parseLearningCard(undefined), null);
+});
+
+test('--pr Learning Card e2e: builder markers land at the top of the PR body and in runs.jsonl', () => {
+  const s = setup({
+    claude: `${BODIES.claudeEdit}
+console.log('All done.');
+console.log('LEARNING_WHAT: Added one README line.');
+console.log('- **LEARNING_HOW:** Appends text to the file.');
+console.log('LEARNING_WHY: Proves the relay works end to end.');
+console.log('LEARNING_WATCH: Re-runs append duplicate lines.');`,
+  });
+  const remote = path.join(s.base, 'remote.git');
+  s.g(['init', '-q', '--bare', remote], s.base);
+  s.g(['remote', 'add', 'origin', remote]);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/card', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(s.stdinOf('claude', 1), /^LEARNING_WATCH: <any tradeoff or edge case to remember>$/m);
+  const body = s.argsOf('gh', 1)[5];
+  assert.ok(body.startsWith(`## 30-Second Learning Card
+- **What changed:** Added one README line.
+- **How it works:** Appends text to the file.
+- **Why it matters:** Proves the relay works end to end.
+- **Watch out for:** Re-runs append duplicate lines.
+
+**GOAL:** Test Brief`), body);
+  assert.deepEqual(s.runs()[0].learning, {
+    what: 'Added one README line.', how: 'Appends text to the file.', why: 'Proves the relay works end to end.', watch: 'Re-runs append duplicate lines.',
+  });
+});
+
+test('big-repo hash cap: heavy-dir / oversized ignored files hashed by metadata (never opened); untracked + small ignored still content-hashed', () => {
+  assert.equal(BIG_IGNORED_BYTES, 5 * 1024 * 1024);
+  const s = setup();
+  fs.appendFileSync(path.join(s.repo, '.gitignore'), '\ndata/\n*.bin\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'ignore data']);
+  const p = (rel) => path.join(s.repo, rel);
+  fs.mkdirSync(p('data'));
+  fs.writeFileSync(p('data/huge.parquet'), 'parquet-bytes');
+  fs.writeFileSync(p('big.bin'), Buffer.alloc(2048, 1));
+  fs.writeFileSync(p('small.bin'), 'AAAA');
+  fs.writeFileSync(p('notes.txt'), 'AAAA');
+  const hash = () => gitStatusAndDiffHash(s.repo, { bigIgnoredBytes: 1024 });
+  const sameStatEdit = (rel, text) => {
+    fs.writeFileSync(p(rel), text);
+    fs.utimesSync(p(rel), 1700000000, 1700000000);
+  };
+
+  // Unreadable (0o000) heavy-dir and oversized ignored files: hashing succeeds only if they are never opened.
+  const locked = ['data/huge.parquet', 'big.bin'];
+  let h1;
+  try {
+    for (const rel of locked) fs.chmodSync(p(rel), 0o000);
+    h1 = hash();
+    assert.equal(hash(), h1, 'stable');
+  } finally {
+    for (const rel of locked) fs.chmodSync(p(rel), 0o644);
+  }
+
+  // Metadata changes (size / mtime) still flip the hash.
+  let prev = hash();
+  fs.appendFileSync(p('data/huge.parquet'), 'grow');
+  let next = hash();
+  assert.notEqual(next, prev, 'size change in data/ detected');
+  prev = next;
+  fs.utimesSync(p('big.bin'), 1600000000, 1600000000);
+  assert.notEqual(hash(), prev, 'mtime change on oversized ignored file detected');
+
+  // Untracked non-ignored and small non-heavy ignored files: same-size/same-mtime edits still change the hash.
+  for (const rel of ['notes.txt', 'small.bin']) {
+    sameStatEdit(rel, 'AAAA');
+    prev = hash();
+    sameStatEdit(rel, 'BBBB');
+    assert.notEqual(hash(), prev, `${rel} content edit detected`);
+  }
 });
