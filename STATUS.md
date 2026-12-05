@@ -4,7 +4,7 @@
 **Phase:** v2.1 Upgrade (T04.3a–c: Template & Workbook System, Word Exporter, Public GitHub Polish)
 
 ## 2-Sentence Coffee Brief
-T01–T04.2 (PR #1–#3, `0c18923`) are merged on `main` with hands-free `project000 run --pr`, `project000 sync`, and 30-Second Learning Cards verified live. T04.3a upgrades the starter kit and hygiene checker to v2.1 (`WORKBOOK.md`, tracked `presets/document-style/`, `.github/pull_request_template.md`, and non-blocking version-drift checks).
+T01–T04.3a (PR #1–#4, `da32ca7`) are merged on `main`, including the v2.1 starter kit, `WORKBOOK.md`, tracked `presets/document-style/`, and version-drift checks. T04.3b adds `project000 workbook`, a zero-dependency exporter that turns `WORKBOOK.md` into Word Premium Style v3.1 `.docx` light & dark editions via a native zero-dep OOXML generator (cross-platform).
 
 ## Scope Fence
 - **In scope now:** T04.3a (v2.1 template, `WORKBOOK.md`, presets, version-drift check) → T04.3b (`workbook` exporter) → T04.3c (public GitHub polish + `init --github`).

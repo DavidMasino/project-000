@@ -1,0 +1,384 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { escapeXml, deriveSlug, parseMarkdown, parseInline, buildZip, buildDocx } from '../lib/workbook.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'bin', 'project000.mjs');
+const SAMPLE = `# Demo Lab — Project Workbook
+
+**Version:** v9.9 · **Last Updated:** 2026-01-02
+
+> **In short.** A calm test workbook.
+
+> **Where it stands · 2026-01-02.**
+> - [x] shipped
+> - [ ] open
+>
+> *A tick means proof.*
+
+## Modules
+
+| Module | Purpose | Status |
+| :--- | :--- | :--- |
+| **Core** | A long description of what this module does for the project | Active |
+| Next | Another <script>alert(1)</script> & "quoted" 'text' | Planned |
+| Last | Third row | Done |
+
+\`\`\`
+const x = 1;
+\`\`\`
+
+*Canonical source of truth in Git.*
+`;
+
+const PARTS = ['[Content_Types].xml', '_rels/.rels', 'word/_rels/document.xml.rels', 'word/styles.xml', 'word/settings.xml', 'word/footer1.xml', 'word/document.xml'];
+
+const tmpDirs = [];
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function tmp() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-wb-'));
+  tmpDirs.push(d);
+  return d;
+}
+
+function project(content = SAMPLE) {
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'WORKBOOK.md'), content);
+  return d;
+}
+
+function cli(args) {
+  return spawnSync(process.execPath, [CLI, 'workbook', ...args], { encoding: 'utf8', cwd: ROOT });
+}
+
+// Pure Node.js ZIP reader: walks the central directory and inflates each entry.
+function readZipEntries(buf) {
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocd >= 0, 'EOCD record present');
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const entries = {};
+  for (let n = 0; n < count; n++) {
+    assert.equal(buf.readUInt32LE(p), 0x02014b50, 'central directory signature');
+    const method = buf.readUInt16LE(p + 10);
+    const csize = buf.readUInt32LE(p + 20);
+    const usize = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+    assert.equal(buf.readUInt32LE(local), 0x04034b50, `local header for ${name}`);
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const comp = buf.subarray(start, start + csize);
+    const data = method === 8 ? zlib.inflateRawSync(comp) : comp;
+    assert.equal(data.length, usize, `size of ${name}`);
+    entries[name] = data.toString('utf8');
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+const hasUnzip = spawnSync('unzip', ['-v'], { encoding: 'utf8' }).status === 0;
+
+function assertValidDocx(file) {
+  const buf = fs.readFileSync(file);
+  assert.equal(buf.subarray(0, 4).toString('latin1'), 'PK\x03\x04', file);
+  const entries = readZipEntries(buf);
+  for (const part of PARTS) assert.ok(entries[part], `${file}: ${part}`);
+  if (hasUnzip) {
+    const r = spawnSync('unzip', ['-t', file], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${file}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /No errors detected/);
+  }
+  return entries;
+}
+
+// 1. deriveSlug
+test('deriveSlug strips "Project Workbook" suffix and sanitizes', () => {
+  assert.equal(deriveSlug('# Project 000 — Project Workbook\n', 'x'), 'Project_000');
+  assert.equal(deriveSlug('# Project 000 - Project Workbook', 'x'), 'Project_000');
+  assert.equal(deriveSlug('# Solquante MVP\n\nbody', 'x'), 'Solquante_MVP');
+  assert.equal(deriveSlug('no heading here\n## Sub', 'crew-inventory'), 'crew_inventory');
+  assert.equal(deriveSlug('# Project Workbook', '!!!'), 'Project');
+});
+
+// 2. escapeXml, parseInline, parseMarkdown
+test('escapeXml escapes markup and strips illegal XML control characters', () => {
+  assert.equal(escapeXml(`<script>&"'`), '&lt;script&gt;&amp;&quot;&apos;');
+  assert.equal(escapeXml('a\u0000b\u0007c\u000Bd\u001Fe\tf\ng'), 'abcde\tf\ng');
+  assert.equal(escapeXml(null), '');
+});
+
+test('parseInline handles bold, italic, code (literal stars), and safe links only', () => {
+  assert.deepEqual(parseInline('Some **bold** and *ital* and `a **stars** b`.'), [
+    { text: 'Some ' },
+    { text: 'bold', bold: true },
+    { text: ' and ' },
+    { text: 'ital', italic: true },
+    { text: ' and ' },
+    { text: 'a **stars** b', code: true },
+    { text: '.' },
+  ]);
+  assert.deepEqual(parseInline('[GitHub](https://github.com)'), [{ text: 'GitHub', link: true }]);
+  const unsafe = parseInline('[click](javascript:alert(1)) [x](data:text/html,hi) [f](file:///etc/passwd)');
+  assert.ok(unsafe.every((r) => !r.link));
+  const joined = unsafe.map((r) => r.text).join('');
+  assert.ok(!/javascript:|data:|file:/i.test(joined), joined);
+});
+
+test('parseMarkdown parses headings, code, hr, tables, lists, and checklists', () => {
+  const blocks = parseMarkdown(
+    '# One\n## Two\n### Three\n#### Four\n\nPara **b**\nline two\n\n---\n\n```js\nconst x = "<b>" ** 2;\n\n```\n\n| A | B |\n| :--- | :--- |\n| 1 | 2 |\n| 3 |\n\n- [x] done\n- [X] done2\n- [ ] open\n- plain\n* star\n\n1. first\n2. second',
+  );
+  assert.deepEqual(blocks, [
+    { type: 'heading', level: 1, text: 'One' },
+    { type: 'heading', level: 2, text: 'Two' },
+    { type: 'heading', level: 3, text: 'Three' },
+    { type: 'heading', level: 3, text: 'Four' },
+    { type: 'paragraph', text: 'Para **b** line two' },
+    { type: 'hr' },
+    { type: 'code', text: 'const x = "<b>" ** 2;\n' },
+    { type: 'table', head: ['A', 'B'], rows: [['1', '2'], ['3', '']] },
+    {
+      type: 'ul',
+      items: [
+        { text: 'done', check: 'done' },
+        { text: 'done2', check: 'done' },
+        { text: 'open', check: 'open' },
+        { text: 'plain', check: null },
+        { text: 'star', check: null },
+      ],
+    },
+    { type: 'ol', items: ['first', 'second'] },
+  ]);
+});
+
+test('parseMarkdown maps blockquotes to calm Option B boxes', () => {
+  const [short] = parseMarkdown('> **In short.** The answer first.');
+  assert.deepEqual(short, { type: 'box', kind: 'in-short', blocks: [{ type: 'paragraph', text: '**In short.** The answer first.' }] });
+  const [status] = parseMarkdown('> **Where it stands · 2026-12-05.**\n> - [x] shipped\n> - [ ] open\n>\n> *A tick means proof.*');
+  assert.equal(status.kind, 'status');
+  assert.deepEqual(status.blocks[1], { type: 'ul', items: [{ text: 'shipped', check: 'done' }, { text: 'open', check: 'open' }] });
+  assert.deepEqual(status.blocks[2], { type: 'paragraph', text: '*A tick means proof.*' });
+  assert.equal(parseMarkdown('> just a note')[0].kind, 'note');
+});
+
+// 3. buildZip & buildDocx
+test('buildZip round-trips entries and is deterministic', () => {
+  const entries = [
+    { name: 'a.txt', data: 'hello ☑ world' },
+    { name: 'dir/b.bin', data: Buffer.from([0, 1, 2, 255]) },
+  ];
+  const zip = buildZip(entries);
+  assert.equal(zip.subarray(0, 4).toString('latin1'), 'PK\x03\x04');
+  assert.ok(buildZip(entries).equals(zip), 'identical input → identical bytes');
+  const back = readZipEntries(zip);
+  assert.equal(back['a.txt'], 'hello ☑ world');
+  assert.deepEqual([...Buffer.from(back['dir/b.bin'], 'utf8')].slice(0, 3), [0, 1, 2]);
+  assert.equal(zip.readUInt16LE(12), 0x0021, 'DOS date 1980-01-01');
+});
+
+test('buildDocx light edition matches Word Premium Style v3.1', () => {
+  const buf = buildDocx(SAMPLE);
+  assert.equal(buf.subarray(0, 4).toString('latin1'), 'PK\x03\x04');
+  const e = readZipEntries(buf);
+  for (const part of PARTS) assert.ok(e[part], part);
+  const doc = e['word/document.xml'];
+  assert.ok(!doc.includes('<w:background'), 'light edition has no page background');
+  for (const s of [
+    '<w:pgSz w:w="11906" w:h="16838"/>',
+    'w:top="1247" w:right="1247" w:bottom="1247" w:left="1247"',
+    '<w:footerReference w:type="default" r:id="rId3"/>',
+    'w:ascii="Georgia"', 'w:ascii="Aptos"', 'w:ascii="Courier New"',
+    'DEMO LAB · PROJECT WORKBOOK', '<w:sz w:val="56"/>', 'w:sz="8" w:space="8" w:color="3B82F6"', // eyebrow + title + accent rule
+    'w:fill="EFF6FF"', '<w:left w:val="single" w:sz="24" w:space="0" w:color="3B82F6"/>', // In short box
+    'w:fill="F3F4F6"', '<w:left w:val="single" w:sz="24" w:space="0" w:color="9CA3AF"/>', // Where it stands box
+    '<w:color w:val="1D4ED8"/>', // In short lead-in
+    '<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>', 'w:fill="0B1220"', 'w:fill="F9FAFB"', // table
+    '<w:tblW w:w="9412" w:type="dxa"/>', '<w:tblLayout w:type="fixed"/>',
+    '☑ ', '☐ ',
+    '&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot; &apos;text&apos;',
+  ]) assert.ok(doc.includes(s), s);
+  assert.ok(!doc.includes('<script>'));
+  // 3-column grid sums to 9412 and the description column is the widest.
+  const grid = [...doc.matchAll(/<w:tblGrid>(.*?)<\/w:tblGrid>/g)].map((m) => [...m[1].matchAll(/w:w="(\d+)"/g)].map((x) => Number(x[1])));
+  const three = grid.find((g) => g.length === 3);
+  assert.equal(three.reduce((a, b) => a + b, 0), 9412);
+  assert.ok(three[1] > three[0] && three[1] > three[2], String(three));
+  for (const g of grid) assert.equal(g.reduce((a, b) => a + b, 0), 9412);
+  const footer = e['word/footer1.xml'];
+  assert.match(footer, /Demo Lab — Project Workbook · v9\.9 · 2026-01-02 · Page /);
+  assert.match(footer, /<w:instrText xml:space="preserve"> PAGE <\/w:instrText>/);
+  assert.match(e['word/settings.xml'], /<w:displayBackgroundShape\/>/);
+  assert.match(e['word/styles.xml'], /w:styleId="Normal".*<w:spacing w:after="120" w:line="288" w:lineRule="auto"\/>.*<w:color w:val="1F2937"\/><w:sz w:val="21"\/>/);
+  assert.ok(buildDocx(SAMPLE).equals(buf), 'deterministic bytes');
+});
+
+test('buildDocx dark edition uses the Section 8 dark palette', () => {
+  const e = readZipEntries(buildDocx(SAMPLE, { theme: 'dark' }));
+  const doc = e['word/document.xml'];
+  assert.ok(doc.includes('<w:background w:color="0E1117"/><w:body>'));
+  for (const s of ['15233A', '60A5FA', '1A202A', '263042', '12171F', '171D27', '161B22']) assert.ok(doc.includes(s), s);
+  assert.ok(!doc.includes('EFF6FF'));
+  assert.match(e['word/settings.xml'], /<w:displayBackgroundShape\/>/);
+  assert.throws(() => buildDocx(SAMPLE, { theme: 'neon' }), /unknown theme/);
+});
+
+test('buildDocx horizontal rule has thin top and bottom line borders', () => {
+  const doc = readZipEntries(buildDocx('# T\n\nA\n\n---\n\nB'))['word/document.xml'];
+  assert.ok(doc.includes('<w:pBdr><w:top w:val="single" w:sz="4" w:space="1" w:color="E5E7EB"/><w:bottom w:val="single" w:sz="4" w:space="1" w:color="E5E7EB"/></w:pBdr>'));
+});
+
+// 4. Dry run
+test('--dry-run plans default, --dark, --both with zero writes', () => {
+  const d = project();
+  const exp = path.join(d, 'exports');
+
+  let r = cli([d, '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `DRY-RUN EXPORT  light  →  ${path.join(exp, 'Demo_Lab_Workbook.docx')}`);
+
+  r = cli([d, '--dark', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `DRY-RUN EXPORT  dark  →  ${path.join(exp, 'Demo_Lab_Workbook_dark.docx')}`);
+
+  r = cli([d, '--both', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /DRY-RUN EXPORT  light  →  .*Demo_Lab_Workbook\.docx\nDRY-RUN EXPORT  dark  →  .*Demo_Lab_Workbook_dark\.docx/);
+
+  assert.ok(!fs.existsSync(exp));
+  assert.deepEqual(fs.readdirSync(d), ['WORKBOOK.md']);
+});
+
+// 5. Validation & safety
+test('validation errors exit 1', () => {
+  const empty = tmp();
+  let r = cli([empty]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /ERROR  WORKBOOK\.md not found in /);
+
+  const d = project();
+  r = cli([d, '--dark', '--both']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /choose either --dark or --both, not both/);
+
+  r = cli([d, '--bogus']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /ERROR  .*--bogus/);
+
+  r = cli([d, d]);
+  assert.equal(r.status, 1);
+
+  r = cli([d, '--out', '   ']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /--out must not be empty/);
+
+  r = cli([d, '--out', d]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /existing directory/);
+
+  r = cli([d, '--out', path.join(d, 'WORKBOOK.md')]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /refusing to overwrite the source/);
+  assert.deepEqual(fs.readdirSync(d), ['WORKBOOK.md']);
+});
+
+test('symlinked WORKBOOK.md, exports dir, --out, dark sibling, and ancestor are refused with zero writes', () => {
+  const outside = tmp();
+  const secret = path.join(outside, 'secret.md');
+  fs.writeFileSync(secret, '# Secret\n');
+
+  const a = tmp();
+  fs.symlinkSync(secret, path.join(a, 'WORKBOOK.md'));
+  let r = cli([a]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /WORKBOOK\.md is a symlink/);
+
+  const b = project();
+  const outsideDir = tmp();
+  fs.symlinkSync(outsideDir, path.join(b, 'exports'));
+  r = cli([b]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /exports is a symlink/);
+  assert.deepEqual(fs.readdirSync(outsideDir), []);
+
+  const c = project();
+  const victim = path.join(outside, 'victim.docx');
+  fs.writeFileSync(victim, 'ORIGINAL');
+  const link = path.join(c, 'out.docx');
+  fs.symlinkSync(victim, link);
+  r = cli([c, '--out', link]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /output is a symlink/);
+  r = cli([c, '--both', '--out', path.join(c, 'out')]); // light "out" + dark "out_dark.docx" are fine
+  assert.equal(r.status, 0, r.stderr);
+  assertValidDocx(path.join(c, 'out'));
+  assertValidDocx(path.join(c, 'out_dark.docx'));
+  fs.symlinkSync(victim, path.join(c, 'x_dark.docx'));
+  r = cli([c, '--both', '--out', path.join(c, 'x.docx')]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /output is a symlink/);
+  assert.ok(!fs.existsSync(path.join(c, 'x.docx')), 'no light file written when dark sibling is refused');
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'ORIGINAL');
+  assert.equal(fs.readFileSync(secret, 'utf8'), '# Secret\n');
+
+  // Symlinked ancestor above a not-yet-existing parent: recursive mkdir must not follow it.
+  const escapeDir = tmp();
+  const ancLink = path.join(c, 'anc');
+  fs.symlinkSync(escapeDir, ancLink);
+  r = cli([c, '--out', path.join(ancLink, 'new', 'deeper', 'x.docx')]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /output parent is a symlink \(refusing to follow\): .*anc$/m);
+  assert.deepEqual(fs.readdirSync(escapeDir), []);
+});
+
+// 6. Real exports
+test('default, --dark, --both, and nested --out write valid native .docx files', () => {
+  const d = project();
+  const exp = path.join(d, 'exports');
+  const light = path.join(exp, 'Demo_Lab_Workbook.docx');
+  const dark = path.join(exp, 'Demo_Lab_Workbook_dark.docx');
+
+  let r = cli([d]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `EXPORT  light  →  ${light} (${fs.statSync(light).size} bytes)`);
+  assert.ok(!fs.existsSync(dark));
+  assertValidDocx(light);
+
+  r = cli([d, '--dark']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(readZipEntries(fs.readFileSync(dark))['word/document.xml'].includes('w:color="0E1117"'));
+
+  fs.rmSync(exp, { recursive: true, force: true });
+  r = cli([d, '--both']);
+  assert.equal(r.status, 0, r.stderr);
+  assertValidDocx(light);
+  assertValidDocx(dark);
+
+  const outDir = path.join(tmp(), 'nested', 'dir');
+  r = cli([d, '--both', '--out', path.join(outDir, 'Book.DOCX')]);
+  assert.equal(r.status, 0, r.stderr);
+  assertValidDocx(path.join(outDir, 'Book.DOCX'));
+  assertValidDocx(path.join(outDir, 'Book_dark.DOCX'));
+});
+
+test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
+  const out = tmp();
+  const r = spawnSync(process.execPath, [CLI, 'workbook', '.', '--both', '--out', path.join(out, 'Project_000_Workbook.docx')], { encoding: 'utf8', cwd: ROOT });
+  assert.equal(r.status, 0, r.stderr);
+  const light = assertValidDocx(path.join(out, 'Project_000_Workbook.docx'));
+  const dark = assertValidDocx(path.join(out, 'Project_000_Workbook_dark.docx'));
+  assert.ok(light['word/document.xml'].includes('PROJECT 000 · PROJECT WORKBOOK'));
+  assert.match(light['word/footer1.xml'], /Project 000 — Project Workbook · v2\.1 · \d{4}-\d{2}-\d{2} · Page /);
+  assert.ok(dark['word/document.xml'].includes('<w:background w:color="0E1117"/>'));
+});
