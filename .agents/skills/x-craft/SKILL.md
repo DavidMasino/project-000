@@ -10,8 +10,8 @@ description: >-
 Use this skill when David finishes a real engineering milestone, uncovers an interesting verified stat, or asks to draft an X post, X Article, or Remotion promo clip.
 
 ## 1. The Moat Safety Check (Run First — Non-Negotiable)
-- **SAFE TO SHARE:** Real founder story (yacht-to-tech builder), verified macro stats (e.g., 50-day pump.fun launch counts), UI/product demos (Crew Inventory, Mission Studio), Project 000 AI workflow lessons, honest model reviews, real failures & fixes.
-- **NEVER LEAK:** Solquante's alpha scoring rules, feature weights, profitable wallet lists, private repo code, raw Parquet data, API keys, server IPs, or personal financial details David did not ask to share.
+- **SAFE TO SHARE:** Real founder story (non-engineer-to-builder journey), verified public macro stats, UI/product demos (Project 000, Mission Studio), AI workflow lessons, honest 3-LLM model audits, real failures & fixes.
+- **NEVER LEAK:** Proprietary alpha scoring rules, feature weights, private wallet lists, private repo code, raw private datasets, API keys, server IPs, or personal financial details David did not ask to share.
 
 ## 2. Format Selection
 - **Short Punchy Post + Visual:** 1 sharp hook, 3–5 concrete bullet receipts, 1 clean chart/screenshot, zero hashtags/spam.

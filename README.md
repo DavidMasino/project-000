@@ -24,16 +24,45 @@
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
 </p>
 
+<p align="center">
+  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.1)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
+</p>
+
 ---
 
 ## Why Project 000?
 
 Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped in multi-round review pressure. Project 000 puts the guardrails in **code**, not wishes:
 
-1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
-2. **No 19-round AI slop spirals:** `project000 run` enforces a **hard 2-round circuit breaker** and a **1-round read-only cross-vendor review** (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews once → stops for human decision).
+1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check --strict`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
+2. **No 19-round AI slop spirals:** `project000 run` enforces a **hard 2-round circuit breaker** and a **1-round read-only cross-vendor review** (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews once → stops cleanly for human decision).
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Human-ready Word Workbooks from Git:** Keep `WORKBOOK.md` as the single source of truth in Git and export executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
+4. **Zero model lock-in & zero chat amnesia:** Swap Builder or Reviewer models anytime (`--model-build` / `--model-review` or env vars). Every run logs exact models, rounds, and verdicts to `.handoff/runs.jsonl` and displays them in `project000 logs`.
+5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
+
+---
+
+## The Zero Layer & 4 Seats
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/01-zero-layer-seats_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/01-zero-layer-seats.png" />
+    <img src="assets/diagrams/01-zero-layer-seats.png" alt="The Zero Layer & 4 Seats — Human Final GO above Architect, Builder, and 1-Round Reviewer" width="100%" />
+  </picture>
+</p>
+
+---
+
+## One Job End-to-End (Hard 2-Round Breaker)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/02-one-job-end-to-end_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/02-one-job-end-to-end.png" />
+    <img src="assets/diagrams/02-one-job-end-to-end.png" alt="One Job End-to-End — Automated Switchboard flow with Hard 2-Round Circuit Breaker" width="100%" />
+  </picture>
+</p>
 
 ---
 
@@ -67,7 +96,7 @@ project000 init ../my-app --name "My App" --github
 project000 check ../my-app --strict
 
 # 4. Run the automated Switchboard: Builder → srt sandbox check/tests → 1-round Codex review
-#    Add --pr to commit, push, and open a GitHub PR with a 30-Second Learning Card on PASS only
+#    Swap models freely via --model-build / --model-review (or env PROJECT000_MODEL_BUILD / REVIEW)
 project000 run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --pr
 
 # 5. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
@@ -76,34 +105,29 @@ project000 sync ../my-app
 # 6. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
 project000 workbook ../my-app --both
 
-# 7. Inspect the JSONL run logbook (.handoff/runs.jsonl)
+# 7. Inspect the JSONL run logbook (.handoff/runs.jsonl) including verdicts, durations & models
 project000 logs ../my-app
 ```
 
 ---
 
-## 3-LLM Crew & End-to-End Flow
+## The Two-Layer Brain & Living Workbooks
 
-```text
-[1. PLAN]    Architect (Antigravity / Gemini) ──▶ Bounded plan + zero-placeholder .handoff/builder.md
-[2. BUILD]   Builder (Claude Code)            ──▶ Feature-branch diff + tests (never commits to main)
-[3. VERIFY]  OS Sandbox (srt)                 ──▶ project000 check + --test-cmd (no .env / no network)
-[4. REVIEW]  Reviewer (Codex, read-only)      ──▶ 1-round independent audit → VERDICT: PASS / FAIL
-[5. DECIDE]  Human Owner                      ──▶ Reads 30-Second Learning Card → explicit Merge GO
-[6. SYNC]    project000 sync                  ──▶ Fast-forwards main + safely prunes merged branch
-```
-
----
-
-## Two-Layer Brain & Repository Layout
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/03-two-layer-brain_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/03-two-layer-brain.png" />
+    <img src="assets/diagrams/03-two-layer-brain.png" alt="The Two-Layer Brain — Lean Layer 1 cap, on-demand Layer 2, and native Word export" width="100%" />
+  </picture>
+</p>
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
 | `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.1`, explicit gates, and operating laws |
-| `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Antigravity (Gemini) and Claude Code |
+| `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Architect and Builder seats |
 | `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
 | `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
-| `WORKBOOK.md` | **Layer 2** *(On-Demand)* | Living master project book (canonical source for Word `.docx` exports) |
+| [`WORKBOOK.md`](WORKBOOK.md) | **Layer 2** *(On-Demand)* | Living 13-Part Master Book (canonical source for Light & Dark `.docx` exports) |
 | `SECURITY.md` | **Layer 2** *(On-Demand)* | Non-negotiable secrets, spending, Git safety, and `srt` sandbox rules |
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
@@ -119,15 +143,16 @@ project000 logs ../my-app
 - **Secrets are human-only:** `.env` and `.env.*` are blocked from staging, PRs, `--brief` reads, and `srt` sandbox reads.
 - **Private by default:** `project000 init --github` ALWAYS creates a `--private` repository — you decide later if a project goes public.
 - **Symlink & tamper defense:** `init`, `run`, and `workbook` refuse symlinks (`lstatSync` + `O_NOFOLLOW`), and `run` hashes the working tree around Codex to abort on any reviewer tampering (`REVIEWER_TAMPER`).
-- **Hard round cap:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human instead of looping endlessly.
+- **Hard round cap:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human (`NEEDS_DAVID`) instead of looping endlessly.
 
 ---
 
 ## Roadmap
 
 - **`v2.0` Core OS & Switchboard** — Two-layer `<200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards. *(Complete)*
-- **`v2.1` Workbook & GitHub Automation** — `WORKBOOK.md`, native cross-platform Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict` version-drift detection, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
-- **`v2.2` Live-Action Runner & Mission Studio (`project000 studio`)** — Real-time Builder/Reviewer progress streaming (`--live`), visual task cockpit, logbook analytics, and draft-only Build-in-Public X Craft. *(Next)*
+- **`v2.1` Living Workbooks & Public Kit** — 13-Part Master Book ([WORKBOOK.md](WORKBOOK.md)), 6 code-rendered Light/Dark diagrams, native zero-dep Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict`, anti-amnesia model logbook, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
+- **`v2.2` Overnight Queue & Live Runner** — Bounded multi-PR queue (`project000 queue`) with per-task 2-round fuse, saved blocker receipts in `.handoff/runs.jsonl`, and `--live` streaming. *(Next)*
+- **`v2.3` Mission Studio (`project000 studio`)** — Local visual founder cockpit layered directly on top of the CLI and `.handoff/runs.jsonl` (model dropdowns, Green Merge Cards, Amber `NEEDS_DAVID` Cards, 1-click `sync`). *(Planned)*
 
 ---
 

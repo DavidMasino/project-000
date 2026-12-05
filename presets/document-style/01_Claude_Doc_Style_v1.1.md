@@ -2,7 +2,7 @@
 
 The house style for every Claude Doc made for David, in any project. Locked by David on 26 November 2026 at 02:19, together with the Word Premium Style v3.1. Paste this into the chat that makes or owns a Claude Doc.
 
-Part A is David's style prompt of 25 November 2026, unchanged. Part B adds what the first full doc in this style (Trench Dev Intel, "Radar whole machine", 25 Nov 2026) taught; David asked for each point in that chat.
+Part A is David's style prompt of 25 November 2026, unchanged. Part B adds refinements learned from the first full production document restyled in this format.
 
 ## Part A. The style prompt
 

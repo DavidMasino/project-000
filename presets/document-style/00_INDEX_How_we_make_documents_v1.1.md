@@ -1,6 +1,6 @@
 # Project 000 · How we make documents (v1.1)
 
-Locked by David on 26 November 2026 at 02:19 as the style for every document of this kind, in every project. Proposed by Trench Dev Intel on 25 November 2026 (pack TDI-DOC-PRESETS-20261125); calm look (option B) chosen by David.
+Locked by David on 26 November 2026 at 02:19 as the calm look (option B) for every document of this kind, in every project.
 
 David's way of working, in his words (25 Nov 2026): "Claude doc are easy, to work in the beginning when we still need to lock in the plan... Once everything is good and the Claude doc look perfect, we do also a Word style file."
 
@@ -24,7 +24,6 @@ A Word book is made only for documents that leave the project or must live offli
 
 ## Where it lives
 
-- **Master:** Project 000's home, `/Users/davidmasino/code/Project-000-Capisco-Blueprint/`, in a folder for shared presets. The builder (Claude Code) places it there in a small job of its own, with David's go. Until then the planner's copy in `Claude outputs` is the reference.
-- **David's copy:** `Desktop/Project 000/Document style/`, dated and fingerprinted (see `SHA256SUMS`).
-- **Every project points to the master and does not keep its own copy.** Trench Dev Intel's pack of 25 Nov 2026 and Claude Atlas's older style files are retired with a pointer.
+- **Master:** this repository, `presets/document-style/`. Every project points here.
+- **Every project points to the master and does not keep its own copy.** Earlier project-specific style packs are retired with a pointer.
 - **Not touched:** how the AIs answer in chat (the answer card) is a different thing.

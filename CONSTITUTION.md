@@ -13,7 +13,7 @@ Build systems that build better systems.
 - **Small reviewable steps:** Build on branches, cap independent review at 1 crisp round, and ship iteratively.
 - **Adaptive path, fixed North Star:** Pivot lanes cleanly when verified evidence reveals a better route.
 - **Security by design:** Protect secrets, enforce OS sandboxing (`srt`), and gate spending explicitly.
-- **Real projects improve the OS:** Return hard-won lessons from Solquante, Crew Inventory, and other builds back into Project 000.
+- **Real projects improve the OS:** Return hard-won lessons from real production software and research builds back into Project 000.
 
 ## Scope
 Project 000 is the shared operating system (`project000 init`) and its built-in visual cockpit (**Mission Studio**, `project000 studio`). Child-project business logic, data, and secrets live strictly inside each child project's own repository.
