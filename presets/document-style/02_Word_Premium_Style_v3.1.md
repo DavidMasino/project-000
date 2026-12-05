@@ -2,8 +2,8 @@
 
 Locked by David on 26 November 2026 at 02:19 ("go for b ... this will be the locked pre set from now on for word files of this type of things"). One style for every Word file made for David from a locked Claude Doc, in any project, by Claude or Codex.
 
-It replaces: the Word Premium preset v3.0 draft of Trench Dev Intel (25 Nov 2026), the Apple-style manual pack v1.0 (Jul 2026) and the older "Fusion" preset v2.0 (Oct 2026).
-What changed from v3.0: the calm look (option B) chosen by David; the old "Capisco" block names replaced by plain ones; one everyday comparison at most, on the one-page part only; project-only rules moved to project add-ons.
+It replaces earlier Word Premium preset drafts (`v1.0`–`v3.0`).
+What changed from v3.0: the calm look (option B) chosen by David; legacy block names replaced by plain ones; one everyday comparison at most, on the one-page part only; project-only rules moved to project add-ons.
 
 How to use it: paste this whole text into the chat before asking for a Word file ("make the Word file in our premium style"). Look once at `03_Sample_page_style_B.png`.
 
@@ -94,4 +94,4 @@ Clarity: a non-technical reader understands every page. · Calm: two kinds of bo
 
 ## Build kit
 
-The reference build kit is Trench Dev Intel's `03_BUILDER_Word/` of 25 Nov 2026 (build.js, fill.py, tune.py, darken.py). It must be updated to the calm look and the new block names before reuse; building a Word book is per-document work, not one click.
+Project 000's canonical, zero-dependency implementation of this style lives in `lib/workbook.mjs` (`project000 workbook . --both`), generating matching Light and Dark `.docx` editions directly from `WORKBOOK.md` in Git.

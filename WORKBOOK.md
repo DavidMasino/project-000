@@ -130,6 +130,7 @@ Project 000 is not a slide deck or a paper proposal. It builds, checks, reviews,
 | **T04.3b · Native `.docx` Exporter** | PR #5 (`d2ffb6d`) | Zero-dep OOXML + PKZIP `project000 workbook` engine (Light & Dark editions) |
 | **T04.3c · Public GitHub Polish** | PR #6 (`5f4f023`) | MIT `LICENSE`, GitHub Actions CI, `HUMAN · FINAL GO` SVG banner, private `init --github` |
 | **T04.3d · Book Engine Upgrade** | PR #7 (`f392722`) | Zero Word squiggles (`<w:noProof/>`), Cover Page, auto Contents, native PNG & `_dark.png` swap |
+| **T04.3e · 13-Part Master Book** | PR #8 (`747ec62`) | Full 13-Part Zero Layer v2.1 Master Book, 6 code-rendered Light/Dark PNGs, `keepNext` & header code fix |
 
 | Active CLI Command | Module | Purpose |
 | :--- | :--- | :--- |
@@ -199,7 +200,7 @@ The fastest-growing segment of software creators is founders, operators, and dom
 | Release | Scope & Milestone | Status |
 | :--- | :--- | :--- |
 | **`v2.0` Core OS & Switchboard** | Two-Layer `< 200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards | **Complete** (PR #1–#3) |
-| **`v2.1` Living Workbooks & Public Kit** | 12-file template, `check --strict`, native zero-dep Word v3.1 `.docx` engine (Cover, TOC, PNGs), MIT license, CI, private `init --github`, 13-Part Master Book | **Complete on merge** (PR #4–#8) |
+| **`v2.1` Living Workbooks & Public Kit** | 12-file template, `check --strict`, native zero-dep Word v3.1 `.docx` engine (Cover, TOC, PNGs), MIT license, CI, private `init --github`, 13-Part Master Book | **Complete** (PR #4–#8) |
 | **`v2.2` Live Runner & Mission Studio (`T05`)** | `--live` Builder/Reviewer streaming, visual Mission Studio cockpit (`project000 studio`), logbook analytics, draft-only X Craft | **Next** (Queued) |
 
 ## 12. Lessons Learned the Hard Way
@@ -212,6 +213,7 @@ Every guardrail inside Project 000 exists because something actually broke in re
 - **Verify tool capabilities before writing them into a brief:** Requiring a desktop "read-only mode" that an app did not actually ship halted an entire review cycle. Now `project000 run` enforces read-only integrity in code with a pre/post tree hash (`REVIEWER_TAMPER`).
 - **Name exact files, never "the old files":** Vague cleanup phrasing once cost a freshly created file alongside stale ones. Every brief now names exact target paths and explicit out-of-scope fences.
 - **No blind merges — teach in 30 seconds:** Even when tests pass, a founder who cannot explain what just changed loses command of the codebase. The 30-Second Learning Card turned every PR into a 30-second compounding lesson.
+- **Never leave working CLI flags or model slugs in chat memory:** Opening a fresh chat erased which `--model-review` slug worked 12 hours earlier and turned an automated review into guesswork. `project000 run` now logs `model_build` and `model_review` in `.handoff/runs.jsonl`, displays them in `project000 logs`, supports `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW` defaults, and prints the last passing reviewer slug on `model_not_found`.
 
 ## 13. Plain-English Glossary
 

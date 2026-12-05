@@ -57,7 +57,8 @@ Commands:
           --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
           --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2).
           --sandbox <mode>        auto | srt | none (default auto).
-          --model-review <model>  Passed as -m <model> to codex exec.
+          --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD).
+          --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW).
           --title <text>          Commit/PR title (default "chore: <branch>").
           --pr                    On PASS only: commit, push, and open a GitHub PR via gh (.env/.handoff refused).
           --allow-dirty           Allow starting with uncommitted changes.

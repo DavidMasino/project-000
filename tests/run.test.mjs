@@ -635,4 +635,90 @@ process.exit(1);`,
   assert.equal(res.status, 1);
   assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
   assert.equal(s.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.match(res.stdout, /^DAVID {2}Pass --model-review <slug> \(or set PROJECT000_MODEL_REVIEW\) and re-run\.$/m);
+});
+
+test('anti-amnesia: --model-build/--model-review reach claude/codex, land in runs.jsonl, and show in the logs MODELS column', () => {
+  const s = setup();
+  const dry = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/models', '--sandbox', 'none', '--model-build', 'claude-x', '--dry-run');
+  assert.match(dry.stdout, /model build claude-x/);
+  assert.match(dry.stdout, /model rev {3}\(default\)/);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/models', '--sandbox', 'none',
+    '--model-build', 'claude-x', '--model-review', 'gpt-y');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.deepEqual(s.argsOf('claude', 1), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits', '--model', 'claude-x']);
+  assert.deepEqual(s.argsOf('codex', 1).slice(-3), ['-m', 'gpt-y', '-']);
+  const [entry] = s.runs();
+  assert.equal(entry.model_build, 'claude-x');
+  assert.equal(entry.model_review, 'gpt-y');
+  fs.appendFileSync(s.logFile, `${JSON.stringify({ branch: 'feat/old-run', verdict: 'PASS' })}\n`);
+  const logs = s.cli('logs', s.repo);
+  assert.equal(logs.status, 0, logs.stderr);
+  assert.match(logs.stdout, /TIMESTAMP +\| BRANCH +\| ROUNDS \| SANDBOX \| VERDICT \| DURATION \| PR +\| MODELS/);
+  assert.match(logs.stdout, /feat\/models .*\| claude-x\/gpt-y$/m);
+  assert.match(logs.stdout, /feat\/old-run .*\| -$/m);
+});
+
+test('anti-amnesia: PROJECT000_MODEL_BUILD/REVIEW env defaults apply; CLI flags override; whitespace → default', () => {
+  const s = setup();
+  s.env.PROJECT000_MODEL_BUILD = 'env-build';
+  s.env.PROJECT000_MODEL_REVIEW = 'env-review';
+  const a = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none');
+  assert.equal(a.status, 0, a.stdout + a.stderr);
+  assert.deepEqual(s.argsOf('claude', 1).slice(-2), ['--model', 'env-build']);
+  assert.deepEqual(s.argsOf('codex', 1).slice(-3), ['-m', 'env-review', '-']);
+  assert.deepEqual([s.runs()[0].model_build, s.runs()[0].model_review], ['env-build', 'env-review']);
+
+  const b = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none', '--allow-dirty',
+    '--model-build', 'cli-build', '--model-review', 'cli-review');
+  assert.equal(b.status, 0, b.stdout + b.stderr);
+  assert.deepEqual(s.argsOf('claude', 2).slice(-2), ['--model', 'cli-build']);
+  assert.deepEqual(s.argsOf('codex', 2).slice(-3), ['-m', 'cli-review', '-']);
+  assert.deepEqual([s.runs()[1].model_build, s.runs()[1].model_review], ['cli-build', 'cli-review']);
+
+  s.env.PROJECT000_MODEL_BUILD = '   ';
+  delete s.env.PROJECT000_MODEL_REVIEW;
+  const c = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none', '--allow-dirty');
+  assert.equal(c.status, 0, c.stdout + c.stderr);
+  assert.deepEqual(s.argsOf('claude', 3), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
+  assert.ok(!s.argsOf('codex', 3).includes('-m'));
+  assert.deepEqual([s.runs()[2].model_build, s.runs()[2].model_review], [null, null]);
+});
+
+test('anti-amnesia: model slugs starting with "-" (flag or env) are rejected before any CLI call', () => {
+  const s = setup();
+  const cases = [
+    [['--model-build=--dangerously-skip-permissions'], {}, /invalid --model-build/],
+    [['--model-review=-c'], {}, /invalid --model-review/],
+    [[], { PROJECT000_MODEL_BUILD: '-x' }, /invalid --model-build/],
+    [[], { PROJECT000_MODEL_REVIEW: '--yolo' }, /invalid --model-review/],
+  ];
+  for (const [flags, envOver, re] of cases) {
+    const res = spawnSync(NODE, [CLI, 'run', s.repo, '--brief', s.brief, '--branch', 'feat/inject', '--sandbox', 'none', ...flags],
+      { cwd: ROOT, encoding: 'utf8', env: { ...s.env, ...envOver } });
+    assert.equal(res.status, 1, `${flags} ${JSON.stringify(envOver)}`);
+    assert.match(res.stderr, re);
+  }
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(fs.existsSync(s.logFile), false);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+});
+
+test('anti-amnesia: model_not_found keeps ISSUE format and DAVID cites the last PASS model_review from runs.jsonl', () => {
+  const s = setup({
+    codex: `console.error('ERROR: model_not_found');
+process.exit(1);`,
+  });
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  fs.writeFileSync(s.logFile, [
+    { verdict: 'PASS', model_review: 'gpt-older' },
+    { verdict: 'PASS', model_review: 'gpt-last-good' },
+    { verdict: 'NEEDS_DAVID', model_review: 'gpt-broken' },
+  ].map((r) => JSON.stringify(r)).join('\n') + '\nnot json\n');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/mnf', '--sandbox', 'none', '--max-rounds', '1',
+    '--model-review', 'gpt-gone');
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
+  assert.match(res.stdout, /^DAVID {2}Retry with --model-review gpt-last-good \(last PASS in \.handoff\/runs\.jsonl\), or pass --model-review <slug>\.$/m);
+  assert.equal(JSON.parse(fs.readFileSync(s.logFile, 'utf8').trim().split('\n').at(-1)).model_review, 'gpt-gone');
 });

@@ -107,7 +107,7 @@ function assertValidDocx(file) {
 test('deriveSlug strips "Project Workbook" suffix and sanitizes', () => {
   assert.equal(deriveSlug('# Project 000 — Project Workbook\n', 'x'), 'Project_000');
   assert.equal(deriveSlug('# Project 000 - Project Workbook', 'x'), 'Project_000');
-  assert.equal(deriveSlug('# Solquante MVP\n\nbody', 'x'), 'Solquante_MVP');
+  assert.equal(deriveSlug('# Demo Lab MVP\n\nbody', 'x'), 'Demo_Lab_MVP');
   assert.equal(deriveSlug('no heading here\n## Sub', 'crew-inventory'), 'crew_inventory');
   assert.equal(deriveSlug('# Project Workbook', '!!!'), 'Project');
 });
