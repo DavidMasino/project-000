@@ -355,3 +355,159 @@ test('check fails (never silently passes) when git cannot run or the repo is bro
   assert.equal(res.status, 1);
   assert.match(res.stdout, /FAIL {2}Git error — cannot verify tracked files/);
 });
+
+// --- init --github (mock gh via PROJECT000_GH_BIN; isolated git config; zero network) ---
+
+function ghSandbox() {
+  const dir = tmp();
+  const log = path.join(dir, 'gh-calls.jsonl');
+  const ghBin = path.join(dir, 'mock-gh.mjs');
+  fs.writeFileSync(
+    ghBin,
+    `#!${process.execPath}\nimport fs from 'node:fs';\n` +
+      `fs.appendFileSync(process.env.MOCK_GH_LOG, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n');\n` +
+      `console.log('https://github.com/mock/' + process.argv[4]);\n`,
+    { mode: 0o755 },
+  );
+  const gitConfig = path.join(dir, 'gitconfig');
+  fs.writeFileSync(gitConfig, '');
+  const env = {
+    ...process.env,
+    PROJECT000_GH_BIN: ghBin,
+    MOCK_GH_LOG: log,
+    GIT_CONFIG_GLOBAL: gitConfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test Author',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test Author',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  return { env, calls };
+}
+
+function gitOut(dir, args, env) {
+  const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout;
+}
+
+test('init --github --dry-run creates nothing, calls no gh, and previews a private repo create', () => {
+  const { env, calls } = ghSandbox();
+  const dir = path.join(tmp(), 'dry-gh');
+  const res = runWith(CLI, ['init', dir, '--name', 'My Cool App!', '--github', '--dry-run'], env);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(fs.existsSync(dir), false, 'dry-run must not create the target dir');
+  assert.match(res.stdout, /^DRY-RUN GIT {5}init -b main \+ initial commit$/m);
+  assert.ok(
+    res.stdout.includes('DRY-RUN GITHUB  gh repo create my-cool-app --private --source=. --remote=origin --push'),
+    res.stdout,
+  );
+  assert.deepEqual(calls(), [], 'dry-run must make zero gh calls');
+});
+
+test('init --github initializes main, commits the template (never .env), and creates a PRIVATE repo via gh', () => {
+  const { env, calls } = ghSandbox();
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, '.env'), 'FAKE_TEST_VALUE=1\n');
+  const res = runWith(CLI, ['init', dir, '--name', 'My Cool App!', '--github'], env);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /GITHUB {2}created private repo my-cool-app {2}→ {2}https:\/\/github\.com\/mock\/my-cool-app/);
+
+  assert.equal(gitOut(dir, ['symbolic-ref', '--short', 'HEAD'], env).trim(), 'main');
+  assert.equal(gitOut(dir, ['rev-list', '--count', 'HEAD'], env).trim(), '1');
+  assert.match(gitOut(dir, ['log', '-1', '--format=%s'], env), /^chore: initialize My Cool App! under Project 000 v2\.1$/m);
+  const tracked = gitOut(dir, ['ls-files'], env).trim().split('\n').sort();
+  assert.deepEqual(tracked, [...MANIFEST].sort(), '.env must be ignored and untracked');
+  assert.ok(fs.existsSync(path.join(dir, '.env')), 'existing .env is left untouched');
+
+  const [call, ...rest] = calls();
+  assert.deepEqual(rest, []);
+  assert.deepEqual(call.args, ['repo', 'create', 'my-cool-app', '--private', '--source=.', '--remote=origin', '--push']);
+  assert.ok(call.args.includes('--private'));
+  assert.ok(!call.args.includes('--public'));
+  assert.equal(fs.realpathSync(call.cwd), fs.realpathSync(dir));
+
+  const custom = ghSandbox();
+  const dir2 = tmp();
+  const res2 = runWith(CLI, ['init', dir2, '--name', 'Whatever', '--github', '--repo', 'acme/custom-app'], custom.env);
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.deepEqual(custom.calls()[0].args, ['repo', 'create', 'acme/custom-app', '--private', '--source=.', '--remote=origin', '--push']);
+});
+
+test('init --github fails cleanly on bad flags, existing origin, staged secrets, and missing gh', () => {
+  const { env, calls } = ghSandbox();
+
+  const noGithub = runWith(CLI, ['init', path.join(tmp(), 'x'), '--name', 'X', '--repo', 'foo'], env);
+  assert.equal(noGithub.status, 1);
+  assert.match(noGithub.stderr, /--repo requires --github/);
+
+  for (const bad of ['../bad slug', '-public', 'a/b/c', '  ']) {
+    const target = path.join(tmp(), 'never');
+    const res = runWith(CLI, ['init', target, '--name', 'X', '--github', `--repo=${bad}`], env);
+    assert.equal(res.status, 1, `expected exit 1 for --repo ${JSON.stringify(bad)}`);
+    assert.match(res.stderr, /invalid --repo slug: must be <name> or <owner>\/<name>/);
+    assert.equal(fs.existsSync(target), false, 'must fail before creating the target dir');
+  }
+
+  const noSlug = path.join(tmp(), 'never');
+  const res = runWith(CLI, ['init', noSlug, '--name', '!!!', '--github'], env);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /cannot derive a valid GitHub repo slug from --name; pass --repo <slug>/);
+  assert.equal(fs.existsSync(noSlug), false);
+
+  const withOrigin = tmp();
+  gitOut(withOrigin, ['init', '-q', '-b', 'main'], env);
+  gitOut(withOrigin, ['remote', 'add', 'origin', 'https://example.invalid/x.git'], env);
+  const originRes = runWith(CLI, ['init', withOrigin, '--name', 'Origin App', '--github'], env);
+  assert.equal(originRes.status, 1);
+  assert.match(originRes.stderr, /remote 'origin' already exists/);
+
+  // A pre-existing .gitignore without .env rules is kept (SKIP), so the staging gate must catch .env.
+  const leaky = tmp();
+  fs.writeFileSync(path.join(leaky, '.gitignore'), 'node_modules/\n');
+  fs.writeFileSync(path.join(leaky, '.env'), 'FAKE_TEST_VALUE=1\n');
+  const leakRes = runWith(CLI, ['init', leaky, '--name', 'Leaky App', '--github'], env);
+  assert.equal(leakRes.status, 1);
+  assert.match(leakRes.stderr, /refusing to commit protected files \(\.env \/ \.handoff\/\): \.env/);
+  assert.notEqual(spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: leaky, env }).status, 0, 'no commit made');
+  assert.equal(gitOut(leaky, ['diff', '--cached', '--name-only'], env).trim(), '', 'index unstaged after refusal');
+
+  assert.deepEqual(calls(), [], 'zero gh calls on every failure path');
+
+  const missing = runWith(CLI, ['init', tmp(), '--name', 'No Gh', '--github'], { ...env, PROJECT000_GH_BIN: '/nonexistent/gh' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /gh CLI not found/);
+});
+
+test('init --github on an existing repo refuses to push protected files in HEAD or history (zero gh calls)', () => {
+  const { env, calls } = ghSandbox();
+
+  // Case A: .env tracked in the existing HEAD commit.
+  const head = tmp();
+  gitOut(head, ['init', '-q', '-b', 'main'], env);
+  fs.writeFileSync(path.join(head, '.env'), 'FAKE_TEST_VALUE=1\n');
+  gitOut(head, ['add', '-f', '.env'], env);
+  gitOut(head, ['commit', '-q', '-m', 'leak'], env);
+  const headRes = runWith(CLI, ['init', head, '--name', 'Leak Head', '--github'], env);
+  assert.equal(headRes.status, 1, headRes.stderr);
+  assert.match(headRes.stderr, /refusing to push protected files/);
+  assert.match(headRes.stderr, /\.env/);
+
+  // Case B: .handoff/brief.md committed earlier, removed in HEAD, still in history.
+  const hist = tmp();
+  gitOut(hist, ['init', '-q', '-b', 'main'], env);
+  fs.mkdirSync(path.join(hist, '.handoff'));
+  fs.writeFileSync(path.join(hist, '.handoff', 'brief.md'), 'private brief\n');
+  gitOut(hist, ['add', '-f', '.handoff/brief.md'], env);
+  gitOut(hist, ['commit', '-q', '-m', 'leak brief'], env);
+  gitOut(hist, ['rm', '-q', '--cached', '.handoff/brief.md'], env);
+  gitOut(hist, ['commit', '-q', '-m', 'remove brief'], env);
+  assert.equal(gitOut(hist, ['ls-files'], env).trim(), '', 'brief no longer in HEAD');
+  const histRes = runWith(CLI, ['init', hist, '--name', 'Leak History', '--github'], env);
+  assert.equal(histRes.status, 1, histRes.stderr);
+  assert.match(histRes.stderr, /refusing to push protected files/);
+  assert.match(histRes.stderr, /\.handoff\/brief\.md/);
+
+  assert.equal(calls().length, 0, 'gh must never be invoked');
+});

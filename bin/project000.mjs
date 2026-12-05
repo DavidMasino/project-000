@@ -33,7 +33,7 @@ const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const HELP = `project000 — Project 000 v2.1 CLI
 
 Usage:
-  project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force]
+  project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
   project000 run <target-dir> --brief <file> --branch <feat/...> [options]
   project000 logs [target-dir] [--limit <n>]
@@ -45,6 +45,8 @@ Commands:
   init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name> and YYYY-MM-DD.
           Existing files are never overwritten unless --force is passed; symlinks are never followed.
           --dry-run makes zero filesystem writes.
+          --github                Initialize Git (main) + create a PRIVATE GitHub repo via gh and push (never public).
+          --repo <slug>           Optional GitHub repo slug (name or owner/name) used with --github.
   check   Verify Project 000 v${OS_VERSION} hygiene (Layer 1/2 files, Layer 1 <= ${LAYER1_MAX_LINES} lines,
           .gitignore rules, no tracked .env or .handoff/ files). Exits 0 on PASS, 1 on FAIL.
           --strict                Escalate WARN checks (OS version drift, missing WORKBOOK.md) to FAIL.
@@ -122,7 +124,13 @@ function init(argv) {
     parsed = parseArgs({
       args: argv,
       allowPositionals: true,
-      options: { name: { type: 'string' }, 'dry-run': { type: 'boolean' }, force: { type: 'boolean' } },
+      options: {
+        name: { type: 'string' },
+        'dry-run': { type: 'boolean' },
+        force: { type: 'boolean' },
+        github: { type: 'boolean' },
+        repo: { type: 'string' },
+      },
     });
   } catch (err) {
     return fail(err.message);
@@ -131,6 +139,13 @@ function init(argv) {
   if (positionals.length !== 1) return fail('init requires exactly one <target-dir>. See --help.');
   const name = (values.name ?? '').trim();
   if (!name) return fail('--name "<Project Name>" is required and must not be empty.');
+  if (values.repo !== undefined && !values.github) return fail('--repo requires --github.');
+  let slug = null;
+  if (values.github) {
+    slug = deriveRepoSlug(name, values.repo);
+    if (slug === null) return fail('invalid --repo slug: must be <name> or <owner>/<name>');
+    if (!slug) return fail('cannot derive a valid GitHub repo slug from --name; pass --repo <slug>');
+  }
 
   for (const rel of TEMPLATE_MANIFEST) {
     const segs = path.dirname(rel) === '.' ? [] : path.dirname(rel).split('/');
@@ -216,6 +231,91 @@ function init(argv) {
   }
 
   console.log(`\n${dryRun ? 'DRY-RUN ' : ''}Created: ${created} · Skipped: ${skipped}  →  ${target}`);
+  if (!slug) return 0;
+  if (dryRun) {
+    console.log('DRY-RUN GIT     init -b main + initial commit');
+    console.log(`DRY-RUN GITHUB  gh repo create ${slug} --private --source=. --remote=origin --push`);
+    return 0;
+  }
+  return initGitHubRepo(target, name, slug);
+}
+
+// Returns the slug, null for an invalid explicit --repo, or '' when nothing usable derives from --name.
+function deriveRepoSlug(projectName, explicitRepo) {
+  if (explicitRepo !== undefined) {
+    const repo = explicitRepo.trim();
+    const valid = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?$/.test(repo) && !repo.includes('..');
+    // A leading '-' would be parsed by gh as a flag (e.g. --public), so it is never a valid slug.
+    if (!valid || repo.split('/').some((seg) => seg.startsWith('-'))) return null;
+    return repo;
+  }
+  return (projectName.toLowerCase().match(/[a-z0-9]+/g) ?? []).join('-');
+}
+
+function isProtectedPath(f) {
+  const b = path.posix.basename(f);
+  return ((b === '.env' || b.startsWith('.env.')) && b !== '.env.example') || f.split('/').includes('.handoff');
+}
+
+// Initializes Git on main (if needed), makes the initial commit, then creates a PRIVATE GitHub repo via gh.
+function initGitHubRepo(target, projectName, slug) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  const git = (args) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env });
+  const gitErr = (r) => firstLine(r.stderr || r.stdout || r.error?.message);
+
+  const rp = git(['rev-parse', '--is-inside-work-tree']);
+  if (rp.error) return fail(`git unavailable: ${rp.error.message}`);
+  if (rp.status !== 0) {
+    const gi = git(['init', '-b', 'main']);
+    if (gi.error || gi.status !== 0) return fail(`git init failed: ${gitErr(gi)}`);
+  } else {
+    // Never adopt a parent repository: <target-dir> must be its own Git top level.
+    const top = git(['rev-parse', '--show-toplevel']);
+    if (top.status !== 0 || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(target)) {
+      return fail('target is inside another Git repository; refusing to create a GitHub repo from it');
+    }
+  }
+
+  if (git(['remote', 'get-url', 'origin']).status === 0) {
+    return fail("remote 'origin' already exists; refusing to overwrite");
+  }
+
+  if (git(['rev-parse', '--verify', 'HEAD']).status !== 0) {
+    const add = git(['add', '-A']);
+    if (add.error || add.status !== 0) return fail(`git add failed: ${gitErr(add)}`);
+    const staged = git(['diff', '--cached', '--name-only', '-z']);
+    if (staged.error || staged.status !== 0) return fail(`git diff --cached failed: ${gitErr(staged)}`);
+    const blocked = staged.stdout.split('\0').filter(Boolean).filter(isProtectedPath);
+    if (blocked.length) {
+      git(['reset', '-q']); // unstage everything; nothing was committed
+      return fail(`refusing to commit protected files (.env / .handoff/): ${blocked.join(', ')}`);
+    }
+    const commit = git(['commit', '-m', `chore: initialize ${projectName} under Project 000 v${OS_VERSION}`]);
+    if (commit.error || commit.status !== 0) return fail(`git commit failed: ${gitErr(commit)}`);
+    console.log('GIT     initialized main + initial commit');
+  }
+
+  // Runs on fresh AND pre-existing repos: never push protected files sitting in HEAD or any past commit.
+  const tracked = git(['ls-files', '-z']);
+  if (tracked.error || tracked.status !== 0) return fail(`git ls-files failed: ${gitErr(tracked)}`);
+  const history = git(['log', '--all', '--pretty=format:', '--name-only', '-z']);
+  if (history.error || history.status !== 0) return fail(`git log failed: ${gitErr(history)}`);
+  const pushBlocked = Array.from(new Set(
+    `${tracked.stdout}\0${history.stdout}`.split(/[\0\n]/).filter(Boolean).filter(isProtectedPath),
+  ));
+  if (pushBlocked.length) {
+    return fail(`refusing to push protected files (.env / .handoff/) in Git history/HEAD: ${pushBlocked.join(', ')}`);
+  }
+
+  const ghBin = process.env.PROJECT000_GH_BIN || 'gh';
+  const gh = spawnSync(
+    ghBin,
+    ['repo', 'create', slug, '--private', '--source=.', '--remote=origin', '--push'],
+    { cwd: target, encoding: 'utf8', env },
+  );
+  if (gh.error?.code === 'ENOENT') return fail("gh CLI not found (install GitHub CLI and run 'gh auth login')");
+  if (gh.error || gh.status !== 0) return fail(`gh repo create failed: ${firstLine(gh.stderr || gh.error?.message)}`);
+  console.log(`GITHUB  created private repo ${slug}${gh.stdout.trim() ? `  →  ${firstLine(gh.stdout)}` : ''}`);
   return 0;
 }
 
