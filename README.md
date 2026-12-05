@@ -37,7 +37,7 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check --strict`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
 2. **No 19-round AI slop spirals:** `project000 run` enforces a **hard 2-round circuit breaker** and a **1-round read-only cross-vendor review** (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews once → stops cleanly for human decision).
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Zero model lock-in & zero chat amnesia:** Swap Builder or Reviewer models anytime (`--model-build` / `--model-review` or env vars). Every run logs exact models, rounds, and verdicts to `.handoff/runs.jsonl` and displays them in `project000 logs`.
+4. **Swappable models & zero chat amnesia:** Our tested default crew is **Antigravity (Gemini) Architect · Claude Code Builder · Codex 1-Round Reviewer**. Swap the Claude / Codex model slugs anytime via `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`). Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
 
 ---
@@ -99,14 +99,17 @@ project000 check ../my-app --strict
 #    Swap models freely via --model-build / --model-review (or env PROJECT000_MODEL_BUILD / REVIEW)
 project000 run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --pr
 
-# 5. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
+# 5. Run an overnight queue of independent briefs (.handoff/queue/*.md) → separate PRs + Morning Coffee Digest
+project000 queue ../my-app --pr --test-cmd "npm test" --on-fail stash
+
+# 6. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
 project000 sync ../my-app
 
-# 6. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
+# 7. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
 project000 workbook ../my-app --both
 
-# 7. Inspect the JSONL run logbook (.handoff/runs.jsonl) including verdicts, durations & models
-project000 logs ../my-app
+# 8. Inspect the JSONL run logbook (.handoff/runs.jsonl) — add --failures or --verbose for saved blockers
+project000 logs ../my-app --failures --limit 5
 ```
 
 ---
@@ -132,7 +135,7 @@ project000 logs ../my-app
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `run`, `logs`, `sync`, `workbook`), Switchboard, sandbox & native OOXML builder |
+| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `run`, `queue`, `logs`, `sync`, `workbook`), Switchboard, sandbox & native OOXML builder |
 | `project-template/` | **Starter Kit** | Canonical 12-file v2.1 template stamped onto every new project |
 | `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
@@ -151,8 +154,8 @@ project000 logs ../my-app
 
 - **`v2.0` Core OS & Switchboard** — Two-layer `<200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards. *(Complete)*
 - **`v2.1` Living Workbooks & Public Kit** — 13-Part Master Book ([WORKBOOK.md](WORKBOOK.md)), 6 code-rendered Light/Dark diagrams, native zero-dep Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict`, anti-amnesia model logbook, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
-- **`v2.2` Overnight Queue & Live Runner** — Bounded multi-PR queue (`project000 queue`) with per-task 2-round fuse, saved blocker receipts in `.handoff/runs.jsonl`, and `--live` streaming. *(Next)*
-- **`v2.3` Mission Studio (`project000 studio`)** — Local visual founder cockpit layered directly on top of the CLI and `.handoff/runs.jsonl` (model dropdowns, Green Merge Cards, Amber `NEEDS_DAVID` Cards, 1-click `sync`). *(Planned)*
+- **`v2.2` Overnight Queues & Day-1 Onboarding** — Independent Queue (`project000 queue --on-fail stash`) + zero-copy-paste failure blockers in `runs.jsonl` / `logs --failures` *(Shipped, PR #10)*; Linked Mission chains (`--mission-branch`) & Day-1 Onboarding Kit (`project000 doctor` + `ONBOARDING.md`) *(In Progress)*.
+- **`v2.3` Mission Studio (`project000 studio`)** — Plain-English visual founder cockpit layered on top of the CLI and `.handoff/runs.jsonl` (with optional Developer View toggle). *(Planned)*
 
 ---
 
