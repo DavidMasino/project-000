@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS } from '../lib/sandbox.mjs';
-import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES } from '../lib/runner.mjs';
+import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -464,6 +464,27 @@ fs.writeFileSync('sub/.env', 'DUMMY_TEST_ONLY=1\\n');`,
   assert.equal(g2.runs()[0].verdict, 'SECRET_GUARD_BLOCKED');
 });
 
+test('--pr: a git/PR step failure after Codex PASS logs PR_ERROR (never PASS) with issue + last_blockers, and shows in logs --failures', () => {
+  const s = setup({ gh: `process.stderr.write('gh: authentication required\\n'); process.exit(4);` });
+  const remote = path.join(s.base, 'remote.git');
+  s.g(['init', '-q', '--bare', remote], s.base);
+  s.g(['remote', 'add', 'origin', remote]);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/pr-fail', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /NOW {4}PR_ERROR after 1\/\d round\(s\)/);
+  assert.equal(s.count('gh'), 1);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PR_ERROR');
+  assert.equal(entry.pr_url, null);
+  assert.equal(entry.issue, 'gh pr create failed: gh: authentication required');
+  assert.equal(entry.last_blockers, entry.issue);
+
+  const failures = s.cli('logs', s.repo, '--failures');
+  assert.equal(failures.status, 0, failures.stderr);
+  assert.match(failures.stdout, /PR_ERROR/);
+  assert.match(failures.stdout, /ISSUE {5}gh pr create failed: gh: authentication required/);
+});
+
 test('parseLearningCard: 4 fields (bold/bullets), last occurrence wins, >240 chars truncated, absent → null', () => {
   const card = parseLearningCard(`Done.
 - **LEARNING_WHAT:** Added a cache.
@@ -721,4 +742,133 @@ process.exit(1);`,
   assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
   assert.match(res.stdout, /^DAVID {2}Retry with --model-review gpt-last-good \(last PASS in \.handoff\/runs\.jsonl\), or pass --model-review <slug>\.$/m);
   assert.equal(JSON.parse(fs.readFileSync(s.logFile, 'utf8').trim().split('\n').at(-1)).model_review, 'gpt-gone');
+});
+
+test('diagnostics: clean PASS (incl. round-1 FAIL → round-2 PASS) logs brief + null issue/last_blockers/queue_id', () => {
+  const s = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-R1: leaked?', 'VERDICT: PASS']) });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/diag-pass', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal(entry.rounds, 2);
+  assert.equal(entry.brief, 'brief.md');
+  assert.equal(entry.queue_id, null);
+  assert.equal(entry.issue, null, 'round-1 issue must not leak into a round-2 PASS');
+  assert.equal(entry.last_blockers, null, 'round-1 blockers must not leak into a round-2 PASS');
+  assert.doesNotMatch(fs.readFileSync(s.logFile, 'utf8'), /BLOCKER-R1/);
+});
+
+test('diagnostics: Codex FAIL / local test failure / BUILDER_ERROR record exact issue + last_blockers (≤ 2000 chars)', () => {
+  const long = `VERDICT: FAIL\n1. BLOCKER-ABC: missing guard\n${'detail line\n'.repeat(400)}2. TAIL-MARKER: last blocker`;
+  const a = setup({ codex: BODIES.codex([long]) });
+  assert.equal(a.cli('run', a.repo, '--brief', a.brief, '--branch', 'feat/diag-fail', '--sandbox', 'none', '--max-rounds', '1').status, 1);
+  const ea = a.runs()[0];
+  assert.equal(ea.verdict, 'NEEDS_DAVID');
+  assert.equal(ea.issue, 'reviewer FAIL: 1. BLOCKER-ABC: missing guard');
+  assert.ok(ea.last_blockers.length <= 2000, `last_blockers length ${ea.last_blockers.length}`);
+  assert.match(ea.last_blockers, /TAIL-MARKER: last blocker$/);
+  assert.match(ea.last_blockers, /^…\(truncated\)/);
+
+  const b = setup();
+  const verify = path.join(b.base, 'verify.cjs');
+  fs.writeFileSync(verify, `console.error('TEST-RED-MARKER: 1 failing'); process.exit(1);`);
+  assert.equal(b.cli('run', b.repo, '--brief', b.brief, '--branch', 'feat/diag-tests', '--sandbox', 'none', '--max-rounds', '1',
+    '--test-cmd', `'${NODE}' '${verify}'`).status, 1);
+  const eb = b.runs()[0];
+  assert.equal(eb.verdict, 'NEEDS_DAVID');
+  assert.equal(eb.issue, 'local verification failed (test cmd); reviewer skipped');
+  assert.match(eb.last_blockers, /### Test command FAILED/);
+  assert.match(eb.last_blockers, /TEST-RED-MARKER: 1 failing/);
+  assert.equal(b.count('codex'), 0);
+
+  const c = setup({ claude: `console.error('CLAUDE-QUOTA-MARKER: usage limit reached'); process.exit(2);` });
+  assert.equal(c.cli('run', c.repo, '--brief', c.brief, '--branch', 'feat/diag-builder', '--sandbox', 'none', '--max-rounds', '1').status, 1);
+  const ec = c.runs()[0];
+  assert.equal(ec.verdict, 'BUILDER_ERROR');
+  assert.equal(ec.issue, 'builder failed (exit 2): CLAUDE-QUOTA-MARKER: usage limit reached');
+  assert.match(ec.last_blockers, /CLAUDE-QUOTA-MARKER/);
+  assert.equal(ec.brief, 'brief.md');
+
+  // logs --verbose prints the diagnostic block straight off disk.
+  const v = a.cli('logs', a.repo, '--verbose');
+  assert.equal(v.status, 0, v.stderr);
+  assert.match(v.stdout, /^── \S+ · feat\/diag-fail · NEEDS_DAVID ──$/m);
+  assert.match(v.stdout, /^ISSUE {5}reviewer FAIL: 1\. BLOCKER-ABC: missing guard$/m);
+  assert.match(v.stdout, /^BLOCKERS {2}…\(truncated\)/m);
+  assert.match(v.stdout, /TAIL-MARKER/);
+});
+
+test('logs --failures filters before --limit and prints ISSUE/BLOCKERS; -v adds details; default table unchanged', () => {
+  const s = setup();
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  const row = (branch, verdict, issue = null, blockers = null) => ({
+    timestamp: `2026-12-05T0${branch.at(-1)}:00:00.000Z`, branch, rounds: 1, max_rounds: 2, sandbox: 'none', verdict,
+    duration_ms: 10, pr_url: null, issue, last_blockers: blockers,
+  });
+  fs.writeFileSync(s.logFile, [
+    row('feat/f1', 'NEEDS_DAVID', 'ISSUE-ONE', 'BLOCK-ONE'),
+    row('feat/p2', 'PASS'),
+    row('feat/f3', 'BUILDER_ERROR', 'ISSUE-THREE', 'BLOCK-THREE'),
+    row('feat/p4', 'PASS'),
+    row('feat/f5', 'NEEDS_DAVID', 'ISSUE-FIVE', null),
+    row('feat/p6', 'PASS'),
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  const f = s.cli('logs', s.repo, '--failures', '--limit', '2');
+  assert.equal(f.status, 0, f.stderr);
+  assert.match(f.stdout, /feat\/f3 /);
+  assert.match(f.stdout, /feat\/f5 /);
+  assert.doesNotMatch(f.stdout, /feat\/f1|feat\/p\d/, 'failures are filtered first, then the last 2 are shown');
+  assert.match(f.stdout, /^2 of 3 failed run\(s\) · /m);
+  assert.match(f.stdout, /^── 2026-12-05T03:00:00\.000Z · feat\/f3 · BUILDER_ERROR ──\nISSUE {5}ISSUE-THREE\nBLOCKERS {2}BLOCK-THREE$/m);
+  assert.match(f.stdout, /^ISSUE {5}ISSUE-FIVE\nBLOCKERS {2}-$/m);
+
+  const v = s.cli('logs', s.repo, '-v', '--limit', '3');
+  assert.match(v.stdout, /^3 of 6 run\(s\) · /m);
+  assert.match(v.stdout, /ISSUE {5}ISSUE-FIVE/);
+  assert.doesNotMatch(v.stdout, /ISSUE-THREE/, '--limit 3 hides older runs');
+  assert.doesNotMatch(v.stdout, /── \S+ · feat\/p6/, 'PASS runs without diagnostics get no detail block');
+
+  const plain = s.cli('logs', s.repo);
+  assert.doesNotMatch(plain.stdout, /ISSUE|BLOCKERS|──/);
+  assert.match(plain.stdout, /^6 of 6 run\(s\) · /m);
+
+  fs.writeFileSync(s.logFile, `${JSON.stringify(row('feat/p1', 'PASS'))}\n`);
+  const none = s.cli('logs', s.repo, '--failures');
+  assert.equal(none.status, 0);
+  assert.equal(none.stdout.trim(), `No failed runs logged in ${s.logFile}`);
+});
+
+test('run --dry-run shows the model source: (flag) / (env) / (default)', () => {
+  const s = setup();
+  s.env.PROJECT000_MODEL_REVIEW = 'env-review';
+  const a = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/src', '--sandbox', 'none', '--model-build', 'flag-build', '--dry-run');
+  assert.equal(a.status, 0, a.stderr);
+  assert.match(a.stdout, /^ {2}model build flag-build \(flag\)$/m);
+  assert.match(a.stdout, /^ {2}model rev {3}env-review \(env\)$/m);
+  delete s.env.PROJECT000_MODEL_REVIEW;
+  const b = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/src', '--sandbox', 'none', '--dry-run');
+  assert.match(b.stdout, /^ {2}model build \(default\)$/m);
+  assert.match(b.stdout, /^ {2}model rev {3}\(default\)$/m);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+test('stripBriefFrontmatter: strips a closed leading --- block (LF/CRLF/EOF), leaves everything else unchanged', () => {
+  assert.equal(stripBriefFrontmatter('---\nbranch: feat/x\n---\n# Title\nBody\n'), '# Title\nBody\n');
+  assert.equal(stripBriefFrontmatter('---\r\ntitle: x\r\n---\r\n# T\r\n'), '# T\r\n');
+  assert.equal(stripBriefFrontmatter('---\n---\n# Empty FM'), '# Empty FM');
+  assert.equal(stripBriefFrontmatter('---\na: 1\n---'), '');
+  assert.equal(stripBriefFrontmatter('---\nunclosed: yes\n# T'), '---\nunclosed: yes\n# T');
+  assert.equal(stripBriefFrontmatter('# No FM\n---\nx\n---\n'), '# No FM\n---\nx\n---\n');
+  assert.equal(stripBriefFrontmatter('---x\n---\n'), '---x\n---\n');
+});
+
+test('frontmatter brief: run strips it so GOAL comes from the # heading and the Builder never sees the keys', () => {
+  const s = setup();
+  fs.writeFileSync(s.brief, '---\nbranch: feat/ignored-by-run\nmodel_build: hidden-key\n---\n# FM Brief\n\n## Objective\nDo it.\n');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/fm', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^GOAL {3}FM Brief$/m);
+  assert.match(s.stdinOf('claude', 1), /^# FM Brief/);
+  assert.doesNotMatch(s.stdinOf('claude', 1), /model_build|feat\/ignored-by-run/);
 });

@@ -36,7 +36,8 @@ Usage:
   project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
   project000 run <target-dir> --brief <file> --branch <feat/...> [options]
-  project000 logs [target-dir] [--limit <n>]
+  project000 queue <target-dir> [options]
+  project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
   project000 --help
@@ -66,7 +67,25 @@ Commands:
           --no-sync               Skip auto-sync (by default a fresh branch on a clean tree first fetches origin
                                   and fast-forwards main/master so it starts from the latest origin/main).
           Every real run appends one JSON line to <target-dir>/.handoff/runs.jsonl.
+  queue   Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
+          its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
+          max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
+          Writes a Morning Coffee Digest to <target-dir>/.handoff/queue-last.md.
+          --dir <queue-dir>       Queue directory (default <target-dir>/.handoff/queue).
+          --pr                    PASS → commit, push, open a PR, move brief to done/ (required for multi-item runs).
+          --test-cmd <cmd>        Default verification command (brief test_cmd wins).
+          --max-rounds <1-3>      Default breaker per brief (brief max_rounds wins; default 2).
+          --max-items <1-10>      Max briefs per queue run (default 5).
+          --on-fail stop|stash    NEEDS_DAVID: stop the queue (default), or stash WIP, move brief to failed/, continue.
+                                  Hard-stop verdicts (BUILDER_ERROR, REVIEWER_TAMPER, ...) always stop.
+          --sandbox <mode>        auto | srt | none (default auto).
+          --model-build <model>   Overrides brief model_build / env PROJECT000_MODEL_BUILD.
+          --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
+          --no-sync               Skip fetch + fast-forward of main/master before each brief.
+          --dry-run               Print the batch plan only: zero Git/file writes, zero claude/codex/gh calls.
   logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).
+          --verbose, -v           Also print ISSUE + BLOCKERS detail for runs that recorded them.
+          --failures              Only non-PASS runs (filtered before --limit), with ISSUE + BLOCKERS detail.
   sync    Post-merge cleanup at the repo root: fetch origin, switch to main/master, fast-forward it (never
           force/merge), and safely delete (git branch -d) merged local branches. Refuses dirty trees.
           --no-prune              Skip deleting merged local branches.
@@ -465,6 +484,10 @@ async function main(argv) {
       const { runSwitchboard, showLogs, syncRepo } = await import('../lib/runner.mjs');
       if (cmd === 'sync') return syncRepo(rest);
       return cmd === 'run' ? runSwitchboard(rest) : showLogs(rest);
+    }
+    if (cmd === 'queue') {
+      const { runQueue } = await import('../lib/queue.mjs');
+      return runQueue(rest);
     }
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');

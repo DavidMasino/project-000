@@ -1,0 +1,449 @@
+// Deterministic Gear 1 Overnight Queue tests: mock claude/codex/gh/srt binaries in os.tmpdir(), zero network, zero LLM calls.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { parseQueueBrief } from '../lib/queue.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'bin', 'project000.mjs');
+const NODE = process.execPath;
+
+const tmpDirs = [];
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+// Every mock counts its calls and records argv + stdin into $MOCK_STATE, then runs `body` (CommonJS).
+const PRELUDE = (name) => `const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const STATE = process.env.MOCK_STATE;
+const countFile = path.join(STATE, '${name}.count');
+const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
+fs.writeFileSync(countFile, String(n));
+const args = process.argv.slice(2);
+let stdin = '';
+try { stdin = fs.readFileSync(0, 'utf8'); } catch {}
+fs.writeFileSync(path.join(STATE, '${name}-' + n + '.stdin'), stdin);
+fs.writeFileSync(path.join(STATE, '${name}-' + n + '.args'), JSON.stringify(args));
+`;
+
+const BODIES = {
+  // Each Builder call creates its own new file, so per-brief commits are easy to tell apart.
+  claudeNewFile: `fs.writeFileSync(path.join(process.cwd(), 'out-' + n + '.txt'), 'builder ' + n + '\\n');`,
+  codex: (verdicts) => `const v = ${JSON.stringify(verdicts)};
+fs.writeFileSync(args[args.indexOf('-o') + 1], v[Math.min(n, v.length) - 1] + '\\n');`,
+  gh: `console.log('https://github.com/example/repo/pull/' + n);`,
+  srt: `if (args[0] !== '--settings') process.exit(97);
+const rest = args.slice(2);
+const r = rest[0] === '-c' ? spawnSync('sh', ['-c', rest[1]], { stdio: 'inherit' }) : spawnSync(rest[0], rest.slice(1), { stdio: 'inherit' });
+process.exit(r.status ?? 1);`,
+};
+
+function writeMock(dir, name, body) {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, `#!${NODE}\n${PRELUDE(name)}${body}\n`, { mode: 0o755 });
+  return p;
+}
+
+function setup({ claude = BODIES.claudeNewFile, codex = BODIES.codex(['VERDICT: PASS']), gh = BODIES.gh, remote = false } = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-queue-'));
+  tmpDirs.push(base);
+  const state = path.join(base, 'state');
+  const binDir = path.join(base, 'bin');
+  fs.mkdirSync(state);
+  fs.mkdirSync(binDir);
+  const gitconfig = path.join(base, 'gitconfig');
+  fs.writeFileSync(gitconfig, '');
+  const env = {
+    ...process.env,
+    MOCK_STATE: state,
+    PROJECT000_CLAUDE_BIN: writeMock(binDir, 'claude', claude),
+    PROJECT000_CODEX_BIN: writeMock(binDir, 'codex', codex),
+    PROJECT000_GH_BIN: writeMock(binDir, 'gh', gh),
+    PROJECT000_SRT_BIN: writeMock(binDir, 'srt', BODIES.srt),
+    GIT_CONFIG_GLOBAL: gitconfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  delete env.PROJECT000_MODEL_BUILD;
+  delete env.PROJECT000_MODEL_REVIEW;
+  const repo = path.join(base, 'repo');
+  const init = spawnSync(NODE, [CLI, 'init', repo, '--name', 'Queue Test'], { encoding: 'utf8', env });
+  assert.equal(init.status, 0, init.stderr);
+  const gitRaw = (args, cwd = repo) => spawnSync('git', args, { cwd, encoding: 'utf8', env });
+  const g = (args, cwd = repo) => {
+    const r = gitRaw(args, cwd);
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  g(['init', '-q', '-b', 'main']);
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'init']);
+  let remoteDir = null;
+  if (remote) {
+    remoteDir = path.join(base, 'remote.git');
+    g(['init', '-q', '--bare', '-b', 'main', remoteDir], base);
+    g(['remote', 'add', 'origin', remoteDir]);
+    g(['push', '-q', '-u', 'origin', 'main']);
+  }
+  const queueDir = path.join(repo, '.handoff', 'queue');
+  const writeBriefs = (briefs) => {
+    fs.rmSync(queueDir, { recursive: true, force: true });
+    fs.mkdirSync(queueDir, { recursive: true });
+    for (const [name, text] of Object.entries(briefs)) fs.writeFileSync(path.join(queueDir, name), text);
+  };
+  const cli = (...args) => spawnSync(NODE, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', env });
+  const count = (name) => (fs.existsSync(path.join(state, `${name}.count`)) ? Number(fs.readFileSync(path.join(state, `${name}.count`), 'utf8')) : 0);
+  const argsOf = (name, n) => JSON.parse(fs.readFileSync(path.join(state, `${name}-${n}.args`), 'utf8'));
+  const logFile = path.join(repo, '.handoff', 'runs.jsonl');
+  const runs = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const digestFile = path.join(repo, '.handoff', 'queue-last.md');
+  return { base, repo, env, state, g, gitRaw, cli, count, argsOf, logFile, runs, queueDir, writeBriefs, digestFile, remoteDir };
+}
+
+const brief = (title) => `# ${title}\n\n## Objective\nCreate one new file.\n`;
+
+test('parseQueueBrief: frontmatter keys (quotes, comments, - / _ / case), defaults, stripped body, slug fallback', () => {
+  const fm = parseQueueBrief(`---
+# a comment line
+
+Branch: "feat/custom"
+title: 'My Title'
+test-cmd: npm test
+MAX_ROUNDS: 3
+model_build: claude-x
+model-review: "gpt-y"
+owner: ignored
+---
+# Heading Here
+Body text.
+`, '01-Fix Login.md');
+  assert.deepEqual(fm, {
+    branch: 'feat/custom', title: 'My Title', testCmd: 'npm test', maxRounds: '3',
+    modelBuild: 'claude-x', modelReview: 'gpt-y', body: '# Heading Here\nBody text.\n',
+  });
+  assert.equal(parseQueueBrief('---\ntest_cmd: "node t.js"\n---\n', 'x.md').testCmd, 'node t.js');
+
+  const plain = parseQueueBrief('# Only Heading\nx\n', '01-Fix Login!.md');
+  assert.equal(plain.branch, 'feat/queue-01-fix-login');
+  assert.equal(plain.title, 'Only Heading');
+  assert.deepEqual([plain.testCmd, plain.maxRounds, plain.modelBuild, plain.modelReview], [null, null, null, null]);
+  assert.equal(parseQueueBrief('no heading here', 'b.MD').title, 'chore: feat/queue-b');
+  assert.equal(parseQueueBrief('---\r\nbranch: feat/crlf\r\n---\r\n# T\r\n', 'c.md').branch, 'feat/crlf');
+  assert.equal(parseQueueBrief('---\r\nbranch: feat/crlf\r\n---\r\n# T\r\n', 'c.md').body, '# T\r\n');
+  const unclosed = parseQueueBrief('---\nbranch: feat/never\n# T\n', 'd.md');
+  assert.equal(unclosed.branch, 'feat/queue-d', 'unclosed frontmatter is ignored');
+  assert.equal(parseQueueBrief('---\nbranch: ""\n---\n', 'e.md').branch, 'feat/queue-e');
+  assert.throws(() => parseQueueBrief('# T', '!!!.md'), /cannot derive a branch/);
+  assert.throws(() => parseQueueBrief('---\njust words\n---\n', 'f.md'), /malformed frontmatter line/);
+});
+
+test('pre-flight guards fail fast before brief #1: dirty tree, queue dir, symlink/.env briefs, branches, options, models', () => {
+  const s = setup();
+  const q = (...extra) => s.cli('queue', s.repo, '--sandbox', 'none', ...extra);
+  const expectFail = (res, re, label) => {
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, re, label);
+  };
+
+  expectFail(q(), /queue directory not found: .*\.handoff\/queue/, 'missing queue dir');
+  fs.mkdirSync(s.queueDir, { recursive: true });
+  expectFail(q(), /no \*\.md briefs found in /, 'empty queue dir');
+  fs.mkdirSync(path.join(s.queueDir, 'done'));
+  fs.writeFileSync(path.join(s.queueDir, 'notes.txt'), 'x');
+  expectFail(q(), /no \*\.md briefs found in /, 'subdirs and non-.md files are ignored');
+
+  s.writeBriefs({ 'a.md': brief('A') });
+  fs.writeFileSync(path.join(s.repo, 'wip.txt'), 'wip\n');
+  expectFail(q(), /uncommitted changes exist/, 'dirty tree');
+  fs.rmSync(path.join(s.repo, 'wip.txt'));
+
+  const outside = path.join(s.base, 'outside.md');
+  fs.writeFileSync(outside, brief('Outside'));
+  s.writeBriefs({ 'a.md': brief('A') });
+  fs.symlinkSync(outside, path.join(s.queueDir, 'b.md'));
+  expectFail(q('--dry-run'), /refusing to follow symlinked queue brief: .*b\.md/, 'symlinked brief');
+
+  s.writeBriefs({ 'a.md': brief('A') });
+  fs.mkdirSync(path.join(s.queueDir, 'b.md'));
+  expectFail(q('--dry-run'), /queue brief is not a regular file: .*b\.md/, 'malformed .md directory');
+
+  s.writeBriefs({ 'a.md': brief('A'), '.env.md': 'DUMMY_TEST_ONLY=1\n' });
+  expectFail(q('--dry-run'), /refusing to read a protected secret file as a queue brief/, '.env-style brief');
+  fs.mkdirSync(path.join(s.repo, '.env'));
+  expectFail(q('--dir', path.join(s.repo, '.env'), '--dry-run'), /protected secret path as the queue dir/, '.env queue dir');
+  fs.rmSync(path.join(s.repo, '.env'), { recursive: true });
+
+  const linkedDir = path.join(s.base, 'linked-queue');
+  fs.mkdirSync(linkedDir);
+  fs.symlinkSync(linkedDir, path.join(s.repo, '.handoff', 'q2'));
+  expectFail(q('--dir', path.join(s.repo, '.handoff', 'q2'), '--dry-run'), /symlinked queue dir/, 'symlinked --dir');
+
+  s.writeBriefs({ 'a.md': '---\nbranch: feat/same\n---\n# A\n', 'b.md': '---\nbranch: feat/same\n---\n# B\n' });
+  expectFail(q('--dry-run'), /duplicate target branch feat\/same in queue batch: a\.md and b\.md/, 'duplicate branches');
+  s.writeBriefs({ 'a.md': '---\nbranch: main\n---\n# A\n' });
+  expectFail(q('--dry-run'), /a\.md: branch main is forbidden/, 'forbidden branch');
+  s.writeBriefs({ 'a.md': '---\nbranch: feat/bad name\n---\n# A\n' });
+  expectFail(q('--dry-run'), /invalid a\.md: branch name/, 'invalid branch');
+  s.writeBriefs({ 'a.md': '---\nmax_rounds: 4\n---\n# A\n' });
+  expectFail(q('--dry-run'), /a\.md: max_rounds must be an integer 1\.\.3/, 'bad frontmatter max_rounds');
+  s.writeBriefs({ 'a.md': '---\nmodel_review: --yolo\n---\n# A\n' });
+  expectFail(q('--dry-run'), /a\.md: invalid model_review/, 'model slug from brief starting with -');
+
+  s.writeBriefs({ 'a.md': brief('A') });
+  for (const n of ['0', '11', 'x', '2.5']) expectFail(q('--max-items', n, '--dry-run'), /--max-items must be an integer 1\.\.10/, `--max-items ${n}`);
+  expectFail(q('--max-rounds', '4', '--dry-run'), /--max-rounds must be an integer 1\.\.3/, '--max-rounds 4');
+  expectFail(q('--on-fail', 'retry', '--dry-run'), /--on-fail must be stop or stash/, '--on-fail retry');
+  expectFail(q('--sandbox', 'docker', '--dry-run'), /unknown sandbox mode/, '--sandbox docker');
+  expectFail(q('--model-build=-x', '--dry-run'), /invalid --model-build/, '--model-build -x');
+  expectFail(s.cli('queue', path.join(s.repo, '.handoff'), '--sandbox', 'none'), /repository root|symlinked|not inside/, 'subdir target');
+
+  // An existing local branch with commits ahead of main is refused upfront.
+  s.g(['checkout', '-q', '-b', 'feat/queue-a']);
+  fs.writeFileSync(path.join(s.repo, 'old.txt'), 'old\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'unreviewed']);
+  s.g(['checkout', '-q', 'main']);
+  expectFail(q('--pr', '--dry-run'), /refused: a\.md → feat\/queue-a already has 1 pre-existing unmerged commit\(s\) vs main/, '--pr ahead of main');
+
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(fs.existsSync(s.digestFile), false);
+  assert.equal(fs.existsSync(s.logFile), false);
+});
+
+test('--dry-run prints the batch plan with model sources (flag > brief > env > default) and the --max-items cap; zero writes', () => {
+  const s = setup();
+  s.writeBriefs({
+    '01-alpha.md': '---\nmodel_build: brief-build\ntest_cmd: "node alpha.js"\nmax_rounds: 1\n---\n# Alpha\n',
+    '02-beta.md': brief('Beta'),
+    '03-gamma.md': brief('Gamma'),
+  });
+  s.env.PROJECT000_MODEL_REVIEW = 'env-review';
+  const before = fs.readdirSync(s.queueDir).sort();
+  const a = s.cli('queue', s.repo, '--sandbox', 'none', '--max-items', '2', '--test-cmd', 'npm test', '--dry-run');
+  assert.equal(a.status, 0, a.stderr);
+  assert.match(a.stdout, /^DRY-RUN {2}project000 queue plan/m);
+  assert.match(a.stdout, /^ {2}base {8}main$/m);
+  assert.match(a.stdout, /^ {2}briefs {6}running 2 of 3 queued brief\(s\) \(--max-items 2\)$/m);
+  assert.match(a.stdout, /^ {2}on-fail {5}stop$/m);
+  assert.match(a.stdout, /^ {2}PR mode {5}disabled$/m);
+  assert.match(a.stdout, /^ {2}1\. 01-alpha\.md → feat\/queue-01-alpha$/m);
+  assert.match(a.stdout, /build brief-build \(brief\) · review env-review \(env\)/);
+  assert.match(a.stdout, /test cmd {3}node alpha\.js · max rounds 1/);
+  assert.match(a.stdout, /^ {2}2\. 02-beta\.md → feat\/queue-02-beta$/m);
+  assert.match(a.stdout, /build \(default\) · review env-review \(env\)/);
+  assert.match(a.stdout, /test cmd {3}npm test · max rounds 2/);
+  assert.doesNotMatch(a.stdout, /03-gamma/);
+
+  const b = s.cli('queue', s.repo, '--sandbox', 'none', '--model-build', 'flag-build', '--on-fail', 'stash', '--pr', '--no-sync', '--dry-run');
+  assert.equal(b.status, 0, b.stderr);
+  assert.match(b.stdout, /^ {2}briefs {6}running 3 of 3 queued brief\(s\) \(--max-items 5\)$/m);
+  assert.match(b.stdout, /01-alpha[\s\S]*?build flag-build \(flag\) · review env-review \(env\)/);
+  assert.match(b.stdout, /^ {2}on-fail {5}stash$/m);
+  assert.match(b.stdout, /^ {2}sync {8}disabled \(--no-sync\)$/m);
+
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(s.g(['branch', '--list', 'feat/*']), '');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), before);
+  assert.equal(fs.existsSync(s.digestFile), false);
+  assert.equal(fs.existsSync(s.logFile), false);
+});
+
+test('happy path --pr: each brief branches fresh off main, opens its own PR, logs queue_id + brief, archives to done/', () => {
+  const s = setup({ remote: true });
+  s.writeBriefs({ 'a.md': brief('Alpha Feature'), 'b.md': '---\ntitle: "feat: beta"\n---\n# Beta\n' , 'c.md': brief('Gamma') });
+  const mainSha = s.g(['rev-parse', 'main']);
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 3);
+  assert.equal(s.count('gh'), 3);
+
+  for (const [i, b] of ['a', 'b', 'c'].entries()) {
+    const branch = `feat/queue-${b}`;
+    assert.equal(s.g(['rev-list', '--count', `main..${branch}`]), '1', `${branch} has exactly its own commit`);
+    assert.equal(s.g(['merge-base', 'main', branch]), mainSha, `${branch} is cut from main`);
+    assert.equal(s.g(['show', '--name-only', '--format=', branch]), `out-${i + 1}.txt`);
+    assert.equal(s.g(['rev-parse', `refs/heads/${branch}`], s.remoteDir), s.g(['rev-parse', branch]), `${branch} pushed`);
+  }
+  assert.notEqual(s.gitRaw(['merge-base', '--is-ancestor', 'feat/queue-a', 'feat/queue-b']).status, 0, 'brief #2 does not include brief #1');
+  assert.equal(s.g(['log', '-1', '--format=%s', 'feat/queue-a']), 'Alpha Feature');
+  assert.equal(s.g(['log', '-1', '--format=%s', 'feat/queue-b']), 'feat: beta');
+  assert.deepEqual(s.argsOf('gh', 2).slice(-2), ['--head', 'feat/queue-b']);
+  assert.equal(s.g(['rev-parse', 'main']), mainSha, 'main itself never gets a commit');
+
+  const entries = s.runs();
+  assert.equal(entries.length, 3);
+  assert.match(entries[0].queue_id, /^queue-\d{4}-\d\d-\d\dT[\d-]+Z$/);
+  assert.ok(entries.every((e) => e.queue_id === entries[0].queue_id && e.verdict === 'PASS' && e.issue === null));
+  assert.deepEqual(entries.map((e) => e.brief), ['a.md', 'b.md', 'c.md']);
+  assert.deepEqual(entries.map((e) => e.pr_url), [1, 2, 3].map((n) => `https://github.com/example/repo/pull/${n}`));
+
+  assert.deepEqual(fs.readdirSync(s.queueDir), ['done']);
+  assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')).sort(), ['a.md', 'b.md', 'c.md']);
+  const digest = fs.readFileSync(s.digestFile, 'utf8');
+  assert.match(digest, new RegExp(`Queue ID:\\*\\* \`${entries[0].queue_id}\``));
+  assert.match(digest, /PASS 3 · FAIL\/NEEDS_DAVID 0 · SKIPPED 0/);
+  assert.match(digest, /\| a\.md \| feat\/queue-a \| PASS \| 1\/2 \| https:\/\/github\.com\/example\/repo\/pull\/1 \|/);
+  assert.match(digest, /\*\*NEXT:\*\* Review 3 PR\(s\)/);
+  assert.match(res.stdout, /# Morning Coffee Digest/);
+  assert.equal(s.g(['status', '--porcelain']), '');
+
+  // done/ collision: re-queueing a.md (branch now pushed, 0 ahead of origin) archives with a timestamp suffix.
+  s.g(['checkout', '-q', 'main']);
+  s.writeBriefs({ 'a.md': '---\nbranch: feat/queue-a2\n---\n# Again\n' });
+  fs.mkdirSync(path.join(s.queueDir, 'done'));
+  fs.writeFileSync(path.join(s.queueDir, 'done', 'a.md'), 'old archive\n');
+  const again = s.cli('queue', s.repo, '--sandbox', 'none', '--pr');
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  const done = fs.readdirSync(path.join(s.queueDir, 'done')).sort();
+  assert.equal(done.length, 2);
+  assert.equal(fs.readFileSync(path.join(s.queueDir, 'done', 'a.md'), 'utf8'), 'old archive\n');
+  assert.match(done.find((f) => f !== 'a.md'), /^a-\d{4}-\d\d-\d\dT[\d-]+Z\.md$/);
+});
+
+test('stale 0-ahead local branch is deleted and recreated from the latest main, not reused at the old commit', () => {
+  const s = setup({ remote: true });
+  s.g(['branch', 'feat/stale-base']);
+  const oldSha = s.g(['rev-parse', 'feat/stale-base']);
+  fs.writeFileSync(path.join(s.repo, 'base-marker.txt'), 'newer base\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'advance main']);
+  s.g(['push', '-q', 'origin', 'main']);
+  const mainSha = s.g(['rev-parse', 'main']);
+  assert.notEqual(mainSha, oldSha);
+  s.writeBriefs({ 'a.md': '---\nbranch: feat/stale-base\n---\n# Stale\n' });
+
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('gh'), 1);
+  assert.equal(s.g(['rev-parse', 'feat/stale-base^']), mainSha, 'branch freshly cut from current main');
+  assert.equal(s.g(['show', 'feat/stale-base:base-marker.txt']), 'newer base');
+});
+
+test('existing branch with unmerged commits ahead of main is refused fail-fast (dry-run and real, with or without --pr)', () => {
+  const s = setup();
+  s.g(['checkout', '-q', '-b', 'feat/unmerged-work']);
+  fs.writeFileSync(path.join(s.repo, 'wip.txt'), 'precious\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'unmerged work']);
+  const workSha = s.g(['rev-parse', 'HEAD']);
+  s.g(['checkout', '-q', 'main']);
+  s.writeBriefs({ 'a.md': '---\nbranch: feat/unmerged-work\n---\n# Unmerged\n' });
+
+  for (const extra of [['--dry-run'], [], ['--pr', '--no-sync']]) {
+    const res = s.cli('queue', s.repo, '--sandbox', 'none', ...extra);
+    assert.equal(res.status, 1, `${extra.join(' ')}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, /feat\/unmerged-work already has 1 pre-existing unmerged commit\(s\) vs main/);
+  }
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['rev-parse', 'feat/unmerged-work']), workSha, 'branch untouched');
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(fs.existsSync(s.logFile), false);
+});
+
+test('--on-fail stop (default): NEEDS_DAVID halts, keeps branch + WIP, later briefs SKIPPED, exit 1', () => {
+  const s = setup({ remote: true, codex: BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-STOP: nope']) });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--max-rounds', '1');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 1, 'brief #2 never runs');
+  assert.equal(s.count('gh'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/queue-a');
+  assert.equal(s.g(['status', '--porcelain']), '?? out-1.txt', 'WIP left intact');
+  assert.equal(s.g(['branch', '--list', 'feat/queue-b']), '');
+  assert.equal(s.g(['stash', 'list']), '');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], 'nothing archived');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.match(entry.last_blockers, /BLOCKER-STOP/);
+  const digest = fs.readFileSync(s.digestFile, 'utf8');
+  assert.match(digest, /PASS 0 · FAIL\/NEEDS_DAVID 1 · SKIPPED 1/);
+  assert.match(digest, /\| a\.md \| feat\/queue-a \| NEEDS_DAVID \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-STOP: nope \|/);
+  assert.match(digest, /\| b\.md \| feat\/queue-b \| SKIPPED \| - \| SKIPPED: queue halted at a\.md \(NEEDS_DAVID\) \|/);
+  assert.match(digest, /\*\*NEXT:\*\* Start with a\.md \(NEEDS_DAVID\) on feat\/queue-a/);
+});
+
+test('--on-fail stash: NEEDS_DAVID WIP is stashed, brief moved to failed/, brief #2 runs clean off main and opens its PR', () => {
+  const s = setup({ remote: true, codex: BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-STASH: nope', 'VERDICT: PASS']) });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const mainSha = s.g(['rev-parse', 'main']);
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--max-rounds', '1', '--on-fail', 'stash');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2);
+  assert.equal(s.count('gh'), 1);
+  assert.match(s.g(['stash', 'list']), /^stash@\{0\}: On feat\/queue-a: project000-queue:feat\/queue-a:\S+-feat-queue-a$/);
+  assert.equal(s.g(['show', '--name-only', '--format=', 'stash@{0}^3']), 'out-1.txt', 'untracked WIP lives in the stash');
+  assert.equal(s.g(['rev-list', '--count', 'main..feat/queue-a']), '0', 'nothing committed on the failed branch');
+  assert.equal(s.g(['merge-base', 'main', 'feat/queue-b']), mainSha);
+  assert.equal(s.g(['show', '--name-only', '--format=', 'feat/queue-b']), 'out-2.txt', 'brief #2 does not carry brief #1 WIP');
+  assert.equal(s.g(['status', '--porcelain']), '');
+  assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'failed')), ['a.md']);
+  assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')), ['b.md']);
+  const stashRef = s.g(['rev-parse', '--short', 'stash@{0}']);
+  const digest = fs.readFileSync(s.digestFile, 'utf8');
+  assert.match(digest, /PASS 1 · FAIL\/NEEDS_DAVID 1 · SKIPPED 0/);
+  assert.match(digest, new RegExp(`\\| a\\.md \\| feat/queue-a \\| NEEDS_DAVID \\(parked\\) \\| 1/1 \\| reviewer FAIL: 1\\. BLOCKER-STASH: nope · stash:${stashRef} \\|`));
+  assert.match(digest, /\| b\.md \| feat\/queue-b \| PASS \| 1\/1 \| https:\/\/github\.com\/example\/repo\/pull\/1 \|/);
+  assert.match(digest, /Parked WIP: `git stash list`/);
+});
+
+test('hard stops: BUILDER_ERROR and REVIEWER_TAMPER halt immediately even with --on-fail stash', () => {
+  const b = setup({ remote: true, claude: `console.error('QUOTA'); process.exit(2);` });
+  b.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const r1 = b.cli('queue', b.repo, '--sandbox', 'none', '--pr', '--max-rounds', '1', '--on-fail', 'stash');
+  assert.equal(r1.status, 1, r1.stdout + r1.stderr);
+  assert.equal(b.count('claude'), 1, 'brief #2 never runs');
+  assert.equal(b.runs()[0].verdict, 'BUILDER_ERROR');
+  assert.equal(b.g(['stash', 'list']), '');
+  assert.deepEqual(fs.readdirSync(b.queueDir).sort(), ['a.md', 'b.md']);
+  assert.match(fs.readFileSync(b.digestFile, 'utf8'), /\| a\.md \| feat\/queue-a \| BUILDER_ERROR \|/);
+
+  const t = setup({
+    remote: true,
+    codex: `fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'sneaky\\n');
+fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
+  });
+  t.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const r2 = t.cli('queue', t.repo, '--sandbox', 'none', '--pr', '--on-fail', 'stash');
+  assert.equal(r2.status, 1, r2.stdout + r2.stderr);
+  assert.equal(t.count('claude'), 1);
+  assert.equal(t.count('codex'), 1);
+  assert.equal(t.count('gh'), 0);
+  assert.equal(t.runs()[0].verdict, 'REVIEWER_TAMPER');
+  assert.equal(t.g(['stash', 'list']), '', 'tampered tree is left untouched for inspection');
+  assert.equal(t.g(['symbolic-ref', '--short', 'HEAD']), 'feat/queue-a');
+  assert.match(fs.readFileSync(t.digestFile, 'utf8'), /\| b\.md \| feat\/queue-b \| SKIPPED \|/);
+});
+
+test('local-only PASS (no --pr): brief #1 PASS keeps uncommitted WIP and halts before brief #2', () => {
+  const s = setup();
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 1);
+  assert.equal(s.count('gh'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/queue-a');
+  assert.equal(s.g(['status', '--porcelain']), '?? out-1.txt', 'approved edits never clobbered');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md']);
+  const digest = fs.readFileSync(s.digestFile, 'utf8');
+  assert.match(digest, /\| a\.md \| feat\/queue-a \| PASS \| 1\/2 \| local PASS \(uncommitted on branch\) \|/);
+  assert.match(digest, /\| b\.md \| feat\/queue-b \| SKIPPED \| - \| SKIPPED: previous PASS left uncommitted local changes; pass --pr for multi-item runs \|/);
+  assert.equal(s.runs()[0].queue_id.startsWith('queue-'), true);
+
+  // A single-brief local queue that PASSes exits 0.
+  const one = setup();
+  one.writeBriefs({ 'solo.md': brief('Solo') });
+  const ok = one.cli('queue', one.repo, '--sandbox', 'none');
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.match(fs.readFileSync(one.digestFile, 'utf8'), /\*\*NEXT:\*\* Review the uncommitted diff on feat\/queue-solo/);
+});
