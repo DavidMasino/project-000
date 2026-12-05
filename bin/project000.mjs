@@ -38,6 +38,7 @@ Usage:
   project000 run <target-dir> --brief <file> --branch <feat/...> [options]
   project000 logs [target-dir] [--limit <n>]
   project000 sync [target-dir] [--no-prune]
+  project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
   project000 --help
 
 Commands:
@@ -65,7 +66,12 @@ Commands:
   logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).
   sync    Post-merge cleanup at the repo root: fetch origin, switch to main/master, fast-forward it (never
           force/merge), and safely delete (git branch -d) merged local branches. Refuses dirty trees.
-          --no-prune              Skip deleting merged local branches.`;
+          --no-prune              Skip deleting merged local branches.
+  workbook  Convert <target-dir>/WORKBOOK.md into a native Word (.docx) file in Word Premium Style v3.1
+          (zero dependencies, cross-platform). Default: <target-dir>/exports/<Slug>_Workbook.docx.
+          --out <path>            Exact output path (with --both, the dark edition gets a _dark sibling).
+          --dark                  Dark edition only.   --both   Light + dark editions.
+          --dry-run               Print planned outputs only: zero file writes.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -358,6 +364,10 @@ async function main(argv) {
       const { runSwitchboard, showLogs, syncRepo } = await import('../lib/runner.mjs');
       if (cmd === 'sync') return syncRepo(rest);
       return cmd === 'run' ? runSwitchboard(rest) : showLogs(rest);
+    }
+    if (cmd === 'workbook') {
+      const { exportWorkbook } = await import('../lib/workbook.mjs');
+      return exportWorkbook(rest);
     }
   } catch (err) {
     return fail(err.message);

@@ -18,7 +18,7 @@
 | **Switchboard (`project000 run`)** | Orchestrates Claude Code → sandboxed tests (`srt`) → 1-round Codex review → PR with 30-Second Learning Card | Active (`v2.1`) |
 | **Git Hygiene (`project000 sync` / `logs`)** | Safe post-merge fast-forward of `main`, safe prune of merged branches, and JSONL run logbook | Active (`v2.1`) |
 | **Document Style (`presets/document-style/`)** | Canonical Word Premium Style v3.1 and writing grammar shared across all projects | Active (`v2.1`) |
-| **Workbook Exporter (`project000 workbook`)** | Zero-dependency export of `WORKBOOK.md` to styled Word (`.docx`) light & dark editions | Next (`T04.3b`) |
+| **Workbook Exporter (`project000 workbook`)** | Zero-dependency export of `WORKBOOK.md` to styled Word (`.docx`) light & dark editions | Active (`v2.1`) |
 | **GitHub Auto-Setup (`init --github`)** | Public-ready repo polish + automatic private GitHub creation on `init --github` | Next (`T04.3c`) |
 | **Mission Studio (`project000 studio`)** | Visual cockpit, Start button, Task Cards, logbook analytics, and draft-only X Craft | Planned (`T05`) |
 
@@ -29,7 +29,7 @@
 > - [x] Zero-dependency CLI (`init`, `check`, `run --pr`, `logs`, `sync`) verified on `main` (PR #1–#3 merged)
 > - [x] Live hands-free `project000 run --pr` verified end-to-end with 30-Second Learning Card and `srt` sandbox
 > - [x] Canonical `WORKBOOK.md`, v2.1 template, `presets/document-style/`, and version-drift check (`T04.3a`)
-> - [ ] `project000 workbook` Word Premium Style v3.1 `.docx` exporter (`T04.3b`)
+> - [x] `project000 workbook` Word Premium Style v3.1 `.docx` exporter (`T04.3b`)
 > - [ ] Public GitHub polish + `project000 init --github` private repo automation (`T04.3c`)
 > - [ ] Mission Studio visual cockpit (`T05`)
 >
@@ -42,4 +42,4 @@
 
 ---
 
-*Canonical source of truth in Git. Export a styled Word (`.docx`) copy anytime with `project000 workbook` (coming in T04.3b). Retired decisions live in `DECISIONS.md`.*
+*Canonical source of truth in Git. Export a styled Word (`.docx`) copy anytime with `project000 workbook`. Retired decisions live in `DECISIONS.md`.*
