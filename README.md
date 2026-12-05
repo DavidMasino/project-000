@@ -1,84 +1,96 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="PROJECT-000 — Lean Multi-AI Operating System" width="100%" />
+  <img src="assets/banner.svg" alt="PROJECT-000 — The Zero Layer" width="100%" />
 </p>
 
-<h1 align="center">Project 000</h1>
+<h1 align="center">Project 000 — The Zero Layer</h1>
 
 <p align="center">
-  <strong>Lean Git-first Multi-AI Operating System + Mission Studio Cockpit</strong>
+  <strong>One human in command of AI crews.</strong><br/>
+  Zero-dependency, Git-first Multi-AI Operating System with hard circuit breakers, OS sandboxing, 30-Second PR Learning Cards, and native Word v3.1 Workbooks.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/ARCHITECT-ANTIGRAVITY%20GEMINI-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Antigravity Gemini" />
   <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20CODE-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Code" />
   <img src="https://img.shields.io/badge/REVIEWER-CODEX%201--ROUND-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex 1-Round" />
-  <img src="https://img.shields.io/badge/GATE-DAVID%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: David Final GO" />
+  <img src="https://img.shields.io/badge/GATE-HUMAN%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: Human Final GO" />
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/VERSION-v2.0.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.0.0" />
+  <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/VERSION-v2.1.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.1.0" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/TESTS-30%2F30%20PASS-10B981?style=flat-square&labelColor=0F172A" alt="30/30 Tests Pass" />
-  <img src="https://img.shields.io/badge/SANDBOX-SRT%200.0.83-64748B?style=flat-square&labelColor=0F172A" alt="srt 0.0.83 Sandbox" />
+  <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
 </p>
 
 ---
 
-**Build systems that build better systems.** Project 000 is David Masino's lean, Git-first operating system for building and shipping serious software across parallel projects — pairing a two-layer Markdown brain (`project000 init` / `check`) with **Mission Studio** (`project000 studio`) as its built-in visual cockpit.
+## Why Project 000?
 
-Every repository stays fast, auditable, and bloat-free: **Layer 1 context is capped at 200 lines**, handoffs run on **1-line gitignored briefs**, reviews stop at **1 independent round**, and **nothing ships, commits, or spends without explicit human GO**.
+Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped in multi-round review pressure. Project 000 puts the guardrails in **code**, not wishes:
+
+1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
+2. **No 19-round AI slop spirals:** `project000 run` enforces a **hard 2-round circuit breaker** and a **1-round read-only cross-vendor review** (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews once → stops for human decision).
+3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
+4. **Human-ready Word Workbooks from Git:** Keep `WORKBOOK.md` as the single source of truth in Git and export executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
 
 ---
 
-## Quickstart (`Node >= 22` · Zero Dependencies)
+## Install & Prerequisites
+
+- **Required:** Node.js `>= 22` (zero npm packages to install) and Git.
+- **Optional (for automated runs & GitHub):** `claude` (Claude Code CLI), `codex` (OpenAI Codex CLI), `gh` (GitHub CLI), and `@anthropic-ai/sandbox-runtime` (`srt`).
 
 ```bash
-# 1. Preview what will be stamped (zero filesystem writes)
-node bin/project000.mjs init ../my-app --name "My App" --dry-run
-
-# 2. Stamp the canonical v2.0 template (safe-by-default: never overwrites existing files)
-node bin/project000.mjs init ../my-app --name "My App"
-
-# 3. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore rules, zero tracked .env / .handoff)
-node bin/project000.mjs check ../my-app
-
-# 4. Preview a Switchboard run: claude → sandboxed check/tests → codex read-only review (zero writes, zero CLI calls)
-node bin/project000.mjs run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --dry-run
-
-# 5. Run it for real (hard 2-round breaker; add --pr to commit/push/open a PR on Codex PASS only)
-node bin/project000.mjs run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test"
-
-# 6. Review the run logbook (.handoff/runs.jsonl)
-node bin/project000.mjs logs ../my-app
-
-# 7. Run the full built-in test suite
+git clone https://github.com/DavidMasino/project-000.git
+cd project-000
 npm test
-```
 
-```text
-Project 000 check  →  /Users/davidmasino/code/my-app
-
-PASS  Layer 1 files present
-PASS  Layer 2 files present
-PASS  Layer 1 total lines: 66 (limit 200)
-PASS  .gitignore has .env, .env.*, .handoff/
-PASS  Zero tracked .env files
-PASS  Zero tracked .handoff/ files
-PASS  Git confirms ignored: .env, .env.local, .handoff/probe.md
-
-RESULT: PASS (7 checks)
+# Optional: expose `project000` globally on your PATH
+npm link
 ```
 
 ---
 
-## 3-LLM Crew Architecture
+## Quickstart (`project000` v2.1 CLI)
+
+```bash
+# 1. Preview what a new v2.1 project stamps (zero filesystem or network writes)
+project000 init ../my-app --name "My App" --github --dry-run
+
+# 2. Stamp the canonical 12-file v2.1 workspace (safe-by-default: never overwrites existing files)
+#    Add --github to initialize Git + create a PRIVATE GitHub repo automatically
+project000 init ../my-app --name "My App" --github
+
+# 3. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore, zero tracked secrets, v2.1 check)
+project000 check ../my-app --strict
+
+# 4. Run the automated Switchboard: Builder → srt sandbox check/tests → 1-round Codex review
+#    Add --pr to commit, push, and open a GitHub PR with a 30-Second Learning Card on PASS only
+project000 run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --pr
+
+# 5. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
+project000 sync ../my-app
+
+# 6. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
+project000 workbook ../my-app --both
+
+# 7. Inspect the JSONL run logbook (.handoff/runs.jsonl)
+project000 logs ../my-app
+```
+
+---
+
+## 3-LLM Crew & End-to-End Flow
 
 ```text
-[1. PLAN]    Antigravity (Gemini)  ──▶ Architecture, zero-placeholder .handoff/ briefs & Model Audits
-[2. BUILD]   Claude Code           ──▶ Feature-branch execution, real tests & exact command receipts
-[3. VERIFY]  Codex (1-Round Cap)   ──▶ Read-only independent review → crisp PASS / FAIL (zero nitpick loops)
-[4. DECIDE]  David Masino          ──▶ Explicit GO on plans, file writes, Git commits/pushes, deploys & spend
+[1. PLAN]    Architect (Antigravity / Gemini) ──▶ Bounded plan + zero-placeholder .handoff/builder.md
+[2. BUILD]   Builder (Claude Code)            ──▶ Feature-branch diff + tests (never commits to main)
+[3. VERIFY]  OS Sandbox (srt)                 ──▶ project000 check + --test-cmd (no .env / no network)
+[4. REVIEW]  Reviewer (Codex, read-only)      ──▶ 1-round independent audit → VERDICT: PASS / FAIL
+[5. DECIDE]  Human Owner                      ──▶ Reads 30-Second Learning Card → explicit Merge GO
+[6. SYNC]    project000 sync                  ──▶ Fast-forwards main + safely prunes merged branch
 ```
 
 ---
@@ -87,25 +99,38 @@ RESULT: PASS (7 checks)
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, explicit gates, and operating laws |
+| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.1`, explicit gates, and operating laws |
 | `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Antigravity (Gemini) and Claude Code |
-| `PROFILE.md` | **Layer 1** *(Always-On)* | Founder tone, radical honesty, and focus/cash guardrails |
-| `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | Plain-English current state and single active task card |
+| `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
+| `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
+| `WORKBOOK.md` | **Layer 2** *(On-Demand)* | Living master project book (canonical source for Word `.docx` exports) |
 | `SECURITY.md` | **Layer 2** *(On-Demand)* | Non-negotiable secrets, spending, Git safety, and `srt` sandbox rules |
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
+| `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `tests/` | **Tooling** | Zero-dependency `init` / `check` / `run` / `logs` CLI and `node:test` suite |
-| `lib/` | **Tooling** | Switchboard runner (`runner.mjs`) and pluggable OS sandbox adapter (`sandbox.mjs`: `srt` / `none`) |
-| `srt/` | **Tooling** | Verified `srt` 0.0.83 OS-sandbox example config and guide |
-| `project-template/` | **Starter Kit** | Canonical 10-file template stamped onto every child project |
-| `archive/` & `reviews/` | **Evidence** | Historical preservation records (read-only) |
+| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `run`, `logs`, `sync`, `workbook`), Switchboard, sandbox & native OOXML builder |
+| `project-template/` | **Starter Kit** | Canonical 12-file v2.1 template stamped onto every new project |
+| `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
 ---
 
-## Live Onboarded Portfolio
+## Security & Hard Guardrails
 
-| Repository | OS Version | Lane |
-| :--- | :---: | :--- |
-| **`project-000`** | `v2.0` | Core Multi-AI OS, CLI (`30/30` tests), and **Mission Studio** cockpit |
-| **`solquante-mvp`** | `v2.0` | On-chain market intelligence & wallet research lab *(51 days live collection)* |
-| **`crew-inventory`** | `v2.0` | Mobile-first yacht crew PWA *(quick-win launch)* |
+- **Secrets are human-only:** `.env` and `.env.*` are blocked from staging, PRs, `--brief` reads, and `srt` sandbox reads.
+- **Private by default:** `project000 init --github` ALWAYS creates a `--private` repository — you decide later if a project goes public.
+- **Symlink & tamper defense:** `init`, `run`, and `workbook` refuse symlinks (`lstatSync` + `O_NOFOLLOW`), and `run` hashes the working tree around Codex to abort on any reviewer tampering (`REVIEWER_TAMPER`).
+- **Hard round cap:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human instead of looping endlessly.
+
+---
+
+## Roadmap
+
+- **`v2.0` Core OS & Switchboard** — Two-layer `<200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards. *(Complete)*
+- **`v2.1` Workbook & GitHub Automation** — `WORKBOOK.md`, native cross-platform Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict` version-drift detection, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
+- **`v2.2` Live-Action Runner & Mission Studio (`project000 studio`)** — Real-time Builder/Reviewer progress streaming (`--live`), visual task cockpit, logbook analytics, and draft-only Build-in-Public X Craft. *(Next)*
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

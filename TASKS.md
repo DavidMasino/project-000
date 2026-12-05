@@ -1,16 +1,18 @@
 # Project 000 — Active Task
 
-## T04.3b · project000 workbook Zero-Dep Word Premium Style v3.1 Exporter (Brick 2 of 3)
-- **Status:** In Progress (`feat/t04-3b-workbook-export`)
+## T04.3c · Public GitHub Polish, Zero Layer v2.1 Workbook & init --github (Brick 3 of 3)
+- **Status:** In Progress (`feat/t04-3c-public-github-polish`)
 - **Owner:** Claude Code (Builder) · Antigravity (Architect) · Codex (1-Round Reviewer) · David (Final GO)
 - **Checklist:**
-  - [x] `lib/workbook.mjs`: native zero-dep OOXML `.docx` generator (boxes, tables, checklists, code) + light & dark v3.1 palettes
-  - [x] `bin/project000.mjs`: `workbook [target-dir] [--out] [--dark | --both] [--dry-run]` (symlink-safe, lazy import)
-  - [x] `tests/workbook.test.mjs`: parser, ZIP/OOXML read-back, dry-run, safety, and real cross-platform export tests
+  - [x] `LICENSE` (MIT), `.github/workflows/ci.yml`, `.github/pull_request_template.md`, `assets/banner.svg` v2.1.0 + `HUMAN · FINAL GO`
+  - [x] Public `README.md`, Zero Layer v2.1 `WORKBOOK.md`, x-craft Zero `Made with AI` visual rule
+  - [x] `bin/project000.mjs`: `init --github [--repo <slug>]` (always `--private`, dry-run preview, secret-staging gate)
+  - [x] `tests/init.test.mjs`: mock-`gh` dry-run, real-mode, custom slug, and error-path tests
   - [ ] Codex 1-round review → PASS
   - [ ] David approves merge to `main`
 
 ## Done
+- **T04.3b · project000 workbook Zero-Dep Word Premium Style v3.1 Exporter** — merged on `main` at `d2ffb6d` (PR #5).
 - **T04.3a · v2.1 Template, WORKBOOK.md, Presets & Version-Drift Check** — merged on `main` at `da32ca7` (PR #4).
 - **T04.2 · Auto-Sync (`project000 sync`) & Reviewer Error Diagnostics** — merged on `main` at `0c18923` (PR #3).
 - **T04.1 · 30-Second PR Learning Card & Big-Repo Hash Cap** — merged on `main` at `ec432ae` (PR #2).
@@ -20,5 +22,5 @@
 - **T01 · v2.0 Lean OS Reset & 3-LLM Stress Test** — merged at `370807a`.
 
 ## Up Next (Not Authorized Yet)
-- **T04.3c (Brick 3):** Public-ready GitHub polish (`banner.svg`, `README.md`, `LICENSE`, CI workflow) + `project000 init --github` (private by default).
-- **Solquante Phase 1 & v2.1 Upgrade** · **T05 Mission Studio (`project000 studio`)**.
+- **Solquante Phase 1 & v2.1 Upgrade**.
+- **T05 Mission Studio (`project000 studio`):** Visual cockpit (`Tailwind` + `shadcn/ui` + `emilkowalski/skills` + `jakubkrehel/skills`) + `--live` streaming.
