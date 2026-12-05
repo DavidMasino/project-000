@@ -61,7 +61,7 @@ function cli(args) {
 }
 
 // Pure Node.js ZIP reader: walks the central directory and inflates each entry.
-function readZipEntries(buf) {
+function readZipEntries(buf, raw = false) {
   const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   assert.ok(eocd >= 0, 'EOCD record present');
   const count = buf.readUInt16LE(eocd + 10);
@@ -82,7 +82,7 @@ function readZipEntries(buf) {
     const comp = buf.subarray(start, start + csize);
     const data = method === 8 ? zlib.inflateRawSync(comp) : comp;
     assert.equal(data.length, usize, `size of ${name}`);
-    entries[name] = data.toString('utf8');
+    entries[name] = raw ? data : data.toString('utf8');
     p += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -381,4 +381,178 @@ test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
   assert.ok(light['word/document.xml'].includes('PROJECT 000 · PROJECT WORKBOOK'));
   assert.match(light['word/footer1.xml'], /Project 000 — Project Workbook · v2\.1 · \d{4}-\d{2}-\d{2} · Page /);
   assert.ok(dark['word/document.xml'].includes('<w:background w:color="0E1117"/>'));
+});
+
+// 7. Zero Word squiggles
+test('code runs carry <w:noProof/> and settings hide spelling & grammar marks', () => {
+  const e = readZipEntries(buildDocx('# T\n\nRun `npm test` now.\n\n```\nconst x = 1;\nconst y = 2;\n```\n'));
+  assert.match(e['word/settings.xml'], /<w:displayBackgroundShape\/><w:hideSpellingErrors\/><w:hideGrammaticalErrors\/><w:defaultTabStop/);
+  const doc = e['word/document.xml'];
+  assert.match(doc, /<w:noProof\/><w:color[^>]*\/><w:sz[^]*?<w:t xml:space="preserve">npm test<\/w:t>/);
+  assert.match(doc, /<w:noProof\/><w:color[^>]*\/><w:sz[^>]*\/><w:szCs[^>]*\/><\/w:rPr><w:t xml:space="preserve">const x = 1;<\/w:t>/);
+  assert.equal((doc.match(/<w:noProof\/>/g) ?? []).length, 3, 'inline code + 2 fenced lines');
+});
+
+// 8. Executive cover page + Table of Contents
+const MULTI = `# Demo Lab — Project Workbook
+
+**Version:** v3.2 · **Last Updated:** 2026-12-05 · **OS Version:** v2.1 · **Prepared for:** Board & crew
+
+> **In short.** Cover-page summary.
+
+---
+
+## 1. Alpha
+Alpha body.
+
+## Beta
+Beta body.
+`;
+
+test('multi-section workbook gets a cover page, metadata table, page break, and Contents', () => {
+  const doc = readZipEntries(buildDocx(MULTI))['word/document.xml'];
+  const [cover, rest] = doc.split('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+  assert.ok(rest, 'explicit page break present');
+  assert.equal(doc.split('<w:br w:type="page"/>').length, 2, 'exactly one page break');
+  for (const s of ['DEMO LAB · PROJECT WORKBOOK', '<w:sz w:val="64"/>', 'w:sz="8" w:space="8" w:color="3B82F6"', 'Cover-page summary.', 'w:fill="EFF6FF"', '<w:cantSplit/>']) {
+    assert.ok(cover.includes(s), s);
+  }
+  for (const [k, v] of [['Prepared for', 'Board &amp; crew'], ['Version', 'v3.2'], ['OS Version', 'v2.1'], ['As of', '2026-12-05']]) {
+    assert.match(cover, new RegExp(`>${k}</w:t>.*?>${v}</w:t>`), k);
+  }
+  assert.ok(!cover.includes('Alpha body.'), 'sections start after the break');
+  assert.ok(!rest.includes('Cover-page summary.'), 'In short is not repeated');
+  assert.ok(!cover.includes('<w:top w:val="single" w:sz="4" w:space="1"'), 'leading hr skipped on cover');
+  assert.ok(rest.indexOf('>Contents</w:t>') < rest.indexOf('Alpha body.'));
+  const num = (n) => `<w:b/><w:bCs/><w:color w:val="3B82F6"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${n}</w:t>`;
+  assert.ok(rest.includes(`${num('01')}</w:r><w:r><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos" w:eastAsia="Aptos" w:cs="Aptos"/><w:color w:val="1F2937"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">  Alpha</w:t>`));
+  assert.ok(rest.includes(num('02')) && rest.includes('>  Beta</w:t>'));
+  // Defaults when metadata is absent.
+  const bare = readZipEntries(buildDocx('# Plain\n\n## A\nx\n\n## B\ny\n'))['word/document.xml'];
+  for (const v of ['Founders, partners, and crew', 'v1.0', 'v2.1', 'Current']) assert.ok(bare.includes(`>${v}</w:t>`), v);
+});
+
+test('compact single-section doc and cover:false keep the single-flow layout', () => {
+  for (const doc of [readZipEntries(buildDocx(SAMPLE))['word/document.xml'], readZipEntries(buildDocx(MULTI, { cover: false }))['word/document.xml']]) {
+    assert.ok(!doc.includes('<w:br w:type="page"/>'));
+    assert.ok(!doc.includes('>Contents</w:t>'));
+    assert.ok(!doc.includes('>Prepared for</w:t>'));
+  }
+});
+
+// 9. Native PNG diagrams
+const CRC = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makePng(w, h, shade = 0) {
+  const chunk = (type, data) => {
+    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(td));
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; // 8-bit grayscale, deflate, no filter, no interlace
+  const rows = Buffer.alloc((w + 1) * h, shade);
+  for (let y = 0; y < h; y++) rows[y * (w + 1)] = 0; // per-row filter byte: none
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+const DIAGRAM_MD = '# Demo Lab — Project Workbook\n\n## Architecture\n\n![Architecture diagram](diagrams/arch.png)\n\nAfter.\n';
+
+function diagramProject(md = DIAGRAM_MD) {
+  const d = project(md);
+  fs.mkdirSync(path.join(d, 'diagrams'));
+  const light = makePng(800, 400, 0x20);
+  fs.writeFileSync(path.join(d, 'diagrams', 'arch.png'), light);
+  return { d, light };
+}
+
+test('parseMarkdown emits image blocks', () => {
+  assert.deepEqual(parseMarkdown('Text\n![ Cap ](a/b.png)\nMore'), [
+    { type: 'paragraph', text: 'Text' },
+    { type: 'image', alt: 'Cap', src: 'a/b.png' },
+    { type: 'paragraph', text: 'More' },
+  ]);
+});
+
+test('PNG diagrams embed natively with exact aspect ratio, keepNext, caption, and package wiring', () => {
+  const { d, light } = diagramProject();
+  const buf = buildDocx(DIAGRAM_MD, { baseDir: d });
+  const e = readZipEntries(buf);
+  assert.ok(readZipEntries(buf, true)['word/media/img1.png'].equals(light), 'byte-identical PNG');
+  assert.ok(e['[Content_Types].xml'].includes('<Default Extension="png" ContentType="image/png"/>'));
+  assert.ok(e['word/_rels/document.xml.rels'].includes('<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/>'));
+  const doc = e['word/document.xml'];
+  for (const ns of ['xmlns:wp=', 'xmlns:a=', 'xmlns:pic=']) assert.ok(doc.includes(ns), ns);
+  assert.match(doc, /<w:pPr><w:keepNext\/><w:spacing[^>]*\/><w:jc w:val="center"\/><\/w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="5976000" cy="2988000"\/>/);
+  assert.ok(doc.includes('<a:ext cx="5976000" cy="2988000"/>'));
+  assert.ok(doc.includes('<a:blip r:embed="rId4"/>'));
+  assert.ok(doc.includes('<wp:docPr id="1" name="Diagram 1" descr="Architecture diagram"/>'));
+  assert.match(doc, /<\/w:drawing><\/w:r><\/w:p><w:p><w:pPr><w:spacing w:before="40" w:after="180"[^>]*\/><w:jc w:val="center"\/><\/w:pPr><w:r><w:rPr><w:rFonts[^>]*\/><w:i\/><w:iCs\/><w:color w:val="6B7280"\/><w:sz w:val="17"\/><w:szCs w:val="17"\/><\/w:rPr><w:t xml:space="preserve">Architecture diagram<\/w:t>/);
+  // Tall diagrams are capped at 21 cm and scaled proportionally.
+  fs.writeFileSync(path.join(d, 'diagrams', 'tall.png'), makePng(100, 400));
+  const tall = readZipEntries(buildDocx('![](diagrams/tall.png)', { baseDir: d }))['word/document.xml'];
+  assert.ok(tall.includes('<wp:extent cx="1890000" cy="7560000"/>'));
+  // No images → no png content type.
+  assert.ok(!readZipEntries(buildDocx(SAMPLE))['[Content_Types].xml'].includes('png'));
+});
+
+test('dark edition auto-swaps to the _dark.png sibling; CLI export passes unzip -t', () => {
+  const { d, light } = diagramProject();
+  const dark = makePng(800, 400, 0xe0);
+  fs.writeFileSync(path.join(d, 'diagrams', 'arch_dark.png'), dark);
+  assert.ok(readZipEntries(buildDocx(DIAGRAM_MD, { baseDir: d, theme: 'dark' }), true)['word/media/img1.png'].equals(dark));
+  assert.ok(readZipEntries(buildDocx(DIAGRAM_MD, { baseDir: d, theme: 'light' }), true)['word/media/img1.png'].equals(light));
+  const r = cli([d, '--both']);
+  assert.equal(r.status, 0, r.stderr);
+  const lightFile = path.join(d, 'exports', 'Demo_Lab_Workbook.docx');
+  const darkFile = path.join(d, 'exports', 'Demo_Lab_Workbook_dark.docx');
+  assertValidDocx(lightFile);
+  assertValidDocx(darkFile);
+  assert.ok(readZipEntries(fs.readFileSync(lightFile), true)['word/media/img1.png'].equals(light));
+  assert.ok(readZipEntries(fs.readFileSync(darkFile), true)['word/media/img1.png'].equals(dark));
+});
+
+test('diagram security guards reject escapes, URLs, symlinks, and corrupt PNGs', () => {
+  const outside = tmp();
+  fs.writeFileSync(path.join(outside, 'real.png'), makePng(10, 10));
+  const cases = [
+    { src: '../escape.png', re: /escapes the project/ },
+    { src: '/tmp/abs.png', re: /relative path inside the project/ },
+    { src: 'https://example.com/a.png', re: /relative path inside the project/ },
+    { src: 'diagrams/arch.svg', re: /must be a \.png file/ },
+    { src: 'diagrams/missing.png', re: /diagram not found/ },
+    { src: 'diagrams/link.png', re: /symlink/, setup: (d) => fs.symlinkSync(path.join(outside, 'real.png'), path.join(d, 'diagrams', 'link.png')) },
+    { src: 'linkdir/real.png', re: /symlink/, setup: (d) => fs.symlinkSync(outside, path.join(d, 'linkdir')) },
+    { src: 'diagrams/not-a-png.png', re: /not a valid PNG/, setup: (d) => fs.writeFileSync(path.join(d, 'diagrams', 'not-a-png.png'), 'hello, definitely not a PNG file') },
+    { src: 'diagrams/arch.png', re: /symlink/, theme: 'dark', setup: (d) => fs.symlinkSync(path.join(outside, 'real.png'), path.join(d, 'diagrams', 'arch_dark.png')) },
+  ];
+  for (const { src, re, theme = 'light', setup } of cases) {
+    const md = `# T\n\n![x](${src})\n`;
+    const { d } = diagramProject(md);
+    setup?.(d);
+    assert.throws(() => buildDocx(md, { baseDir: d, theme }), re, src);
+    const r = cli(theme === 'dark' ? [d, '--both'] : [d]);
+    assert.equal(r.status, 1, `${src}: ${r.stdout}`);
+    assert.match(r.stderr, /^ERROR {2}diagram/m, src);
+    assert.ok(!/\n\s+at /.test(r.stderr), `no stack trace: ${r.stderr}`);
+    assert.ok(!fs.existsSync(path.join(d, 'exports')), `${src}: zero writes`);
+  }
+  assert.throws(() => buildDocx(DIAGRAM_MD), /baseDir is required/);
+  // A symlinked dark sibling does not affect the light edition.
+  const { d } = diagramProject();
+  fs.symlinkSync(path.join(outside, 'real.png'), path.join(d, 'diagrams', 'arch_dark.png'));
+  assert.doesNotThrow(() => buildDocx(DIAGRAM_MD, { baseDir: d }));
 });
