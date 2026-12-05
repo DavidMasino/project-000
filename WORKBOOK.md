@@ -2,7 +2,7 @@
 
 One human in command of AI crews.
 
-**Version:** v2.1 · **Last Updated:** 2026-12-05 · **OS Version:** v2.1 · **Prepared for:** Founders, partners, investors, and AI crews
+**Version:** v2.1 · **Last Updated:** 2026-12-06 · **OS Version:** v2.1 · **Prepared for:** Founders, partners, investors, and AI crews
 
 > **In short.** Project 000 is the Zero Layer above AI coding crews — one human owner commanding structured AI seats (Architect, Builder, 1-Round Reviewer) across every project from a single Git source of truth. It replaces 19-round AI slop spirals, context bloat, and blind merges with executable code breakers, OS sandboxing, 30-Second Learning Cards, and native Light & Dark Word Workbooks.
 
@@ -131,22 +131,28 @@ Project 000 is not a slide deck or a paper proposal. It builds, checks, reviews,
 | **T04.3c · Public GitHub Polish** | PR #6 (`5f4f023`) | MIT `LICENSE`, GitHub Actions CI, `HUMAN · FINAL GO` SVG banner, private `init --github` |
 | **T04.3d · Book Engine Upgrade** | PR #7 (`f392722`) | Zero Word squiggles (`<w:noProof/>`), Cover Page, auto Contents, native PNG & `_dark.png` swap |
 | **T04.3e · 13-Part Master Book** | PR #8 (`747ec62`) | Full 13-Part Zero Layer v2.1 Master Book, 6 code-rendered Light/Dark PNGs, `keepNext` & header code fix |
+| **T04.3f · Anti-Amnesia & Public Launch** | PR #9 (`16e8cc0`) | Model-slug logging in `runs.jsonl`/`logs`, `model_not_found` hint, Public-Safety Scrub, repo flipped Public, Launch X Article live |
+| **T05.1 · v2.2 Brick 1 (Overnight Queue)** | PR #10 (`4e41ae7`) | Saved `issue`/`last_blockers` in `runs.jsonl`, `logs --verbose/--failures`, Independent Overnight Queue (`project000 queue`) & Morning Coffee Digest |
 
 | Active CLI Command | Module | Purpose |
 | :--- | :--- | :--- |
 | `project000 init [--github]` | `bin/project000.mjs` | Stamps 12-file `v2.1` workspace; `--github` creates a private repo with secret-history guard |
 | `project000 check [--strict]` | `bin/project000.mjs` | Enforces Layer 1 `<= 200` lines, `.gitignore`, zero tracked secrets, and `v2.1` alignment |
 | `project000 run [--pr]` | `lib/runner.mjs` | Executes Builder → `srt` sandbox → 1-round Codex review → PR with 30-Second Learning Card |
-| `project000 sync` / `logs` | `bin/project000.mjs` | Fast-forwards `main`, prunes merged branches safely, and inspects `.handoff/runs.jsonl` |
+| `project000 queue [--pr]` | `lib/queue.mjs` | Runs 1–10 independent `.handoff/queue/*.md` briefs off `main` with `--on-fail stop\|stash` & Morning Coffee Digest |
+| `project000 sync` / `logs` | `bin/project000.mjs` | Fast-forwards `main`, prunes merged branches safely, and inspects `.handoff/runs.jsonl` (`--failures` / `--verbose` show saved blocker diagnostics) |
 | `project000 workbook [--both]` | `lib/workbook.mjs` | Compiles `WORKBOOK.md` + PNG diagrams into native Light & Dark Word Premium Style v3.1 `.docx` |
 
-> **Where it stands · 2026-12-05.**
+> **Where it stands · 2026-12-06.**
 > - [x] Two-Layer Brain (`<= 200` always-on lines) enforced by `project000 check --strict` and live GitHub Actions CI
-> - [x] End-to-end Switchboard (`project000 run --pr`), `srt` OS sandbox, Hard 2-Round Breaker, and `project000 sync` proven across PR #1–#7 on `main`
+> - [x] End-to-end Switchboard (`project000 run --pr`), `srt` OS sandbox, Hard 2-Round Breaker, and `project000 sync` proven across PR #1–#10 on `main`
 > - [x] Zero-dependency native Word Premium Style v3.1 `.docx` engine (`project000 workbook --both`) verified in Microsoft Word (Light & Dark, zero squiggles, Cover + Contents + PNG diagrams)
 > - [x] MIT `LICENSE`, PR template, `HUMAN · FINAL GO` hero banner, and private-by-default `init --github` shipped on `main`
-> - [ ] Public-Safety Audit, flipping `project-000` Public on GitHub, and publishing the Launch X Article
-> - [ ] Real-time `--live` progress streaming & Mission Studio visual cockpit (`v2.2` / `T05`)
+> - [x] Public-Safety Audit, flipping `project-000` Public on GitHub, and publishing the Launch X Article
+> - [x] `v2.2 Brick 1`: zero-copy-paste failure diagnostics (`runs.jsonl` + `logs --failures`) and Independent Overnight Queue (`project000 queue`) shipped on `main` (`4e41ae7`)
+> - [ ] Linked Mission chains (`--mission-branch`, `T05.2`)
+> - [ ] Day-1 Stranger Onboarding Kit (`project000 doctor` + `ONBOARDING.md`, `T05.3`)
+> - [ ] Mission Studio visual cockpit (`v2.3`)
 >
 > *A tick means a file, commit, or command receipt proves it; an empty box is work, not a wish.*
 
@@ -200,8 +206,9 @@ The fastest-growing segment of software creators is founders, operators, and dom
 | Release | Scope & Milestone | Status |
 | :--- | :--- | :--- |
 | **`v2.0` Core OS & Switchboard** | Two-Layer `< 200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards | **Complete** (PR #1–#3) |
-| **`v2.1` Living Workbooks & Public Kit** | 12-file template, `check --strict`, native zero-dep Word v3.1 `.docx` engine (Cover, TOC, PNGs), MIT license, CI, private `init --github`, 13-Part Master Book | **Complete** (PR #4–#8) |
-| **`v2.2` Live Runner & Mission Studio (`T05`)** | `--live` Builder/Reviewer streaming, visual Mission Studio cockpit (`project000 studio`), logbook analytics, draft-only X Craft | **Next** (Queued) |
+| **`v2.1` Living Workbooks & Public Kit** | 12-file template, `check --strict`, native zero-dep Word v3.1 `.docx` engine (Cover, TOC, PNGs), MIT license, CI, private `init --github`, 13-Part Master Book | **Complete** (PR #4–#9 · Public Launch) |
+| **`v2.2` Overnight Queues & Day-1 Onboarding (`T05`)** | Independent Queue & diagnostic `logs --failures` (PR #10), Linked Mission (`--mission-branch`), and `project000 doctor` + `ONBOARDING.md` | **In Progress** (PR #10 merged) |
+| **`v2.3` Mission Studio (`project000 studio`)** | Plain-English local visual founder cockpit over `.handoff/runs.jsonl` (Green Merge cards, Amber Blocker cards, optional Developer View, `--live` streaming) | **Planned** |
 
 ## 12. Lessons Learned the Hard Way
 
@@ -214,6 +221,7 @@ Every guardrail inside Project 000 exists because something actually broke in re
 - **Name exact files, never "the old files":** Vague cleanup phrasing once cost a freshly created file alongside stale ones. Every brief now names exact target paths and explicit out-of-scope fences.
 - **No blind merges — teach in 30 seconds:** Even when tests pass, a founder who cannot explain what just changed loses command of the codebase. The 30-Second Learning Card turned every PR into a 30-second compounding lesson.
 - **Never leave working CLI flags or model slugs in chat memory:** Opening a fresh chat erased which `--model-review` slug worked 12 hours earlier and turned an automated review into guesswork. `project000 run` now logs `model_build` and `model_review` in `.handoff/runs.jsonl`, displays them in `project000 logs`, supports `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW` defaults, and prints the last passing reviewer slug on `model_not_found`.
+- **Green tests inside a sandbox still need an independent second brain:** During `v2.2 Brick 1` (PR #10), Claude passed `project000 check` and the entire test suite inside `srt` on Round 1 — yet read-only Codex review still caught two real edge cases (`PR_ERROR` logging as `PASS` and stale zero-ahead local branches skipping newer `main` commits). Cross-vendor review turns "tests are green" into genuinely safe merges.
 
 ## 13. Plain-English Glossary
 
