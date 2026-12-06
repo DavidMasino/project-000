@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS } from '../lib/sandbox.mjs';
-import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError } from '../lib/runner.mjs';
+import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -126,6 +126,106 @@ test('sandbox: resolveSandbox none/srt/auto, missing binary and unknown mode thr
   } finally {
     delete process.env.MOCK_STATE;
   }
+});
+
+test('sandbox: hasBinary rejects a directory or non-executable explicit srtBin (srt throws, auto falls back to none)', () => {
+  const dir = tmp();
+  const plain = path.join(dir, 'srt-not-exec');
+  fs.writeFileSync(plain, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+  fs.chmodSync(plain, 0o644);
+  for (const srtBin of [os.tmpdir(), dir, plain]) {
+    assert.throws(() => resolveSandbox('srt', { srtBin }), /srt binary not found/, srtBin);
+    const auto = resolveSandbox('auto', { srtBin });
+    assert.equal(auto.name, 'none', srtBin);
+    assert.match(auto.fallbackReason, /srt binary not found/);
+  }
+});
+
+const BIG_TAP = () => [
+  'TAP version 13',
+  '# Subtest: early',
+  'not ok 5 - early failure',
+  '  ---',
+  '  AssertionError: expected v2.2',
+  ...Array.from({ length: 100 }, (_, i) => `ok ${i + 6} - passing test number ${i + 6} with plenty of padding text`),
+  '1..105',
+  '# tests 105',
+  '# pass 104',
+  '# fail 1',
+].join('\n');
+
+test('summarizeTestFailure: keeps early failing test lines + summary tail within max; short/no-failure input unchanged/tail', () => {
+  const big = BIG_TAP();
+  assert.ok(big.length > 5000, `fixture length ${big.length}`);
+  const out = summarizeTestFailure(big, 2000);
+  assert.ok(out.length <= 2000, `length ${out.length}`);
+  assert.match(out, /^Failure excerpt:\n/);
+  assert.match(out, /not ok 5 - early failure/);
+  assert.match(out, /AssertionError: expected v2\.2/);
+  assert.match(out, /# fail 1$/);
+  assert.doesNotMatch(out.split('…(tail)')[0], /^ok \d+/m, 'passing lines never enter the failure excerpt');
+
+  assert.equal(summarizeTestFailure('  short output  ', 2000), 'short output');
+  const noFail = `${'ok 1 - fine\n'.repeat(500)}END-MARKER`;
+  const tailOnly = summarizeTestFailure(noFail, 2000);
+  assert.match(tailOnly, /^…\(truncated, last 2000 chars\)/);
+  assert.match(tailOnly, /END-MARKER$/);
+
+  const hugeLine = `not ok 1 - ${'x'.repeat(5000)}\n# fail 1`;
+  const capped = summarizeTestFailure(hugeLine, 2000);
+  assert.ok(capped.length <= 2000, `length ${capped.length}`);
+  assert.match(capped, /^Failure excerpt:\nnot ok 1 - x/);
+});
+
+test('e2e: early failing test in >5,000 chars of --test-cmd output reaches round-2 Builder stdin and runs.jsonl last_blockers', () => {
+  const s = setup();
+  const fixture = path.join(s.base, 'tap.txt');
+  fs.writeFileSync(fixture, BIG_TAP());
+  const verify = path.join(s.base, 'verify.cjs');
+  fs.writeFileSync(verify, `process.stdout.write(require('fs').readFileSync(${JSON.stringify(fixture)}, 'utf8')); process.exit(1);`);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/big-tap', '--sandbox', 'none', '--max-rounds', '2',
+    '--test-cmd', `'${NODE}' '${verify}'`);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2);
+  assert.equal(s.count('codex'), 0);
+  const round2 = s.stdinOf('claude', 2);
+  assert.match(round2, /### Test command FAILED/);
+  assert.match(round2, /not ok 5 - early failure/);
+  assert.match(round2, /AssertionError: expected v2\.2/);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.ok(entry.last_blockers.length <= 2000, `last_blockers length ${entry.last_blockers.length}`);
+  assert.match(entry.last_blockers, /^### Test command FAILED/);
+  assert.match(entry.last_blockers, /not ok 5 - early failure/);
+  assert.match(entry.last_blockers, /AssertionError: expected v2\.2/);
+});
+
+test('e2e: when both project000 check (verbose) and --test-cmd fail, last_blockers keeps both check and early test failure within 2000 chars', () => {
+  const s = setup();
+  // Create >2,000 chars of project000 check failure output (tracked .handoff/ paths, zero .env touched).
+  const handoffDir = path.join(s.repo, '.handoff');
+  fs.mkdirSync(handoffDir, { recursive: true });
+  for (let i = 1; i <= 60; i++) {
+    fs.writeFileSync(path.join(handoffDir, `extra-check-output-padding-file-${String(i).padStart(3, '0')}.md`), 'x\n');
+  }
+  s.g(['add', '-f', '.handoff']);
+  s.g(['commit', '-q', '-m', 'seed verbose check failure']);
+  const fixture = path.join(s.base, 'tap.txt');
+  fs.writeFileSync(fixture, BIG_TAP());
+  const verify = path.join(s.base, 'verify.cjs');
+  fs.writeFileSync(verify, `process.stdout.write(require('fs').readFileSync(${JSON.stringify(fixture)}, 'utf8')); process.exit(1);`);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/both-fail', '--sandbox', 'none', '--max-rounds', '1',
+    '--test-cmd', `'${NODE}' '${verify}'`);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.equal(entry.check_passed, false);
+  assert.equal(entry.tests_passed, false);
+  assert.ok(entry.last_blockers.length <= 2000, `last_blockers length ${entry.last_blockers.length}`);
+  assert.match(entry.last_blockers, /### project000 check FAILED/);
+  assert.match(entry.last_blockers, /### Test command FAILED/);
+  assert.match(entry.last_blockers, /not ok 5 - early failure/);
+  assert.match(entry.last_blockers, /AssertionError: expected v2\.2/);
 });
 
 test('parseVerdict: strict unqualified first line; trailing text, late verdicts, and contradictions → null', () => {
@@ -336,6 +436,7 @@ test('happy path: round 1 PASS through srt adapter, JSONL logbook entry, and log
   assert.deepEqual(codexArgs.slice(-3), ['-m', 'gpt-test', '-']);
   assert.match(s.stdinOf('codex', 1), /VERDICT: PASS` or `VERDICT: FAIL`/);
   assert.match(s.stdinOf('codex', 1), /Append one line to README\.md/);
+  assert.match(s.stdinOf('codex', 1), /Inspect test-file changes separately and FAIL if the Builder weakened, skipped, or deleted assertions/);
 
   const [entry] = s.runs();
   assert.equal(entry.verdict, 'PASS');
