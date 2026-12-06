@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="PROJECT-000 — The Zero Layer" width="100%" />
+  <img src="assets/banner.png" alt="Project 000 — The Zero Layer" width="100%" />
 </p>
 
 <h1 align="center">Project 000 — The Zero Layer</h1>
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/VERSION-v2.2.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.2.0" />
+  <img src="https://img.shields.io/badge/VERSION-v2.2.3-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.2.3" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
