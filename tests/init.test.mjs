@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -275,6 +276,87 @@ test('fresh AGENTS.md and GEMINI.md teach all 3 execution modes and project000 d
     const text = fs.readFileSync(path.join(dir, file), 'utf8');
     for (const needle of ['Single Run', 'Independent Queue', 'Linked Mission', 'project000 doctor']) {
       assert.ok(text.includes(needle), `${file} missing "${needle}"`);
+    }
+  }
+});
+
+test('fresh README.md is product-first with Project 000 workflow tucked inside a collapsible <details> footer', () => {
+  const dir = freshProject();
+  const readme = fs.readFileSync(path.join(dir, 'README.md'), 'utf8');
+  assert.match(readme, /^# Test Project\n/);
+  const detailsAt = readme.indexOf('<details>');
+  assert.ok(detailsAt > 0, 'README must have a <details> footer');
+  assert.match(readme.slice(detailsAt), /^<details>\n<summary>Workflow · Powered by Project 000 v2\.2<\/summary>/);
+  assert.ok(readme.trimEnd().endsWith('</details>'), '<details> must close the README');
+  const main = readme.slice(0, detailsAt);
+  const footer = readme.slice(detailsAt);
+  for (const h of ['Why Test Project Exists', 'Architecture & Core Modules', 'Live Status & Verified Proof', 'Quick Start', 'Roadmap', 'Documentation']) {
+    assert.match(main, new RegExp(`^## ${h}$`, 'm'), `main README missing "## ${h}"`);
+  }
+  assert.doesNotMatch(main, /project000 /, 'Project 000 commands must stay out of the product sections');
+  for (const cmd of ['doctor', 'check', 'run', 'queue', 'sync', 'workbook', 'studio']) {
+    assert.ok(footer.includes(`project000 ${cmd}`), `footer missing project000 ${cmd}`);
+  }
+  for (const f of ['AGENTS.md', 'STATUS.md', 'TASKS.md', 'WORKBOOK.md', 'DECISIONS.md', 'SECURITY.md']) {
+    assert.ok(footer.includes(`\`${f}\``), `footer missing ${f}`);
+  }
+});
+
+function docxDocumentXml(file) {
+  const buf = fs.readFileSync(file);
+  assert.equal(buf.subarray(0, 4).toString('latin1'), 'PK\x03\x04', `${file} is not a zip`);
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocd >= 0, 'EOCD record present');
+  let p = buf.readUInt32LE(eocd + 16);
+  for (let n = buf.readUInt16LE(eocd + 10); n > 0; n--) {
+    assert.equal(buf.readUInt32LE(p), 0x02014b50, 'central directory signature');
+    const [method, csize, nameLen] = [buf.readUInt16LE(p + 10), buf.readUInt32LE(p + 20), buf.readUInt16LE(p + 28)];
+    const local = buf.readUInt32LE(p + 42);
+    if (buf.toString('utf8', p + 46, p + 46 + nameLen) === 'word/document.xml') {
+      const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+      const data = buf.subarray(start, start + csize);
+      return (method === 8 ? zlib.inflateRawSync(data) : data).toString('utf8');
+    }
+    p += 46 + nameLen + buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32);
+  }
+  assert.fail(`${file}: word/document.xml missing`);
+}
+
+test('fresh WORKBOOK.md is an 8-chapter executive white paper with zero leftover placeholders that exports to valid .docx', () => {
+  const dir = freshProject();
+  const workbook = fs.readFileSync(path.join(dir, 'WORKBOOK.md'), 'utf8');
+  assert.match(workbook, /^# Test Project — Project Workbook\n\n[^\n#*>]+\n\n\*\*Version:\*\* v1\.0 · /);
+  assert.match(workbook, /^> \*\*In short\.\*\* /m);
+  assert.ok(!workbook.includes('<Project Name>'), 'leftover <Project Name>');
+  assert.ok(!workbook.includes('YYYY-MM-DD'), 'leftover YYYY-MM-DD');
+  assert.doesNotMatch(workbook, /!\[[^\]]*\]\(/, 'no image links to non-existent diagrams');
+  const sections = [
+    '## 1. Test Project in One Page',
+    '**Plain explanation.**',
+    '## 2. The Problem We Solve',
+    '## 3. The Answer & System Architecture',
+    '## 4. Why This Approach Wins',
+    '## 5. End-to-End Workflow',
+    '## 6. Safety, Guardrails & Boundaries',
+    '## 7. Proof & Current Status',
+    '## 8. Roadmap',
+  ];
+  let last = -1;
+  for (const s of sections) {
+    const at = workbook.indexOf(s);
+    assert.ok(at > last, `WORKBOOK.md missing or out of order: "${s}"`);
+    last = at;
+  }
+  assert.ok(workbook.includes(`> **Where it stands · ${TODAY}.**`));
+  assert.ok(workbook.includes('> - [x] Repository initialized under Project 000 v2.2'));
+  assert.ok(workbook.includes('| Dimension | Test Project | Typical Alternative |'));
+
+  const res = run('workbook', dir, '--both');
+  assert.equal(res.status, 0, res.stderr);
+  for (const file of ['Test_Project_Workbook.docx', 'Test_Project_Workbook_dark.docx']) {
+    const xml = docxDocumentXml(path.join(dir, 'exports', file));
+    for (const s of ['Test Project — Project Workbook', 'The Problem We Solve', 'Safety, Guardrails &amp; Boundaries', 'Roadmap']) {
+      assert.ok(xml.includes(s), `${file} missing "${s}"`);
     }
   }
 });
