@@ -1,12 +1,15 @@
 # Project 000 — Active Task
 
-## Next Up · v2.3 Mission Studio (`project000 studio`) — Planning
-- **Status:** Planning only (no build authorized yet)
+## T06.1 · v2.3 Mission Studio Brick 1 — Local Visual Founder Cockpit (`project000 studio`)
+- **Status:** In progress — branch `feat/v2-3-studio-brick-1` (Builder done → awaiting Codex 1-Round Review)
 - **Owner:** Antigravity (Architect) · David (Final GO) · Claude Code (Builder) · Codex (1-Round Reviewer)
-- **Goal:** Plain-English default founder cockpit on top of the CLI and `.handoff/runs.jsonl`, with an optional Developer View toggle and `--live` streaming.
+- **Goal:** Zero-dependency `127.0.0.1`-only cockpit: Mission Board Learning Cards, Queue, Workbooks (.docx), Setup Check, 1-click sync; Day/Dark + Plain-English/Developer View.
 - **Checklist:**
-  - [ ] Architect drafts a bounded v2.3 plan informed by v2.2 dogfooding on private onboarded projects
-  - [ ] David approves the plan before any brief becomes execution authority
+  - [x] `lib/studio.mjs` server + JSON API (host check, CSRF header/origin guard, 64 KB body cap, registry-only project ids)
+  - [x] `lib/studio-ui.mjs` self-contained UI (safe DOM, zero CDN) + `studio` CLI wiring
+  - [x] `tests/studio.test.mjs` deterministic HTTP tests (ephemeral port, local bare remote, fake CLIs)
+  - [ ] Codex 1-Round Review → David merge GO
+  - [ ] Brick 2: live in-app Run / Queue launching
 
 ## Done
 - **T05.3 · v2.2 Brick 3 — Day-1 Onboarding Kit (`project000 doctor`, Smart Architect v2.2 templates, `ONBOARDING.md`)** — branch `feat/v2-2-brick-3-onboarding` (`2dbc2a4`, `ba7a97b`, + onboarding docs).

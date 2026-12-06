@@ -41,6 +41,7 @@ Usage:
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
   project000 doctor [target-dir] [--json]
+  project000 studio [project-dir...] [--port <n>] [--no-open]
   project000 --help
 
 Commands:
@@ -103,7 +104,13 @@ Commands:
   doctor  Machine & setup readiness check (zero network): node >= 22 and git are REQUIRED (FAIL → exit 1);
           gh (+ auth), claude, codex, and srt are recommended (WARN only). Prints a 1-line fix per issue.
           [target-dir]            Also run "check <target-dir> --strict" (symlinked targets refused).
-          --json                  Print { ok, checks, env } as a single JSON object.`;
+          --json                  Print { ok, checks, env } as a single JSON object.
+  studio  Mission Studio (v2.3 Brick 1): local visual founder cockpit served ONLY on http://127.0.0.1 (zero deps).
+          Mission Board (Learning Cards), Queue, Workbooks (.docx download), Setup Check, 1-click sync.
+          [project-dir...]        Register projects (saved to ~/.project000/studio-projects.json, or
+                                  env PROJECT000_STUDIO_CONFIG). Default: "." when nothing is registered yet.
+          --port <n>              Port 0..65535 (default 4310).
+          --no-open               Do not open the browser automatically.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -506,6 +513,10 @@ async function main(argv) {
     if (cmd === 'doctor') {
       const { runDoctor } = await import('../lib/doctor.mjs');
       return runDoctor(rest);
+    }
+    if (cmd === 'studio') {
+      const { runStudio } = await import('../lib/studio.mjs');
+      return runStudio(rest);
     }
   } catch (err) {
     return fail(err.message);
