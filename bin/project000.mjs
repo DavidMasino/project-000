@@ -40,6 +40,7 @@ Usage:
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
+  project000 doctor [target-dir] [--json]
   project000 --help
 
 Commands:
@@ -98,7 +99,11 @@ Commands:
           (zero dependencies, cross-platform). Default: <target-dir>/exports/<Slug>_Workbook.docx.
           --out <path>            Exact output path (with --both, the dark edition gets a _dark sibling).
           --dark                  Dark edition only.   --both   Light + dark editions.
-          --dry-run               Print planned outputs only: zero file writes.`;
+          --dry-run               Print planned outputs only: zero file writes.
+  doctor  Machine & setup readiness check (zero network): node >= 22 and git are REQUIRED (FAIL → exit 1);
+          gh (+ auth), claude, codex, and srt are recommended (WARN only). Prints a 1-line fix per issue.
+          [target-dir]            Also run "check <target-dir> --strict" (symlinked targets refused).
+          --json                  Print { ok, checks, env } as a single JSON object.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -497,6 +502,10 @@ async function main(argv) {
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');
       return exportWorkbook(rest);
+    }
+    if (cmd === 'doctor') {
+      const { runDoctor } = await import('../lib/doctor.mjs');
+      return runDoctor(rest);
     }
   } catch (err) {
     return fail(err.message);
