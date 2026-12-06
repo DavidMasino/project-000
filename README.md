@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/VERSION-v2.1.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.1.0" />
+  <img src="https://img.shields.io/badge/VERSION-v2.2.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.2.0" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
@@ -37,7 +37,7 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check --strict`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
 2. **No 19-round AI slop spirals:** `project000 run` enforces a **hard 2-round circuit breaker** and a **1-round read-only cross-vendor review** (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews once → stops cleanly for human decision).
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Swappable models & zero chat amnesia:** Our tested default crew is **Antigravity (Gemini) Architect · Claude Code Builder · Codex 1-Round Reviewer**. Swap the Claude / Codex model slugs anytime via `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`). Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
+4. **Model choice in every seat & zero chat amnesia:** Our tested default crew is **Antigravity (Gemini) Architect · Claude Code Builder · Codex 1-Round Reviewer**. Pick the model in each seat: the Antigravity model picker for the Architect, and `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`) for the Builder and Reviewer. Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
 
 ---
@@ -68,6 +68,8 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 
 ## Install & Prerequisites
 
+> **New to Project 000, Git, or onboarding an existing repo? Start with [ONBOARDING.md](ONBOARDING.md).**
+
 - **Required:** Node.js `>= 22` (zero npm packages to install) and Git.
 - **Optional (for automated runs & GitHub):** `claude` (Claude Code CLI), `codex` (OpenAI Codex CLI), `gh` (GitHub CLI), and `@anthropic-ai/sandbox-runtime` (`srt`).
 
@@ -82,33 +84,39 @@ npm link
 
 ---
 
-## Quickstart (`project000` v2.1 CLI)
+## Quickstart (`project000` v2.2 CLI)
 
 ```bash
-# 1. Preview what a new v2.1 project stamps (zero filesystem or network writes)
+# 1. Check your machine & setup (node >= 22 + git required; gh, claude, codex, srt recommended)
+project000 doctor
+
+# 2. Preview what a new v2.2 project stamps (zero filesystem or network writes)
 project000 init ../my-app --name "My App" --github --dry-run
 
-# 2. Stamp the canonical 12-file v2.1 workspace (safe-by-default: never overwrites existing files)
+# 3. Stamp the canonical 12-file v2.2 workspace (safe-by-default: never overwrites existing files)
 #    Add --github to initialize Git + create a PRIVATE GitHub repo automatically
 project000 init ../my-app --name "My App" --github
 
-# 3. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore, zero tracked secrets, v2.1 check)
+# 4. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore, zero tracked secrets, v2.2 check)
 project000 check ../my-app --strict
 
-# 4. Run the automated Switchboard: Builder → srt sandbox check/tests → 1-round Codex review
+# 5. Run the automated Switchboard: Builder → srt sandbox check/tests → 1-round Codex review
 #    Swap models freely via --model-build / --model-review (or env PROJECT000_MODEL_BUILD / REVIEW)
 project000 run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --pr
 
-# 5. Run an overnight queue of independent briefs (.handoff/queue/*.md) → separate PRs + Morning Coffee Digest
+# 6. Run an overnight queue of independent briefs (.handoff/queue/*.md) → separate PRs + Morning Coffee Digest
 project000 queue ../my-app --pr --test-cmd "npm test" --on-fail stash
 
-# 6. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
+# 7. Linked Mission: dependent briefs (A → B → C) on ONE branch → ONE combined PR, stops on first failure
+project000 queue ../my-app --mission-branch feat/my-mission --pr --test-cmd "npm test"
+
+# 8. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
 project000 sync ../my-app
 
-# 7. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
+# 9. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
 project000 workbook ../my-app --both
 
-# 8. Inspect the JSONL run logbook (.handoff/runs.jsonl) — add --failures or --verbose for saved blockers
+# 10. Inspect the JSONL run logbook (.handoff/runs.jsonl) — add --failures or --verbose for saved blockers
 project000 logs ../my-app --failures --limit 5
 ```
 
@@ -126,7 +134,7 @@ project000 logs ../my-app --failures --limit 5
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.1`, explicit gates, and operating laws |
+| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2`, explicit gates, and operating laws |
 | `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Architect and Builder seats |
 | `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
 | `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
@@ -136,7 +144,7 @@ project000 logs ../my-app --failures --limit 5
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
 | `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `run`, `queue`, `logs`, `sync`, `workbook`), Switchboard, sandbox & native OOXML builder |
-| `project-template/` | **Starter Kit** | Canonical 12-file v2.1 template stamped onto every new project |
+| `project-template/` | **Starter Kit** | Canonical 12-file v2.2 template stamped onto every new project |
 | `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
 ---
@@ -154,7 +162,7 @@ project000 logs ../my-app --failures --limit 5
 
 - **`v2.0` Core OS & Switchboard** — Two-layer `<200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards. *(Complete)*
 - **`v2.1` Living Workbooks & Public Kit** — 13-Part Master Book ([WORKBOOK.md](WORKBOOK.md)), 6 code-rendered Light/Dark diagrams, native zero-dep Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict`, anti-amnesia model logbook, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
-- **`v2.2` Overnight Queues & Day-1 Onboarding** — Independent Queue (`project000 queue --on-fail stash`) + zero-copy-paste failure blockers in `runs.jsonl` / `logs --failures` *(Shipped, PR #10)*; Linked Mission chains (`--mission-branch`) & Day-1 Onboarding Kit (`project000 doctor` + `ONBOARDING.md`) *(In Progress)*.
+- **`v2.2` Overnight Queues & Day-1 Onboarding** — Independent Queue (`project000 queue --on-fail stash`), zero-copy-paste failure blockers in `runs.jsonl` / `logs --failures`, Linked Mission chains (`--mission-branch`), and the Day-1 Onboarding Kit (`project000 doctor`, v2.2 Smart Architect templates, [ONBOARDING.md](ONBOARDING.md)). *(Complete)*
 - **`v2.3` Mission Studio (`project000 studio`)** — Plain-English visual founder cockpit layered on top of the CLI and `.handoff/runs.jsonl` (with optional Developer View toggle). *(Planned)*
 
 ---
