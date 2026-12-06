@@ -1,5 +1,7 @@
 # Project 000 — Day-1 Onboarding Guide
 
+**Version:** Project 000 `v2.3.0`
+
 This guide takes you from zero to your first approved task. It works whether you are starting a brand-new project or bringing over an existing repo you have been building with Claude, Codex, or another tool.
 
 Go one step at a time. Every command goes in your Terminal app.
@@ -24,7 +26,7 @@ xcode-select --install
 
 On Windows or Linux, download Git from [git-scm.com](https://git-scm.com).
 
-**Step 3 · Create a free GitHub account and install the GitHub CLI.** Sign up at [github.com](https://github.com). On macOS (with [Homebrew](https://brew.sh)):
+**Step 3 · (Optional) Create a free GitHub account and install the GitHub CLI.** Skip this if you want **Zero-GitHub / Local-Only Mode** — just leave `--github` and `--pr` off every command and Project 000 runs 100% on your computer with zero GitHub access. Otherwise, sign up at [github.com](https://github.com). On macOS (with [Homebrew](https://brew.sh)):
 
 ```bash
 brew install gh
@@ -50,10 +52,16 @@ project000 doctor
 | `node` (>= 22), `git` | **Required** — doctor FAILs without them | Runs the CLI and tracks your work |
 | `gh` (+ logged in) | Recommended — WARN only | Creates private repos and opens PRs |
 | `claude` (Claude Code CLI) | Optional — WARN only | The Builder seat for automated runs |
-| `codex` (Codex CLI) | Optional — WARN only | The 1-Round Reviewer seat for automated runs |
+| `codex` (Codex CLI) | Optional — WARN only | The Reviewer seat (Single-Pass Review · Max 2 Attempts) for automated runs |
 | `srt` (sandbox runtime) | Optional — WARN only | Runs checks and tests inside an OS sandbox |
 
 Every warning prints a one-line fix. You can start planning with only the required tools and add the rest when you're ready for automated runs.
+
+**Step 6 · Check for OS updates.** If `doctor` or `check` shows an update notice, see what's new (read-only, never changes your files):
+
+```bash
+project000 whats-new .
+```
 
 ---
 
@@ -61,7 +69,7 @@ Every warning prints a one-line fix. You can start planning with only the requir
 
 The stack we test and run every day:
 
-**Antigravity (Gemini) Architect · Claude Code Builder · Codex 1-Round Reviewer** — and you, the human, give the final GO.
+**Antigravity (Gemini) Architect · Claude Code Builder · Codex Reviewer (Single-Pass Review · Max 2 Attempts)** — and you, the human, give the final GO.
 
 You can pick the model inside each seat:
 
@@ -105,7 +113,7 @@ If it looks right, run it for real:
 project000 init ~/code/my-app --name "My App" --github
 ```
 
-This stamps the 12 Project 000 OS files, sets up Git, and creates a **private** GitHub repo. It never creates a public one. You can make the repo public later if you choose to.
+This stamps the 12 Project 000 OS files, sets up Git, and creates a **private** GitHub repo (leave off `--github` to stay local-only). It never creates a public one. You can make the repo public later if you choose to.
 
 **Step 3 · Open `~/code/my-app` in Antigravity** (File → Open Folder) and paste this as your first message:
 
@@ -186,4 +194,16 @@ Queue briefs go in `.handoff/queue/*.md` and run in filename order. With `--on-f
 project000 logs . --failures
 ```
 
-Each run stops after at most 2 Builder → Reviewer rounds by default (3 max) and hands the decision back to you. Nothing merges without your GO.
+Every run follows **Single-Pass Review · Max 2 Attempts**: the Reviewer checks each attempt in one pass, and the run stops after at most 2 attempts by default (3 max) and hands the decision back to you. Nothing merges without your GO. Drop `--pr` from any command above for **Zero-GitHub / Local-Only Mode** — the work stays on a local branch for you to review.
+
+---
+
+## 6. Mission Studio — Your Visual Cockpit (v2.3)
+
+Prefer buttons over Terminal? Open Mission Studio. It runs only on your own computer (`127.0.0.1`):
+
+```bash
+project000 studio
+```
+
+Pick Gear 1 / 2 / 3 to launch a run or queue and watch the live 5-step progress rail, plan work in Cycles & Weeks, and see OS update alerts for every connected project.

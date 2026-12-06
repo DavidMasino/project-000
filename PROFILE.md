@@ -17,4 +17,4 @@
 - Present concrete options with a clear recommended choice when a decision is needed.
 - When guiding hands-on clicks or commands, give **ONE exact step at a time** (3–4 short lines max: exact app, button, and folder) so there is zero overload.
 - End with one clear next step (never dump 10 open questions at once).
-- Always put any terminal command or text David needs to copy-paste inside a fenced code block.
+- Always put any terminal command or text David needs to copy-paste — including quick reply triggers like `merged` or `GO ...` — inside a fenced code block for 1-click copy-paste.

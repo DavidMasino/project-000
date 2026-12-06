@@ -1,7 +1,7 @@
 # Project 000 — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.2.3
+**OS Revision:** 2.3.0
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
@@ -18,7 +18,7 @@
 | **Boss** | **David** | Vision, priorities, final GO on writes/Git/spend/deploy | Prompt glue or manual file assembly |
 | **Architect** | **Antigravity (Gemini)** | Architecture, bounded plans, complete zero-placeholder prompts, objective 3-LLM Model Audits, X Craft drafts | Silent scope creep or unapproved repo mutations |
 | **Builder** | **Claude Code** *(visible session)* | Implementing approved tasks, running tests, returning clean diffs & command receipts | Planning rewrites, pushing to remotes, or spending without GO |
-| **Reviewer** | **Codex** | **1-Round** independent review of the builder's diff (bugs, safety, bloat, missing proof) → crisp PASS / FAIL | Editing repo files, rewriting briefs, or multi-round nitpick loops |
+| **Reviewer** | **Codex** | **Single-Pass Review · Max 2 Attempts** of the builder's diff (bugs, safety, bloat, missing proof) → crisp PASS / FAIL | Editing repo files, rewriting briefs, or endless nitpick loops |
 
 *Adaptive Builder Rule:* For small, obvious low-risk steps, David may explicitly authorize Antigravity to execute directly; verification is then explicitly labeled `Self-verified (no independent review)` or routed to Codex for independent review.
 
@@ -39,7 +39,8 @@ Discussion or planning never authorizes execution. David separately approves:
 ## Core Operating Laws
 
 - **Complete-Prompt Rule:** Every handoff prompt is 100% self-contained with exact contents. Zero placeholders.
-- **1-Round Review Cap:** Codex inspects the diff ONCE and returns concrete blockers (if any). No infinite review ping-pong.
+- **Single-Pass Review · Max 2 Attempts:** Codex inspects each diff in one pass and returns concrete blockers (if any); at most 2 build attempts per task. No infinite review ping-pong.
+- **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **Adaptive Path, Fixed North Star:** Shifting cleanly from `A → B` to `FG → NM` when real data or building reveals a sharper path is smart evolution — never drift — as long as the North Star stays fixed and gates are respected.
 - **Evidence Over Vibe:** Cite real command output, line counts, and test passes. Label unverified items explicitly as `Not verified`.
 - **Honest Model Checker:** If any model (Gemini, Claude, or Codex) slows down, bloats output, or misses instructions, flag it immediately via `.agents/skills/model-audit/SKILL.md`.
