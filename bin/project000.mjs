@@ -42,6 +42,7 @@ Usage:
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
   project000 doctor [target-dir] [--json]
   project000 studio [project-dir...] [--port <n>] [--no-open]
+  project000 whats-new [target-dir] [--json] [--all]
   project000 --help
 
 Commands:
@@ -110,7 +111,11 @@ Commands:
           [project-dir...]        Register projects (saved to ~/.project000/studio-projects.json, or
                                   env PROJECT000_STUDIO_CONFIG). Default: "." when nothing is registered yet.
           --port <n>              Port 0..65535 (default 4310).
-          --no-open               Do not open the browser automatically.`;
+          --no-open               Do not open the browser automatically.
+  whats-new  Show Project 000 releases (read-only, never modifies files). With [target-dir], compare the repo's
+          AGENTS.md OS Revision to this CLI and split upgrades into live-in-engine vs optional template updates.
+          --json                  Print a single JSON object.
+          --all                   With [target-dir]: list every release, not just the pending ones.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -386,7 +391,7 @@ function firstLine(s) {
   return (s ?? '').trim().split('\n')[0] || 'unknown error';
 }
 
-function check(argv) {
+async function check(argv) {
   let parsed;
   try {
     parsed = parseArgs({ args: argv, allowPositionals: true, options: { strict: { type: 'boolean' } } });
@@ -405,6 +410,7 @@ function check(argv) {
   const record = (ok, label) => results.push({ status: ok ? 'PASS' : 'FAIL', label });
   const warn = (label) => results.push({ status: strict ? 'FAIL' : 'WARN', label }); // --strict escalates to FAIL
   const has = (f) => isRegularFile(path.join(target, f));
+  let updateNote = null;
 
   const missing1 = LAYER1.filter((f) => !has(f));
   record(missing1.length === 0, `Layer 1 files present${missing1.length ? ` — missing: ${missing1.join(', ')}` : ''}`);
@@ -418,8 +424,17 @@ function check(argv) {
   if (has('AGENTS.md')) {
     const m = fs.readFileSync(path.join(target, 'AGENTS.md'), 'utf8').match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m);
     const found = m?.[1];
-    if (found && (found === OS_VERSION || found.startsWith(`${OS_VERSION}.`))) record(true, `OS Version: v${OS_VERSION} (current)`);
-    else if (found) warn(`OS Version: v${found} (latest is v${OS_VERSION}; upgrade template files)`);
+    if (found && (found === OS_VERSION || found.startsWith(`${OS_VERSION}.`))) {
+      record(true, `OS Version: v${OS_VERSION} (current)`);
+      try {
+        // Lazy + guarded: check stays standalone; a patch-level update is INFO only, never WARN/FAIL (even --strict).
+        const { checkOsUpdate } = await import('../lib/updates.mjs');
+        const update = checkOsUpdate(target);
+        if (update.updateAvailable) updateNote = `INFO  Project 000 update available: ${update.summary}`;
+      } catch {
+        // updates module unavailable: skip the optional notice
+      }
+    } else if (found) warn(`OS Version: v${found} (latest is v${OS_VERSION}; upgrade template files)`);
     else warn(`OS Version: unstamped (legacy v2.0; latest is v${OS_VERSION})`);
   }
 
@@ -479,6 +494,7 @@ function check(argv) {
   console.log(`Project 000 check  →  ${target}\n`);
   for (const r of results) console.log(`${r.status}  ${r.label}`);
   if (gitNote) console.log(gitNote);
+  if (updateNote) console.log(updateNote);
   const failed = results.filter((r) => r.status === 'FAIL').length;
   const warnings = results.filter((r) => r.status === 'WARN').length;
   const hardCount = results.length - warnings;
@@ -495,7 +511,7 @@ async function main(argv) {
   }
   try {
     if (cmd === 'init') return init(rest);
-    if (cmd === 'check') return check(rest);
+    if (cmd === 'check') return await check(rest);
     if (cmd === 'run' || cmd === 'logs' || cmd === 'sync') {
       // Lazy import keeps init/check fully standalone (no lib/ needed for them).
       const { runSwitchboard, showLogs, syncRepo } = await import('../lib/runner.mjs');
@@ -517,6 +533,10 @@ async function main(argv) {
     if (cmd === 'studio') {
       const { runStudio } = await import('../lib/studio.mjs');
       return runStudio(rest);
+    }
+    if (cmd === 'whats-new') {
+      const { runWhatsNew } = await import('../lib/updates.mjs');
+      return runWhatsNew(rest);
     }
   } catch (err) {
     return fail(err.message);

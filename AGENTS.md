@@ -1,6 +1,7 @@
 # Project 000 — Operating Rules
 
 **OS Version:** v2.2
+**OS Revision:** 2.2.3
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
@@ -25,6 +26,7 @@
 
 Before proposing or editing anything, declare your **surface, model (or unavailable), and role**, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
+If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`.
 
 ## Explicit Approval Gates
 
