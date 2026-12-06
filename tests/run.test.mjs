@@ -619,6 +619,72 @@ process.exit(128);
   assert.equal(entry.last_blockers, entry.issue);
 });
 
+test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidance, and the expanded tamper rule; Builder footer asks for plain-English cards', () => {
+  const s = setup();
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/receipts', '--sandbox', 'none', '--test-cmd', `'${NODE}' -e 'process.exit(0)'`);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const rp = s.stdinOf('codex', 1);
+  assert.match(rp, /## git diff --stat\n[\s\S]*\n## Verified local checks \(already run by Switchboard\)\n- project000 check \(none\): PASS\n/);
+  assert.ok(rp.includes(`- test cmd (\`'${NODE}' -e 'process.exit(0)'\`, none): PASS`), rp);
+  assert.doesNotMatch(rp, /test cmd: not configured/);
+  assert.match(rp, /Inspect the actual diff \(git diff, untracked files\) yourself\.\nSwitchboard already ran and passed the local checks above before calling you\. Do NOT fail a run solely because this read-only sandbox blocks temp-directory or socket tests — audit the diff, security, spec, and test quality instead\./);
+  assert.ok(rp.includes('Inspect test-file changes separately and FAIL if the Builder weakened, skipped, or deleted assertions (including .skip/@Disabled annotations, early-return guards, or test-runner config excludes) just to make tests pass.'), rp);
+
+  const bp = s.stdinOf('claude', 1);
+  assert.ok(bp.includes('written for a non-technical co-founder over coffee — NO function names, file paths, CLI flags, or code jargon'), bp);
+  for (const line of ['LEARNING_WHAT: <what changed in plain English>', 'LEARNING_HOW: <how it works in everyday words>',
+    'LEARNING_WHY: <why it matters or what problem it prevents>', 'LEARNING_WATCH: <any practical tradeoff or thing to watch out for>']) {
+    assert.match(bp, new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  }
+
+  const n = setup();
+  assert.equal(n.cli('run', n.repo, '--brief', n.brief, '--branch', 'feat/no-test-cmd', '--sandbox', 'none').status, 0);
+  assert.match(n.stdinOf('codex', 1), /^- project000 check \(none\): PASS\n- test cmd: not configured$/m);
+});
+
+test('v2.2.2: runs.jsonl records reviewed_hash + commit_sha (PASS local / PASS --pr / NEEDS_DAVID)', () => {
+  const local = setup();
+  assert.equal(local.cli('run', local.repo, '--brief', local.brief, '--branch', 'feat/hash-local', '--sandbox', 'none').status, 0);
+  const le = local.runs()[0];
+  assert.equal(le.verdict, 'PASS');
+  assert.match(le.reviewed_hash, /^[0-9a-f]{64}$/);
+  assert.equal(le.commit_sha, null);
+
+  const pr = setup();
+  const remote = path.join(pr.base, 'remote.git');
+  pr.g(['init', '-q', '--bare', remote], pr.base);
+  pr.g(['remote', 'add', 'origin', remote]);
+  const res = pr.cli('run', pr.repo, '--brief', pr.brief, '--branch', 'feat/hash-pr', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const pe = pr.runs()[0];
+  assert.equal(pe.verdict, 'PASS');
+  assert.match(pe.reviewed_hash, /^[0-9a-f]{64}$/);
+  assert.match(pe.commit_sha, /^[0-9a-f]{40}$/, 'full commit SHA, not abbreviated');
+  assert.equal(pe.commit_sha, pr.g(['rev-parse', 'HEAD']));
+
+  const nd = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
+  assert.equal(nd.cli('run', nd.repo, '--brief', nd.brief, '--branch', 'feat/hash-fail', '--sandbox', 'none', '--max-rounds', '1').status, 1);
+  const ne = nd.runs()[0];
+  assert.equal(ne.verdict, 'NEEDS_DAVID');
+  assert.equal(ne.reviewed_hash, null);
+  assert.equal(ne.commit_sha, null);
+});
+
+test('v2.2.2: linked-mission PASS step that creates no commit logs commit_sha null (never the pre-existing HEAD)', () => {
+  const m = setup({ claude: '' });
+  const qDir = path.join(m.repo, '.handoff', 'queue');
+  fs.mkdirSync(qDir, { recursive: true });
+  fs.writeFileSync(path.join(qDir, '01-noop.md'), '# Noop\n\n## Objective\nChange nothing.\n');
+  const head = m.g(['rev-parse', 'HEAD']);
+  const res = m.cli('queue', m.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-noop', '--max-rounds', '1');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(m.g(['rev-parse', 'HEAD']), head, 'nothing committed');
+  const e = m.runs()[0];
+  assert.equal(e.verdict, 'PASS');
+  assert.match(e.reviewed_hash, /^[0-9a-f]{64}$/);
+  assert.equal(e.commit_sha, null);
+});
+
 test('parseLearningCard: 4 fields (bold/bullets), last occurrence wins, >240 chars truncated, absent → null', () => {
   const card = parseLearningCard(`Done.
 - **LEARNING_WHAT:** Added a cache.
@@ -650,7 +716,7 @@ console.log('LEARNING_WATCH: Re-runs append duplicate lines.');`,
   s.g(['remote', 'add', 'origin', remote]);
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/card', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.match(s.stdinOf('claude', 1), /^LEARNING_WATCH: <any tradeoff or edge case to remember>$/m);
+  assert.match(s.stdinOf('claude', 1), /^LEARNING_WATCH: <any practical tradeoff or thing to watch out for>$/m);
   const body = s.argsOf('gh', 1)[5];
   assert.ok(body.startsWith(`## 30-Second Learning Card
 - **What changed:** Added one README line.
