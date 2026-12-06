@@ -12,20 +12,20 @@
 <p align="center">
   <img src="https://img.shields.io/badge/ARCHITECT-ANTIGRAVITY%20GEMINI-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Antigravity Gemini" />
   <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20CODE-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Code" />
-  <img src="https://img.shields.io/badge/REVIEWER-CODEX%201--ROUND-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex 1-Round" />
+  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20SINGLE--PASS-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex Single-Pass Review" />
   <img src="https://img.shields.io/badge/GATE-HUMAN%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: Human Final GO" />
 </p>
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/VERSION-v2.2.3-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.2.3" />
+  <img src="https://img.shields.io/badge/VERSION-v2.3.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.0" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
 </p>
 
 <p align="center">
-  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.1)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
+  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
 </p>
 
 ---
@@ -35,10 +35,12 @@
 Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped in multi-round review pressure. Project 000 puts the guardrails in **code**, not wishes:
 
 1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check --strict`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
-2. **No 19-round AI slop spirals:** `project000 run` enforces a **hard 2-round circuit breaker** and a **1-round read-only cross-vendor review** (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews once → stops cleanly for human decision).
+2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Review · Max 2 Attempts** in code — a read-only cross-vendor review on every attempt and a hard cap of 2 build attempts (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews in one pass → stops cleanly for human decision).
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Model choice in every seat & zero chat amnesia:** Our tested default crew is **Antigravity (Gemini) Architect · Claude Code Builder · Codex 1-Round Reviewer**. Pick the model in each seat: the Antigravity model picker for the Architect, and `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`) for the Builder and Reviewer. Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
+4. **Model choice in every seat & zero chat amnesia:** Our tested default crew is **Antigravity (Gemini) Architect · Claude Code Builder · Codex Reviewer (Single-Pass Review · Max 2 Attempts)**. Pick the model in each seat: the Antigravity model picker for the Architect, and `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`) for the Builder and Reviewer. Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
+6. **Mission Studio v2.3 & OS update alerts:** `project000 studio` opens a local visual cockpit on `127.0.0.1` (Dark/Day themes, Gear 1/2/3 launcher with a live 5-step progress rail, Cycles & Weeks), and `project000 whats-new` shows exactly which OS releases your repo is behind on.
+7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` and everything — `init`, `run`, `queue`, review, logs — runs 100% locally with zero GitHub access.
 
 ---
 
@@ -48,19 +50,19 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/01-zero-layer-seats_dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/01-zero-layer-seats.png" />
-    <img src="assets/diagrams/01-zero-layer-seats.png" alt="The Zero Layer & 4 Seats — Human Final GO above Architect, Builder, and 1-Round Reviewer" width="100%" />
+    <img src="assets/diagrams/01-zero-layer-seats.png" alt="The Zero Layer & 4 Seats — Human Final GO above Architect, Builder, and Single-Pass Reviewer" width="100%" />
   </picture>
 </p>
 
 ---
 
-## One Job End-to-End (Hard 2-Round Breaker)
+## One Job End-to-End (Single-Pass Review · Max 2 Attempts)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/02-one-job-end-to-end_dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/02-one-job-end-to-end.png" />
-    <img src="assets/diagrams/02-one-job-end-to-end.png" alt="One Job End-to-End — Automated Switchboard flow with Hard 2-Round Circuit Breaker" width="100%" />
+    <img src="assets/diagrams/02-one-job-end-to-end.png" alt="One Job End-to-End — Automated Switchboard flow with Single-Pass Review · Max 2 Attempts" width="100%" />
   </picture>
 </p>
 
@@ -84,7 +86,9 @@ npm link
 
 ---
 
-## Quickstart (`project000` v2.2 CLI)
+## Quickstart (`project000` v2.3 CLI)
+
+> **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below to run 100% locally with zero GitHub access.
 
 ```bash
 # 1. Check your machine & setup (node >= 22 + git required; gh, claude, codex, srt recommended)
@@ -100,7 +104,7 @@ project000 init ../my-app --name "My App" --github
 # 4. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore, zero tracked secrets, v2.2 check)
 project000 check ../my-app --strict
 
-# 5. Run the automated Switchboard: Builder → srt sandbox check/tests → 1-round Codex review
+# 5. Run the automated Switchboard: Builder → srt sandbox check/tests → Codex Single-Pass Review (Max 2 Attempts)
 #    Swap models freely via --model-build / --model-review (or env PROJECT000_MODEL_BUILD / REVIEW)
 project000 run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --pr
 
@@ -118,6 +122,12 @@ project000 workbook ../my-app --both
 
 # 10. Inspect the JSONL run logbook (.handoff/runs.jsonl) — add --failures or --verbose for saved blockers
 project000 logs ../my-app --failures --limit 5
+
+# 11. Open Mission Studio v2.3 — local visual cockpit on 127.0.0.1 (Gear 1/2/3 launcher, Cycles & Weeks)
+project000 studio
+
+# 12. See which Project 000 OS releases this repo is behind on (read-only, never modifies files)
+project000 whats-new ../my-app
 ```
 
 ---
@@ -134,7 +144,7 @@ project000 logs ../my-app --failures --limit 5
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2`, explicit gates, and operating laws |
+| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.0`, explicit gates, and operating laws (incl. Release Sync Law) |
 | `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Architect and Builder seats |
 | `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
 | `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
@@ -143,7 +153,7 @@ project000 logs ../my-app --failures --limit 5
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `run`, `queue`, `logs`, `sync`, `workbook`), Switchboard, sandbox & native OOXML builder |
+| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `doctor`, `run`, `queue`, `logs`, `sync`, `workbook`, `studio`, `whats-new`), Switchboard, sandbox & native OOXML builder |
 | `project-template/` | **Starter Kit** | Canonical 12-file v2.2 template stamped onto every new project |
 | `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
@@ -154,7 +164,7 @@ project000 logs ../my-app --failures --limit 5
 - **Secrets are human-only:** `.env` and `.env.*` are blocked from staging, PRs, `--brief` reads, and `srt` sandbox reads.
 - **Private by default:** `project000 init --github` ALWAYS creates a `--private` repository — you decide later if a project goes public.
 - **Symlink & tamper defense:** `init`, `run`, and `workbook` refuse symlinks (`lstatSync` + `O_NOFOLLOW`), and `run` hashes the working tree around Codex to abort on any reviewer tampering (`REVIEWER_TAMPER`).
-- **Hard round cap:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human (`NEEDS_DAVID`) instead of looping endlessly.
+- **Max 2 Attempts:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human (`NEEDS_DAVID`) instead of looping endlessly.
 
 ---
 
@@ -163,7 +173,8 @@ project000 logs ../my-app --failures --limit 5
 - **`v2.0` Core OS & Switchboard** — Two-layer `<200`-line brain, `init`/`check`/`run --pr`/`logs`/`sync`, `srt` sandbox, 30-Second Learning Cards. *(Complete)*
 - **`v2.1` Living Workbooks & Public Kit** — 13-Part Master Book ([WORKBOOK.md](WORKBOOK.md)), 6 code-rendered Light/Dark diagrams, native zero-dep Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict`, anti-amnesia model logbook, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
 - **`v2.2` Overnight Queues & Day-1 Onboarding** — Independent Queue (`project000 queue --on-fail stash`), zero-copy-paste failure blockers in `runs.jsonl` / `logs --failures`, Linked Mission chains (`--mission-branch`), and the Day-1 Onboarding Kit (`project000 doctor`, v2.2 Smart Architect templates, [ONBOARDING.md](ONBOARDING.md)). *(Complete)*
-- **`v2.3` Mission Studio (`project000 studio`)** — Plain-English visual founder cockpit layered on top of the CLI and `.handoff/runs.jsonl` (with optional Developer View toggle). *(Planned)*
+- **`v2.3` Mission Studio (`project000 studio`) & Release Sync** — Google AI Studio–style Dark/Day cockpit on `127.0.0.1` (Developer View toggle, collapsible panels), Gear 1/2/3 launcher with live 5-step progress rail, Cycles & Weeks with Pull/Roll + Weekly Review, `whats-new` OS update alerts, unified Single-Pass Review · Max 2 Attempts vocabulary, and the Release Sync Law. *(Complete)*
+- **`v2.4+` Next** — Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge. *(Planned)*
 
 ---
 

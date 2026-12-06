@@ -182,6 +182,7 @@ test('studio UI: Day/Dark + Developer View toggles, zero external scripts, safe 
   assert.doesNotMatch(html, /innerHTML/);
   assert.match(html, /X-Project000-Studio/);
   assert.match(html, /noopener noreferrer/);
+  assert.ok(html.includes('[hidden] { display: none !important; }'), '[hidden] beats .pill/.btn inline-flex (empty #osupd pill, idle Stop button)');
   assert.match(html, /r\.last_blockers \? h\('details', \{ class: 'dev-only' \}/, 'saved blockers stay behind Developer View');
   const title = html.match(/function humanTitle\(r\) \{[\s\S]*?\n\}/);
   assert.ok(title, 'humanTitle present in rendered script');
