@@ -1,6 +1,7 @@
 # <Project Name> — Operating Rules
 
 **OS Version:** v2.2
+**OS Revision:** 2.2.3
 **Source of Truth:** This Git repository.
 **Final Approver:** Human Owner.
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).
@@ -18,6 +19,7 @@
 ## Session Start
 Declare surface, model (or unavailable), and role, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
+If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`.
 
 ## Workflow & Automation
 - **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` (single run) or `.handoff/queue/*.md` (multi-step runs).
