@@ -9,7 +9,7 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { createStudioServer, projectId } from '../lib/studio.mjs';
+import { createStudioServer, projectId, weeklyReview, buildLaunchArgv } from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -363,4 +363,204 @@ test('studio CLI: invalid --port exits 1 with a clean ERROR line', () => {
   assert.equal(fs.existsSync(path.join(base, 'cfg.json')), false);
   const help = spawnSync(NODE, [CLI, '--help'], { encoding: 'utf8' });
   assert.match(help.stdout, /project000 studio \[project-dir\.\.\.\] \[--port <n>\] \[--no-open\]/);
+});
+
+test('studio UI v2.3: matte charcoal, collapsible rail/inspector, Gear 1/2/3, Cycles & Weeks, 3-LLM crew, safe DOM only', () => {
+  const html = renderStudioHtml();
+  assert.match(html, /--bg: #131314/);
+  assert.match(html, /--bg: #FFFFFF/);
+  assert.match(html, /id="toggle-rail"/);
+  assert.match(html, /id="toggle-insp"/);
+  assert.match(html, /p000-rail/);
+  assert.match(html, /p000-insp/);
+  for (const s of ['Gear 1', 'Gear 2', 'Gear 3', 'Cycles & Weeks', 'Setup & Updates', 'Single-Pass Review', 'Max 2 Attempts', 'Antigravity Gemini']) {
+    assert.ok(html.includes(s), `UI includes ${s}`);
+  }
+  assert.match(html, /createElementNS\(SVG_NS/);
+  assert.doesNotMatch(html, /innerHTML/);
+  assert.doesNotMatch(html, /<script[^>]+src=/i);
+  assert.doesNotMatch(html, /<link[^>]+href=["']?https?:/i);
+  assert.match(html, /r\.last_blockers \? h\('details', \{ class: 'dev-only' \}/, 'saved blockers stay behind Developer View');
+  const title = html.match(/function humanTitle\(r\) \{[\s\S]*?\n\}/);
+  assert.ok(title, 'humanTitle present in rendered script');
+  assert.doesNotMatch(title[0], /r\.branch/, 'Plain-English titles never derive from raw Git branch slugs');
+});
+
+test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, validated, saved to .handoff without dirtying Git', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+
+  const list = await call('GET', '/api/projects');
+  assert.equal(list.json.projects[0].osUpdate.updateAvailable, true, 'v2.2 repo is behind the CLI');
+
+  const st = await call('GET', `/api/projects/${id}/state`);
+  assert.equal(st.status, 200);
+  assert.equal(st.json.project.hasBuilderBrief, false);
+  assert.equal(st.json.project.osUpdate.repoVersion, '2.2');
+  assert.equal(st.json.project.osUpdate.updateAvailable, true);
+  assert.ok(st.json.project.osUpdate.pendingReleases.length >= 1);
+  assert.equal(st.json.job, null);
+  assert.deepEqual(st.json.cycles, {
+    cycleTitle: 'Active Cycle',
+    northStar: 'Alpha is humming. Next we ship beta.',
+    weeks: [
+      { id: 'w1', label: 'Week 1', items: [{ id: 't-1', title: 'Next Up · Build the beta bridge', done: false }] },
+      { id: 'w2', label: 'Week 2', items: [] },
+      { id: 'w3', label: 'Week 3', items: [] },
+    ],
+  });
+  assert.deepEqual(st.json.weeklyReview, weeklyReview(st.json.runs), 'weekly review computed from real receipts');
+  assert.equal(st.json.weeklyReview.windowDays, 7);
+  assert.equal(fs.existsSync(file), false, 'default cycles never written to disk');
+
+  const cycles = {
+    cycleTitle: '  Launch Cycle  ',
+    northStar: 'Ship the bridge',
+    weeks: [
+      { id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'Write brief', done: true }] },
+      { id: 'w2', label: 'Week 2', items: [{ id: 'b', title: 'Run Gear 2', done: false }] },
+    ],
+  };
+  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: cycles })).status, 403, 'CSRF header required');
+  const evil = await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: { ...MUT, Origin: 'https://evil.example' } });
+  assert.equal(evil.status, 403);
+  for (const bad of [
+    { ...cycles, cycleTitle: '   ' },
+    { ...cycles, weeks: [] },
+    { ...cycles, weeks: Array.from({ length: 7 }, (_, i) => ({ id: `w${i}`, label: `W${i}`, items: [] })) },
+    { ...cycles, weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'x', done: 'yes' }] }] },
+    { ...cycles, weeks: [{ id: 'w1', label: 'Week 1', items: Array.from({ length: 31 }, (_, i) => ({ id: `i${i}`, title: 't', done: false })) }] },
+    { ...cycles, northStar: 'x'.repeat(301) },
+  ]) {
+    assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: bad, headers: MUT })).status, 400);
+  }
+  assert.equal(fs.existsSync(file), false, 'nothing persisted by rejected requests');
+
+  const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.ok, true);
+  assert.equal(ok.json.cycles.cycleTitle, 'Launch Cycle');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(g(['status', '--porcelain']), '', 'Git working tree stays clean');
+  const again = await call('GET', `/api/projects/${id}/state`);
+  assert.deepEqual(again.json.cycles, ok.json.cycles, 'cycles persist across reloads');
+
+  const outside = path.join(base, 'outside.json');
+  fs.writeFileSync(outside, 'keep\n');
+  fs.rmSync(file);
+  fs.symlinkSync(outside, file);
+  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT })).status, 400, 'symlinked cycles.json refused');
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep\n');
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.cycles.cycleTitle, 'Active Cycle', 'symlink never followed on read');
+});
+
+test('studio cycles: PUT refuses to write when .handoff/ is not Git-ignored (never dirties Git)', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.env\n.env.*\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'track handoff, drop ignore rule']);
+  assert.equal(g(['status', '--porcelain']), '');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const body = { cycleTitle: 'C', northStar: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] };
+  const res = await call('PUT', `/api/projects/${id}/cycles`, { body, headers: MUT });
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /not Git-ignored/);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'cycles.json')), false, 'nothing written');
+  assert.equal(g(['status', '--porcelain']), '', 'Git working tree stays clean');
+});
+
+test('studio weeklyReview: fixed-clock 7-day window, all-runs fallback, plain-English wins only', () => {
+  const runs = [...RUNS].reverse(); // newest first, as served
+  const both = { windowDays: 7, totalRuns: 2, passCount: 1, failCount: 1, attempt1PassRate: 50, recentWins: ['Added alpha'] };
+  assert.deepEqual(weeklyReview(runs, Date.parse('2026-12-06T12:00:00Z')), both);
+  assert.deepEqual(weeklyReview(runs, Date.parse('2026-12-12T12:00:00Z')), { windowDays: 7, totalRuns: 1, passCount: 0, failCount: 1, attempt1PassRate: 0, recentWins: [] });
+  assert.deepEqual(weeklyReview(runs, Date.parse('2030-01-01T00:00:00Z')), both, 'no recent runs → all runs');
+  assert.deepEqual(weeklyReview([]), { windowDays: 7, totalRuns: 0, passCount: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+  for (const w of weeklyReview(runs, Date.parse('2026-12-06T12:00:00Z')).recentWins) assert.doesNotMatch(w, /feat\//);
+});
+
+test('studio buildLaunchArgv: exact argv per gear, single-token free text, never a shell string', () => {
+  const dir = tmp();
+  const q = buildLaunchArgv(dir, { mode: 'queue', pr: true, testCmd: '-q npm test', modelReview: 'rev-1', branch: 'ignored' });
+  assert.deepEqual(q.argv, ['queue', dir, '--on-fail', 'stash', '--test-cmd=-q npm test', '--model-review', 'rev-1', '--pr']);
+  assert.equal(q.branch, null);
+  const m = buildLaunchArgv(dir, { mode: 'mission', branch: 'feat/linked', onFail: 'stop', dryRun: true });
+  assert.deepEqual(m.argv, ['queue', dir, '--mission-branch', 'feat/linked', '--dry-run']);
+  assert.match(buildLaunchArgv(dir, { mode: 'mission' }).error, /branch is required/);
+  assert.match(buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x' }).error, /missing \.handoff\/builder\.md/);
+  fs.mkdirSync(path.join(dir, '.handoff'));
+  fs.writeFileSync(path.join(dir, '.handoff', 'builder.md'), '# Brief\n');
+  const s = buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', title: '- fix it', allowDirty: true, pr: true });
+  assert.deepEqual(s.argv, ['run', dir, '--brief', path.join(dir, '.handoff', 'builder.md'), '--branch', 'feat/x', '--title=- fix it', '--allow-dirty', '--pr']);
+  assert.match(buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', modelBuild: 'a b' }).error, /invalid modelBuild/);
+  for (const k of ['title', 'testCmd', 'modelBuild', 'modelReview']) {
+    for (const v of [null, 42, true, {}, []]) {
+      assert.ok(buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', [k]: v }).error, `${k}=${JSON.stringify(v)} rejected`);
+    }
+  }
+});
+
+test('studio launch: CSRF, strict validation, real Gear 1 dry run to done, 409 while running, job API never leaks the child', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const launch = (body, headers = MUT) => call('POST', `/api/projects/${id}/launch`, { body, headers });
+  const good = { mode: 'single', branch: 'feat/studio-launch', dryRun: true };
+
+  assert.equal((await launch(good, {})).status, 403, 'CSRF header required');
+  assert.equal((await launch({ ...good, mode: 'turbo' })).status, 400);
+  assert.equal((await launch({ ...good, branch: 'main' })).status, 400);
+  assert.equal((await launch({ ...good, branch: '--upload-pack=x' })).status, 400);
+  assert.equal((await launch({ ...good, branch: 'feat/bad\0name' })).status, 400, 'NUL byte returns 400, never 500');
+  assert.equal((await launch({ ...good, branch: 'feat/bad\nname' })).status, 400);
+  assert.equal((await launch({ ...good, pr: 'yes' })).status, 400);
+  assert.equal((await launch({ ...good, modelBuild: '-x' })).status, 400);
+  assert.equal((await launch({ ...good, title: 'a\nb' })).status, 400);
+  assert.equal((await launch({ ...good, title: null })).status, 400, 'explicit null is not "omitted"');
+  assert.equal((await launch({ mode: 'queue', testCmd: null })).status, 400);
+  assert.equal((await launch({ mode: 'queue', onFail: 'explode' })).status, 400);
+  const noBrief = await launch(good);
+  assert.equal(noBrief.status, 400);
+  assert.match(noBrief.json.error, /missing \.handoff\/builder\.md/);
+  assert.deepEqual((await call('GET', `/api/projects/${id}/job`)).json, { job: null });
+  assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { headers: MUT })).status, 404);
+
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '# Studio launch\nDo the thing.\n');
+  const started = await launch(good);
+  assert.equal(started.status, 202);
+  assert.equal(started.json.ok, true);
+  assert.equal(started.json.job.status, 'running');
+  assert.equal(started.json.job.mode, 'single');
+  assert.equal(started.json.job.branch, 'feat/studio-launch');
+  assert.equal(started.json.job.dryRun, true);
+  assert.equal('child' in started.json.job || 'env' in started.json.job, false, 'no child handle or env leaked');
+  assert.equal((await launch(good)).status, 409, 'second launch refused while running');
+
+  let job = started.json.job;
+  const deadline = Date.now() + 30000;
+  while (job.status === 'running' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  assert.equal(job.status, 'done', job.logTail.join('\n'));
+  assert.equal(job.stage, 'done');
+  assert.equal(job.exitCode, 0);
+  assert.ok(job.finishedAt);
+  assert.ok(job.logTail.some((l) => /^DRY-RUN\b/.test(l)), 'runner dry-run plan captured');
+  assert.equal(g(['status', '--porcelain']), '', 'dry run leaves Git clean');
+  assert.equal(g(['symbolic-ref', '--short', 'HEAD']), 'main');
+
+  const st = await call('GET', `/api/projects/${id}/state`);
+  assert.equal(st.json.project.hasBuilderBrief, true);
+  assert.equal(st.json.job.jobId, job.jobId);
+  assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { headers: MUT })).status, 404, 'nothing running to cancel');
 });
