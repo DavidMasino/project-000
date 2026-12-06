@@ -106,11 +106,11 @@ test('init on an empty dir creates every manifest file with placeholders substit
   }
   const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
   assert.match(agents, /^# Acme Rocket — Operating Rules/);
-  assert.match(agents, /^\*\*OS Version:\*\* v2\.1$/m);
+  assert.match(agents, /^\*\*OS Version:\*\* v2\.2$/m);
   assert.match(fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'), new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY}`));
   const workbook = fs.readFileSync(path.join(dir, 'WORKBOOK.md'), 'utf8');
   assert.match(workbook, /^# Acme Rocket — Project Workbook/);
-  assert.match(workbook, new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY} · \\*\\*OS Version:\\*\\* v2\\.1`));
+  assert.match(workbook, new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY} · \\*\\*OS Version:\\*\\* v2\\.2`));
   assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /^exports\/$/m);
 });
 
@@ -237,16 +237,44 @@ test('check passes on a freshly initialized project (plain and git repo) and on 
   assert.match(self.stdout, /RESULT: PASS/);
 });
 
-test('check reports v2.1 alignment (PASS, zero warnings) on a fresh project and on Project 000, with and without --strict', () => {
+test('check reports v2.2 alignment (PASS, zero warnings) on a fresh project and on Project 000, with and without --strict', () => {
   const fresh = freshProject();
   for (const target of [fresh, '.']) {
     for (const flags of [[], ['--strict']]) {
       const res = run('check', target, ...flags);
       assert.equal(res.status, 0, res.stdout);
-      assert.match(res.stdout, /PASS {2}OS Version: v2\.1 \(current\)/);
+      assert.match(res.stdout, /PASS {2}OS Version: v2\.2 \(current\)/);
       assert.match(res.stdout, /PASS {2}WORKBOOK\.md present/);
       assert.doesNotMatch(res.stdout, /WARN/);
       assert.match(res.stdout, /RESULT: PASS \(\d+ checks\)$/m);
+    }
+  }
+});
+
+test('check notifies v2.1 projects of v2.2 drift: WARN (exit 0), FAIL with --strict (exit 1)', () => {
+  const dir = freshProject();
+  const agents = path.join(dir, 'AGENTS.md');
+  const text = fs.readFileSync(agents, 'utf8');
+  assert.ok(text.includes('**OS Version:** v2.2\n'));
+  fs.writeFileSync(agents, text.replace('**OS Version:** v2.2\n', '**OS Version:** v2.1\n'));
+
+  const soft = run('check', dir);
+  assert.equal(soft.status, 0, soft.stdout);
+  assert.match(soft.stdout, /WARN {2}OS Version: v2\.1 \(latest is v2\.2; upgrade template files\)/);
+  assert.match(soft.stdout, /RESULT: PASS \(\d+ checks, 1 warning/);
+
+  const strict = run('check', dir, '--strict');
+  assert.equal(strict.status, 1, strict.stdout);
+  assert.match(strict.stdout, /FAIL {2}OS Version: v2\.1 \(latest is v2\.2; upgrade template files\)/);
+  assert.match(strict.stdout, /RESULT: FAIL \(1 of \d+ checks failed\)/);
+});
+
+test('fresh AGENTS.md and GEMINI.md teach all 3 execution modes and project000 doctor', () => {
+  const dir = freshProject();
+  for (const file of ['AGENTS.md', 'GEMINI.md']) {
+    const text = fs.readFileSync(path.join(dir, file), 'utf8');
+    for (const needle of ['Single Run', 'Independent Queue', 'Linked Mission', 'project000 doctor']) {
+      assert.ok(text.includes(needle), `${file} missing "${needle}"`);
     }
   }
 });
@@ -256,12 +284,12 @@ test('check WARNs on legacy v2.0 projects (exit 0) and FAILs them with --strict 
     const dir = freshProject();
     fs.rmSync(path.join(dir, 'WORKBOOK.md'));
     const agents = path.join(dir, 'AGENTS.md');
-    const text = fs.readFileSync(agents, 'utf8').replace('**OS Version:** v2.1\n', stamp ? `${stamp}\n` : '');
+    const text = fs.readFileSync(agents, 'utf8').replace('**OS Version:** v2.2\n', stamp ? `${stamp}\n` : '');
     fs.writeFileSync(agents, text);
 
     const soft = run('check', dir);
     assert.equal(soft.status, 0, soft.stdout);
-    assert.match(soft.stdout, stamp ? /WARN {2}OS Version: v2\.0 \(latest is v2\.1/ : /WARN {2}OS Version: unstamped/);
+    assert.match(soft.stdout, stamp ? /WARN {2}OS Version: v2\.0 \(latest is v2\.2/ : /WARN {2}OS Version: unstamped/);
     assert.match(soft.stdout, /WARN {2}WORKBOOK\.md missing/);
     assert.match(soft.stdout, /RESULT: PASS \(\d+ checks, 2 warnings\)/);
 
@@ -416,7 +444,7 @@ test('init --github initializes main, commits the template (never .env), and cre
 
   assert.equal(gitOut(dir, ['symbolic-ref', '--short', 'HEAD'], env).trim(), 'main');
   assert.equal(gitOut(dir, ['rev-list', '--count', 'HEAD'], env).trim(), '1');
-  assert.match(gitOut(dir, ['log', '-1', '--format=%s'], env), /^chore: initialize My Cool App! under Project 000 v2\.1$/m);
+  assert.match(gitOut(dir, ['log', '-1', '--format=%s'], env), /^chore: initialize My Cool App! under Project 000 v2\.2$/m);
   const tracked = gitOut(dir, ['ls-files'], env).trim().split('\n').sort();
   assert.deepEqual(tracked, [...MANIFEST].sort(), '.env must be ignored and untracked');
   assert.ok(fs.existsSync(path.join(dir, '.env')), 'existing .env is left untouched');

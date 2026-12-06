@@ -1,6 +1,6 @@
 # <Project Name> — Operating Rules
 
-**OS Version:** v2.1
+**OS Version:** v2.2
 **Source of Truth:** This Git repository.
 **Final Approver:** Human Owner.
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).
@@ -20,10 +20,13 @@ Declare surface, model (or unavailable), and role, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
 
 ## Workflow & Automation
-- **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` and `.handoff/reviewer.md`.
-- **Automated Switchboard:** `project000 run --pr` runs Builder → sandboxed `check`/tests → 1-round Codex review → PR with a **30-Second Learning Card** (on `VERDICT: PASS` only).
-- **Post-Merge Sync:** Run `project000 sync` after merging a PR to fast-forward `main` and safely prune merged local branches.
-- **Human Workbook:** Keep `WORKBOOK.md` current in Git and export styled Word (`.docx`) copies via `project000 workbook`.
+- **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` (single run) or `.handoff/queue/*.md` (multi-step runs).
+- **3 Execution Modes (Architect recommends the best fit before each job):**
+  1. **Single Run (`project000 run . --pr`):** One focused task or quick fix.
+  2. **Independent Queue (`project000 queue . --pr --on-fail stash`):** 2–5 unrelated tasks while you work or sleep → separate PRs + Morning Coffee Digest.
+  3. **Linked Mission (`project000 queue . --mission-branch feat/... --pr`):** 2–5 dependent steps (`A → B → C`) auto-rolling on 1 feature branch into 1 combined PR; stops cleanly on any fail.
+- Every run: Builder → sandboxed `check`/tests → 1-round Codex review → PR with a **30-Second Learning Card** (on `VERDICT: PASS` only).
+- **Diagnostics, Sync & Setup:** Run `project000 logs --failures` to read saved blockers off disk (zero Terminal copy-paste), `project000 doctor` to verify tools, `project000 sync` after merges, and `project000 workbook --both` for Word `.docx` exports.
 
 ## Boundaries
 - Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).

@@ -1,6 +1,6 @@
 # Project 000 — Operating Rules
 
-**OS Version:** v2.1
+**OS Version:** v2.2
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
@@ -42,6 +42,7 @@ Discussion or planning never authorizes execution. David separately approves:
 - **Evidence Over Vibe:** Cite real command output, line counts, and test passes. Label unverified items explicitly as `Not verified`.
 - **Honest Model Checker:** If any model (Gemini, Claude, or Codex) slows down, bloats output, or misses instructions, flag it immediately via `.agents/skills/model-audit/SKILL.md`.
 - **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` and `.handoff/reviewer.md` (or an artifact path) so David triggers seats with one short line instead of giant copy-paste.
+- **3 Execution Modes:** Single Run (`project000 run . --pr`) · Independent Queue (`project000 queue . --pr --on-fail stash`) · Linked Mission (`project000 queue . --mission-branch <feat/...> --pr`). Diagnose with `project000 logs --failures` and `project000 doctor`.
 
 ## Security & Tone Pointers
 
