@@ -1,6 +1,6 @@
 # <Project Name> — Project Workbook
 
-**Version:** v1.0 · **Last Updated:** YYYY-MM-DD · **OS Version:** v2.1
+**Version:** v1.0 · **Last Updated:** YYYY-MM-DD · **OS Version:** v2.2
 
 > **In short.** Write one or two plain-English sentences describing what <Project Name> does, who it helps, and why it exists.
 
@@ -19,7 +19,7 @@ State the fixed North Star for <Project Name> in two or three plain sentences. K
 ## 3. Where It Stands
 
 > **Where it stands · YYYY-MM-DD.**
-> - [x] Repository initialized under Project 000 v2.1
+> - [x] Repository initialized under Project 000 v2.2
 > - [ ] Core MVP milestone delivered and verified
 >
 > *A tick means a file or command receipt proves it; an empty box is work, not a wish.*

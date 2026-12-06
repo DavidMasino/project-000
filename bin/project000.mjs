@@ -22,7 +22,7 @@ const TEMPLATE_MANIFEST = [
   'TASKS.md',
   'WORKBOOK.md',
 ];
-const OS_VERSION = '2.1';
+const OS_VERSION = '2.2';
 const LAYER1 = ['AGENTS.md', 'PROFILE.md', 'STATUS.md', 'TASKS.md', 'GEMINI.md', 'CLAUDE.md'];
 const LAYER2 = ['SECURITY.md', 'DECISIONS.md'];
 const LAYER1_MAX_LINES = 200;
@@ -30,7 +30,7 @@ const GITIGNORE_REQUIRED = ['.env', '.env.*', '.handoff/'];
 const GIT_IGNORE_PROBES = ['.env', '.env.local', '.handoff/probe.md']; // synthetic paths, never created
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
-const HELP = `project000 — Project 000 v2.1 CLI
+const HELP = `project000 — Project 000 v2.2 CLI
 
 Usage:
   project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force] [--github] [--repo <slug>]
@@ -40,6 +40,7 @@ Usage:
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
+  project000 doctor [target-dir] [--json]
   project000 --help
 
 Commands:
@@ -98,7 +99,11 @@ Commands:
           (zero dependencies, cross-platform). Default: <target-dir>/exports/<Slug>_Workbook.docx.
           --out <path>            Exact output path (with --both, the dark edition gets a _dark sibling).
           --dark                  Dark edition only.   --both   Light + dark editions.
-          --dry-run               Print planned outputs only: zero file writes.`;
+          --dry-run               Print planned outputs only: zero file writes.
+  doctor  Machine & setup readiness check (zero network): node >= 22 and git are REQUIRED (FAIL → exit 1);
+          gh (+ auth), claude, codex, and srt are recommended (WARN only). Prints a 1-line fix per issue.
+          [target-dir]            Also run "check <target-dir> --strict" (symlinked targets refused).
+          --json                  Print { ok, checks, env } as a single JSON object.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -401,7 +406,7 @@ function check(argv) {
   record(missing2.length === 0, `Layer 2 files present${missing2.length ? ` — missing: ${missing2.join(', ')}` : ''}`);
 
   if (has('WORKBOOK.md')) record(true, 'WORKBOOK.md present');
-  else warn('WORKBOOK.md missing (recommended in v2.1; required with --strict)');
+  else warn('WORKBOOK.md missing (recommended in v2.2; required with --strict)');
 
   if (has('AGENTS.md')) {
     const m = fs.readFileSync(path.join(target, 'AGENTS.md'), 'utf8').match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m);
@@ -497,6 +502,10 @@ async function main(argv) {
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');
       return exportWorkbook(rest);
+    }
+    if (cmd === 'doctor') {
+      const { runDoctor } = await import('../lib/doctor.mjs');
+      return runDoctor(rest);
     }
   } catch (err) {
     return fail(err.message);
