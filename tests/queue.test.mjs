@@ -425,6 +425,157 @@ fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
   assert.match(fs.readFileSync(t.digestFile, 'utf8'), /\| b\.md \| feat\/queue-b \| SKIPPED \|/);
 });
 
+test('--mission-branch pre-flight + --dry-run: rejects stash/main/blank/unmerged branch; prints the linked plan with zero writes', () => {
+  const s = setup();
+  const q = (...extra) => s.cli('queue', s.repo, '--sandbox', 'none', ...extra);
+  const expectFail = (res, re, label) => {
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, re, label);
+  };
+  // Brief branch: frontmatter is ignored in mission mode, so duplicates do not error.
+  s.writeBriefs({ '01-a.md': '---\nbranch: feat/same\n---\n# A\n', '02-b.md': '---\nbranch: feat/same\nmax_rounds: 1\n---\n# B\n' });
+
+  expectFail(q('--mission-branch', 'feat/m', '--on-fail', 'stash', '--dry-run'), /--mission-branch cannot be combined with --on-fail stash/, 'stash');
+  expectFail(q('--mission-branch', 'main', '--dry-run'), /--mission-branch main is forbidden/, 'main');
+  expectFail(q('--mission-branch', '   ', '--dry-run'), /--mission-branch requires a non-empty feature branch name/, 'blank');
+  expectFail(q('--mission-branch', 'feat/bad name', '--dry-run'), /invalid --mission-branch name/, 'whitespace');
+
+  s.g(['checkout', '-q', '-b', 'feat/mission-old']);
+  fs.writeFileSync(path.join(s.repo, 'old.txt'), 'old\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'unmerged']);
+  s.g(['checkout', '-q', 'main']);
+  for (const extra of [['--dry-run'], ['--pr', '--no-sync']]) {
+    expectFail(q('--mission-branch', 'feat/mission-old', ...extra), /refused: --mission-branch feat\/mission-old already has 1 pre-existing unmerged commit\(s\) vs main/, `unmerged ${extra}`);
+  }
+
+  const before = fs.readdirSync(s.queueDir).sort();
+  const dry = q('--mission-branch', ' feat/mission-dry ', '--pr', '--dry-run');
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  assert.match(dry.stdout, /^ {2}mode {8}linked mission \(feat\/mission-dry\)$/m);
+  assert.match(dry.stdout, /^ {2}PR mode {5}enabled \(one combined PR after every step PASSes\)$/m);
+  assert.match(dry.stdout, /^ {2}1\. 01-a\.md → feat\/mission-dry$/m);
+  assert.match(dry.stdout, /^ {2}2\. 02-b\.md → feat\/mission-dry$/m);
+  assert.match(dry.stdout, /test cmd {3}\(none\) · max rounds 1/);
+  const indep = s.cli('queue', s.repo, '--sandbox', 'none', '--dry-run', '--dir', s.queueDir);
+  assert.equal(indep.status, 1, 'independent mode still rejects duplicate brief branches');
+
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(s.g(['branch', '--list', 'feat/mission-dry']), '');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), before);
+  assert.equal(fs.existsSync(s.digestFile), false);
+  assert.equal(fs.existsSync(s.logFile), false);
+});
+
+const LEARN = (tag) => `console.log('LEARNING_WHAT: ${tag} added\\nLEARNING_HOW: ${tag} how\\nLEARNING_WHY: ${tag} why\\nLEARNING_WATCH: ${tag} watch');`;
+const MISSION_CLAUDE = `if (stdin.includes('STEP-FOUNDATION')) {
+  fs.writeFileSync('foundation.txt', 'base\\n');
+  ${LEARN('foundation')}
+} else if (stdin.includes('STEP-CONSUMER')) {
+  // Step 2 must see Step 1 already COMMITTED on the mission branch.
+  const r = spawnSync('git', ['cat-file', '-e', 'HEAD:foundation.txt']);
+  if (r.status !== 0) { console.error('foundation.txt is not committed'); process.exit(3); }
+  fs.writeFileSync('consumer.txt', 'uses ' + fs.readFileSync('foundation.txt', 'utf8'));
+  ${LEARN('consumer')}
+} else {
+  fs.writeFileSync('out-' + n + '.txt', 'builder ' + n + '\\n');
+}`;
+
+test('linked mission happy path: step 2 builds on step 1 commit; one push + ONE combined PR with both Learning Cards', () => {
+  const s = setup({ remote: true, claude: MISSION_CLAUDE });
+  s.writeBriefs({
+    '01-foundation.md': '# Foundation\n\n## Objective\nSTEP-FOUNDATION: create foundation.txt.\n',
+    '02-consumer.md': '---\nbranch: feat/ignored\n---\n# Consumer\n\n## Objective\nSTEP-CONSUMER: read foundation.txt, write consumer.txt.\n',
+  });
+  const mainSha = s.g(['rev-parse', 'main']);
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-ab', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2, 'each step built exactly once');
+  assert.equal(s.count('gh'), 1, 'exactly one combined PR');
+
+  const b = 'feat/mission-ab';
+  assert.equal(s.g(['rev-list', '--count', `main..${b}`]), '2');
+  assert.equal(s.g(['merge-base', 'main', b]), mainSha);
+  assert.equal(s.g(['show', '--name-only', '--format=', `${b}~1`]), 'foundation.txt');
+  assert.equal(s.g(['show', '--name-only', '--format=', b]), 'consumer.txt');
+  assert.deepEqual(s.g(['log', '--format=%s', `main..${b}`]).split('\n'), ['Consumer', 'Foundation']);
+  assert.equal(s.g(['rev-parse', `refs/heads/${b}`], s.remoteDir), s.g(['rev-parse', b]), 'pushed once');
+  assert.equal(s.g(['branch', '--list', 'feat/ignored']), '', 'brief branch: is ignored');
+  assert.equal(s.g(['rev-parse', 'main']), mainSha);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), b);
+  assert.equal(s.g(['status', '--porcelain']), '');
+
+  const gh = s.argsOf('gh', 1);
+  assert.deepEqual(gh.slice(0, 4), ['pr', 'create', '--title', 'feat: mission feat/mission-ab (2 steps)']);
+  assert.deepEqual(gh.slice(-2), ['--head', b]);
+  const body = gh[5];
+  assert.match(body, /\*\*Mission Branch:\*\* `feat\/mission-ab`/);
+  assert.match(body, /\| STEP \| BRIEF \| COMMIT \| ROUNDS \| VERDICT \|/);
+  assert.match(body, /### Step 1 · 01-foundation\.md\n- \*\*What changed:\*\* foundation added[\s\S]*\*\*Watch out for:\*\* foundation watch/);
+  assert.match(body, /### Step 2 · 02-consumer\.md\n- \*\*What changed:\*\* consumer added[\s\S]*\*\*Watch out for:\*\* consumer watch/);
+  assert.match(body, /Opened by `project000 queue --mission-branch` — David gives the final merge GO\.$/);
+
+  const entries = s.runs();
+  assert.deepEqual(entries.map((e) => [e.brief, e.branch, e.verdict, e.pr_url]), [
+    ['01-foundation.md', b, 'PASS', null], ['02-consumer.md', b, 'PASS', null],
+  ]);
+  assert.deepEqual(fs.readdirSync(s.queueDir), ['done']);
+  assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')).sort(), ['01-foundation.md', '02-consumer.md']);
+  const digest = fs.readFileSync(s.digestFile, 'utf8');
+  const url = 'https://github.com/example/repo/pull/1';
+  assert.match(digest, /- \*\*Mode:\*\* linked mission \(`feat\/mission-ab`\)/);
+  assert.match(digest, new RegExp(`- \\*\\*Combined PR:\\*\\* ${url}`));
+  const tip = s.g(['rev-parse', '--short', b]);
+  assert.match(digest, new RegExp(`\\| 02-consumer\\.md \\| feat/mission-ab \\| PASS \\| 1/2 \\| commit ${tip} · ${url} \\|`));
+  assert.match(digest, /PASS 2 · FAIL\/NEEDS_DAVID 0 · SKIPPED 0/);
+  assert.match(digest, /\*\*NEXT:\*\* Review combined PR/);
+});
+
+test('linked mission mid-chain failure: step 1 commit kept, step 2 WIP kept, step 3 SKIPPED, zero push/PR, exit 1', () => {
+  const s = setup({ remote: true, codex: BODIES.codex(['VERDICT: PASS', 'VERDICT: FAIL\n1. BLOCKER-MID: nope']) });
+  s.writeBriefs({ '01-ok.md': brief('OK'), '02-fail.md': brief('Fail'), '03-after.md': brief('After') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-stop', '--pr', '--max-rounds', '1');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2, 'step 3 never runs');
+  assert.equal(s.count('gh'), 0);
+  const b = 'feat/mission-stop';
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), b);
+  assert.equal(s.g(['rev-list', '--count', `main..${b}`]), '1');
+  assert.equal(s.g(['show', '--name-only', '--format=', b]), 'out-1.txt', 'step 1 commit kept');
+  assert.equal(s.g(['status', '--porcelain']), '?? out-2.txt', 'step 2 WIP left intact');
+  assert.notEqual(s.gitRaw(['rev-parse', '--verify', '--quiet', `refs/heads/${b}`], s.remoteDir).status, 0, 'nothing pushed');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['02-fail.md', '03-after.md', 'done']);
+  assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')), ['01-ok.md']);
+  assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS', 'NEEDS_DAVID']);
+  const digest = fs.readFileSync(s.digestFile, 'utf8');
+  assert.match(digest, /PASS 1 · FAIL\/NEEDS_DAVID 1 · SKIPPED 1/);
+  assert.match(digest, /- \*\*Combined PR:\*\* not opened \(mission did not finish\)/);
+  assert.match(digest, /\| 02-fail\.md \| feat\/mission-stop \| NEEDS_DAVID \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-MID: nope \|/);
+  assert.match(digest, /\| 03-after\.md \| feat\/mission-stop \| SKIPPED \| - \| SKIPPED: queue halted at 02-fail\.md \(NEEDS_DAVID\) \|/);
+  assert.match(digest, /\*\*NEXT:\*\* Mission stopped at 02-fail\.md \(NEEDS_DAVID\) on feat\/mission-stop/);
+});
+
+test('linked mission: a stale 0-ahead local mission branch is recreated from the latest main before step 1', () => {
+  const s = setup({ remote: true });
+  s.g(['branch', 'feat/mission-stale']);
+  const oldSha = s.g(['rev-parse', 'feat/mission-stale']);
+  fs.writeFileSync(path.join(s.repo, 'base-marker.txt'), 'newer base\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'advance main']);
+  s.g(['push', '-q', 'origin', 'main']);
+  const mainSha = s.g(['rev-parse', 'main']);
+  assert.notEqual(mainSha, oldSha);
+  s.writeBriefs({ 'solo.md': brief('Solo Step') });
+
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-stale', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('gh'), 1);
+  assert.equal(s.argsOf('gh', 1)[3], 'Solo Step', 'single-step mission PR uses the brief title');
+  assert.equal(s.g(['rev-parse', 'feat/mission-stale^']), mainSha, 'mission branch freshly cut from current main');
+  assert.equal(s.g(['show', 'feat/mission-stale:base-marker.txt']), 'newer base');
+});
+
 test('local-only PASS (no --pr): brief #1 PASS keeps uncommitted WIP and halts before brief #2', () => {
   const s = setup();
   s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS } from '../lib/sandbox.mjs';
-import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter } from '../lib/runner.mjs';
+import { parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -483,6 +483,39 @@ test('--pr: a git/PR step failure after Codex PASS logs PR_ERROR (never PASS) wi
   assert.equal(failures.status, 0, failures.stderr);
   assert.match(failures.stdout, /PR_ERROR/);
   assert.match(failures.stdout, /ISSUE {5}gh pr create failed: gh: authentication required/);
+});
+
+test('isGitAuthError: matches credential/prompt failures only', () => {
+  for (const t of [
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    'remote: Invalid username or password.\nfatal: Authentication failed for https://x',
+    'git@github.com: Permission denied (publickey).',
+  ]) assert.equal(isGitAuthError(t), true, t);
+  for (const t of ['', null, ' ! [rejected] main -> main (non-fast-forward)', 'fatal: repository not found']) assert.equal(isGitAuthError(t), false, String(t));
+});
+
+test('non-interactive git guard: git runs with GIT_TERMINAL_PROMPT=0; a push auth failure logs PR_ERROR with the gh auth setup-git hint', () => {
+  const s = setup();
+  // Fake `fake::` remote transport: records the env it was spawned with, then fails like a missing credential.
+  // (No PRELUDE: a remote helper must not block reading stdin until EOF.)
+  fs.writeFileSync(path.join(s.binDir, 'git-remote-fake'), `#!${NODE}
+require('node:fs').writeFileSync(require('node:path').join(process.env.MOCK_STATE, 'helper.env'), String(process.env.GIT_TERMINAL_PROMPT));
+process.stderr.write("fatal: could not read Username for 'https://github.com': terminal prompts disabled\\n");
+process.exit(128);
+`, { mode: 0o755 });
+  s.env.PATH = `${s.binDir}${path.delimiter}${s.env.PATH}`;
+  delete s.env.GIT_TERMINAL_PROMPT; // prove the runner sets it, not the caller
+  s.g(['remote', 'add', 'origin', 'fake::nowhere']);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/push-auth', '--sandbox', 'none', '--pr', '--no-sync');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(fs.readFileSync(path.join(s.state, 'helper.env'), 'utf8'), '0', 'git push ran with GIT_TERMINAL_PROMPT=0');
+  assert.match(res.stdout, /NOW {4}PR_ERROR after 1\/\d round\(s\)/);
+  assert.match(res.stdout, /ISSUE {2}git push failed: .*\(hint: run 'gh auth setup-git' and retry\)/);
+  assert.equal(s.count('gh'), 0, 'no PR attempted after a failed push');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PR_ERROR');
+  assert.match(entry.issue, /^git push failed: .*\(hint: run 'gh auth setup-git' and retry\)$/);
+  assert.equal(entry.last_blockers, entry.issue);
 });
 
 test('parseLearningCard: 4 fields (bold/bullets), last occurrence wins, >240 chars truncated, absent → null', () => {

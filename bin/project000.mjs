@@ -82,6 +82,11 @@ Commands:
           --model-build <model>   Overrides brief model_build / env PROJECT000_MODEL_BUILD.
           --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
           --no-sync               Skip fetch + fast-forward of main/master before each brief.
+          --mission-branch <feat/...>
+                                  Linked Mission: run the briefs as dependent steps (A → B → C) on ONE branch cut
+                                  fresh from main/master; each PASS is committed before the next step starts, any
+                                  failure stops the chain (WIP left in place). With --pr: one push + ONE combined PR
+                                  with every step's Learning Card. Ignores brief branch:; refuses --on-fail stash.
           --dry-run               Print the batch plan only: zero Git/file writes, zero claude/codex/gh calls.
   logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).
           --verbose, -v           Also print ISSUE + BLOCKERS detail for runs that recorded them.
