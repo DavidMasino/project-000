@@ -110,7 +110,7 @@ test('upgrade --dry-run on a legacy v2.2 repo previews UPDATEs with zero writes'
   const before = snapshot(d);
   const r = cli(['upgrade', d, '--dry-run']);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /v2\.2 → v2\.3\.0/);
+  assert.match(r.stdout, /v2\.2 → v2\.3\.1/);
   assert.match(r.stdout, /UPDATE\s+AGENTS\.md/);
   assert.match(r.stdout, /UPDATE\s+GEMINI\.md/);
   assert.match(r.stdout, /UP-TO-DATE\s+CLAUDE\.md/);
@@ -134,7 +134,7 @@ test('upgrade applies Zone 1 only, preserves identity, never commits, is idempot
 
   const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
   assert.match(agents, /^# Solar Lab — Operating Rules$/m);
-  assert.match(agents, /^\*\*OS Revision:\*\* 2\.3\.0$/m);
+  assert.match(agents, /^\*\*OS Revision:\*\* 2\.3\.1$/m);
   assert.match(agents, /^\*\*Final Approver:\*\* Ada Lovelace\.$/m);
   assert.match(agents, /Zero-Amnesia Capture Law/);
   assert.match(fs.readFileSync(path.join(d, 'PROFILE.md'), 'utf8'), /^# Ada Lovelace — Partner Profile/);
@@ -167,7 +167,7 @@ test('upgrade is idempotent on a clean repo (all UP-TO-DATE, status up-to-date)'
   const r = upgradeRepo(d);
   assert.equal(r.status, 'up-to-date', r.error);
   assert.ok(r.files.every((f) => f.action === 'up-to-date'));
-  assert.equal(r.fromVersion, '2.3.0');
+  assert.equal(r.fromVersion, '2.3.1');
 });
 
 test('idempotency compares raw bytes: invalid UTF-8 in a Zone 1 file is rewritten, never reported up-to-date', () => {
@@ -289,7 +289,7 @@ test('self-repo protection: explicit target refused; --all skips Project 000 and
   assert.equal(all.status, 0, all.stderr);
   assert.match(all.stdout, /^SKIP {2}.* \(Project 000 source repo\)$/m);
   assert.match(all.stdout, /UPDATE\s+AGENTS\.md/);
-  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.0$/m);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.1$/m);
   assert.equal(fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8'), agentsBefore, 'Project 000 AGENTS.md untouched');
 
   git(d, 'add', '-A');
@@ -298,14 +298,14 @@ test('self-repo protection: explicit target refused; --all skips Project 000 and
   assert.equal(json.status, 0, json.stderr);
   const data = JSON.parse(json.stdout);
   assert.equal(data.dry_run, false);
-  assert.equal(data.cli_version, '2.3.0');
+  assert.equal(data.cli_version, '2.3.1');
   assert.deepEqual(data.results.map((x) => x.status), ['skipped-self', 'up-to-date']);
 
   const empty = cli(['upgrade', '--all'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
   assert.equal(empty.status, 0, empty.stderr);
   assert.match(empty.stdout, /No registered projects/);
   const emptyJson = cli(['upgrade', '--all', '--json', '--dry-run'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
-  assert.deepEqual(JSON.parse(emptyJson.stdout), { dry_run: true, cli_version: '2.3.0', results: [] });
+  assert.deepEqual(JSON.parse(emptyJson.stdout), { dry_run: true, cli_version: '2.3.1', results: [] });
 });
 
 test('security & input guards: symlinks, uninitialized dirs, bad args → exit 1 with zero writes', () => {
@@ -370,13 +370,13 @@ test('--json single target is clean parseable JSON; --name overrides Project Nam
   assert.equal(dry.status, 0, dry.stderr);
   const data = JSON.parse(dry.stdout);
   assert.equal(data.dry_run, true);
-  assert.equal(data.cli_version, '2.3.0');
+  assert.equal(data.cli_version, '2.3.1');
   assert.equal(data.results.length, 1);
   const [res] = data.results;
   assert.equal(res.status, 'dry-run');
   assert.equal(res.projectName, 'Solar Lab');
   assert.equal(res.fromVersion, '2.2');
-  assert.equal(res.toVersion, '2.3.0');
+  assert.equal(res.toVersion, '2.3.1');
   assert.equal(res.error, null);
   assert.deepEqual(res.files.map((f) => f.rel), ZONE1_FILES);
   assert.equal(res.files.find((f) => f.rel === 'AGENTS.md').action, 'update');

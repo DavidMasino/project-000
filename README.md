@@ -18,14 +18,14 @@
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/VERSION-v2.3.0-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.0" />
+  <img src="https://img.shields.io/badge/VERSION-v2.3.1-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.1" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
 </p>
 
 <p align="center">
-  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
+  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3.1)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
 </p>
 
 ---
@@ -41,6 +41,8 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
 6. **Mission Studio v2.3 & OS update alerts:** `project000 studio` opens a local visual cockpit on `127.0.0.1` (Dark/Day themes, Gear 1/2/3 launcher with a live 5-step progress rail, Cycles & Weeks), and `project000 whats-new` shows exactly which OS releases your repo is behind on.
 7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` and everything — `init`, `run`, `queue`, review, logs — runs 100% locally with zero GitHub access.
+8. **Red-team the plan before any code (`v2.3.1`):** `project000 plan-review` runs a risk-gated, read-only Codex check on the brief and saves a **15-Second Plan Check Card** — before a single line is written.
+9. **Opt-in OS upgrades without losing your rules (`v2.3.1`):** `project000 upgrade` syncs only Zone 1 OS rule files and keeps your `<!-- PROJECT-SPECIFIC -->` blocks intact.
 
 ---
 
@@ -53,6 +55,14 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
     <img src="assets/diagrams/01-zero-layer-seats.png" alt="The Zero Layer & 4 Seats — Human Final GO above Architect, Builder, and Single-Pass Reviewer" width="100%" />
   </picture>
 </p>
+
+- **Boss (David):** vision, priorities, and the final GO on every write, Git action, spend, or deploy.
+- **Architect (Antigravity · Gemini):** bounded plans and complete, zero-placeholder briefs.
+- **Builder (Claude Code):** implements the approved brief and returns real diffs and test receipts.
+- **Reviewer (Codex):** **Single-Pass Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
+- **Adaptive Builder Rule:** for small, obvious, low-risk steps — and only with the owner's explicit GO — the Architect may build directly; the result is labeled `Self-verified (no independent review)` or routed to Codex for confirmation.
+- **Zero-Amnesia Capture Law:** any idea, fix, rule, or roadmap item locked in chat gets a 1-click GO to land in `TASKS.md` or `DECISIONS.md` — nothing agreed lives only in chat.
+- **Release Sync Law:** no milestone ships until code/version stamps, docs/Workbook, and public visuals move together.
 
 ---
 
@@ -86,9 +96,11 @@ npm link
 
 ---
 
-## Quickstart (`project000` v2.3 CLI)
+## Quickstart (`project000` v2.3.1 CLI — all 12 commands)
 
 > **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below to run 100% locally with zero GitHub access.
+>
+> **Fixed 4-word Gear 1 command:** put `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, and `model_review` in YAML frontmatter at the top of `.handoff/builder.md`, then just run `project000 run . --pr` every time (explicit flags still win).
 
 ```bash
 # 1. Check your machine & setup (node >= 22 + git required; gh, claude, codex, srt recommended)
@@ -104,15 +116,18 @@ project000 init ../my-app --name "My App" --github
 # 4. Verify repo hygiene (Layer 1 <= 200 lines, .gitignore, zero tracked secrets, v2.2 check)
 project000 check ../my-app --strict
 
-# 5. Run the automated Switchboard: Builder → srt sandbox check/tests → Codex Single-Pass Review (Max 2 Attempts)
-#    Swap models freely via --model-build / --model-review (or env PROJECT000_MODEL_BUILD / REVIEW)
-project000 run ../my-app --brief .handoff/builder.md --branch feat/my-task --test-cmd "npm test" --pr
+# 5. Pre-Build Plan Review (risky or multi-file briefs only): 1-pass read-only Codex red-team of the brief
+#    → 15-Second Plan Check Card in .handoff/plan-review.md. 3 Anti-Hypnosis Guardrails: 1 pass only,
+#    max 3 blockers, and the Architect triages each one ACCEPT / REJECT / DEFER before any code is written
+project000 plan-review ../my-app
 
-# 6. Run an overnight queue of independent briefs (.handoff/queue/*.md) → separate PRs + Morning Coffee Digest
+# 6. Run the automated Switchboard: Builder → srt sandbox check/tests → Codex Single-Pass Review (Max 2 Attempts)
+#    Fixed command: settings come from .handoff/builder.md frontmatter (or pass --branch / --test-cmd / --model-* flags)
+project000 run ../my-app --pr
+
+# 7. Run an overnight queue of independent briefs (.handoff/queue/*.md) → separate PRs + Morning Coffee Digest
+#    Linked Mission variant: add --mission-branch feat/my-mission → ONE branch, ONE combined PR, stops on first failure
 project000 queue ../my-app --pr --test-cmd "npm test" --on-fail stash
-
-# 7. Linked Mission: dependent briefs (A → B → C) on ONE branch → ONE combined PR, stops on first failure
-project000 queue ../my-app --mission-branch feat/my-mission --pr --test-cmd "npm test"
 
 # 8. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
 project000 sync ../my-app
@@ -126,8 +141,14 @@ project000 logs ../my-app --failures --limit 5
 # 11. Open Mission Studio v2.3 — local visual cockpit on 127.0.0.1 (Gear 1/2/3 launcher, Cycles & Weeks)
 project000 studio
 
-# 12. See which Project 000 OS releases this repo is behind on (read-only, never modifies files)
+# 12a. What's new: concise latest-release highlights by default (read-only); --all shows full history
 project000 whats-new ../my-app
+
+# 12b. Opt-in OS upgrade: preview, then apply. Syncs Zone 1 OS rule files only, keeps Project Name, Owner Name,
+#      and <!-- PROJECT-SPECIFIC --> ... <!-- /PROJECT-SPECIFIC --> blocks; never touches Zone 2 Project Brain
+#      (STATUS/TASKS/DECISIONS/WORKBOOK) or Zone 3 App Code. --all upgrades every registered repo.
+project000 upgrade ../my-app --dry-run
+project000 upgrade ../my-app
 ```
 
 ---
@@ -144,7 +165,7 @@ project000 whats-new ../my-app
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.0`, explicit gates, and operating laws (incl. Release Sync Law) |
+| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.1`, explicit gates, and operating laws (incl. Adaptive Builder, Zero-Amnesia Capture & Release Sync Laws) |
 | `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Architect and Builder seats |
 | `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
 | `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
@@ -153,7 +174,7 @@ project000 whats-new ../my-app
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep CLI (`init`, `check`, `doctor`, `run`, `queue`, `logs`, `sync`, `workbook`, `studio`, `whats-new`), Switchboard, sandbox & native OOXML builder |
+| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep 12-command CLI (`init`, `check`, `doctor`, `plan-review`, `run`, `queue`, `logs`, `sync`, `workbook`, `studio`, `whats-new`, `upgrade`), Switchboard, sandbox & native OOXML builder |
 | `project-template/` | **Starter Kit** | Canonical 12-file v2.2 template stamped onto every new project |
 | `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
@@ -165,6 +186,10 @@ project000 whats-new ../my-app
 - **Private by default:** `project000 init --github` ALWAYS creates a `--private` repository — you decide later if a project goes public.
 - **Symlink & tamper defense:** `init`, `run`, and `workbook` refuse symlinks (`lstatSync` + `O_NOFOLLOW`), and `run` hashes the working tree around Codex to abort on any reviewer tampering (`REVIEWER_TAMPER`).
 - **Max 2 Attempts:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human (`NEEDS_DAVID`) instead of looping endlessly.
+- **Test-Tampering Audit:** Codex rejects any diff that dodges tests — `.skip`, `@Disabled`, early-return guards, excluded files, or weakened assertions.
+- **Cryptographic Audit Integrity:** every `PASS` logs the full SHA-256 `reviewed_hash` plus the 40-character `commit_sha`; every `REVIEWER_TAMPER` logs `reviewed_hash: null` plus forensic `tamper_before_hash` / `tamper_after_hash` so you can see exactly what changed.
+- **Pre-Build Anti-Hypnosis Guardrails:** `plan-review` is read-only, 1 pass only, max 3 blockers, and every blocker gets an Architect `ACCEPT / REJECT / DEFER` call — no endless plan ping-pong.
+- **Upgrade fence:** `project000 upgrade` is opt-in, writes only Zone 1 OS rule files, refuses dirty Zone 1 files without `--force`, and never stages, commits, or pushes.
 
 ---
 
@@ -174,7 +199,8 @@ project000 whats-new ../my-app
 - **`v2.1` Living Workbooks & Public Kit** — 13-Part Master Book ([WORKBOOK.md](WORKBOOK.md)), 6 code-rendered Light/Dark diagrams, native zero-dep Word Premium Style v3.1 `.docx` exporter (`workbook`), `check --strict`, anti-amnesia model logbook, MIT license, GitHub Actions CI, and private-by-default `init --github`. *(Complete)*
 - **`v2.2` Overnight Queues & Day-1 Onboarding** — Independent Queue (`project000 queue --on-fail stash`), zero-copy-paste failure blockers in `runs.jsonl` / `logs --failures`, Linked Mission chains (`--mission-branch`), and the Day-1 Onboarding Kit (`project000 doctor`, v2.2 Smart Architect templates, [ONBOARDING.md](ONBOARDING.md)). *(Complete)*
 - **`v2.3` Mission Studio (`project000 studio`) & Release Sync** — Google AI Studio–style Dark/Day cockpit on `127.0.0.1` (Developer View toggle, collapsible panels), Gear 1/2/3 launcher with live 5-step progress rail, Cycles & Weeks with Pull/Roll + Weekly Review, `whats-new` OS update alerts, unified Single-Pass Review · Max 2 Attempts vocabulary, and the Release Sync Law. *(Complete)*
-- **`v2.4+` Next** — Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge. *(Planned)*
+- **`v2.3.1` CLI Foundation Hardening** — Pre-Build Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails, fixed-command `project000 run . --pr` frontmatter, opt-in `project000 upgrade` with `<!-- PROJECT-SPECIFIC -->` preservation, concise `whats-new`, forensic `tamper_before_hash` / `tamper_after_hash`, Adaptive Builder rule, and Zero-Amnesia Capture Law. *(Complete)*
+- **`v2.4+` Next** — Mission Studio Weekly Pattern Reflection (learning from logged crew mistakes), Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge. *(Planned)*
 
 ---
 

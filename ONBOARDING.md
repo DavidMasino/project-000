@@ -1,6 +1,6 @@
 # Project 000 — Day-1 Onboarding Guide
 
-**Version:** Project 000 `v2.3.0`
+**Version:** Project 000 `v2.3.1`
 
 This guide takes you from zero to your first approved task. It works whether you are starting a brand-new project or bringing over an existing repo you have been building with Claude, Codex, or another tool.
 
@@ -41,6 +41,8 @@ gh auth login && gh auth setup-git
 git clone https://github.com/DavidMasino/project-000.git && cd project-000 && npm link
 ```
 
+`npm link` makes `project000` a global command (no packages are installed — Project 000 has zero dependencies). From then on, inside **any** repo you can type clean commands like `project000 check .` or the fixed Gear 1 command `project000 run . --pr` — no long paths. When you `git pull` inside the `project-000` folder, every repo picks up the new CLI engine automatically.
+
 **Step 5 · Run the doctor.** It checks your setup in about a second, with zero network calls:
 
 ```bash
@@ -57,11 +59,39 @@ project000 doctor
 
 Every warning prints a one-line fix. You can start planning with only the required tools and add the rest when you're ready for automated runs.
 
-**Step 6 · Check for OS updates.** If `doctor` or `check` shows an update notice, see what's new (read-only, never changes your files):
+**Step 6 · Check for OS updates.** If `doctor` or `check` shows an update notice, see what's new (read-only, never changes your files). It shows only the latest release's highlights; add `--all` for the full history:
 
 ```bash
 project000 whats-new .
 ```
+
+**Step 7 · (Optional) Upgrade your OS rules.** Upgrades are always opt-in. Preview first — nothing is written:
+
+```bash
+project000 upgrade . --dry-run
+```
+
+If the preview looks right, apply it:
+
+```bash
+project000 upgrade .
+```
+
+What `upgrade` touches, in plain English:
+
+- **Zone 1 · OS Rules** (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `PROFILE.md`, `.github/pull_request_template.md`) — refreshed from the latest template. Your Project Name, Owner Name, and anything inside `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` blocks are kept.
+- **Zone 2 · Project Brain** (`STATUS.md`, `TASKS.md`, `DECISIONS.md`, `WORKBOOK.md`, and friends) — never touched.
+- **Zone 3 · App Code** — never touched.
+
+**Keep your custom rules safe:** wrap any repo-specific rule you added to a Zone 1 file like this (each marker on its own line) so upgrades never wipe it:
+
+```markdown
+<!-- PROJECT-SPECIFIC -->
+- Always run the data-validation script before any merge.
+<!-- /PROJECT-SPECIFIC -->
+```
+
+`upgrade` never stages, commits, or pushes — you review the diff and commit it yourself.
 
 ---
 
@@ -178,11 +208,41 @@ The `.docx` files go to `exports/`. Git keeps `WORKBOOK.md` as the source of tru
 
 ---
 
-## 5. The 3 Ways of Working (Your Architect Advises Which One Fits)
+## 5. Pre-Build Plan Review — Sanity-Check the Plan Before Any Code
+
+For risky or multi-file briefs only (skip it for small, obvious tasks), ask Codex to red-team the plan **before** anything gets built:
+
+```bash
+project000 plan-review .
+```
+
+It reads `.handoff/builder.md` against your real repo — read-only, zero writes to your code, zero branches, zero PRs — and saves a **15-Second Plan Check Card** to `.handoff/plan-review.md`.
+
+The **3 Anti-Hypnosis Guardrails** keep it from turning into endless debate:
+
+1. **1 pass only** — one review, never a loop.
+2. **Max 3 blockers** — only the issues that truly matter.
+3. **Architect triage** — your Architect marks every blocker `ACCEPT / REJECT / DEFER` before any code is written.
+
+---
+
+## 6. The 3 Ways of Working (Your Architect Advises Which One Fits)
+
+**Tip — one fixed command.** Put the run settings in YAML frontmatter at the top of `.handoff/builder.md`, and Single Run becomes the same 4 words every time (`project000 run . --pr`). Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`. Flags you type still win.
+
+```markdown
+---
+branch: feat/my-task
+title: Add the signup form
+test_cmd: npm test
+max_rounds: 2
+---
+# The approved brief starts here...
+```
 
 | Mode | Use it when | Command |
 | :--- | :--- | :--- |
-| **Single Run** | One approved task, start to finish | `project000 run . --brief .handoff/builder.md --branch feat/my-task --pr` |
+| **Single Run** | One approved task, start to finish | `project000 run . --pr` |
 | **Independent Queue** | Several unrelated tasks overnight, each with its own PR | `project000 queue . --pr --on-fail stash` |
 | **Linked Mission** | Steps that build on each other (A → B → C) on one branch with one combined PR | `project000 queue . --mission-branch feat/my-mission --pr` |
 
@@ -198,7 +258,15 @@ Every run follows **Single-Pass Review · Max 2 Attempts**: the Reviewer checks 
 
 ---
 
-## 6. Mission Studio — Your Visual Cockpit (v2.3)
+## 7. Two Habits That Keep the Crew Sharp
+
+**Adaptive Builder.** For small, obvious, low-risk steps, you may explicitly tell your Architect to make the change directly instead of handing it to the Builder. The result must be labeled `Self-verified (no independent review)` — or sent to Codex for an independent check. Your explicit GO is still required.
+
+**Zero-Amnesia Capture Law.** Whenever you and your Architect lock an idea, fix, rule, or roadmap item in chat, the Architect immediately offers a 1-click GO to log it into `TASKS.md` or `DECISIONS.md`. Nothing you agreed on is allowed to live only in a chat window.
+
+---
+
+## 8. Mission Studio — Your Visual Cockpit (v2.3)
 
 Prefer buttons over Terminal? Open Mission Studio. It runs only on your own computer (`127.0.0.1`):
 
