@@ -1072,3 +1072,85 @@ test('frontmatter brief: run strips it so GOAL comes from the # heading and the 
   assert.match(s.stdinOf('claude', 1), /^# FM Brief/);
   assert.doesNotMatch(s.stdinOf('claude', 1), /model_build|feat\/ignored-by-run/);
 });
+
+const FM_BRIEF = `---
+branch: feat/from-fm
+title: "feat: from frontmatter"
+test_cmd: 'node -e 0'
+max-rounds: 3
+model_build: fm-build
+model_review: fm-review
+---
+# FM Defaults Brief
+
+## Objective
+Do it.
+`;
+
+function writeDefaultBrief(s, text = FM_BRIEF) {
+  fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'builder.md'), text);
+}
+
+test('T06.4 run: default .handoff/builder.md + frontmatter resolve every field with zero CLI flags (dry-run)', () => {
+  const s = setup();
+  writeDefaultBrief(s);
+  const res = s.cli('run', s.repo, '--sandbox', 'none', '--dry-run');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^ {2}branch {6}feat\/from-fm$/m);
+  assert.ok(res.stdout.includes(path.join(s.repo, '.handoff', 'builder.md')));
+  assert.match(res.stdout, /^ {2}title {7}feat: from frontmatter$/m);
+  assert.match(res.stdout, /^ {2}max rounds {2}3$/m);
+  assert.match(res.stdout, /^ {2}model build fm-build \(brief\)$/m);
+  assert.match(res.stdout, /^ {2}model rev {3}fm-review \(brief\)$/m);
+  assert.match(res.stdout, /^ {2}test cmd {4}node -e 0$/m);
+  // target-dir defaults to "." too
+  const dot = spawnSync(NODE, [CLI, 'run', '--sandbox', 'none', '--dry-run'], { cwd: s.repo, encoding: 'utf8', env: s.env });
+  assert.equal(dot.status, 0, dot.stderr);
+  assert.match(dot.stdout, /^ {2}branch {6}feat\/from-fm$/m);
+  assert.equal(s.cli('run', s.repo, s.repo, '--dry-run').status, 1);
+  assert.equal(s.g(['branch', '--list', 'feat/from-fm']), '');
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+test('T06.4 run: CLI flags override every frontmatter value; frontmatter models reach claude/codex on a real run', () => {
+  const s = setup();
+  writeDefaultBrief(s);
+  const res = s.cli('run', s.repo, '--sandbox', 'none', '--dry-run', '--branch', 'feat/cli', '--title', 'cli title',
+    '--test-cmd', 'node -e 1', '--max-rounds', '1', '--model-build', 'cli-build', '--model-review', 'cli-review');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^ {2}branch {6}feat\/cli$/m);
+  assert.match(res.stdout, /^ {2}title {7}cli title$/m);
+  assert.match(res.stdout, /^ {2}max rounds {2}1$/m);
+  assert.match(res.stdout, /^ {2}model build cli-build \(flag\)$/m);
+  assert.match(res.stdout, /^ {2}model rev {3}cli-review \(flag\)$/m);
+  assert.match(res.stdout, /^ {2}test cmd {4}node -e 1$/m);
+
+  s.env.PROJECT000_MODEL_REVIEW = 'env-review'; // brief beats env
+  const real = s.cli('run', s.repo, '--sandbox', 'none', '--allow-dirty');
+  assert.equal(real.status, 0, real.stdout + real.stderr);
+  assert.deepEqual(s.argsOf('claude', 1).slice(-2), ['--model', 'fm-build']);
+  assert.deepEqual(s.argsOf('codex', 1).slice(-3), ['-m', 'fm-review', '-']);
+  assert.doesNotMatch(s.stdinOf('claude', 1), /fm-build|model_review:|max-rounds:/);
+  assert.equal(s.runs()[0].branch, 'feat/from-fm');
+  assert.equal(s.runs()[0].max_rounds, 3);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/from-fm');
+});
+
+test('T06.4 run: malformed frontmatter, missing branch, and missing default brief fail with a clear ERROR', () => {
+  const s = setup();
+  const none = s.cli('run', s.repo, '--sandbox', 'none', '--dry-run');
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /^ERROR {2}brief is not a regular file: .*builder\.md \(default --brief/m);
+  writeDefaultBrief(s, '---\nbranch feat/no-colon\n---\n# T\n');
+  const bad = s.cli('run', s.repo, '--sandbox', 'none', '--dry-run');
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /^ERROR {2}builder\.md: malformed frontmatter line \(expected "key: value"\): branch feat\/no-colon$/m);
+  writeDefaultBrief(s, '---\ntitle: x\n---\n# T\n');
+  const noBranch = s.cli('run', s.repo, '--sandbox', 'none', '--dry-run');
+  assert.equal(noBranch.status, 1);
+  assert.match(noBranch.stderr, /--branch <name> is required \(or set "branch:" in brief frontmatter\)/);
+  writeDefaultBrief(s, '---\nbranch: feat/x\nmax_rounds: 9\n---\n# T\n');
+  assert.match(s.cli('run', s.repo, '--sandbox', 'none', '--dry-run').stderr, /--max-rounds must be an integer 1\.\.3 \(got 9\)/);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
