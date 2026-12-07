@@ -212,7 +212,28 @@ test('REVIEWER_TAMPER: codex editing a file during review → exit 1, tamper ver
   const obj = JSON.parse(res.stdout);
   assert.equal(obj.verdict, 'REVIEWER_TAMPER');
   assert.match(obj.issue, /working tree changed/);
-  assert.equal(s.reviews()[0].verdict, 'REVIEWER_TAMPER');
+  const [logged] = s.reviews();
+  assert.equal(logged.verdict, 'REVIEWER_TAMPER');
+  for (const o of [obj, logged]) {
+    assert.match(o.tamper_before_hash, /^[0-9a-f]{64}$/);
+    assert.match(o.tamper_after_hash, /^[0-9a-f]{64}$/);
+    assert.notEqual(o.tamper_before_hash, o.tamper_after_hash);
+  }
+  assert.equal(logged.tamper_before_hash, obj.tamper_before_hash);
+  assert.equal(logged.tamper_after_hash, obj.tamper_after_hash);
+});
+
+test('APPROVE: tamper hashes absent from --json and plan-reviews.jsonl', () => {
+  const s = setup();
+  const res = s.cli(s.repo, '--json');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const obj = JSON.parse(res.stdout);
+  const [logged] = s.reviews();
+  assert.equal(obj.verdict, 'APPROVE');
+  for (const o of [obj, logged]) {
+    assert.equal(o.tamper_before_hash, undefined);
+    assert.equal(o.tamper_after_hash, undefined);
+  }
 });
 
 test('REVIEWER_TAMPER: codex un-ignoring .handoff/ mid-review → tamper detected, WARN, neither handoff file written', () => {

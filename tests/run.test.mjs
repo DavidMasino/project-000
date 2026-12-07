@@ -522,7 +522,26 @@ fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
   assert.equal(s.count('claude'), 1);
   assert.equal(s.count('gh'), 0);
   assert.equal(s.g(['rev-parse', 'HEAD']), head, 'no commit');
-  assert.equal(s.runs()[0].verdict, 'REVIEWER_TAMPER');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'REVIEWER_TAMPER');
+  assert.equal(entry.reviewed_hash, null, 'tamper never implies approval');
+  assert.equal(entry.commit_sha, null);
+  assert.match(entry.tamper_before_hash, /^[0-9a-f]{64}$/);
+  assert.match(entry.tamper_after_hash, /^[0-9a-f]{64}$/);
+  assert.notEqual(entry.tamper_before_hash, entry.tamper_after_hash);
+});
+
+test('tamper hashes are absent on non-tamper runs (PASS and NEEDS_DAVID)', () => {
+  const pass = setup();
+  assert.equal(pass.cli('run', pass.repo, '--brief', pass.brief, '--branch', 'feat/clean', '--sandbox', 'none').status, 0);
+  const needs = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
+  assert.equal(needs.cli('run', needs.repo, '--brief', needs.brief, '--branch', 'feat/stuck', '--sandbox', 'none').status, 1);
+  for (const [s, verdict] of [[pass, 'PASS'], [needs, 'NEEDS_DAVID']]) {
+    const [entry] = s.runs();
+    assert.equal(entry.verdict, verdict);
+    assert.equal(entry.tamper_before_hash, undefined);
+    assert.equal(entry.tamper_after_hash, undefined);
+  }
 });
 
 test('--pr: PASS commits, pushes to the remote, opens a PR via gh; .env in the change set is refused', () => {

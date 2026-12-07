@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ZONE1_FILES, extractRepoIdentity, upgradeRepo } from '../lib/upgrade.mjs';
+import { ZONE1_FILES, extractProjectSpecificBlocks, extractRepoIdentity, upgradeRepo } from '../lib/upgrade.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -180,6 +180,66 @@ test('idempotency compares raw bytes: invalid UTF-8 in a Zone 1 file is rewritte
   assert.equal(r.status, 'upgraded', r.error);
   assert.equal(r.files.find((f) => f.rel === 'CLAUDE.md').action, 'update');
   assert.ok(fs.readFileSync(file).equals(good), 'bytes restored exactly to the rendered template');
+});
+
+const PS_A = '<!-- PROJECT-SPECIFIC -->\n## Solar Domain Rules\n- Never exceed 48V on the test bench.\n<!-- /PROJECT-SPECIFIC -->';
+const PS_B = '<!-- PROJECT-SPECIFIC -->\n- Inverter firmware changes need a bench log.\n<!-- /PROJECT-SPECIFIC -->';
+const PS_C = '<!-- PROJECT-SPECIFIC -->\n- Builder: run `npm run sim` before any PR.\n<!-- /PROJECT-SPECIFIC -->';
+
+test('extractProjectSpecificBlocks: in-order blocks, inline mentions ignored, malformed markers throw naming the file', () => {
+  assert.deepEqual(extractProjectSpecificBlocks('# Rules\nno markers\n'), []);
+  assert.deepEqual(extractProjectSpecificBlocks(`top\n\n${PS_A}\n\nmiddle\n${PS_B}\n\n`), [PS_A, PS_B]);
+  assert.deepEqual(extractProjectSpecificBlocks('Wrap rules in `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->`.\n'), []);
+  assert.throws(() => extractProjectSpecificBlocks('<!-- PROJECT-SPECIFIC -->\n- x\n', 'AGENTS.md'), /AGENTS\.md: unclosed/);
+  assert.throws(() => extractProjectSpecificBlocks('- x\n<!-- /PROJECT-SPECIFIC -->\n', 'CLAUDE.md'), /CLAUDE\.md: stray/);
+  assert.throws(() => extractProjectSpecificBlocks(`<!-- PROJECT-SPECIFIC -->\n${PS_B}\n`, 'GEMINI.md'), /GEMINI\.md: nested/);
+});
+
+test('upgrade preserves single + multiple PROJECT-SPECIFIC blocks verbatim in AGENTS.md and CLAUDE.md; re-run is up-to-date', () => {
+  const d = legacyRepo();
+  edit(path.join(d, 'AGENTS.md'), (t) => t.replace('## Boundaries\n', `${PS_A}\n\n## Boundaries\n`) + `\n${PS_B}\n`);
+  edit(path.join(d, 'CLAUDE.md'), (t) => `${t}\n${PS_C}\n`);
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'custom rules');
+  const r = cli(['upgrade', d]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /UPDATE\s+AGENTS\.md/);
+  assert.match(r.stdout, /UP-TO-DATE\s+CLAUDE\.md/, 'template + already-trailing block is recognized as current');
+
+  const tpl = (rel) => fs.readFileSync(path.join(ROOT, 'project-template', rel), 'utf8');
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  const claude = fs.readFileSync(path.join(d, 'CLAUDE.md'), 'utf8');
+  assert.match(agents, /^# Solar Lab — Operating Rules$/m);
+  assert.ok(agents.endsWith(`\n\n${PS_A}\n\n${PS_B}\n`), 'both AGENTS.md blocks preserved verbatim, in order');
+  assert.equal(claude, `${tpl('CLAUDE.md').trimEnd()}\n\n${PS_C}\n`);
+  assert.equal(agents.split('<!-- PROJECT-SPECIFIC -->').length - 1, 2 + 1, '2 blocks + 1 inline template mention, no duplicates');
+
+  const after = snapshot(d);
+  const again = upgradeRepo(d, { force: true });
+  assert.equal(again.status, 'up-to-date', again.error);
+  assert.ok(again.files.every((f) => f.action === 'up-to-date'));
+  assert.deepEqual(snapshot(d), after, 'second run is byte-for-byte identical');
+});
+
+test('malformed PROJECT-SPECIFIC markers fail closed: exit 1, zero files written (dry-run + real)', () => {
+  const cases = {
+    unclosed: (t) => `${t}\n<!-- PROJECT-SPECIFIC -->\n- lost rule\n`,
+    stray: (t) => `${t}\n- orphan\n<!-- /PROJECT-SPECIFIC -->\n`,
+    nested: (t) => `${t}\n<!-- PROJECT-SPECIFIC -->\n${PS_C}\n`,
+  };
+  for (const [kind, mutate] of Object.entries(cases)) {
+    const d = legacyRepo(); // AGENTS.md + GEMINI.md need UPDATEs, so any partial write would show up
+    edit(path.join(d, 'CLAUDE.md'), mutate);
+    git(d, 'add', '-A');
+    git(d, 'commit', '-q', '-m', kind);
+    const before = snapshot(d);
+    for (const args of [['upgrade', d, '--dry-run'], ['upgrade', d]]) {
+      const r = cli(args);
+      assert.equal(r.status, 1, `${kind} ${args.join(' ')}: ${r.stdout}`);
+      assert.match(r.stderr, new RegExp(`CLAUDE\\.md: ${kind}`));
+      assert.deepEqual(snapshot(d), before, `${kind}: zero files written`);
+    }
+  }
 });
 
 test('dirty Zone 1 blocks upgrade (unless --force); dirty Zone 2/3 never blocks', () => {
