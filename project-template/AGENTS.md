@@ -19,18 +19,20 @@
 ## Session Start
 Declare surface, model (or unavailable), and role, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
-If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`.
+If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`, then opt in with `project000 upgrade . --dry-run` → `project000 upgrade .` (syncs Zone 1 rule files only; your Project Brain and app code stay untouched; nothing is committed).
 
 ## Workflow & Automation
 - **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` (single run) or `.handoff/queue/*.md` (multi-step runs).
 - **3 Execution Modes (Architect recommends the best fit before each job):**
-  1. **Single Run (`project000 run . --pr`):** One focused task or quick fix.
+  1. **Single Run (`project000 run . --pr`):** One focused task or quick fix; the fixed command reads brief frontmatter (branch, title, test_cmd, ...) from `.handoff/builder.md`.
   2. **Independent Queue (`project000 queue . --pr --on-fail stash`):** 2–5 unrelated tasks while you work or sleep → separate PRs + Morning Coffee Digest.
   3. **Linked Mission (`project000 queue . --mission-branch feat/... --pr`):** 2–5 dependent steps (`A → B → C`) auto-rolling on 1 feature branch into 1 combined PR; stops cleanly on any fail.
+- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated, 1 pass only, max 3 blockers; the Architect triages each blocker `ACCEPT / REJECT / DEFER` before any code is written.
 - Every run: Builder → sandboxed `check`/tests → Codex Single-Pass Review (Max 2 Attempts) → PR with a **30-Second Learning Card** (on `VERDICT: PASS` only).
 - **Diagnostics, Sync & Setup:** Run `project000 logs --failures` to read saved blockers off disk (zero Terminal copy-paste), `project000 doctor` to verify tools, `project000 sync` after merges, and `project000 workbook --both` for Word `.docx` exports.
 
 ## Boundaries
 - Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).
 - Adaptive path, fixed North Star: pivot cleanly only on verified evidence.
+- **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.

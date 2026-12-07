@@ -44,6 +44,7 @@ Usage:
   project000 doctor [target-dir] [--json]
   project000 studio [project-dir...] [--port <n>] [--no-open]
   project000 whats-new [target-dir] [--json] [--all]
+  project000 upgrade [target-dir] [--dry-run] [--force] [--all] [--json] [--name "<Project Name>"]
   project000 --help
 
 Commands:
@@ -127,7 +128,17 @@ Commands:
   whats-new  Show Project 000 releases (read-only, never modifies files). With [target-dir], compare the repo's
           AGENTS.md OS Revision to this CLI and split upgrades into live-in-engine vs optional template updates.
           --json                  Print a single JSON object.
-          --all                   With [target-dir]: list every release, not just the pending ones.`;
+          --all                   Show every release with all highlights (default: newest only + older count).
+  upgrade  Opt-in sync of Zone 1 OS Rule files (AGENTS.md, GEMINI.md, CLAUDE.md, PROFILE.md,
+          .github/pull_request_template.md) from project-template/, preserving Project Name, Owner Name, and
+          Final Approver. Zone 2 Project Brain + Zone 3 App Code are never touched; nothing is ever committed.
+          Refuses dirty Zone 1 files, symlinks, uninitialized dirs, and Project 000's own source repo.
+          [target-dir]            Repository root (default ".").
+          --dry-run               Preview UPDATE / CREATE / UP-TO-DATE per file: zero filesystem writes.
+          --force                 Overwrite Zone 1 files even if they have uncommitted changes.
+          --all                   Upgrade every project registered in Mission Studio (skips Project 000 itself).
+          --json                  Print { dry_run, cli_version, results } as a single JSON object.
+          --name <text>           Override the Project Name substituted into AGENTS.md.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -553,6 +564,10 @@ async function main(argv) {
     if (cmd === 'whats-new') {
       const { runWhatsNew } = await import('../lib/updates.mjs');
       return runWhatsNew(rest);
+    }
+    if (cmd === 'upgrade') {
+      const { runUpgrade } = await import('../lib/upgrade.mjs');
+      return runUpgrade(rest);
     }
   } catch (err) {
     return fail(err.message);

@@ -137,12 +137,19 @@ test('checkOsUpdate: missing, symlinked, or unstamped AGENTS.md is safe (null, n
   }
 });
 
-test('whats-new (no target): prints releases; --json has cliVersion + all releases', () => {
+test('whats-new (no target): newest release only by default; --all shows history; --json has all releases', () => {
   const r = cli(['whats-new']);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /2\.3\.0/);
-  assert.match(r.stdout, /2\.2\.3/);
-  assert.match(r.stdout, /8-chapter executive white-paper/);
+  assert.match(r.stdout, /^v2\.3\.0 /m);
+  assert.doesNotMatch(r.stdout, /^v2\.2\.3 /m);
+  assert.doesNotMatch(r.stdout, /8-chapter executive white-paper/);
+  assert.ok(r.stdout.includes(`(+ ${RELEASES.length - 1} older release(s) — pass --all to view full history)`));
+  const all = cli(['whats-new', '--all']);
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stdout, /^v2\.2\.3 /m);
+  assert.match(all.stdout, /8-chapter executive white-paper/);
+  assert.match(all.stdout, /Live step-checklist guidance/, '--all prints every highlight');
+  assert.doesNotMatch(all.stdout, /older release\(s\)/);
   const j = cli(['whats-new', '--json']);
   assert.equal(j.status, 0, j.stderr);
   const data = JSON.parse(j.stdout);
@@ -158,8 +165,19 @@ test('whats-new <legacy repo>: reports update available, engine vs template spli
   assert.match(r.stdout, /CLI version:\s+v2\.3\.0/);
   assert.match(r.stdout, /Repo version:\s+v2\.2\n/);
   assert.match(r.stdout, /BEHIND/);
-  assert.match(r.stdout, /Already live automatically through the CLI engine: v2\.3\.0, v2\.2\.2, v2\.2\.1/);
-  assert.match(r.stdout, /Optional template\/rule updates you can adopt:\s+v2\.3\.0, v2\.2\.3, v2\.2\.2/);
+  assert.match(r.stdout, /Already live automatically through the CLI engine: v2\.3\.0 \(\+ 2 older\)\n/);
+  assert.match(r.stdout, /Optional template\/rule updates you can adopt:\s+v2\.3\.0 \(\+ 2 older\)\n/);
+  assert.doesNotMatch(r.stdout, /v2\.2\.\d/, 'default view never lists older pending versions');
+  assert.ok(r.stdout.includes('preview with: project000 upgrade . --dry-run, or apply with: project000 upgrade .'));
+  assert.match(r.stdout, /^v2\.3\.0 /m);
+  assert.doesNotMatch(r.stdout, /^v2\.2\.3 /m);
+  assert.ok(r.stdout.includes('(+ 3 older release(s) — pass --all to view full history)'));
+  const full = cli(['whats-new', d, '--all']);
+  assert.match(full.stdout, /Already live automatically through the CLI engine: v2\.3\.0, v2\.2\.2, v2\.2\.1/);
+  assert.match(full.stdout, /Optional template\/rule updates you can adopt:\s+v2\.3\.0, v2\.2\.3, v2\.2\.2/);
+  assert.match(full.stdout, /^v2\.2\.3 /m);
+  assert.match(full.stdout, /^v2\.2\.0 /m);
+  assert.doesNotMatch(full.stdout, /older release\(s\)/);
   const j = JSON.parse(cli(['whats-new', d, '--json']).stdout);
   assert.equal(j.updateAvailable, true);
   assert.equal(j.repoVersion, '2.2');
