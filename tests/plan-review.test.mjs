@@ -1,0 +1,293 @@
+// Deterministic plan-review tests: fake codex Node shim in os.tmpdir(), temp Git repos, zero network, zero real LLM calls.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { parsePlanVerdict, parsePlanCard, formatPlanCard } from '../lib/plan-review.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'bin', 'project000.mjs');
+const NODE = process.execPath;
+
+const tmpDirs = [];
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+const APPROVE = `VERDICT: APPROVE
+PLAN_CORE_IDEA: The core idea solves the right problem cleanly.
+PLAN_BLIND_SPOTS: None
+PLAN_SCOPE_GAPS: None`;
+
+const REVISE = `**VERDICT: REVISE**
+- PLAN_CORE_IDEA: Right problem, but the plan skips a guard.
+- **PLAN_BLIND_SPOTS:** A dirty tree could be committed by accident.
+PLAN_SCOPE_GAPS: The brief never names the test file.
+
+1. Missing test file tests/foo.test.mjs.
+2. Writes through a symlink are not refused.
+3. Exit code contradicts the spec.
+4. Extra blocker that must be dropped.`;
+
+// Fake codex: records argv + stdin, then writes $FAKE_REVIEW to the -o file, optionally tampering / exiting non-zero.
+const CODEX = `const fs = require('node:fs');
+const path = require('node:path');
+const STATE = process.env.MOCK_STATE;
+const countFile = path.join(STATE, 'codex.count');
+const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
+fs.writeFileSync(countFile, String(n));
+const args = process.argv.slice(2);
+let stdin = '';
+try { stdin = fs.readFileSync(0, 'utf8'); } catch {}
+fs.writeFileSync(path.join(STATE, 'codex-' + n + '.stdin'), stdin);
+fs.writeFileSync(path.join(STATE, 'codex-' + n + '.args'), JSON.stringify(args));
+if (process.env.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
+if (process.env.FAKE_UNIGNORE) fs.writeFileSync(path.join(process.cwd(), '.gitignore'), '.env\\n');
+fs.writeFileSync(args[args.indexOf('-o') + 1], process.env.FAKE_REVIEW ?? '');
+process.exit(Number(process.env.FAKE_EXIT ?? 0));
+`;
+
+function setup({ ignoreHandoff = true, commit = true } = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-plan-test-'));
+  tmpDirs.push(base);
+  const state = path.join(base, 'state');
+  fs.mkdirSync(state);
+  const codex = path.join(base, 'codex');
+  fs.writeFileSync(codex, `#!${NODE}\n${CODEX}`, { mode: 0o755 });
+  const gitconfig = path.join(base, 'gitconfig');
+  fs.writeFileSync(gitconfig, '');
+  const env = {
+    ...process.env,
+    MOCK_STATE: state,
+    PROJECT000_CODEX_BIN: codex,
+    FAKE_REVIEW: APPROVE,
+    GIT_CONFIG_GLOBAL: gitconfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  delete env.PROJECT000_MODEL_REVIEW;
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo);
+  const g = (args) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  g(['init', '-q', '-b', 'main']);
+  fs.writeFileSync(path.join(repo, '.gitignore'), ignoreHandoff ? '.handoff/\n.env\n' : '.env\n');
+  fs.writeFileSync(path.join(repo, 'README.md'), '# Repo\n');
+  if (commit) {
+    g(['add', '-A']);
+    g(['commit', '-q', '-m', 'init']);
+  }
+  fs.mkdirSync(path.join(repo, '.handoff'));
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'),
+    '---\nbranch: feat/planned\nmodel_review: fm-review\n---\n# Planned Brief\n\n## Objective\nAdd a thing to README.md.\n');
+  const cli = (...args) => spawnSync(NODE, [CLI, 'plan-review', ...args], { cwd: ROOT, encoding: 'utf8', env });
+  const count = () => (fs.existsSync(path.join(state, 'codex.count')) ? Number(fs.readFileSync(path.join(state, 'codex.count'), 'utf8')) : 0);
+  const argsOf = (n) => JSON.parse(fs.readFileSync(path.join(state, `codex-${n}.args`), 'utf8'));
+  const stdinOf = (n) => fs.readFileSync(path.join(state, `codex-${n}.stdin`), 'utf8');
+  const md = path.join(repo, '.handoff', 'plan-review.md');
+  const log = path.join(repo, '.handoff', 'plan-reviews.jsonl');
+  const reviews = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  return { base, repo, env, g, cli, count, argsOf, stdinOf, md, log, reviews };
+}
+
+test('parsePlanVerdict: strict first line (bold ok); contradictions, trailing text, missing → null', () => {
+  assert.equal(parsePlanVerdict(APPROVE), 'APPROVE');
+  assert.equal(parsePlanVerdict(REVISE), 'REVISE');
+  assert.equal(parsePlanVerdict('\n\n  verdict: approve  \nok'), 'APPROVE');
+  assert.equal(parsePlanVerdict('VERDICT: APPROVE\n...\nVERDICT: REVISE'), null);
+  assert.equal(parsePlanVerdict('VERDICT: APPROVE\n- VERDICT: REVISE'), null);
+  assert.equal(parsePlanVerdict('VERDICT: APPROVE\n* **VERDICT: REVISE**'), null);
+  assert.equal(parsePlanVerdict('VERDICT: REVISE\n> VERDICT: APPROVE'), null);
+  assert.equal(parsePlanVerdict('VERDICT: APPROVE\n1. VERDICT: REVISE'), null);
+  assert.equal(parsePlanVerdict('VERDICT: APPROVE pending fixes'), null);
+  assert.equal(parsePlanVerdict('Looks good.\nVERDICT: APPROVE'), null);
+  assert.equal(parsePlanVerdict('VERDICT: PASS'), null);
+  assert.equal(parsePlanVerdict(''), null);
+  assert.equal(parsePlanVerdict(undefined), null);
+});
+
+test('parsePlanCard: 3 fields (bullets/bold), last wins, >240 chars truncated, none → null; formatPlanCard', () => {
+  assert.deepEqual(parsePlanCard(REVISE), {
+    core_idea: 'Right problem, but the plan skips a guard.',
+    blind_spots: 'A dirty tree could be committed by accident.',
+    scope_gaps: 'The brief never names the test file.',
+  });
+  const long = parsePlanCard(`PLAN_CORE_IDEA: first\nPLAN_CORE_IDEA:   ${'x'.repeat(300)}   `);
+  assert.equal(long.core_idea.length, 240);
+  assert.ok(long.core_idea.endsWith('…'));
+  assert.equal(long.blind_spots, null);
+  assert.equal(parsePlanCard('VERDICT: APPROVE\nnothing else'), null);
+  assert.equal(parsePlanCard('PLAN_SCOPE_GAPS:    '), null);
+  assert.match(formatPlanCard(parsePlanCard(APPROVE)), /^- \*\*Core idea:\*\* The core idea[\s\S]*- \*\*Scope gaps:\*\* None$/);
+  assert.match(formatPlanCard(null), /Blind spots:\*\* —/);
+});
+
+test('--dry-run (human + --json): default brief + frontmatter model, zero writes, zero codex calls', () => {
+  const s = setup();
+  const before = fs.readdirSync(path.join(s.repo, '.handoff'));
+  const human = s.cli(s.repo, '--dry-run');
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^DRY-RUN/);
+  assert.ok(human.stdout.includes(path.join(s.repo, '.handoff', 'builder.md')));
+  assert.match(human.stdout, /model rev {3}fm-review/);
+  assert.ok(human.stdout.includes(s.md) && human.stdout.includes(s.log));
+  const json = s.cli(s.repo, '--dry-run', '--json');
+  assert.equal(json.status, 0, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout), {
+    dry_run: true, target: s.repo, brief: path.join(s.repo, '.handoff', 'builder.md'), model_review: 'fm-review',
+  });
+  const cli = JSON.parse(s.cli(s.repo, '--dry-run', '--json', '--model-review', 'cli-model').stdout);
+  assert.equal(cli.model_review, 'cli-model');
+  assert.deepEqual(fs.readdirSync(path.join(s.repo, '.handoff')), before);
+  assert.equal(s.count(), 0);
+});
+
+test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no branches, read-only codex argv', () => {
+  const s = setup();
+  fs.writeFileSync(path.join(s.repo, 'TASKS.md'), 'dirty planning edit\n');
+  fs.appendFileSync(path.join(s.repo, 'README.md'), 'wip\n');
+  const res = s.cli(s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /15-Second Plan Check Card/);
+  assert.match(res.stdout, /Verdict {6}APPROVE/);
+  assert.match(res.stdout, /Core idea {4}The core idea solves the right problem cleanly\./);
+  assert.match(res.stdout, /Saved: \.handoff\/plan-review\.md/);
+  const args = s.argsOf(1);
+  assert.deepEqual(args.slice(0, 5), ['exec', '-s', 'read-only', '-C', s.repo]);
+  assert.deepEqual(args.slice(-3), ['-m', 'fm-review', '-']);
+  const prompt = s.stdinOf(1);
+  assert.match(prompt, /READ-ONLY/);
+  assert.match(prompt, /Inspect the actual repository files and tests referenced by the brief/);
+  assert.match(prompt, /Max 3 concrete blockers/);
+  assert.match(prompt, /# Planned Brief/);
+  assert.match(prompt, /Planned branch: feat\/planned/);
+  assert.doesNotMatch(prompt, /model_review: fm-review/);
+  assert.match(fs.readFileSync(s.md, 'utf8'), /# 15-Second Plan Check Card[\s\S]*\*\*Verdict:\*\* APPROVE[\s\S]*## Full Codex Review/);
+  const [entry] = s.reviews();
+  assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers']);
+  assert.equal(entry.verdict, 'APPROVE');
+  assert.equal(entry.brief, path.join('.handoff', 'builder.md'));
+  assert.equal(entry.branch, 'feat/planned');
+  assert.deepEqual(entry.blockers, []);
+  assert.equal(fs.existsSync(path.join(s.repo, '.handoff', 'runs.jsonl')), false);
+  assert.equal(s.g(['branch', '--list']), '* main');
+  assert.equal(s.g(['status', '--porcelain']), 'M README.md\n?? TASKS.md'); // dirty WIP untouched (g() trims)
+});
+
+test('REVISE: exit 1, max 3 blockers printed + logged, --json is one clean parseable object', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = REVISE;
+  const res = s.cli(s.repo);
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /Verdict {6}REVISE/);
+  assert.match(res.stdout, /1\. Missing test file tests\/foo\.test\.mjs\./);
+  assert.match(res.stdout, /3\. Exit code contradicts the spec\./);
+  assert.doesNotMatch(res.stdout, /Extra blocker/);
+  const json = s.cli(s.repo, '--json', '--brief', path.join(s.repo, '.handoff', 'builder.md'));
+  assert.equal(json.status, 1);
+  const obj = JSON.parse(json.stdout);
+  assert.equal(obj.verdict, 'REVISE');
+  assert.equal(obj.blockers.length, 3);
+  assert.equal(obj.card.blind_spots, 'A dirty tree could be committed by accident.');
+  assert.equal(obj.saved, '.handoff/plan-review.md');
+  const logged = s.reviews();
+  assert.deepEqual(logged.map((r) => r.verdict), ['REVISE', 'REVISE']);
+  assert.equal(logged[0].blockers.length, 3);
+});
+
+test('REVIEWER_TAMPER: codex editing a file during review → exit 1, tamper verdict logged', () => {
+  const s = setup();
+  s.env.FAKE_TAMPER = '1';
+  const res = s.cli(s.repo, '--json');
+  assert.equal(res.status, 1);
+  const obj = JSON.parse(res.stdout);
+  assert.equal(obj.verdict, 'REVIEWER_TAMPER');
+  assert.match(obj.issue, /working tree changed/);
+  assert.equal(s.reviews()[0].verdict, 'REVIEWER_TAMPER');
+});
+
+test('REVIEWER_TAMPER: codex un-ignoring .handoff/ mid-review → tamper detected, WARN, neither handoff file written', () => {
+  const s = setup();
+  s.env.FAKE_UNIGNORE = '1';
+  const res = s.cli(s.repo, '--json');
+  assert.equal(res.status, 1);
+  const obj = JSON.parse(res.stdout);
+  assert.equal(obj.verdict, 'REVIEWER_TAMPER');
+  assert.equal(obj.saved, null);
+  assert.match(res.stderr, /WARN[\s\S]*changed during review/);
+  assert.equal(fs.existsSync(s.md), false);
+  assert.equal(fs.existsSync(s.log), false);
+});
+
+test('PLAN_REVIEW_ERROR: garbage output or non-zero codex exit fails closed (exit 1)', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = 'I think it is fine overall.';
+  const garbage = s.cli(s.repo);
+  assert.equal(garbage.status, 1);
+  assert.match(garbage.stdout, /Verdict {6}PLAN_REVIEW_ERROR/);
+  s.env.FAKE_REVIEW = APPROVE;
+  s.env.FAKE_EXIT = '2';
+  const crashed = s.cli(s.repo, '--json');
+  assert.equal(crashed.status, 1);
+  assert.equal(JSON.parse(crashed.stdout).verdict, 'PLAN_REVIEW_ERROR');
+  assert.match(JSON.parse(crashed.stdout).issue, /exit 2/);
+  assert.deepEqual(s.reviews().map((r) => r.verdict), ['PLAN_REVIEW_ERROR', 'PLAN_REVIEW_ERROR']);
+});
+
+test('guards: unborn repo, symlinked target, symlinked / .env brief, symlinked plan-review.md → exit 1, zero codex calls', () => {
+  const unborn = setup({ commit: false });
+  const u = unborn.cli(unborn.repo);
+  assert.equal(u.status, 1);
+  assert.match(u.stderr, /^ERROR {2}repository has no commits \(no valid HEAD\)/m);
+  assert.equal(unborn.count(), 0);
+
+  const s = setup();
+  const link = path.join(s.base, 'repo-link');
+  fs.symlinkSync(s.repo, link);
+  assert.match(s.cli(link).stderr, /target is a symlink/);
+  const briefLink = path.join(s.repo, '.handoff', 'link.md');
+  fs.symlinkSync(path.join(s.repo, '.handoff', 'builder.md'), briefLink);
+  assert.match(s.cli(s.repo, '--brief', briefLink).stderr, /brief is a symlink/);
+  const envFile = path.join(s.repo, '.env');
+  fs.writeFileSync(envFile, 'DUMMY_TEST_ONLY=1\n');
+  const envRes = s.cli(s.repo, '--brief', envFile);
+  assert.equal(envRes.status, 1);
+  assert.match(envRes.stderr, /refusing to read a protected secret file/);
+  const outside = path.join(s.base, 'outside.md');
+  fs.writeFileSync(outside, 'ORIGINAL\n');
+  fs.symlinkSync(outside, s.md);
+  const mdLink = s.cli(s.repo);
+  assert.equal(mdLink.status, 1);
+  assert.match(mdLink.stderr, /refusing to write through symlinked plan-review\.md/);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'ORIGINAL\n');
+  assert.equal(s.count(), 0);
+});
+
+test('guards: un-ignored .handoff/ or tracked plan-review.md → WARN, neither handoff file written or overwritten', () => {
+  const s = setup({ ignoreHandoff: false });
+  const res = s.cli(s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stderr, /^WARN .*plan-review\.md is not gitignored/m);
+  assert.doesNotMatch(res.stdout, /Saved:/);
+  assert.equal(fs.existsSync(s.md), false);
+  assert.equal(fs.existsSync(s.log), false);
+
+  const t = setup();
+  fs.writeFileSync(t.md, 'TRACKED\n');
+  t.g(['add', '-f', '.handoff/plan-review.md']);
+  t.g(['commit', '-q', '-m', 'track it']);
+  const tracked = t.cli(t.repo);
+  assert.equal(tracked.status, 0, tracked.stdout + tracked.stderr);
+  assert.match(tracked.stderr, /^WARN .*plan-review\.md is tracked by Git/m);
+  assert.equal(fs.readFileSync(t.md, 'utf8'), 'TRACKED\n');
+  assert.equal(fs.existsSync(t.log), false);
+});

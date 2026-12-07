@@ -35,7 +35,8 @@ const HELP = `project000 — Project 000 v2.2 CLI
 Usage:
   project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
-  project000 run <target-dir> --brief <file> --branch <feat/...> [options]
+  project000 run [target-dir] [--brief <file>] [--branch <feat/...>] [options]
+  project000 plan-review [target-dir] [--brief <file>] [--model-review <m>] [--json] [--dry-run]
   project000 queue <target-dir> [options]
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
@@ -56,8 +57,11 @@ Commands:
           --strict                Escalate WARN checks (OS version drift, missing WORKBOOK.md) to FAIL.
   run     Switchboard v1: Builder (claude -p) → sandboxed check + --test-cmd → Reviewer (codex exec -s read-only),
           repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
-          --brief <file>          Required. Approved Builder brief (Markdown).
-          --branch <name>         Required. Feature branch (main/master/HEAD forbidden).
+          [target-dir]            Repository root (default ".").
+          --brief <file>          Approved Builder brief (default <target-dir>/.handoff/builder.md). Optional
+                                  frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review)
+                                  fills any flag not passed, so Gear 1 is one fixed command: project000 run . --pr
+          --branch <name>         Feature branch (or brief branch:; main/master/HEAD forbidden).
           --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
           --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2).
           --sandbox <mode>        auto | srt | none (default auto).
@@ -70,7 +74,15 @@ Commands:
           --no-sync               Skip auto-sync (by default a fresh branch on a clean tree first fetches origin
                                   and fast-forwards main/master so it starts from the latest origin/main).
           Every real run appends one JSON line to <target-dir>/.handoff/runs.jsonl.
-  queue   Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
+  plan-review  Pre-build red team: Codex (codex exec -s read-only) audits the brief against the real repo BEFORE
+          any code is written. Zero tracked edits, branches, or PRs; dirty trees allowed; tamper-guarded.
+          Prints a 15-Second Plan Check Card (VERDICT: APPROVE exit 0 / REVISE exit 1, max 3 blockers) and saves
+          it to gitignored .handoff/plan-review.md + .handoff/plan-reviews.jsonl (never runs.jsonl).
+          --brief <file>          Brief to review (default <target-dir>/.handoff/builder.md).
+          --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
+          --json                  Print a single JSON object.
+          --dry-run               Print the plan only: zero file writes, zero codex calls.
+  queue  Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
           Writes a Morning Coffee Digest to <target-dir>/.handoff/queue-last.md.
@@ -521,6 +533,10 @@ async function main(argv) {
     if (cmd === 'queue') {
       const { runQueue } = await import('../lib/queue.mjs');
       return runQueue(rest);
+    }
+    if (cmd === 'plan-review') {
+      const { runPlanReview } = await import('../lib/plan-review.mjs');
+      return runPlanReview(rest);
     }
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');
