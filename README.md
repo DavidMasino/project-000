@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/ARCHITECT-ANTIGRAVITY%20GEMINI-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Antigravity Gemini" />
-  <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20CODE-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Code" />
-  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20SINGLE--PASS-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex Single-Pass Review" />
+  <img src="https://img.shields.io/badge/ARCHITECT-GEMINI%204%20NEON%20(HIGH)-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Gemini 4 Neon (High)" />
+  <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20OPUS%205.5%20(XHIGH)-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Opus 5.5 (xHigh)" />
+  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20GPT--5.6%20LUNA%20(HIGH)-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex GPT-5.6 Luna (High)" />
   <img src="https://img.shields.io/badge/GATE-HUMAN%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: Human Final GO" />
 </p>
 
@@ -37,7 +37,7 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check --strict`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
 2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Review · Max 2 Attempts** in code — a read-only cross-vendor review on every attempt and a hard cap of 2 build attempts (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews in one pass → stops cleanly for human decision).
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Model choice in every seat & zero chat amnesia:** Our tested default crew is **Antigravity (Gemini) Architect · Claude Code Builder · Codex Reviewer (Single-Pass Review · Max 2 Attempts)**. Pick the model in each seat: the Antigravity model picker for the Architect, and `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`) for the Builder and Reviewer. Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
+4. **Model choice in every seat & zero chat amnesia:** Our tested production lineup is **Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-5.6 Luna (High) Reviewer (Single-Pass Review · Max 2 Attempts)**. Pick the model in each seat: the Antigravity model picker for the Architect, and `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`) for the Builder and Reviewer. Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
 6. **Mission Studio v2.3 & OS update alerts:** `project000 studio` opens a local visual cockpit on `127.0.0.1` (Dark/Day themes, Gear 1/2/3 launcher with a live 5-step progress rail, Cycles & Weeks), and `project000 whats-new` shows exactly which OS releases your repo is behind on.
 7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` and everything — `init`, `run`, `queue`, review, logs — runs 100% locally with zero GitHub access.
@@ -57,9 +57,9 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 </p>
 
 - **Boss (David):** vision, priorities, and the final GO on every write, Git action, spend, or deploy.
-- **Architect (Antigravity · Gemini):** bounded plans and complete, zero-placeholder briefs.
-- **Builder (Claude Code):** implements the approved brief and returns real diffs and test receipts.
-- **Reviewer (Codex):** **Single-Pass Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
+- **Architect (Antigravity · Gemini 4 Neon · High):** bounded plans and complete, zero-placeholder briefs.
+- **Builder (Claude Code · Claude Opus 5.5 · xHigh):** implements the approved brief and returns real diffs and test receipts.
+- **Reviewer (Codex · GPT-5.6 Luna · High):** **Single-Pass Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
 - **Adaptive Builder Rule:** for small, obvious, low-risk steps — and only with the owner's explicit GO — the Architect may build directly; the result is labeled `Self-verified (no independent review)` or routed to Codex for confirmation.
 - **Zero-Amnesia Capture Law:** any idea, fix, rule, or roadmap item locked in chat gets a 1-click GO to land in `TASKS.md` or `DECISIONS.md` — nothing agreed lives only in chat.
 - **Release Sync Law:** no milestone ships until code/version stamps, docs/Workbook, and public visuals move together.

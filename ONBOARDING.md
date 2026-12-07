@@ -53,11 +53,13 @@ project000 doctor
 | :--- | :--- | :--- |
 | `node` (>= 22), `git` | **Required** — doctor FAILs without them | Runs the CLI and tracks your work |
 | `gh` (+ logged in) | Recommended — WARN only | Creates private repos and opens PRs |
-| `claude` (Claude Code CLI) | Optional — WARN only | The Builder seat for automated runs |
-| `codex` (Codex CLI) | Optional — WARN only | The Reviewer seat (Single-Pass Review · Max 2 Attempts) for automated runs |
+| `claude` (Claude Code CLI) | Optional — WARN only | The Builder seat (Claude Opus 5.5 · xHigh) for automated runs |
+| `codex` (Codex CLI) | Optional — WARN only | The Reviewer seat (GPT-5.6 Luna · High · Single-Pass Review · Max 2 Attempts) for automated runs |
 | `srt` (sandbox runtime) | Optional — WARN only | Runs checks and tests inside an OS sandbox |
 
 Every warning prints a one-line fix. You can start planning with only the required tools and add the rest when you're ready for automated runs.
+
+> **Verified production lineup:** Antigravity **Gemini 4 Neon (High)** Architect · Claude Code **Claude Opus 5.5 (xHigh)** Builder · Codex **GPT-5.6 Luna (High)** Reviewer (configurable anytime via `--model-build` / `--model-review`).
 
 **Step 6 · Check for OS updates.** If `doctor` or `check` shows an update notice, see what's new (read-only, never changes your files). It shows only the latest release's highlights; add `--all` for the full history:
 
@@ -99,7 +101,7 @@ What `upgrade` touches, in plain English:
 
 The stack we test and run every day:
 
-**Antigravity (Gemini) Architect · Claude Code Builder · Codex Reviewer (Single-Pass Review · Max 2 Attempts)** — and you, the human, give the final GO.
+**Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-5.6 Luna (High) Reviewer (Single-Pass Review · Max 2 Attempts)** — and you, the human, give the final GO.
 
 You can pick the model inside each seat:
 
