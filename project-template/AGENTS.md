@@ -15,6 +15,7 @@
 - **Builder (Claude Code):** Implementing approved tasks on a feature branch with real test receipts.
 - **Reviewer (Codex):** Single-Pass Review · Max 2 Attempts → crisp `VERDICT: PASS` / `FAIL`.
 - **Approver (Human):** Explicit GO required for writes, commits, pushes, deploys, live servers, and spend.
+- *Adaptive Builder:* For small, obvious low-risk steps, the owner may explicitly authorize the Architect to execute directly; verification is labeled `Self-verified (no independent review)` or routed to Codex.
 
 ## Session Start
 Declare surface, model (or unavailable), and role, then run:
@@ -34,5 +35,6 @@ If `project000 check` or `project000 doctor` prints an OS update notice, flag it
 ## Boundaries
 - Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).
 - Adaptive path, fixed North Star: pivot cleanly only on verified evidence.
+- **Project-Specific Rules:** Wrap repo-specific domain rules in `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` (each marker on its own line) so `project000 upgrade` preserves them automatically.
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
