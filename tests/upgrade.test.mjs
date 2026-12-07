@@ -1,0 +1,332 @@
+// Deterministic `project000 upgrade` tests. Zero network; temp dirs in os.tmpdir() only.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { ZONE1_FILES, extractRepoIdentity, upgradeRepo } from '../lib/upgrade.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'bin', 'project000.mjs');
+const NODE = process.execPath;
+const ZONE2 = ['STATUS.md', 'TASKS.md', 'README.md', 'WORKBOOK.md', 'DECISIONS.md', 'SECURITY.md', '.gitignore'];
+
+const tmpDirs = [];
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function tmp() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-upgrade-'));
+  tmpDirs.push(d);
+  return d;
+}
+
+function baseEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  env.PROJECT000_STUDIO_CONFIG ??= path.join(tmp(), 'no-registry.json');
+  return env;
+}
+
+function cli(args, env = baseEnv()) {
+  return spawnSync(NODE, [CLI, ...args], { encoding: 'utf8', env });
+}
+
+function git(cwd, ...args) {
+  const r = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout;
+}
+
+// Every file (and symlink target) under dir, excluding .git, as a sorted { rel: content } map.
+function snapshot(dir, base = dir, out = {}) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === '.git') continue;
+    const full = path.join(dir, e.name);
+    const rel = path.relative(base, full);
+    if (e.isSymbolicLink()) out[rel] = `symlink:${fs.readlinkSync(full)}`;
+    else if (e.isDirectory()) snapshot(full, base, out);
+    else out[rel] = fs.readFileSync(full, 'utf8');
+  }
+  return out;
+}
+
+function edit(file, fn) {
+  fs.writeFileSync(file, fn(fs.readFileSync(file, 'utf8')));
+}
+
+// A customized legacy v2.2 repo (committed, clean): older Zone 1 files + custom Zone 2/3 content.
+function legacyRepo({ gitInit = true } = {}) {
+  const d = path.join(tmp(), 'solar-lab');
+  const r = cli(['init', d, '--name', 'Solar Lab']);
+  assert.equal(r.status, 0, r.stderr);
+  edit(path.join(d, 'AGENTS.md'), (t) =>
+    t
+      .replace(/^\*\*OS Revision:\*\*.*\n/m, '')
+      .replace('**Final Approver:** Human Owner.', '**Final Approver:** Ada Lovelace.')
+      .replace(/^- \*\*Zero-Amnesia Capture Law:\*\*.*\n/m, ''));
+  edit(path.join(d, 'PROFILE.md'), (t) => t.replace('# David Masino — Partner Profile', '# Ada Lovelace — Partner Profile'));
+  edit(path.join(d, 'GEMINI.md'), (t) => t.replace(/^- \*\*Plan, run, capture:\*\*.*\n/m, ''));
+  edit(path.join(d, '.github', 'pull_request_template.md'), (t) => t.replace('Independent Single-Pass Review · Max 2 Attempts', 'Independent 1-round review'));
+  fs.writeFileSync(path.join(d, 'STATUS.md'), '# Solar Lab — Status\n\nCustom status: panels at 92%.\n');
+  fs.writeFileSync(path.join(d, 'TASKS.md'), '# Solar Lab — Tasks\n\n- [ ] Ship inverter v2\n');
+  fs.writeFileSync(path.join(d, 'README.md'), '# Solar Lab\n\nOur product readme.\n');
+  fs.writeFileSync(path.join(d, 'WORKBOOK.md'), '# Solar Lab — Project Workbook\n\nChapter 1.\n');
+  fs.mkdirSync(path.join(d, 'src'));
+  fs.writeFileSync(path.join(d, 'src', 'app.js'), 'console.log("solar");\n');
+  if (gitInit) {
+    git(d, 'init', '-q', '-b', 'main');
+    git(d, 'add', '-A');
+    git(d, 'commit', '-q', '-m', 'legacy');
+  }
+  return d;
+}
+
+test('extractRepoIdentity reads Project Name, Final Approver, and Owner Name (with safe fallbacks)', () => {
+  const d = legacyRepo({ gitInit: false });
+  assert.deepEqual(extractRepoIdentity(d), { projectName: 'Solar Lab', finalApprover: 'Ada Lovelace.', ownerName: 'Ada Lovelace' });
+  const bare = path.join(tmp(), 'bare-name');
+  fs.mkdirSync(bare);
+  fs.writeFileSync(path.join(bare, 'AGENTS.md'), 'no heading\n');
+  assert.deepEqual(extractRepoIdentity(bare), { projectName: 'bare-name', finalApprover: null, ownerName: null });
+  const linked = path.join(tmp(), 'linked');
+  fs.mkdirSync(linked);
+  fs.symlinkSync(path.join(d, 'AGENTS.md'), path.join(linked, 'AGENTS.md'));
+  assert.equal(extractRepoIdentity(linked).projectName, 'linked', 'symlinked AGENTS.md is never followed');
+  assert.deepEqual(ZONE1_FILES, ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'PROFILE.md', '.github/pull_request_template.md']);
+});
+
+test('upgrade --dry-run on a legacy v2.2 repo previews UPDATEs with zero writes', () => {
+  const d = legacyRepo();
+  fs.rmSync(path.join(d, '.github'), { recursive: true });
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'drop .github');
+  const before = snapshot(d);
+  const r = cli(['upgrade', d, '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /v2\.2 → v2\.3\.0/);
+  assert.match(r.stdout, /UPDATE\s+AGENTS\.md/);
+  assert.match(r.stdout, /UPDATE\s+GEMINI\.md/);
+  assert.match(r.stdout, /UP-TO-DATE\s+CLAUDE\.md/);
+  assert.match(r.stdout, /UP-TO-DATE\s+PROFILE\.md/);
+  assert.match(r.stdout, /CREATE\s+\.github\/pull_request_template\.md/);
+  assert.match(r.stdout, /Zone 2 Project Brain & Zone 3 App Code: untouched/);
+  assert.match(r.stdout, /zero files written/);
+  assert.deepEqual(snapshot(d), before, 'dry-run is byte-for-byte read-only');
+  assert.ok(!fs.existsSync(path.join(d, '.github')), 'dry-run never creates .github/');
+});
+
+test('upgrade applies Zone 1 only, preserves identity, never commits, is idempotent, and passes check --strict', () => {
+  const d = legacyRepo();
+  const head = git(d, 'rev-parse', 'HEAD');
+  const before = snapshot(d);
+  const r = cli(['upgrade', d]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /UPDATE\s+AGENTS\.md/);
+  assert.match(r.stdout, /UPDATE\s+\.github\/pull_request_template\.md/);
+  assert.match(r.stdout, /Review with: git diff \(nothing was committed automatically\)/);
+
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.match(agents, /^# Solar Lab — Operating Rules$/m);
+  assert.match(agents, /^\*\*OS Revision:\*\* 2\.3\.0$/m);
+  assert.match(agents, /^\*\*Final Approver:\*\* Ada Lovelace\.$/m);
+  assert.match(agents, /Zero-Amnesia Capture Law/);
+  assert.match(fs.readFileSync(path.join(d, 'PROFILE.md'), 'utf8'), /^# Ada Lovelace — Partner Profile/);
+  assert.match(fs.readFileSync(path.join(d, '.github', 'pull_request_template.md'), 'utf8'), /Single-Pass Review · Max 2 Attempts/);
+
+  const after = snapshot(d);
+  for (const rel of [...ZONE2, path.join('src', 'app.js')]) assert.equal(after[rel], before[rel], `${rel} untouched`);
+  assert.deepEqual(Object.keys(after).sort(), Object.keys(before).sort(), 'no files added or removed');
+
+  assert.equal(git(d, 'rev-parse', 'HEAD'), head, 'zero commits');
+  assert.equal(git(d, 'diff', '--cached', '--name-only'), '', 'nothing staged');
+  assert.deepEqual(git(d, 'diff', '--name-only').trim().split('\n').sort(), ['.github/pull_request_template.md', 'AGENTS.md', 'GEMINI.md']);
+
+  const again = cli(['upgrade', d, '--force']); // Zone 1 is now dirty (unstaged upgrade), so re-run needs --force
+  assert.equal(again.status, 0, again.stderr);
+  for (const rel of ZONE1_FILES) assert.match(again.stdout, new RegExp(`UP-TO-DATE\\s+${rel.replace(/\./g, '\\.')}`));
+  assert.match(again.stdout, /Already up to date/);
+  assert.deepEqual(snapshot(d), after, 'second run writes nothing');
+
+  const check = cli(['check', d, '--strict']);
+  assert.equal(check.status, 0, check.stdout + check.stderr);
+  assert.doesNotMatch(check.stdout, /update available/);
+});
+
+test('upgrade is idempotent on a clean repo (all UP-TO-DATE, status up-to-date)', () => {
+  const d = legacyRepo();
+  assert.equal(cli(['upgrade', d]).status, 0);
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'upgrade');
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'up-to-date', r.error);
+  assert.ok(r.files.every((f) => f.action === 'up-to-date'));
+  assert.equal(r.fromVersion, '2.3.0');
+});
+
+test('idempotency compares raw bytes: invalid UTF-8 in a Zone 1 file is rewritten, never reported up-to-date', () => {
+  const d = legacyRepo();
+  assert.equal(cli(['upgrade', d]).status, 0);
+  const file = path.join(d, 'CLAUDE.md');
+  const good = fs.readFileSync(file);
+  fs.writeFileSync(file, Buffer.concat([good, Buffer.from([0xff, 0xfe])]));
+  const r = upgradeRepo(d, { force: true });
+  assert.equal(r.status, 'upgraded', r.error);
+  assert.equal(r.files.find((f) => f.rel === 'CLAUDE.md').action, 'update');
+  assert.ok(fs.readFileSync(file).equals(good), 'bytes restored exactly to the rendered template');
+});
+
+test('dirty Zone 1 blocks upgrade (unless --force); dirty Zone 2/3 never blocks', () => {
+  const d = legacyRepo();
+  fs.appendFileSync(path.join(d, 'PROFILE.md'), 'local tweak\n');
+  const before = snapshot(d);
+  const r = cli(['upgrade', d]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /^ERROR .*uncommitted changes in Zone 1 file\(s\): PROFILE\.md/m);
+  assert.deepEqual(snapshot(d), before, 'nothing touched');
+
+  fs.writeFileSync(path.join(d, '.github', 'new-untracked-is-fine.txt'), 'x');
+  const forced = cli(['upgrade', d, '--force']);
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.match(forced.stdout, /UPDATE\s+PROFILE\.md/);
+  assert.doesNotMatch(fs.readFileSync(path.join(d, 'PROFILE.md'), 'utf8'), /local tweak/);
+
+  const z = legacyRepo();
+  fs.appendFileSync(path.join(z, 'STATUS.md'), 'dirty zone 2\n');
+  fs.appendFileSync(path.join(z, 'src', 'app.js'), '// dirty zone 3\n');
+  fs.writeFileSync(path.join(z, 'src', 'untracked.js'), '1\n');
+  const ok = cli(['upgrade', z]);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(fs.readFileSync(path.join(z, 'STATUS.md'), 'utf8'), /dirty zone 2/);
+
+  const staged = legacyRepo();
+  edit(path.join(staged, 'CLAUDE.md'), (t) => `${t}staged\n`);
+  git(staged, 'add', 'CLAUDE.md');
+  const s = cli(['upgrade', staged]);
+  assert.equal(s.status, 1);
+  assert.match(s.stderr, /Zone 1 file\(s\): CLAUDE\.md/);
+});
+
+test('self-repo protection: explicit target refused; --all skips Project 000 and upgrades the rest', () => {
+  const agentsBefore = fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8');
+  const r = cli(['upgrade', ROOT]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /^ERROR .*refusing to overwrite Project 000's own source repository/m);
+  const dry = cli(['upgrade', ROOT, '--dry-run']);
+  assert.equal(dry.status, 1);
+
+  const d = legacyRepo();
+  const config = path.join(tmp(), 'studio-projects.json');
+  fs.writeFileSync(config, JSON.stringify({ projects: [ROOT, d] }));
+  const env = baseEnv({ PROJECT000_STUDIO_CONFIG: config });
+  const all = cli(['upgrade', '--all'], env);
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stdout, /^SKIP {2}.* \(Project 000 source repo\)$/m);
+  assert.match(all.stdout, /UPDATE\s+AGENTS\.md/);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.0$/m);
+  assert.equal(fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8'), agentsBefore, 'Project 000 AGENTS.md untouched');
+
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'upgrade');
+  const json = cli(['upgrade', '--all', '--json'], env);
+  assert.equal(json.status, 0, json.stderr);
+  const data = JSON.parse(json.stdout);
+  assert.equal(data.dry_run, false);
+  assert.equal(data.cli_version, '2.3.0');
+  assert.deepEqual(data.results.map((x) => x.status), ['skipped-self', 'up-to-date']);
+
+  const empty = cli(['upgrade', '--all'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.match(empty.stdout, /No registered projects/);
+  const emptyJson = cli(['upgrade', '--all', '--json', '--dry-run'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
+  assert.deepEqual(JSON.parse(emptyJson.stdout), { dry_run: true, cli_version: '2.3.0', results: [] });
+});
+
+test('security & input guards: symlinks, uninitialized dirs, bad args → exit 1 with zero writes', () => {
+  const real = legacyRepo({ gitInit: false });
+  const link = path.join(tmp(), 'link');
+  fs.symlinkSync(real, link);
+
+  const linkedAgents = legacyRepo({ gitInit: false });
+  const outside = path.join(tmp(), 'outside-AGENTS.md');
+  fs.writeFileSync(outside, '# Outside — Operating Rules\n');
+  fs.rmSync(path.join(linkedAgents, 'AGENTS.md'));
+  fs.symlinkSync(outside, path.join(linkedAgents, 'AGENTS.md'));
+
+  const linkedGithub = legacyRepo({ gitInit: false });
+  const outsideDir = tmp();
+  fs.rmSync(path.join(linkedGithub, '.github'), { recursive: true });
+  fs.symlinkSync(outsideDir, path.join(linkedGithub, '.github'));
+
+  const linkedClaude = legacyRepo({ gitInit: false });
+  const outsideClaude = path.join(tmp(), 'outside-CLAUDE.md');
+  fs.writeFileSync(outsideClaude, 'outside\n');
+  fs.rmSync(path.join(linkedClaude, 'CLAUDE.md'));
+  fs.symlinkSync(outsideClaude, path.join(linkedClaude, 'CLAUDE.md'));
+
+  const uninit = tmp();
+  fs.writeFileSync(path.join(uninit, 'README.md'), 'hi\n');
+  const file = path.join(tmp(), 'f.txt');
+  fs.writeFileSync(file, 'x');
+
+  const cases = [
+    [[link], /target is a symlink/],
+    [[linkedAgents], /refusing to follow symlink: AGENTS\.md/],
+    [[linkedGithub], /refusing to write through symlink: \.github/],
+    [[linkedClaude], /refusing to write through symlink: CLAUDE\.md/],
+    [[uninit], /not initialized with Project 000 \(missing AGENTS\.md\); run project000 init first/],
+    [[file], /not a directory/],
+    [[path.join(uninit, 'missing')], /does not exist/],
+    [[real, '--all'], /either \[target-dir\] or --all/],
+    [[real, real], /at most one \[target-dir\]/],
+    [[real, '--bogus'], /Unknown option/],
+    [[real, '--name', '  '], /--name must not be empty/],
+  ];
+  const watched = [real, linkedAgents, linkedGithub, linkedClaude, uninit, outsideDir];
+  const before = watched.map((w) => snapshot(w));
+  const outsideBefore = [fs.readFileSync(outside, 'utf8'), fs.readFileSync(outsideClaude, 'utf8')];
+  for (const [args, re] of cases) {
+    for (const extra of [[], ['--force']]) {
+      const r = cli(['upgrade', ...args, ...extra]);
+      assert.equal(r.status, 1, `${args.join(' ')} ${extra.join(' ')}: ${r.stdout}`);
+      assert.match(r.stderr, /^ERROR /m);
+      assert.match(r.stderr, re);
+      assert.equal(r.stdout, '');
+    }
+  }
+  assert.deepEqual(watched.map((w) => snapshot(w)), before, 'zero writes');
+  assert.deepEqual([fs.readFileSync(outside, 'utf8'), fs.readFileSync(outsideClaude, 'utf8')], outsideBefore);
+});
+
+test('--json single target is clean parseable JSON; --name overrides Project Name', () => {
+  const d = legacyRepo();
+  const dry = cli(['upgrade', d, '--dry-run', '--json']);
+  assert.equal(dry.status, 0, dry.stderr);
+  const data = JSON.parse(dry.stdout);
+  assert.equal(data.dry_run, true);
+  assert.equal(data.cli_version, '2.3.0');
+  assert.equal(data.results.length, 1);
+  const [res] = data.results;
+  assert.equal(res.status, 'dry-run');
+  assert.equal(res.projectName, 'Solar Lab');
+  assert.equal(res.fromVersion, '2.2');
+  assert.equal(res.toVersion, '2.3.0');
+  assert.equal(res.error, null);
+  assert.deepEqual(res.files.map((f) => f.rel), ZONE1_FILES);
+  assert.equal(res.files.find((f) => f.rel === 'AGENTS.md').action, 'update');
+
+  const renamed = cli(['upgrade', d, '--json', '--name', 'Solar Lab Pro']);
+  assert.equal(renamed.status, 0, renamed.stderr);
+  assert.equal(JSON.parse(renamed.stdout).results[0].status, 'upgraded');
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^# Solar Lab Pro — Operating Rules$/m);
+
+  const bad = cli(['upgrade', ROOT, '--json']);
+  assert.equal(bad.status, 1);
+  assert.equal(JSON.parse(bad.stdout).results[0].status, 'error');
+});

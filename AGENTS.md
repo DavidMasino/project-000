@@ -26,7 +26,7 @@
 
 Before proposing or editing anything, declare your **surface, model (or unavailable), and role**, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
-If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`.
+If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`, then opt in with `project000 upgrade . --dry-run` → `project000 upgrade .` (Zone 1 rule files only, never committed).
 
 ## Explicit Approval Gates
 
@@ -40,12 +40,14 @@ Discussion or planning never authorizes execution. David separately approves:
 
 - **Complete-Prompt Rule:** Every handoff prompt is 100% self-contained with exact contents. Zero placeholders.
 - **Single-Pass Review · Max 2 Attempts:** Codex inspects each diff in one pass and returns concrete blockers (if any); at most 2 build attempts per task. No infinite review ping-pong.
+- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated (risky or multi-file briefs only), 1 pass only, max 3 blockers under the 3 Anti-Hypnosis Guardrails; the Architect triages every blocker `ACCEPT / REJECT / DEFER` before any code is written.
+- **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **Adaptive Path, Fixed North Star:** Shifting cleanly from `A → B` to `FG → NM` when real data or building reveals a sharper path is smart evolution — never drift — as long as the North Star stays fixed and gates are respected.
 - **Evidence Over Vibe:** Cite real command output, line counts, and test passes. Label unverified items explicitly as `Not verified`.
 - **Honest Model Checker:** If any model (Gemini, Claude, or Codex) slows down, bloats output, or misses instructions, flag it immediately via `.agents/skills/model-audit/SKILL.md`.
 - **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` and `.handoff/reviewer.md` (or an artifact path) so David triggers seats with one short line instead of giant copy-paste.
-- **3 Execution Modes:** Single Run (`project000 run . --pr`) · Independent Queue (`project000 queue . --pr --on-fail stash`) · Linked Mission (`project000 queue . --mission-branch <feat/...> --pr`). Diagnose with `project000 logs --failures` and `project000 doctor`.
+- **3 Execution Modes:** Single Run (`project000 run . --pr`) · Independent Queue (`project000 queue . --pr --on-fail stash`) · Linked Mission (`project000 queue . --mission-branch <feat/...> --pr`). Diagnose with `project000 logs --failures` and `project000 doctor`; sync OS rules with `project000 whats-new .` + `project000 upgrade .`.
 
 ## Security & Tone Pointers
 

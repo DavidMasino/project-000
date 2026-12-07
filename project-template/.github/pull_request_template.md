@@ -9,4 +9,4 @@
 ## Verification
 - [ ] `project000 check` passes
 - [ ] Test suite passes (attach command + pass count)
-- [ ] Independent 1-round review (`VERDICT: PASS`)
+- [ ] Independent Single-Pass Review · Max 2 Attempts (`VERDICT: PASS`)
