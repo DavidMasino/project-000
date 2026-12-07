@@ -1,17 +1,16 @@
 # Project 000 — Active Task
 
 ## T06.6 · Live CLI Stranger-Onboarding & Stress Test
-- **Status:** Active — next up after T06.5b (preserved `<!-- PROJECT-SPECIFIC -->` blocks + tamper hashes) lands
+- **Status:** Active — next up after the `v2.3.1` Release Sync (PR #26) merges
 - **Owner:** Antigravity Gemini (Architect) · David (Final GO) · Claude Code (Builder) · Codex (Reviewer · Single-Pass Review · Max 2 Attempts)
 - **Goal:** Full Day-1 CLI onboarding test (`doctor` → `ONBOARDING.md` → `init` → `plan-review` → `run`/`queue` → `upgrade` → `workbook`) on an existing legacy repo to harden the CLI foundation end-to-end.
 
 ## Next Up (Foundation-First Queue)
-- **T06.7 · Mission Studio `v2.3.1` UX Polish (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, and wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines.
-- **T06.8 · `v2.3.1` Release Sync Visuals, Word Export & Public Launch** — surgical checklist:
-  - [ ] Bump all version stamps (`package.json`, `RELEASES`, `AGENTS.md`, templates)
-  - [ ] Regenerate **Light & Dark workflow/architecture PNG diagrams** (showing `plan-review`, Adaptive Builder, `upgrade`, Single-Pass Review)
-  - [ ] Sync `README.md`, `ONBOARDING.md`, `WORKBOOK.md` (+ fresh Light & Dark `.docx`) with Adaptive Builder, Pre-Build Plan Review (+ 3 Anti-Hypnosis Guardrails), `project000 upgrade` (+ `<!-- PROJECT-SPECIFIC -->`), Zero-Amnesia Law, Release Sync Law, Gagan's Test-Tampering Audit, and `@rollacode`'s `reviewed_hash` + `tamper_before/after_hash`
-  - [ ] Swap `1-Round Audit` → `Single-Pass Review` on banners/social cards; add spotless Mission Studio Day & Dark screenshots to `README.md`
+- **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (learn from logged Builder/Reviewer/Architect/Owner mistakes across weekly & cycle reviews).
+- **T06.8 · `v2.3.1` Release Sync & Public Launch** — surgical checklist:
+  - [x] `v2.3.1` CLI/Docs/Diagrams Release Sync — version stamps, `RELEASES`, `README.md`, `ONBOARDING.md`, `WORKBOOK.md`, refreshed Light & Dark diagrams + banner, tests (`T06.8a`, PR #26)
+  - [ ] Export fresh Light & Dark Word `.docx` (`project000 workbook . --both`)
+  - [ ] Upload GitHub Social Preview image; add spotless Mission Studio Day & Dark screenshots to `README.md`
   - [ ] Run `project000 upgrade --all` across registered repos
   - [ ] 1-time Cold-Eyes Pre-Launch Roast (fresh blind model) before launch
   - [ ] Publish queued X content: (1) Mirror-Gloss Yacht Varnish + Mission Studio launch post, (2) 3-Gear Automation X Article, (3) **Pre-Build Red-Team Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails** post
@@ -20,6 +19,7 @@
 - Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Scheduled Weekly Builder Pain-Point Radar, local MCP diary bridge for Mission Studio, Open-Core Remote Mobile Bridge.
 
 ## Done
+- **T06.5b · Preserved `<!-- PROJECT-SPECIFIC -->` Blocks, Forensic Tamper Hashes & Adaptive Builder Template** — merged on `main` at `d2c3dd7` (PR #25).
 - **T06.5 · CLI Opt-In OS Upgrades (`project000 upgrade`) & Zero-Amnesia Capture Law** — merged on `main` at `262bba9` (PR #24).
 - **T06.4 · CLI Pre-Build Plan Review (`project000 plan-review`) & Fixed-Command `run` Frontmatter** — merged on `main` at `3fc642b` (PR #23).
 - **T06.3 · v2.3.0 Release Sync — Vocabulary, Mission Studio Polish, Docs, White Paper & Standing Rules** — merged on `main` at `924cdc9` (PR #22).

@@ -1,7 +1,7 @@
 # <Project Name> — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.3.0
+**OS Revision:** 2.3.1
 **Source of Truth:** This Git repository.
 **Final Approver:** Human Owner.
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).

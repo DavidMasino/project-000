@@ -2,7 +2,7 @@
 
 One human in command of AI crews.
 
-**Version:** v2.3 · **Last Updated:** 2026-12-06 · **OS Version:** v2.2 (rev 2.3.0) · **Prepared for:** Founders, partners, investors, and AI crews
+**Version:** v2.3.1 · **Last Updated:** 2026-12-07 · **OS Version:** v2.2 (rev 2.3.1) · **Prepared for:** Founders, partners, investors, and AI crews
 
 > **In short.** Project 000 is the Zero Layer above AI coding crews — one human owner commanding structured AI seats (Architect, Builder, Single-Pass Reviewer) across every project from a single Git source of truth. It replaces 19-round AI slop spirals, context bloat, and blind merges with executable code breakers, OS sandboxing, 30-Second Learning Cards, and native Light & Dark Word Workbooks.
 
@@ -19,9 +19,9 @@ Project 000 is the operating layer where a human owner stays in command of multi
 
 **Plain explanation.** Think of a well-run workshop. One owner decides what gets built and inspects the finished piece before it leaves the bench. An architect draws exact measurements on a single sheet, a master carpenter builds inside a fenced workbench, and an independent inspector from another shop checks the finished work once against the drawing before the owner signs off.
 
-**Decided.** The lean Two-Layer OS (`<= 200` always-on lines), the 3-LLM seat split (Antigravity/Gemini Architect, Claude Code Builder, Codex Reviewer), the `srt` OS sandbox, **Single-Pass Review · Max 2 Attempts** enforced in code, 30-Second PR Learning Cards, private-by-default `init --github`, the zero-dependency native Word Premium Style v3.1 exporter, overnight queues, Linked Missions, `doctor`, `whats-new` OS update alerts, and the **Mission Studio** visual cockpit (`project000 studio`) are all built, tested, and merged on `main` (`v2.3.0`).
+**Decided.** The lean Two-Layer OS (`<= 200` always-on lines), the 3-LLM seat split (Antigravity/Gemini Architect, Claude Code Builder, Codex Reviewer), the `srt` OS sandbox, **Single-Pass Review · Max 2 Attempts** enforced in code, 30-Second PR Learning Cards, private-by-default `init --github`, the zero-dependency native Word Premium Style v3.1 exporter, overnight queues, Linked Missions, `doctor`, `whats-new` OS update alerts, and the **Mission Studio** visual cockpit (`project000 studio`) are all built, tested, and merged on `main` (`v2.3.0`). `v2.3.1` hardens the CLI foundation with the **Pre-Build Plan Review** (`project000 plan-review`), the fixed-command `project000 run . --pr`, opt-in **OS Upgrades** (`project000 upgrade`) that preserve `<!-- PROJECT-SPECIFIC -->` rules, and forensic `tamper_before_hash` / `tamper_after_hash` audit receipts.
 
-**Waits.** Swappable Seats with local open-weight models (Ollama / LM Studio), a Weekly Builder Pain-Point Radar, and an Open-Core Mobile Bridge sit next on the `v2.4+` roadmap.
+**Waits.** Mission Studio Weekly Pattern Reflection, Swappable Seats with local open-weight models (Ollama / LM Studio), a Weekly Builder Pain-Point Radar, and an Open-Core Mobile Bridge sit next on the `v2.4+` roadmap.
 
 ## 2. The Problem We Solve
 
@@ -54,13 +54,17 @@ Individual tools solve pieces of this puzzle for full-time software engineers. A
 
 **Three separate human decisions.** Discussion never authorizes execution. Project 000 keeps three checkpoints strictly separate: **Lock** approves the bounded brief, **Accept** verifies the tested diff and independent review, and **GO** authorizes the merge, deploy, or spend.
 
-**Adaptive Builder fast lane.** Heavy process should never slow down a 3-line polish. With the owner's explicit GO, the Architect can execute small, obvious, low-risk fixes directly — skipping a full Builder handoff while keeping full honesty (every direct edit is either explicitly labeled `Self-verified` or routed into the PR's Codex Single-Pass Review).
+**Adaptive Builder fast lane.** Heavy process should never slow down a 3-line polish. With the owner's explicit GO, the Architect can execute small, obvious, low-risk fixes directly — skipping a full Builder handoff while keeping full honesty (every direct edit is either explicitly labeled `Self-verified (no independent review)` or routed into the PR's Codex Single-Pass Review).
+
+**Zero-Amnesia Capture Law.** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, the Architect immediately offers a 1-click GO to log it into `TASKS.md` or `DECISIONS.md`. Agreed plans never live only in a chat window that a fresh session will forget.
+
+**Release Sync Law.** No milestone release is complete until code/version stamps, docs and this Workbook, and public visuals/socials are synced together — the release you read about is the release you run.
 
 ## 4. Why Project 000 Is Different
 
 Most agent frameworks either target full-time engineers who want autonomous multi-agent swarms running unguarded, or ship massive prompt packs with zero executable enforcement. Project 000 takes the opposite stance: minimal prose, maximum executable discipline.
 
-| Dimension | Project 000 (`v2.3`) | Typical Market Alternative |
+| Dimension | Project 000 (`v2.3.1`) | Typical Market Alternative |
 | :--- | :--- | :--- |
 | **Control model** | Owner-first with 30-Second Learning Cards and explicit Lock / Accept / GO gates | Assumes the operator reads every raw diff or runs fully unattended |
 | **Guardrail enforcement** | Executable code: `project000 check`, `srt` sandbox, Max 2 Attempts cap, `REVIEWER_TAMPER` hash | Polite Markdown instructions that models ignore under pressure |
@@ -93,8 +97,8 @@ Every task in Project 000 follows one repeatable pipeline from bounded brief to 
 
 *How to read it. Follow the top row left to right from Plan to Review. A passing review generates a 30-Second Learning Card for Human Merge GO and `sync`; a failing review triggers the bounded retry loop and halts cleanly at the Max 2 Attempts circuit breaker (`NEEDS_DAVID`).*
 
-1. **Plan & Lock:** The Architect aligns with the Human Owner and writes a complete, zero-placeholder brief into gitignored `.handoff/builder.md` naming exact target files, scope fences, and verification commands. The owner gives GO.
-2. **Build on a feature branch:** `project000 run` creates or checks out the task branch and invokes Claude Code against the brief. The builder never commits to `main` and never reads `.env`.
+1. **Plan & Lock:** The Architect aligns with the Human Owner and writes a complete, zero-placeholder brief into gitignored `.handoff/builder.md` naming exact target files, scope fences, and verification commands. For risky or multi-file briefs, `project000 plan-review` first runs a read-only Codex red-team of the brief against the real repo and saves a **15-Second Plan Check Card** under 3 Anti-Hypnosis Guardrails: 1 pass only, max 3 blockers, and a mandatory Architect `ACCEPT / REJECT / DEFER` triage of every blocker before any code is written. The owner gives GO.
+2. **Build on a feature branch:** `project000 run` creates or checks out the task branch and invokes Claude Code against the brief. With `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, and `model_review` in the brief's YAML frontmatter, Gear 1 is one fixed 4-word command every time: `project000 run . --pr`. The builder never commits to `main` and never reads `.env`.
 3. **Verify inside `srt` OS sandbox:** Before any reviewer spends a single token, `project000 check` and the task's `--test-cmd` execute inside Anthropic's Sandbox Runtime with network access, SSH keys, and `.env` blocked.
 4. **Read-Only Codex Single-Pass Review:** Codex inspects the diff in one pass and returns either `VERDICT: PASS` (plus the 4-line Learning Card) or `VERDICT: FAIL` with concrete blockers. `project000 run` hashes the working tree before and after Codex — if the reviewer mutates a single byte, execution aborts immediately with `REVIEWER_TAMPER`.
 5. **Max 2 Attempts Circuit Breaker:** If verification or review fails, the builder gets one bounded repair pass (`--max-rounds`, default `2`, hard max `3`). If it still fails, the runner stops, records the receipt in `.handoff/runs.jsonl`, and hands back cleanly to the human (`NEEDS_DAVID`).
@@ -111,6 +115,9 @@ Rules written only in English fail the first time a tool misbehaves or an agent 
 - **OS-level sandboxing (`srt`):** Verification gates and test commands run inside Anthropic's Sandbox Runtime, denying outbound network traffic and restricting filesystem reads outside the active repository.
 - **Symlink & path-escape defense:** `init`, `run`, and `workbook` refuse symlinks via `lstatSync` and `O_NOFOLLOW` file descriptors, and verify resolved real paths remain strictly inside the project root before reading diagrams or writing outputs.
 - **Reviewer tamper detection:** `project000 run` snapshots a deterministic file-tree hash around every Codex invocation (with a safety cap for large repositories) and halts immediately on `REVIEWER_TAMPER` if any file changes during a read-only audit.
+- **Test-Tampering Audit:** Codex rejects any diff that makes tests pass by dodging them — `.skip`, `@Disabled`, excluded files, early-return guards, or weakened assertions.
+- **Cryptographic Audit Receipts:** Every `PASS` records the full SHA-256 `reviewed_hash` of exactly what Codex reviewed plus the 40-character `commit_sha` that shipped. Every `REVIEWER_TAMPER` records `reviewed_hash: null` (nothing trustworthy was reviewed) plus forensic `tamper_before_hash` and `tamper_after_hash`, so the owner can prove what changed mid-review.
+- **3-Zone Upgrade Model:** `project000 upgrade` is opt-in (`--dry-run` previews, `--all` covers every registered repo) and only rewrites **Zone 1 · OS Rules** (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `PROFILE.md`, PR template) — preserving Project Name, Owner Name, and every `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` block. **Zone 2 · Project Brain** (`STATUS.md`, `TASKS.md`, `DECISIONS.md`, `WORKBOOK.md`) and **Zone 3 · App Code** are never touched, and nothing is staged, committed, or pushed. `project000 whats-new` shows only the latest release's highlights by default (`--all` for full history).
 - **Private by default:** `project000 init --github` ALWAYS passes `--private` to `gh repo create` and validates repository slugs against flag injection (rejecting leading `-` segments). A repository only becomes public when the human explicitly flips it after a Public-Safety Audit.
 - **Explicit spending gate:** Purchases, subscriptions, plan upgrades, and metered cloud spend remain strictly human-only actions; unknown costs are reported as unknown rather than assumed zero.
 
@@ -138,19 +145,25 @@ Project 000 is not a slide deck or a paper proposal. It builds, checks, reviews,
 | **v2.2.1–v2.2.3 · Switchboard Polish & OS Alerts** | PR #15, #17–#20 (`b896b7e`) | Gear 1/2/3 labels, verified Codex check/test receipts, SHA-256 tamper logging, Plain-English Coffee Cards, starter templates, `whats-new` OS update alerts |
 | **T06.1 · v2.3 Mission Studio Brick 1** | PR #16 (`64db065`) | Local visual founder cockpit (`project000 studio`) on `127.0.0.1` with Developer View |
 | **T06.2 · v2.3 Mission Studio Brick 2** | PR #21 (`7a1104b`) | Google AI Studio Dark/Day UI, Gear 1/2/3 launcher + live 5-step progress rail, Cycles & Weeks + Weekly Review, OS update alerts |
+| **T06.3 · v2.3.0 Release Sync** | PR #22 (`924cdc9`) | Single-Pass Review vocabulary, Mission Studio polish, Release Sync Law, docs & white paper sync |
+| **T06.4 · Pre-Build Plan Review** | PR #23 (`3fc642b`) | `project000 plan-review` + 15-Second Plan Check Card, 3 Anti-Hypnosis Guardrails, fixed-command `run` frontmatter |
+| **T06.5 · Opt-In OS Upgrades** | PR #24 (`262bba9`) | `project000 upgrade` (`--dry-run`, `--all`), concise `whats-new`, Zero-Amnesia Capture Law |
+| **T06.5b · Preserved Blocks & Tamper Hashes** | PR #25 (`d2c3dd7`) | `<!-- PROJECT-SPECIFIC -->` preservation, forensic `tamper_before_hash` / `tamper_after_hash`, Adaptive Builder template rule |
 
 | Active CLI Command | Module | Purpose |
 | :--- | :--- | :--- |
 | `project000 init [--github]` | `bin/project000.mjs` | Stamps 12-file `v2.2` workspace; `--github` creates a private repo with secret-history guard |
 | `project000 check [--strict]` | `bin/project000.mjs` | Enforces Layer 1 `<= 200` lines, `.gitignore`, zero tracked secrets, and `v2.2` alignment |
-| `project000 doctor` / `whats-new` | `lib/doctor.mjs` / `lib/updates.mjs` | Verifies local tools in ~1 second; shows which OS releases a repo is behind on (read-only) |
-| `project000 run [--pr]` | `lib/runner.mjs` | Executes Builder → `srt` sandbox → Codex Single-Pass Review (Max 2 Attempts) → PR with 30-Second Learning Card (omit `--pr` for local-only) |
+| `project000 doctor` / `whats-new` | `lib/doctor.mjs` / `lib/updates.mjs` | Verifies local tools in ~1 second; shows the latest OS release highlights a repo is behind on (read-only, `--all` for full history) |
+| `project000 upgrade [--dry-run] [--all]` | `lib/upgrade.mjs` | Opt-in Zone 1 OS rule sync preserving Project/Owner Name and `<!-- PROJECT-SPECIFIC -->` blocks; Zone 2 & 3 untouched |
+| `project000 plan-review` | `lib/plan-review.mjs` | Read-only, 1-pass Codex red-team of the brief → 15-Second Plan Check Card (max 3 blockers) |
+| `project000 run [--pr]` | `lib/runner.mjs` | Executes Builder → `srt` sandbox → Codex Single-Pass Review (Max 2 Attempts) → PR with 30-Second Learning Card (omit `--pr` for local-only); reads brief frontmatter for the fixed `project000 run . --pr` |
 | `project000 queue [--pr]` | `lib/queue.mjs` | Runs 1–10 independent `.handoff/queue/*.md` briefs off `main` with `--on-fail stop\|stash` & Morning Coffee Digest |
 | `project000 sync` / `logs` | `bin/project000.mjs` | Fast-forwards `main`, prunes merged branches safely, and inspects `.handoff/runs.jsonl` (`--failures` / `--verbose` show saved blocker diagnostics) |
 | `project000 workbook [--both]` | `lib/workbook.mjs` | Compiles `WORKBOOK.md` + PNG diagrams into native Light & Dark Word Premium Style v3.1 `.docx` |
 | `project000 studio` | `lib/studio.mjs` / `lib/studio-ui.mjs` | Mission Studio v2.3 — local visual cockpit on `127.0.0.1` (Gear 1/2/3 launcher, Cycles & Weeks, OS update alerts) |
 
-> **Where it stands · 2026-12-06.**
+> **Where it stands · 2026-12-07.**
 > - [x] Two-Layer Brain (`<= 200` always-on lines) enforced by `project000 check --strict` and live GitHub Actions CI
 > - [x] End-to-end Switchboard (`project000 run --pr`), `srt` OS sandbox, Single-Pass Review · Max 2 Attempts, and `project000 sync` proven across PR #1–#21 on `main`
 > - [x] Zero-dependency native Word Premium Style v3.1 `.docx` engine (`project000 workbook --both`) verified in Microsoft Word (Light & Dark, zero squiggles, Cover + Contents + PNG diagrams)
@@ -159,7 +172,8 @@ Project 000 is not a slide deck or a paper proposal. It builds, checks, reviews,
 > - [x] `v2.2 Brick 1`: zero-copy-paste failure diagnostics (`runs.jsonl` + `logs --failures`) and Independent Overnight Queue (`project000 queue`) shipped on `main` (`4e41ae7`)
 > - [x] `v2.2`: Linked Mission chains (`--mission-branch`), Day-1 Onboarding Kit (`project000 doctor` + `ONBOARDING.md`), Gear 1/2/3, `whats-new` OS update alerts, verified Codex check/test receipts, SHA-256 tamper logging, and Plain-English Coffee Cards shipped on `main` (PR #11–#15, #17–#20)
 > - [x] `v2.3`: Mission Studio Bricks 1 & 2 (`project000 studio` — Dark/Day cockpit, Gear 1/2/3 launcher, Cycles & Weeks) shipped on `main` (PR #16, #21 · `7a1104b`)
-> - [ ] `v2.4+`: Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge
+> - [x] `v2.3.1`: Pre-Build Plan Review (`project000 plan-review`), fixed-command `project000 run . --pr`, opt-in `project000 upgrade` with `<!-- PROJECT-SPECIFIC -->` preservation, and forensic tamper hashes shipped on `main` (PR #23–#25 · `d2c3dd7`)
+> - [ ] `v2.4+`: Mission Studio Weekly Pattern Reflection, Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge
 >
 > *A tick means a file, commit, or command receipt proves it; an empty box is work, not a wish.*
 
@@ -193,7 +207,7 @@ A credible operating system states its risks and its current limits as plainly a
 | **Secret or private-data leak** | `.env` or internal notes slip into a public repository | `.gitignore` check, `srt` sandbox denies `.env`, `init --github` defaults `--private` + scans Git history |
 | **Over-process fatigue** | Small obvious fixes get bogged down in ceremony | Adaptive Builder Rule for low-risk steps (explicitly labeled `Self-verified` or routed to Codex Single-Pass Review) |
 
-**Honest limits today (`v2.3`):**
+**Honest limits today (`v2.3.1`):**
 
 - **Single-founder field testing so far:** Every live run, PR, and rollout has been proven by one founder across his own repositories; external open-source contributors have not stress-tested the CLI yet.
 - **Local-first cockpit, fixed vendor CLIs:** Mission Studio (`project000 studio`) launches runs and queues with a live progress rail on `127.0.0.1` only, and per-seat model selection works today — but swapping the vendor CLI itself (or running local open-weight models) waits for `v2.4+`.
@@ -205,7 +219,7 @@ A credible operating system states its risks and its current limits as plainly a
 The fastest-growing segment of software creators is founders, operators, and domain experts who build real products with AI coding crews across multiple vendors — and almost every tool on the market still assumes a full-time staff engineer babysitting raw diffs.
 
 **Four compounding pillars:**
-1. **Open-Core Zero Layer CLI (`project-000`):** MIT-licensed, zero-dependency operating system (`init`, `check`, `doctor`, `run`, `queue`, `sync`, `logs`, `workbook`, `studio`, `whats-new`) that anyone can clone and run in 60 seconds.
+1. **Open-Core Zero Layer CLI (`project-000`):** MIT-licensed, zero-dependency operating system (`init`, `check`, `doctor`, `plan-review`, `run`, `queue`, `sync`, `logs`, `workbook`, `studio`, `whats-new`, `upgrade`) that anyone can clone and run in 60 seconds.
 2. **Living Executive Workbooks:** Turn every Git repository into an investor-ready, calm Light & Dark Word book with one command — bridging the gap between engineering repos and business stakeholders.
 3. **Mission Studio (`project000 studio`):** A visual founder cockpit built directly on top of the CLI and `.handoff/runs.jsonl` logbook, giving non-engineers live visibility, Task Cards, and one-click approvals.
 4. **Build-in-Public Playbook & Community:** Real verified shipping receipts, objective 3-LLM Model Audits, and plain-English engineering literacy shared openly in English and Italian.
@@ -216,6 +230,8 @@ The fastest-growing segment of software creators is founders, operators, and dom
 | **`v2.1` Living Workbooks & Public Kit** | 12-file template, `check --strict`, native zero-dep Word v3.1 `.docx` engine (Cover, TOC, PNGs), MIT license, CI, private `init --github`, 13-Part Master Book | **Complete** (PR #4–#9 · Public Launch) |
 | **`v2.2` Overnight Queues & Day-1 Onboarding (`T05`)** | Independent Queue & `logs --failures`, Linked Mission (`--mission-branch`), `project000 doctor` + `ONBOARDING.md`, Gear 1/2/3, verified Codex receipts, SHA-256 tamper logging, Plain-English Coffee Cards, `whats-new` | **Complete** (PR #10–#15, #17–#20) |
 | **`v2.3` Mission Studio (`project000 studio`, `T06`)** | Google AI Studio–style Dark/Day local cockpit, Gear 1/2/3 launcher + live 5-step progress rail, Cycles & Weeks + Weekly Review, OS update alerts, Single-Pass Review vocabulary, Release Sync Law | **Complete** (PR #16, #21 · `v2.3.0`) |
+| **`v2.3.1` CLI Foundation Hardening (`T06.4`–`T06.5b`)** | Pre-Build Plan Review + 3 Anti-Hypnosis Guardrails, fixed-command `run . --pr` frontmatter, opt-in `upgrade` + 3-Zone model with `<!-- PROJECT-SPECIFIC -->` preservation, concise `whats-new`, forensic tamper hashes, Adaptive Builder rule, Zero-Amnesia Capture Law | **Complete** (PR #23–#26 · `v2.3.1`) |
+| **`v2.3.1` → `v2.4` Mission Studio Learning Loop (`T06.7`)** | Mission Studio UX polish plus **Weekly Pattern Reflection** — learning from logged Builder, Reviewer, Architect, and Owner mistakes across weekly & cycle reviews so the same slip never repeats | **Next** |
 | **`v2.4+` Open Seats & Reach** | Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge | **Planned** |
 
 ## 12. Lessons Learned the Hard Way
@@ -251,7 +267,12 @@ Every guardrail inside Project 000 exists because something actually broke in re
 | **`WORKBOOK.md`** | Living Markdown master book in Git that compiles directly into Light & Dark Word Premium Style v3.1 `.docx` files. |
 | **Word Premium Style v3.1** | Locked visual standard (Georgia/Aptos, calm blue/grey callouts, navy tables, zero squiggles, Light & Dark editions). |
 | **Switchboard (`project000 run`)** | Zero-dependency CLI orchestrator chaining Builder → `srt` verification → Codex Single-Pass Review → PR creation. |
-| **Adaptive Builder Rule** | Allows the owner to authorize the Architect to execute small, obvious low-risk steps directly, explicitly labeled `Self-verified`. |
+| **Adaptive Builder Rule** | Allows the owner to authorize the Architect to execute small, obvious low-risk steps directly, explicitly labeled `Self-verified` or routed to Codex for confirmation. |
+| **Pre-Build Plan Review** | `project000 plan-review` — a read-only, 1-pass Codex red-team of the brief before coding; max 3 blockers, each triaged `ACCEPT / REJECT / DEFER` by the Architect. |
+| **Zero-Amnesia Capture Law** | Anything the owner and Architect lock in chat gets a 1-click GO into `TASKS.md` or `DECISIONS.md` — never left only in chat. |
+| **3-Zone Upgrade Model** | `project000 upgrade` refreshes Zone 1 OS rules only (keeping `<!-- PROJECT-SPECIFIC -->` blocks); Zone 2 Project Brain and Zone 3 App Code are never touched. |
+| **Test-Tampering Audit** | Codex fails any diff that skips, disables, excludes, or weakens tests to fake a green run. |
+| **`tamper_before_hash` / `tamper_after_hash`** | Forensic tree hashes logged on `REVIEWER_TAMPER` (with `reviewed_hash: null`) proving exactly what changed during a read-only review. |
 | **Mission Studio (`T06`, v2.3)** | Shipped local visual cockpit (`project000 studio`) layered on top of the CLI and `.handoff/runs.jsonl` logbook — Gear 1/2/3 launcher, Cycles & Weeks, OS update alerts. |
 
 ---

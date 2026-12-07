@@ -1,7 +1,7 @@
 # Project 000 — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.3.0
+**OS Revision:** 2.3.1
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
