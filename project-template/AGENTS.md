@@ -20,7 +20,7 @@
 ## Session Start
 Declare surface, model (or unavailable), and role, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
-If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1 so they can review `project000 whats-new .`, then opt in with `project000 upgrade . --dry-run` → `project000 upgrade .` (syncs Zone 1 rule files only; your Project Brain and app code stay untouched; nothing is committed).
+If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1. Finish any in-flight PR cleanly, then run `project000 whats-new .` → `project000 upgrade . --dry-run` → `project000 upgrade .` (with owner GO; Zone 1 rule files only, never committed) on the very next clean `main` before starting any new feature.
 
 ## Workflow & Automation
 - **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` (single run) or `.handoff/queue/*.md` (multi-step runs).
@@ -38,3 +38,4 @@ If `project000 check` or `project000 doctor` prints an OS update notice, flag it
 - **Project-Specific Rules:** Wrap repo-specific domain rules in `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` (each marker on its own line) so `project000 upgrade` preserves them automatically.
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
+- **OS Upgrade Priority & Active-Use Law:** Never postpone an OS upgrade past the next clean `main` window, and actively use newly upgraded OS tools (e.g. `project000 plan-review` before coding risky or rule-design briefs) instead of leaving them idle.

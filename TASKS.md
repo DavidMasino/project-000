@@ -6,17 +6,20 @@
 - **Goal:** Full Day-1 CLI onboarding test (`doctor` → `ONBOARDING.md` → `init` → `plan-review` → `run`/`queue` → `upgrade` → `workbook`) on an existing legacy repo to harden the CLI foundation end-to-end.
 
 ## Next Up (Foundation-First Queue)
-- **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (learn from logged Builder/Reviewer/Architect/Owner mistakes across weekly & cycle reviews).
+- **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (learn from logged Builder/Reviewer/Architect/Owner mistakes across weekly & cycle reviews), plus a persistent **"Upgrade Due"** banner when a repo lags behind the CLI.
 - **T06.8 · `v2.3.1` Release Sync & Public Launch** — surgical checklist:
   - [x] `v2.3.1` CLI/Docs/Diagrams Release Sync — version stamps, `RELEASES`, `README.md`, `ONBOARDING.md`, `WORKBOOK.md`, refreshed Light & Dark diagrams + banner, tests (`T06.8a`, PR #26)
-  - [ ] Export fresh Light & Dark Word `.docx` (`project000 workbook . --both`)
-  - [ ] Upload GitHub Social Preview image; add spotless Mission Studio Day & Dark screenshots to `README.md`
+  - [x] Export fresh Light & Dark Word `.docx` (`project000 workbook . --both`)
+  - [x] Upload GitHub Social Preview image
+  - [ ] Add spotless Mission Studio Day & Dark screenshots to `README.md`
   - [ ] Run `project000 upgrade --all` across registered repos
   - [ ] 1-time Cold-Eyes Pre-Launch Roast (fresh blind model) before launch
-  - [ ] Publish queued X content: (1) Mirror-Gloss Yacht Varnish + Mission Studio launch post, (2) 3-Gear Automation X Article, (3) **Pre-Build Red-Team Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails** post
+  - [x] Published: (3) **Pre-Build Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails** X Article
+  - [ ] Publish queued X content: (1) Mirror-Gloss Yacht Varnish + Mission Studio launch post, (2) 3-Gear Automation X Article
 
 ## Next Up (v2.4+ Roadmap)
 - Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Scheduled Weekly Builder Pain-Point Radar, local MCP diary bridge for Mission Studio, Open-Core Remote Mobile Bridge.
+- Parallel Gear 2 via Git worktrees (max 2 independent PR lanes), optional `REVIEW.md` checklist auto-load, Mission Studio Next-Action quick chips, and local looped-transformer seat evaluation.
 
 ## Done
 - **T06.5b · Preserved `<!-- PROJECT-SPECIFIC -->` Blocks, Forensic Tamper Hashes & Adaptive Builder Template** — merged on `main` at `d2c3dd7` (PR #25).
