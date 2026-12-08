@@ -841,6 +841,28 @@ test('sync: fast-forwards main to origin/main, prunes merged feat/old, keeps unm
   assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
 });
 
+test('sync OS upgrade nudge: legacy v2.2 repo gets a read-only INFO hint; up-to-date repo gets none; exit 0', () => {
+  const s = setup();
+  const current = s.cli('sync', s.repo);
+  assert.equal(current.status, 0, current.stdout + current.stderr);
+  assert.match(current.stdout, /^SYNC {3}main at /m);
+  assert.doesNotMatch(current.stdout, /OS update available/);
+
+  const agents = path.join(s.repo, 'AGENTS.md');
+  fs.writeFileSync(agents, fs.readFileSync(agents, 'utf8').replace(/^\*\*OS Revision:\*\*.*\n/m, ''));
+  s.g(['commit', '-q', '-am', 'legacy v2.2']);
+  const osFiles = ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'PROFILE.md', '.github/pull_request_template.md'];
+  const before = osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8'));
+  const legacy = s.cli('sync', s.repo);
+  assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
+  assert.match(
+    legacy.stdout,
+    /^INFO {3}OS update available: v2\.2 → v2\.3\.1 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
+  );
+  assert.deepEqual(osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), before, 'zero OS file mutations');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
 test('run auto-sync: fresh branch starts from the new origin/main; --no-sync skips fetch + fast-forward', () => {
   const s = setup();
   const { remoteMain } = remoteMergeScenario(s);
