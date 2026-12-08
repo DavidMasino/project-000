@@ -21,4 +21,5 @@ Use this skill when David finishes a real engineering milestone, uncovers an int
 ## 3. Craft Standard (Zero AI Slop)
 - Write in David's real voice: direct, grounded, sharp, human — zero cringe hype words ("revolutionary", "game-changing", "delve").
 - **Zero `Made with AI` visuals:** Never use AI image generators for X diagrams or cards (X tags them `Made with AI`). Use ONLY real cropped screenshots (cropping out private sidebar paths) or code-rendered HTML/SVG/Remotion visuals.
+- **2x Retina Code-Rendered PNG Cards:** Never reuse blurry, JPEG-compressed chat screenshots on X. Render crisp 2x lossless PNG cards (HTML/SVG → PNG) from the exact verified terminal/chat output so every line stays razor-sharp with zero `Made with AI` tag.
 - Present the finished draft + visual/video idea so David spends **≤2 minutes** reviewing over coffee before posting manually.
