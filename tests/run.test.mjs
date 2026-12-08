@@ -650,6 +650,8 @@ test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidan
   assert.ok(rp.includes('Inspect test-file changes separately and FAIL if the Builder weakened, skipped, or deleted assertions (including .skip/@Disabled annotations, early-return guards, or test-runner config excludes) just to make tests pass.'), rp);
 
   const bp = s.stdinOf('claude', 1);
+  assert.ok(bp.includes('Switchboard automatically runs `project000 check` and the test suite right after you finish'), bp);
+  assert.ok(bp.includes('never claim the change is "untested" just because your builder shell blocked running tests'), bp);
   assert.ok(bp.includes('written for a non-technical co-founder over coffee — NO function names, file paths, CLI flags, or code jargon'), bp);
   for (const line of ['LEARNING_WHAT: <what changed in plain English>', 'LEARNING_HOW: <how it works in everyday words>',
     'LEARNING_WHY: <why it matters or what problem it prevents>', 'LEARNING_WATCH: <any practical tradeoff or thing to watch out for>']) {
@@ -659,6 +661,7 @@ test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidan
   const n = setup();
   assert.equal(n.cli('run', n.repo, '--brief', n.brief, '--branch', 'feat/no-test-cmd', '--sandbox', 'none').status, 0);
   assert.match(n.stdinOf('codex', 1), /^- project000 check \(none\): PASS\n- test cmd: not configured$/m);
+  assert.ok(n.stdinOf('claude', 1).includes('Switchboard automatically runs `project000 check` right after you finish'), n.stdinOf('claude', 1));
 });
 
 test('v2.2.2: runs.jsonl records reviewed_hash + commit_sha (PASS local / PASS --pr / NEEDS_DAVID)', () => {
