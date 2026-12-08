@@ -6,7 +6,6 @@
 - **Goal:** Full Day-1 CLI onboarding test (`doctor` → `ONBOARDING.md` → `init` → `register` → `plan-review` → `run`/`queue` → `sync` → `upgrade` → `workbook`) on a simulated fresh external repo (built by Claude/Codex) to harden the CLI foundation end-to-end.
 
 ## Next Up (Foundation-First Queue)
-- **Codex Diff-Review Receipt Prompt Fix:** Update the diff-review prompt in `lib/runner.mjs` so Codex trusts the runner's verified `srt` check/test receipt instead of writing *"not tested"* in the PR Learning Card `watch` line when its own read-only sandbox blocks test commands.
 - **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (learn from logged Builder/Reviewer/Architect/Owner mistakes across weekly & cycle reviews), plus a persistent **"Upgrade Due"** banner when a repo lags behind the CLI.
 - **T06.8 · `v2.3.1` Release Sync & Public Launch** — surgical checklist:
   - [x] `v2.3.1` CLI/Docs/Diagrams Release Sync — version stamps, `RELEASES`, `README.md`, `ONBOARDING.md`, `WORKBOOK.md`, refreshed Light & Dark diagrams + banner, tests (`T06.8a`, PR #26)
