@@ -1,11 +1,12 @@
 # Project 000 — Active Task
 
 ## T06.6 · Live CLI Stranger-Onboarding & Stress Test
-- **Status:** Active — next up after the `v2.3.1` Release Sync (PR #26) merges
+- **Status:** Active — ready on clean `main` (`v2.3.1`, PRs #23–#28 merged)
 - **Owner:** Antigravity Gemini (Architect) · David (Final GO) · Claude Code (Builder) · Codex (Reviewer · Single-Pass Review · Max 2 Attempts)
 - **Goal:** Full Day-1 CLI onboarding test (`doctor` → `ONBOARDING.md` → `init` → `plan-review` → `run`/`queue` → `upgrade` → `workbook`) on an existing legacy repo to harden the CLI foundation end-to-end.
 
 ## Next Up (Foundation-First Queue)
+- **T06.6a · Smooth Auto-Upgrade Nudge:** Have `project000 sync` check for available OS upgrades right when `main` lands clean, and make registering legacy repos for `project000 upgrade --all` effortless.
 - **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (learn from logged Builder/Reviewer/Architect/Owner mistakes across weekly & cycle reviews), plus a persistent **"Upgrade Due"** banner when a repo lags behind the CLI.
 - **T06.8 · `v2.3.1` Release Sync & Public Launch** — surgical checklist:
   - [x] `v2.3.1` CLI/Docs/Diagrams Release Sync — version stamps, `RELEASES`, `README.md`, `ONBOARDING.md`, `WORKBOOK.md`, refreshed Light & Dark diagrams + banner, tests (`T06.8a`, PR #26)
@@ -19,7 +20,7 @@
 
 ## Next Up (v2.4+ Roadmap)
 - Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Scheduled Weekly Builder Pain-Point Radar, local MCP diary bridge for Mission Studio, Open-Core Remote Mobile Bridge.
-- Parallel Gear 2 via Git worktrees (max 2 independent PR lanes), optional `REVIEW.md` checklist auto-load, Mission Studio Next-Action quick chips, and local looped-transformer seat evaluation.
+- Parallel Gear 2 via Git worktrees (max 2 independent PR lanes), optional `REVIEW.md` checklist auto-load, **Plan-Review Fixed Acceptance Checklist** (`plan-review` emits a locked 3–5 item acceptance checklist passed directly to the diff reviewer so code review checks against the pre-build contract, not the builder's summary), Mission Studio Next-Action quick chips, and local looped-transformer seat evaluation.
 
 ## Done
 - **T06.5b · Preserved `<!-- PROJECT-SPECIFIC -->` Blocks, Forensic Tamper Hashes & Adaptive Builder Template** — merged on `main` at `d2c3dd7` (PR #25).
