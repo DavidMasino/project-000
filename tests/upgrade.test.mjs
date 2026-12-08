@@ -303,7 +303,7 @@ test('self-repo protection: explicit target refused; --all skips Project 000 and
 
   const empty = cli(['upgrade', '--all'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
   assert.equal(empty.status, 0, empty.stderr);
-  assert.match(empty.stdout, /No registered projects/);
+  assert.match(empty.stdout, /No registered projects in .*\. Register with: project000 register <dir\.\.\.> \(or: project000 register --scan ~\/code\)/);
   const emptyJson = cli(['upgrade', '--all', '--json', '--dry-run'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
   assert.deepEqual(JSON.parse(emptyJson.stdout), { dry_run: true, cli_version: '2.3.1', results: [] });
 });

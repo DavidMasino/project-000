@@ -45,6 +45,7 @@ Usage:
   project000 studio [project-dir...] [--port <n>] [--no-open]
   project000 whats-new [target-dir] [--json] [--all]
   project000 upgrade [target-dir] [--dry-run] [--force] [--all] [--json] [--name "<Project Name>"]
+  project000 register [dir...] [--scan <parent-dir>] [--list] [--remove] [--dry-run] [--json]
   project000 --help
 
 Commands:
@@ -138,7 +139,15 @@ Commands:
           --force                 Overwrite Zone 1 files even if they have uncommitted changes.
           --all                   Upgrade every project registered in Mission Studio (skips Project 000 itself).
           --json                  Print { dry_run, cli_version, results } as a single JSON object.
-          --name <text>           Override the Project Name substituted into AGENTS.md.`;
+          --name <text>           Override the Project Name substituted into AGENTS.md.
+  register  Add initialized Project 000 repos to the shared registry used by upgrade --all and studio (registry
+          JSON only; repo files never touched; symlinks, secret paths, and uninitialized dirs refused).
+          [dir...]                Repos to register (default ".").
+          --scan <parent-dir>     Register every initialized repo exactly 1 level inside <parent-dir>.
+          --list                  Read-only: show each registered repo with its OS status.
+          --remove                Unregister [dir...] (works even if the dir was moved or deleted).
+          --dry-run               Preview only: zero registry writes.
+          --json                  Print a single JSON object.`;
 
 function fail(msg) {
   console.error(`ERROR  ${msg}`);
@@ -564,6 +573,10 @@ async function main(argv) {
     if (cmd === 'whats-new') {
       const { runWhatsNew } = await import('../lib/updates.mjs');
       return runWhatsNew(rest);
+    }
+    if (cmd === 'register') {
+      const { runRegister } = await import('../lib/registry.mjs');
+      return runRegister(rest);
     }
     if (cmd === 'upgrade') {
       const { runUpgrade } = await import('../lib/upgrade.mjs');
