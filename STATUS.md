@@ -1,14 +1,14 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-07
-**Phase:** v2.3.1 Release Sync (`T06.8a`, PR #26) — CLI foundation hardened on `main` (`d2c3dd7`, PR #23–#25)
+**Last Updated:** 2026-12-08
+**Phase:** `v2.3.1` Shipped & Synced (`e9eaf2d`, PRs #23–#28) — CLI foundation hardened, docs/Workbooks/visuals & live X Article synced
 
 ## 2-Sentence Coffee Brief
-Project 000 v2.3.1 hardens the CLI foundation: a read-only pre-build `plan-review`, the fixed one-line `run . --pr`, opt-in `upgrade` that keeps your `<!-- PROJECT-SPECIFIC -->` rules, and forensic tamper hashes on every reviewer-tamper abort — now synced across code, docs, white paper, and diagrams. Next up is a live stranger-onboarding test of the whole CLI, then Mission Studio UX Polish with a Weekly Pattern Reflection learning loop.
+Project 000 v2.3.1 hardens the CLI foundation: a read-only pre-build `plan-review`, the fixed one-line `run . --pr`, opt-in `upgrade` that keeps your `<!-- PROJECT-SPECIFIC -->` rules, and forensic tamper hashes on every reviewer-tamper abort — now shipped across code, docs, Light/Dark `.docx` Workbooks, diagrams, and visuals. Next up is Smooth Auto-Upgrade Nudge (`T06.6a`) and a live stranger-onboarding test of the whole CLI (`T06.6`), then Mission Studio UX Polish with a Weekly Pattern Reflection learning loop (`T06.7`).
 
 ## Scope Fence
-- **In scope now:** `T06.8a` v2.3.1 Release Sync (versions, `README.md`, `ONBOARDING.md`, `WORKBOOK.md`, diagrams, tests).
-- **Next:** `T06.6` Live CLI Stranger-Onboarding Test → `T06.7` Mission Studio UX Polish + Weekly Pattern Reflection → `T06.8` post-merge launch items.
+- **In scope now:** `T06.6a` Smooth Auto-Upgrade Nudge & `T06.6` Live CLI Stranger-Onboarding Test.
+- **Next:** `T06.7` Mission Studio UX Polish + Weekly Pattern Reflection → remaining `T06.8` public launch items.
 - **Not now:** `v2.4+` Swappable Seats / Local Open-Weight Models (Ollama / LM Studio), Weekly Pain-Point Radar, MCP diary bridge, Mobile Bridge.
 
 ## Ecosystem Map

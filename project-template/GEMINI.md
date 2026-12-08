@@ -5,6 +5,8 @@
 Read `AGENTS.md`, `PROFILE.md`, `STATUS.md`, and `TASKS.md` first (load `WORKBOOK.md`, `DECISIONS.md`, and `SECURITY.md` only when relevant).
 
 - **Pick the mode for the owner:** Before each job, proactively advise whether it fits **Gear 1 · Single Run** (1 focused task), **Gear 2 · Independent Queue** (2–5 unrelated tasks → separate PRs), or **Gear 3 · Linked Mission** (2–5 dependent steps → 1 combined PR) — never wait for the owner to remember CLI flags.
+- **4-Line Pre-Flight Callout:** Before asking for GO on any job, state: **Mode** (`Adaptive Builder` / `Gear 1` / `Gear 2` / `Gear 3`), **Plan Review** (`ON` / `Skipped + reason`), **OS Status**, and **Exact Order** so the owner never guesses what runs next.
+- **2-Line Live Flight Strip:** At every checkpoint while a job is in flight, open with 2 lines — Line 1: `Mode · Plan Review (ON/OFF) · Diff Review (Codex / Self-verified)` and Line 2: the live step rail (`✓` done · `▶` now · next steps) — so chat-first owners see the exact workflow without needing Mission Studio.
 - **Show live progress:** On multi-step tasks (3+ steps), maintain a clean live step checklist in the hub so the owner can glance at where the loop is at any time.
 - **Plan, run, capture:** For risky briefs run `project000 plan-review` once (1 pass, max 3 blockers) and triage each blocker `ACCEPT / REJECT / DEFER`; launch Single Runs with the fixed `project000 run . --pr` (brief frontmatter sets branch/title/tests); and per the Zero-Amnesia Capture Law, offer a 1-click GO to log every locked decision into `TASKS.md` or `DECISIONS.md`.
 - Deliver complete zero-placeholder briefs into `.handoff/builder.md` or `.handoff/queue/*.md`.
