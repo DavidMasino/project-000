@@ -18,3 +18,4 @@
 - When guiding hands-on clicks or commands, give **ONE exact step at a time** (3–4 short lines max: exact app, button, and folder) so there is zero overload.
 - End with one clear next step (never dump 10 open questions at once).
 - Always put any terminal command or text David needs to copy-paste — including quick reply triggers like `merged` or `GO ...` — inside a fenced code block for 1-click copy-paste.
+- **Under-the-Hood Note (Learn While Building):** Whenever a plan or build uses a real formula, statistical method, paper, algorithm, or security mechanism, add a crisp 3-line note (**Field & Real Name · Formula / Origin / arXiv · Kitchen-Table Intuition & Tradeoff**) so David learns the real engine and can challenge or sharpen it; skip on trivial docs/typo edits.

@@ -1,12 +1,12 @@
 # Project 000 — Active Task
 
 ## T06.6 · Live CLI Stranger-Onboarding & Stress Test (Path B on `v2.3.2`)
-- **Status:** Active — runs on clean `main` right after the `v2.3.2` release merges (Day-1 audit fixes shipped in `T06.6b`)
+- **Status:** Active — ready on clean `main` (`v2.3.2` at `dce827d`, PR #34 merged)
 - **Owner:** Antigravity Gemini (Architect) · David (Final GO) · Claude Code (Builder) · Codex (Reviewer · Single-Pass Review · Max 2 Attempts)
 - **Goal:** Live Path B Day-1 test following the new `ONBOARDING.md` (`doctor` → find & move folder into `~/code/` → read-only audit → `.gitignore` first → `init` → `register` → `plan-review` → `run`/`queue` → `sync` → `upgrade` → `workbook`) on a simulated fresh external repo (built by Claude/Codex), ending with `project000 check . --strict` → PASS.
 
 ## Next Up (Foundation-First Queue)
-- **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (learn from logged Builder/Reviewer/Architect/Owner mistakes across weekly & cycle reviews), plus a persistent **"Upgrade Due"** banner when a repo lags behind the CLI.
+- **T06.7 · Mission Studio UX Polish + Weekly Pattern Reflection (Cherry on Top):** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & `took 7m 35s` timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules** & **Red-Team Plan** UI controls to our proven CLI engines, and add the **Weekly Pattern Reflection / Logbook Learning Loop** (Episodic `.handoff/runs.jsonl` → max 5 distilled Semantic golden rules promoted/pruned weekly, `arXiv:2510.19897`), plus a persistent **"Upgrade Due"** banner when a repo lags behind the CLI.
 - **T06.8 · `v2.3.1` Release Sync & Public Launch** — surgical checklist:
   - [x] `v2.3.1` CLI/Docs/Diagrams Release Sync — version stamps, `RELEASES`, `README.md`, `ONBOARDING.md`, `WORKBOOK.md`, refreshed Light & Dark diagrams + banner, tests (`T06.8a`, PR #26)
   - [x] Export fresh Light & Dark Word `.docx` (`project000 workbook . --both`)
@@ -19,10 +19,11 @@
 
 ## Next Up (v2.4+ Roadmap)
 - Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Scheduled Weekly Builder Pain-Point Radar, local MCP diary bridge for Mission Studio, Open-Core Remote Mobile Bridge.
-- Parallel Gear 2 via Git worktrees (max 2 independent PR lanes), optional `REVIEW.md` checklist auto-load, **Plan-Review Fixed Acceptance Checklist** (`plan-review` emits a locked 3–5 item acceptance checklist passed directly to the diff reviewer so code review checks against the pre-build contract, not the builder's summary), Mission Studio Next-Action quick chips, and local looped-transformer seat evaluation.
+- Parallel Gear 2 via Git worktrees (max 2 independent PR lanes, with pre-flight scope-overlap guard to auto-serialize overlapping briefs, `arXiv:2604.03551`), optional `REVIEW.md` checklist auto-load, **Plan-Review Fixed Acceptance Checklist** (`plan-review` emits a locked 3–5 item acceptance checklist passed directly to the diff reviewer — fail-closed: any unmapped/missing item triggers `VERDICT: FAIL`, never a soft warning, `arXiv:2607.17937`), Mission Studio Next-Action quick chips, and local looped-transformer seat evaluation.
+- **arXiv-Backed CLI Hardening (Parking Lot · Weekly Promote/Prune):** Zero-dep **Context-Rot Detector** in `project000 check` (warn on dead Layer 1 file paths, `arXiv:2606.09090`), **"Swallowed Errors" + optional `lock_tests: true`** anti-cheating guard (`arXiv:2511.21654` / `2605.21384`), and **Zone-1 & Hidden-Comment Tamper Alert** in diff review + Learning Cards (`arXiv:2611.28763`).
 
 ## Done
-- **T06.6b · `v2.3.2` Release Sync — Stranger-Proof Onboarding, Docs Sync & CLI Polish** — plain-English `ONBOARDING.md`, `.gitignore` `FIX` hints in `check`/`init`, macOS `/tmp` registry guard, version stamps + docs synced (branch `release/v2-3-2-onboarding-and-cli-polish`, pending merge).
+- **T06.6b · `v2.3.2` Release Sync — Stranger-Proof Onboarding, Docs Sync & CLI Polish** — merged on `main` at `dce827d` (PR #34; plain-English `ONBOARDING.md`, `.gitignore` `FIX` hints in `check`/`init`, macOS `/tmp` full-ancestor registry guard, version stamps + docs synced; `173/173` tests green).
 - **T06.6a · Smooth Auto-Upgrade Nudge (`sync` OS Upgrade Notice + `project000 register`)** — merged on `main` at `1943223` (PR #30, preceded by 1-pass `plan-review` catching 3 security/test traps before build; plus PR #29 cockpit visibility rules).
 - **T06.5b · Preserved `<!-- PROJECT-SPECIFIC -->` Blocks, Forensic Tamper Hashes & Adaptive Builder Template** — merged on `main` at `d2c3dd7` (PR #25).
 - **T06.5 · CLI Opt-In OS Upgrades (`project000 upgrade`) & Zero-Amnesia Capture Law** — merged on `main` at `262bba9` (PR #24).
