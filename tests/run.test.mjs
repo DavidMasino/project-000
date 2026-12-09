@@ -860,7 +860,7 @@ test('sync OS upgrade nudge: legacy v2.2 repo gets a read-only INFO hint; up-to-
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
   assert.match(
     legacy.stdout,
-    /^INFO {3}OS update available: v2\.2 → v2\.3\.1 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
+    /^INFO {3}OS update available: v2\.2 → v2\.3\.2 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
   );
   assert.deepEqual(osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), before, 'zero OS file mutations');
   assert.equal(s.g(['status', '--porcelain']), '');

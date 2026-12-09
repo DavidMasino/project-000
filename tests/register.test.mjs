@@ -171,8 +171,8 @@ test('register --list: up to date, update available, missing, uninitialized, and
   let r = cli(['register', '--list'], env);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^Registered projects \(4\)/m);
-  assert.match(r.stdout, /current {2}— {2}v2\.3\.1 · up to date$/m);
-  assert.match(r.stdout, /legacy {2}— {2}v2\.2 → v2\.3\.1 · update available$/m);
+  assert.match(r.stdout, /current {2}— {2}v2\.3\.2 · up to date$/m);
+  assert.match(r.stdout, /legacy {2}— {2}v2\.2 → v2\.3\.2 · update available$/m);
   assert.match(r.stdout, /gone {2}— {2}missing$/m);
   assert.match(r.stdout, /plain {2}— {2}uninitialized$/m);
 
@@ -306,6 +306,35 @@ test('register security & validation guards → exit 1 with zero registry writes
   assert.equal(fs.readFileSync(bad, 'utf8'), '{nope');
 });
 
+// On macOS /tmp is the OS-owned symlink /tmp → /private/tmp (allowed); on Linux it is a real dir — same expectations.
+test('registry directly under /tmp works; user symlinks under /tmp (missing or existing child dir) are refused', () => {
+  const base = tmp();
+  const a = initRepo(base, 'alpha');
+  const tag = `p000-reg-${process.pid}-${Date.now()}`;
+  const regFile = path.join('/tmp', `${tag}.json`);
+  const link = path.join('/tmp', `${tag}-link`);
+  const target = tmp();
+  fs.mkdirSync(path.join(target, 'existing-sub'));
+  try {
+    const ok = cli(['register', a], envFor(regFile));
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(projectsIn(regFile), [real(a)]);
+
+    fs.symlinkSync(target, link);
+    for (const cfg of [path.join(link, 'sub', 'reg.json'), path.join(link, 'existing-sub', 'reg.json')]) {
+      const r = cli(['register', a], envFor(cfg));
+      assert.equal(r.status, 1, `${cfg}: ${r.stdout}`);
+      assert.match(r.stderr, new RegExp(`symlinked ancestor: ${esc(link)}$`, 'm'));
+      assert.throws(() => writeRegistry(cfg, [a]), /symlinked ancestor/);
+    }
+    assert.deepEqual(fs.readdirSync(target), ['existing-sub'], 'nothing created through the user symlink');
+    assert.deepEqual(fs.readdirSync(path.join(target, 'existing-sub')), [], 'zero writes in the existing child dir');
+  } finally {
+    fs.rmSync(regFile, { force: true });
+    if (fs.lstatSync(link, { throwIfNoEntry: false })) fs.unlinkSync(link);
+  }
+});
+
 test('end-to-end: register --scan → upgrade --all --dry-run → upgrade --all upgrades legacy repos', () => {
   const parent = tmp();
   const one = initRepo(parent, 'one', { legacy: true });
@@ -326,7 +355,7 @@ test('end-to-end: register --scan → upgrade --all --dry-run → upgrade --all 
 
   r = cli(['upgrade', '--all'], env);
   assert.equal(r.status, 0, r.stderr);
-  for (const d of [one, two]) assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.1$/m);
+  for (const d of [one, two]) assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.2$/m);
 
   r = cli(['register', '--list', '--json'], env);
   assert.deepEqual(JSON.parse(r.stdout).projects.map((p) => p.status), ['up-to-date', 'up-to-date']);
