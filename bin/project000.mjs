@@ -262,11 +262,13 @@ function init(argv) {
 
   let created = 0;
   let skipped = 0;
+  let gitignoreKept = false;
   for (const { rel, dest, exists } of plan) {
     if (dryRun) {
       const verb = exists ? (force ? 'OVERWRITE' : 'SKIP') : 'CREATE';
       if (verb === 'SKIP') skipped++;
       else created++;
+      if (verb === 'SKIP' && rel === '.gitignore') gitignoreKept = true;
       console.log(`DRY-RUN ${verb}  ${rel}${verb === 'SKIP' ? ' (already exists)' : ''}`);
       continue;
     }
@@ -294,6 +296,7 @@ function init(argv) {
     } catch (err) {
       if (!force && err.code === 'EEXIST') {
         skipped++;
+        if (rel === '.gitignore') gitignoreKept = true;
         console.log(`SKIP  ${rel} (already exists)`);
         continue;
       }
@@ -305,6 +308,11 @@ function init(argv) {
   }
 
   console.log(`\n${dryRun ? 'DRY-RUN ' : ''}Created: ${created} · Skipped: ${skipped}  →  ${target}`);
+  if (gitignoreKept) {
+    console.log(
+      'INFO  Existing .gitignore was kept — make sure it ignores .env, .env.*, and .handoff/ (tip: also add exports/ if you export Word .docx workbooks; check with: project000 check <target> --strict)',
+    );
+  }
   if (!slug) return 0;
   if (dryRun) {
     console.log('DRY-RUN GIT     init -b main + initial commit');
@@ -473,13 +481,18 @@ async function check(argv) {
   const total = LAYER1.filter(has).reduce((sum, f) => sum + countLines(path.join(target, f)), 0);
   record(total <= LAYER1_MAX_LINES, `Layer 1 total lines: ${total} (limit ${LAYER1_MAX_LINES})`);
 
+  const appendFix = "FIX   printf '\\n.env\\n.env.*\\n.handoff/\\n' >> .gitignore";
+  let gitignoreFix = null;
   if (has('.gitignore')) {
     const { missing, negated } = gitignoreGaps(fs.readFileSync(path.join(target, '.gitignore'), 'utf8'));
     let detail = '';
     if (missing.length) detail = ` — missing: ${missing.join(', ')}${negated.length ? ` (negated by later rule: ${negated.join(', ')})` : ''}`;
     record(missing.length === 0, `.gitignore has ${GITIGNORE_REQUIRED.join(', ')}${detail}`);
+    if (negated.length) gitignoreFix = 'FIX   Remove the negation rule in .gitignore so .env, .env.*, and .handoff/ stay ignored';
+    else if (missing.length) gitignoreFix = appendFix;
   } else {
     record(false, '.gitignore exists — missing or not a regular file');
+    gitignoreFix = appendFix;
   }
 
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
@@ -527,6 +540,7 @@ async function check(argv) {
   for (const r of results) console.log(`${r.status}  ${r.label}`);
   if (gitNote) console.log(gitNote);
   if (updateNote) console.log(updateNote);
+  if (gitignoreFix) console.log(gitignoreFix);
   const failed = results.filter((r) => r.status === 'FAIL').length;
   const warnings = results.filter((r) => r.status === 'WARN').length;
   const hardCount = results.length - warnings;

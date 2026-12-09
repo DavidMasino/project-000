@@ -386,7 +386,7 @@ test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
     const num = String(n).padStart(2, '0');
     assert.ok(doc.includes(`<w:t xml:space="preserve">${num}</w:t>`), `TOC ${num}`);
   }
-  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.3\.1 · \d{4}-\d{2}-\d{2} · Page /);
+  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.3\.2 · \d{4}-\d{2}-\d{2} · Page /);
   assert.ok(dark['word/document.xml'].includes('<w:background w:color="0E1117"/>'));
   // All 3 diagrams embed in both editions; dark swaps to the byte-identical *_dark.png siblings.
   const lightMedia = readZipEntries(fs.readFileSync(lightFile), true);

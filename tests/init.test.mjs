@@ -153,6 +153,28 @@ test('init preserves an existing README.md without --force and overwrites it wit
   assert.match(now, /^# Keep Me/);
 });
 
+test('init on an existing repo with .gitignore keeps it and prints the INFO .gitignore hint (dry-run and real)', () => {
+  const hint =
+    'INFO  Existing .gitignore was kept — make sure it ignores .env, .env.*, and .handoff/ (tip: also add exports/ if you export Word .docx workbooks; check with: project000 check <target> --strict)';
+  const dir = tmp();
+  const gi = path.join(dir, '.gitignore');
+  fs.writeFileSync(gi, 'node_modules/\n');
+  for (const flags of [['--dry-run'], []]) {
+    const res = run('init', dir, '--name', 'Existing App', ...flags);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /SKIP {2}\.gitignore \(already exists\)/);
+    const lines = res.stdout.split('\n');
+    const summary = lines.findIndex((l) => /Created: \d+ · Skipped: 1 {2}→/.test(l));
+    assert.ok(summary >= 0, res.stdout);
+    assert.equal(lines[summary + 1], hint, `hint follows the summary (${flags.join(' ') || 'real'})`);
+  }
+  assert.equal(fs.readFileSync(gi, 'utf8'), 'node_modules/\n', '.gitignore untouched');
+
+  // Fresh dir and --force overwrite never print the hint.
+  assert.doesNotMatch(run('init', tmp(), '--name', 'Fresh').stdout, /Existing \.gitignore was kept/);
+  assert.doesNotMatch(run('init', dir, '--name', 'Existing App', '--force', '--dry-run').stdout, /Existing \.gitignore was kept/);
+});
+
 test('init rejects an empty --name and a file path as target', () => {
   assert.equal(run('init', path.join(tmp(), 'x'), '--name', '   ').status, 1);
   assert.equal(run('init', path.join(tmp(), 'x')).status, 1);
@@ -399,6 +421,17 @@ test('check fails when .env is missing from .gitignore', () => {
   const res = run('check', dir);
   assert.equal(res.status, 1);
   assert.match(res.stdout, /FAIL {2}\.gitignore .*missing: \.env/);
+  const fixLine = "FIX   printf '\\n.env\\n.env.*\\n.handoff/\\n' >> .gitignore";
+  assert.ok(res.stdout.includes(`\n${fixLine}\n`), res.stdout);
+  assert.ok(res.stdout.indexOf(fixLine) < res.stdout.indexOf('RESULT:'), 'FIX hint prints before RESULT');
+  assert.doesNotMatch(res.stdout, /Remove the negation rule/);
+
+  // Missing .gitignore entirely → same 1-line append fix; a healthy project prints no FIX line.
+  fs.rmSync(gi);
+  const gone = run('check', dir);
+  assert.equal(gone.status, 1);
+  assert.ok(gone.stdout.includes(`\n${fixLine}\n`), gone.stdout);
+  assert.doesNotMatch(run('check', freshProject()).stdout, /^FIX /m);
 });
 
 test('check fails when a later .gitignore rule negates .env or .handoff/ (plain and git repo)', () => {
@@ -410,6 +443,8 @@ test('check fails when a later .gitignore rule negates .env or .handoff/ (plain 
       const res = run('check', dir);
       assert.equal(res.status, 1, `${negation} (repo=${asRepo}) must fail:\n${res.stdout}`);
       assert.match(res.stdout, /FAIL {2}\.gitignore .*negated by later rule/);
+      assert.match(res.stdout, /^FIX {3}Remove the negation rule in \.gitignore so \.env, \.env\.\*, and \.handoff\/ stay ignored$/m);
+      assert.doesNotMatch(res.stdout, /^FIX {3}printf/m);
       if (asRepo) assert.match(res.stdout, /FAIL {2}Git confirms ignored: .*NOT ignored/);
     }
   }

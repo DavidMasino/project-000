@@ -18,14 +18,14 @@
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/VERSION-v2.3.1-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.1" />
+  <img src="https://img.shields.io/badge/VERSION-v2.3.2-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.2" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
 </p>
 
 <p align="center">
-  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3.1)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
+  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3.2)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
 </p>
 
 ---
@@ -96,7 +96,7 @@ npm link
 
 ---
 
-## Quickstart (`project000` v2.3.1 CLI — all 12 commands)
+## Quickstart (`project000` v2.3.2 CLI — all 13 commands)
 
 > **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below to run 100% locally with zero GitHub access.
 >
@@ -130,6 +130,7 @@ project000 run ../my-app --pr
 project000 queue ../my-app --pr --test-cmd "npm test" --on-fail stash
 
 # 8. Post-merge cleanup: fast-forward main from origin and safely prune merged branches
+#    On a clean main it also prints a non-blocking INFO notice whenever an OS upgrade is ready
 project000 sync ../my-app
 
 # 9. Export WORKBOOK.md to native Word (.docx) Light + Dark editions (zero dependencies)
@@ -149,6 +150,11 @@ project000 whats-new ../my-app
 #      (STATUS/TASKS/DECISIONS/WORKBOOK) or Zone 3 App Code. --all upgrades every registered repo.
 project000 upgrade ../my-app --dry-run
 project000 upgrade ../my-app
+
+# 13. Register repos in the shared local registry used by upgrade --all and studio (registry JSON only;
+#     repo files never touched). --scan registers every initialized repo 1 level deep; --list shows OS status
+project000 register --scan ~/code
+project000 register --list
 ```
 
 ---
@@ -165,7 +171,7 @@ project000 upgrade ../my-app
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.1`, explicit gates, and operating laws (incl. Adaptive Builder, Zero-Amnesia Capture & Release Sync Laws) |
+| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.2`, explicit gates, and operating laws (incl. Adaptive Builder, Zero-Amnesia Capture & Release Sync Laws) |
 | `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Architect and Builder seats |
 | `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
 | `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
@@ -174,7 +180,7 @@ project000 upgrade ../my-app
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep 12-command CLI (`init`, `check`, `doctor`, `plan-review`, `run`, `queue`, `logs`, `sync`, `workbook`, `studio`, `whats-new`, `upgrade`), Switchboard, sandbox & native OOXML builder |
+| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep 13-command CLI (`init`, `check`, `doctor`, `plan-review`, `run`, `queue`, `logs`, `sync`, `workbook`, `studio`, `whats-new`, `upgrade`, `register`), Switchboard, sandbox & native OOXML builder |
 | `project-template/` | **Starter Kit** | Canonical 12-file v2.2 template stamped onto every new project |
 | `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
@@ -200,6 +206,7 @@ project000 upgrade ../my-app
 - **`v2.2` Overnight Queues & Day-1 Onboarding** — Independent Queue (`project000 queue --on-fail stash`), zero-copy-paste failure blockers in `runs.jsonl` / `logs --failures`, Linked Mission chains (`--mission-branch`), and the Day-1 Onboarding Kit (`project000 doctor`, v2.2 Smart Architect templates, [ONBOARDING.md](ONBOARDING.md)). *(Complete)*
 - **`v2.3` Mission Studio (`project000 studio`) & Release Sync** — Google AI Studio–style Dark/Day cockpit on `127.0.0.1` (Developer View toggle, collapsible panels), Gear 1/2/3 launcher with live 5-step progress rail, Cycles & Weeks with Pull/Roll + Weekly Review, `whats-new` OS update alerts, unified Single-Pass Review · Max 2 Attempts vocabulary, and the Release Sync Law. *(Complete)*
 - **`v2.3.1` CLI Foundation Hardening** — Pre-Build Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails, fixed-command `project000 run . --pr` frontmatter, opt-in `project000 upgrade` with `<!-- PROJECT-SPECIFIC -->` preservation, concise `whats-new`, forensic `tamper_before_hash` / `tamper_after_hash`, Adaptive Builder rule, and Zero-Amnesia Capture Law. *(Complete)*
+- **`v2.3.2` Stranger-Proof Onboarding & CLI Polish** — `project000 register` repo registry, `sync` OS upgrade nudge, Unified 2-Bullet Flight Card + local-CLI-after-GO rule, plain-English [ONBOARDING.md](ONBOARDING.md) (Antigravity first, `~/code/` home, Path A/B safety), 1-line `.gitignore` `FIX` hints, and the macOS `/tmp` registry guard fix. *(Complete)*
 - **`v2.4+` Next** — Mission Studio Weekly Pattern Reflection (learning from logged crew mistakes), Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge. *(Planned)*
 
 ---
