@@ -10,6 +10,7 @@ import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS }
 import {
   parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure,
   parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries, parseReportedModel, loadMatchingAcceptanceRubric,
+  checkDocsSyncDrift,
 } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -866,6 +867,51 @@ test('sync OS upgrade nudge: legacy v2.2 repo gets a read-only INFO hint; up-to-
     /^INFO {3}OS update available: v2\.2 → v2\.3\.2 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
   );
   assert.deepEqual(osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), before, 'zero OS file mutations');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync docs nudge: WORKBOOK.md 15 commits behind → silent; 16 behind → exactly one read-only INFO line; exit 0', () => {
+  const s = setup();
+  // init commit touched README.md + WORKBOOK.md; 14 empty commits, then 1 README commit → WORKBOOK 15 behind, README current.
+  for (let i = 0; i < 14; i++) s.g(['commit', '-q', '--allow-empty', '-m', `chore ${i}`]);
+  fs.appendFileSync(path.join(s.repo, 'README.md'), '\nrefresh\n');
+  s.g(['commit', '-q', '-am', 'docs: refresh README']);
+  assert.deepEqual(checkDocsSyncDrift(s.repo), []);
+  assert.deepEqual(checkDocsSyncDrift(s.repo, { threshold: 14 }), [{ file: 'WORKBOOK.md', commits_behind: 15 }]);
+  assert.deepEqual(checkDocsSyncDrift(s.repo, { docs: ['MISSING.md'] }), [], 'untracked doc skipped');
+
+  const quiet = s.cli('sync', s.repo);
+  assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
+  assert.doesNotMatch(quiet.stdout, /INFO {3}Docs sync:/);
+
+  fs.appendFileSync(path.join(s.repo, 'README.md'), 'refresh again\n');
+  s.g(['commit', '-q', '-am', 'docs: refresh README again']);
+  const head = s.g(['rev-parse', 'HEAD']).trim();
+  assert.equal(s.g(['log', '-1', '--format=%H', '--', 'README.md']).trim(), head, 'README.md is current at HEAD');
+  const wbSha = s.g(['log', '-1', '--format=%H', '--', 'WORKBOOK.md']).trim();
+  assert.equal(s.g(['rev-list', '--count', `${wbSha}..HEAD`]).trim(), '16', 'WORKBOOK.md is 16 commits behind');
+  assert.deepEqual(checkDocsSyncDrift(s.repo), [{ file: 'WORKBOOK.md', commits_behind: 16 }]);
+  const docs = ['README.md', 'WORKBOOK.md'].map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8'));
+  const nudge = s.cli('sync', s.repo);
+  assert.equal(nudge.status, 0, nudge.stdout + nudge.stderr);
+  const lines = nudge.stdout.split('\n').filter((l) => l.startsWith('INFO   Docs sync:'));
+  assert.deepEqual(lines, ['INFO   Docs sync: WORKBOOK.md (16 commits behind main) — consider refreshing at your next milestone.']);
+  assert.doesNotMatch(nudge.stderr, /WARN|ERROR/);
+  assert.deepEqual(['README.md', 'WORKBOOK.md'].map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), docs, 'zero doc writes');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync docs nudge: a committed deletion is never reported as a stale doc', () => {
+  const s = setup();
+  s.g(['rm', '-q', 'WORKBOOK.md']);
+  s.g(['commit', '-q', '-m', 'docs: drop WORKBOOK']);
+  for (let i = 0; i < 16; i++) s.g(['commit', '-q', '--allow-empty', '-m', `chore ${i}`]);
+  assert.notEqual(s.g(['log', '-1', '--format=%H', '--', 'WORKBOOK.md']).trim(), '', 'git log still sees the deletion commit');
+  assert.equal(fs.existsSync(path.join(s.repo, 'WORKBOOK.md')), false);
+  assert.deepEqual(checkDocsSyncDrift(s.repo, { docs: ['WORKBOOK.md'] }), []);
+  const out = s.cli('sync', s.repo);
+  assert.equal(out.status, 0, out.stdout + out.stderr);
+  assert.doesNotMatch(out.stdout, /Docs sync:.*WORKBOOK\.md/);
   assert.equal(s.g(['status', '--porcelain']), '');
 });
 
