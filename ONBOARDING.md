@@ -4,50 +4,94 @@
 
 **Tested on macOS (Apple Silicon).** The `project000` tool is plain Node.js, so it also works on Linux and Windows — the commands below are the macOS versions.
 
-This guide takes you from zero to your first approved task. It works for two kinds of people:
+This guide takes you from zero to your first approved, reviewed task in **two simple parts**:
 
-- **Brand new to building with AI?** Follow **Path A** (a fresh project we'll call `my-web-app`).
-- **Already building with Claude, Codex, ChatGPT, or one AI model?** Follow **Path B** (your current project, which we'll call `my-existing-app`).
+```text
+PART 1 · Section 1 — Quick Mac Setup (everyone does this ONCE · ~5 min)
+         Install basics + download Project 000 + run `project000 doctor`
+                  │
+                  ├──▶ Brand-new project?  → PART 2 · Section 2 (Path A)
+                  └──▶ Existing project    → PART 2 · Section 3 (Path B)
+                       (Claude, Codex, ChatGPT, or Grok Build)
+```
 
-Go one step at a time. Every command goes in your **Terminal** app (press `⌘ + Space`, type `Terminal`, press Enter).
+> *Adding a 2nd or 3rd project later? Skip Part 1 completely — jump straight to **Path A** or **Path B**.*
+
+> **Before You Start (20 Seconds) — Git vs. GitHub**
+>
+> - **Git** is like **Time Machine** on your Mac. **It is required** — Project 000 cannot run without it, because it gives you safe branches, clear "what changed" diffs, and 1-click undo.
+> - **GitHub** is like **iCloud** for your code. **It is optional** — add it if you want cloud backup and merging pull requests from your phone. Skip it to run 100% locally on your Mac (**Local-Only Mode**).
 
 ---
 
-## 1. Before You Start — Shared Setup (Skip Anything You Already Have)
+## 1. Quick Mac Setup (4 Short Steps · Skip Anything You Already Have)
 
-**Step 1 · Install your AI seats first.**
+Every command below goes in your Mac **Terminal** app (press `⌘ + Space`, type `Terminal`, press Enter). Go one step at a time.
 
-- **Antigravity** — your **Architect** cockpit. Download it, sign in, and select **Gemini 4 Neon · High** in its model picker. This is the one app you'll talk to every day.
-- **Claude Code** *(optional)* — the **Builder** seat that writes the code during automated runs.
-- **Codex CLI** *(optional)* — the **Reviewer** seat that double-checks the Builder's work.
+### Step 1 · Install the Mac Basics (Check First — Skip Anything You Already Have)
 
-> **Seats, not brands.** This is our tested default lineup, so Day 1 is zero guesswork. You can already pick a different model inside each seat today. Swapping the whole tool in a seat (for example, a different Builder app) is on the `v2.4+` roadmap.
+**1. Antigravity (install first — normal Mac app, zero Terminal)**
+- Download **Antigravity**, sign in, and pick **Gemini 4 Neon (High)** in its model picker.
+- *Tip:* Because Antigravity is open first, if any Terminal command below ever prints something confusing, paste it into Antigravity and ask it to walk you through it.
 
-**Step 2 · Install the free Mac basics.**
+**2. Check what's already on your Mac**
 
-- **Node.js 22 or newer** — download the LTS installer from [nodejs.org](https://nodejs.org) and run it.
-- **Git** — run this once:
+Open **Terminal** and run these three safe check commands:
 
-  ```bash
-  xcode-select --install
-  ```
+```bash
+brew --version
+node -v
+git --version
+```
 
-- **GitHub CLI** *(optional)* — with [Homebrew](https://brew.sh):
+- **Homebrew (`brew --version`) — your Mac's 1-command installer (recommended):**
+  - If it prints `Homebrew 4...` (or higher), **skip this — you already have it.**
+  - If it prints `command not found`, install Homebrew once with the official command from [brew.sh](https://brew.sh) *(this also installs **Git** automatically if it's missing)*:
+    ```bash
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    ```
+  - Enter your Mac login password when asked (characters stay hidden as you type — that's normal).
+  - **Apple Silicon Mac (M1–M4) tip:** At the very end, Homebrew prints 2 short **"Next steps"** lines (`echo ...` and `eval ...`). Copy-paste and run those 2 lines so `brew` works immediately, then confirm with `brew --version`.
 
-  ```bash
-  brew install gh
-  gh auth login && gh auth setup-git
-  ```
+- **Node.js 22+ (`node -v`):**
+  - If it prints `v22...` or higher, **skip this — you already have it.**
+  - Otherwise, install it in 1 command:
+    ```bash
+    brew install node
+    ```
+  - **Close and reopen Terminal**, then confirm `v22` or higher with `node -v`.
 
-  `gh auth setup-git` lets automated runs push without stopping to ask for a password.
+- **Git (`git --version`):**
+  - If it prints `git version 2...`, **skip this — you already have it.** *(Do not run `xcode-select --install` if Git already works, or macOS will print a harmless "already installed" error.)*
+  - If Homebrew didn't already install it, run `xcode-select --install`, click **Install** in the macOS popup (2–5 min), click **Done**, and confirm with `git --version`.
 
-**Step 3 · Git vs. GitHub in 2 sentences.**
+> *Prefer not to install Homebrew? You can still run Local-Only Mode by downloading the macOS `.pkg` installer from [nodejs.org](https://nodejs.org) and installing Git with `xcode-select --install`.*
 
-**Git** is like **Time Machine** for your project: it lives on your Mac, it's required, and it gives you safe branches, clear "what changed" diffs, and 1-click undo. **GitHub** is like **iCloud** for your project: it's optional, and adds a cloud backup, merging pull requests from your phone (`project000 sync` then pulls those merges back to your Mac), and cloud test runs.
+**Optional AI Seats (for automated building & reviewing):**
+- **Claude Code CLI** (`Claude Opus 5.5 · xHigh`) — the **Builder** seat that writes code and runs tests during automated runs.
+- **Codex CLI** (`GPT-5.6 Luna · High`) — the **Reviewer** seat that double-checks the Builder's diff in one read-only pass (**Single-Pass Review · Max 2 Attempts**).
 
-Everything else — `plan-review`, Gear 1/2/3, Mission Studio, and Workbooks — still works 100% on your Mac without GitHub. Just leave `--github` and `--pr` off every command (**Zero-GitHub / Local-Only Mode**).
+> *You can start onboarding and planning with Antigravity + Node + Git alone, and add Claude Code / Codex later — or use them right away if you already have them.*
 
-**Step 4 · Create your tidy `~/code/` home and download Project 000.**
+---
+
+### Step 2 · Quick Choice — Do You Also Want GitHub?
+
+- **If NO (100% Local-Only Mode on your Mac):** Skip this step completely and go straight to **Step 3**. Everything (`init`, `plan-review`, Gear 1/2/3, Mission Studio, Workbooks) still works locally — just leave `--github` and `--pr` off commands.
+- **If YES (Cloud backup + merging PRs from your phone):** Install the GitHub CLI with [Homebrew](https://brew.sh) and sign in once:
+
+```bash
+brew install gh
+gh auth login && gh auth setup-git
+```
+
+`gh auth setup-git` lets automated runs push branches without stopping to ask for a password.
+
+---
+
+### Step 3 · Create Your Tidy `~/code/` Home & Download Project 000
+
+Run these 3 lines in Terminal:
 
 ```bash
 mkdir -p ~/code && cd ~/code
@@ -55,242 +99,379 @@ git clone https://github.com/DavidMasino/project-000.git
 cd project-000 && npm link
 ```
 
-In plain English:
+What each line does in plain English:
+- `mkdir -p ~/code` creates one tidy `code` folder inside your Mac Home folder where all your projects live.
+- `git clone https://github.com/DavidMasino/project-000.git` downloads the free, open-source Project 000 engine (**no GitHub account required**).
+- `npm link` makes the `project000` command work from any folder on your Mac (zero packages are installed — Project 000 has zero dependencies). Whenever you run `git pull` inside `~/code/project-000` later, every project automatically gets the latest CLI.
 
-- `mkdir -p ~/code` creates one tidy `code` folder inside your Mac **Home** folder. All your projects live there.
-- `git clone https://github.com/DavidMasino/project-000.git` simply downloads the free, public Project 000 tool. **It works for everyone — no GitHub account needed.**
-- `npm link` turns it into a `project000` command you can type from any folder (nothing is installed — Project 000 has zero dependencies). When you `git pull` inside `~/code/project-000` later, every project picks up the new engine automatically.
-
-Your folders sit **side by side — never inside each other**:
+**What exists on your Mac right now (just the engine folder — your own project comes next in Path A or Path B):**
 
 ```text
-~/code/project-000/       ← the Project 000 tool itself (don't build your app in here)
-~/code/my-web-app/        ← Path A: a brand-new project
-~/code/my-existing-app/   ← Path B: a project you already had
+~/code/project-000/                         ← Created right now by `git clone` (the OS tool — leave it alone except `git pull`)
+├── bin/ & lib/                             ← The 13-command `project000` CLI, Switchboard & Mission Studio
+├── project-template/                       ← The canonical 12-file starter kit stamped by `init` & `upgrade`
+├── srt/                                    ← Safe OS sandbox runtime config
+├── presets/ & tests/                       ← Word v3.1 workbook presets & automated test suite
+└── README.md · ONBOARDING.md · WORKBOOK.md ← Docs & Master Book
 ```
 
-**Step 5 · Run the doctor.** It checks your setup in about a second, with zero network calls:
+---
+
+### Step 4 · Run the Health Check Once in Terminal
+
+Still in Terminal, run:
 
 ```bash
 project000 doctor
 ```
 
-| Tool | Status | What it's for |
+It checks each tool and prints one of 3 clear labels:
+- **`PASS`** — Installed and ready.
+- **`WARN`** — An optional tool isn't installed yet (**nothing is broken!**). Right underneath each `WARN`, `doctor` prints the exact 1-line command to install it whenever you're ready.
+- **`FAIL`** — A required tool (`node` or `git`) is missing and must be installed before continuing.
+
+| Tool | Required? | What it does |
 | :--- | :--- | :--- |
-| `node` (>= 22), `git` | **Required** — doctor FAILs without them | Runs the tool and tracks your work |
-| `gh` (+ logged in) | Recommended — WARN only | Creates private repos and opens PRs |
-| `claude` (Claude Code CLI) | Optional — WARN only | The Builder seat (Claude Opus 5.5 · xHigh) for automated runs |
-| `codex` (Codex CLI) | Optional — WARN only | The Reviewer seat (GPT-5.6 Luna · High · Single-Pass Review · Max 2 Attempts) for automated runs |
-| `srt` (sandbox runtime) | Optional — WARN only | Runs checks and tests inside a safe sandbox |
+| `node` (>= 22), `git` | **Required** (`FAIL` if missing) | Runs Project 000 and tracks your work safely |
+| `gh` (+ logged in) | Optional (`WARN` if missing) | Creates private GitHub repos and opens PRs |
+| `claude` (Claude Code CLI) | Optional (`WARN` if missing) | Builder seat (`Claude Opus 5.5 · xHigh`) for automated runs |
+| `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-5.6 Luna · High · Single-Pass Review · Max 2 Attempts`) |
+| `srt` (sandbox runtime) | Optional (`WARN` if missing) | Runs checks and tests inside a safe OS sandbox |
 
-Every warning prints a one-line fix. You can start planning with only the required tools and add the rest when you're ready for automated runs.
+**What good output looks like:**
 
-> **Verified production lineup:** Antigravity **Gemini 4 Neon (High)** Architect · Claude Code **Claude Opus 5.5 (xHigh)** Builder · Codex **GPT-5.6 Luna (High)** Reviewer (configurable anytime via `--model-build` / `--model-review`).
+- **Minimum to start** *(enough to onboard, plan, and run Local-Only Mode)*:
+  ```text
+  PASS  node          v22.x.x
+  PASS  git           git version 2.x.x
+  WARN  gh            not found: gh
+  WARN  claude        not found: claude
+  WARN  codex         not found: codex
+  WARN  srt           sandbox falls back to none (...)
+
+  RESULT: READY (all required checks passed, 4 optional warnings)
+  ```
+- **Best setup** *(full 3-seat automation: Claude builds → `srt` sandbox tests → Codex reviews → GitHub PRs)*:
+  ```text
+  PASS  node          v22.x.x
+  PASS  git           git version 2.x.x
+  PASS  gh            gh authenticated (gh version 2.x.x)
+  PASS  claude        claude present
+  PASS  codex         codex present
+  PASS  srt           srt OS sandbox ready
+
+  RESULT: READY (all required checks passed)
+  ```
+
+As long as the bottom line says **`RESULT: READY`**, **Project 000 is installed on your Mac!** Now pick **your path** right below:
+- Starting a brand-new project? Go to **Section 2 · Path A**.
+- Bringing an existing project? Skip straight to **Section 3 · Path B**.
 
 ---
 
-## 2. Our Tested 3-Seat Crew (and How Model Selection Works)
+## 2. Path A · Brand-New Project (Example: `my-web-app`)
 
-**Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-5.6 Luna (High) Reviewer (Single-Pass Review · Max 2 Attempts)** — and you, the human, give the final GO.
+> **Replace the example name with yours!** `my-web-app` (folder name — lowercase with hyphens, no spaces) and `"My Web App"` (display title) are just examples. Swap them for your own project name (for example: `~/code/fitness-tracker --name "Fitness Tracker"`).
 
-| Seat | How to choose the model |
-| :--- | :--- |
-| Architect (Antigravity) | The model picker inside Antigravity |
-| Builder (Claude Code) | `--model-build <model>` or env `PROJECT000_MODEL_BUILD` |
-| Reviewer (Codex) | `--model-review <model>` or env `PROJECT000_MODEL_REVIEW` |
+### Step 1 · Create Your New Project Folder (Pick GitHub or Local-Only)
 
-**Tip — make your choice stick.** Add one line to `~/.zshrc` so it survives Terminal restarts:
+> **What is `--dry-run`?** Adding `--dry-run` runs a **safe preview** — it prints the exact folder path and 12 files it *plans* to create **without writing a single file or touching GitHub yet**. Once the folder name and title look right, run the second command (without `--dry-run`) to actually create the project.
+
+**Option 1 · With GitHub** *(creates your Mac folder + Git + a **private** GitHub repo)*:
 
 ```bash
-export PROJECT000_MODEL_REVIEW="your-preferred-codex-model"
-```
-
-Then run `source ~/.zshrc` or open a new Terminal window. Every run records the exact models used in `.handoff/runs.jsonl`.
-
----
-
-## 3. First Clicks in Antigravity — Two Clear Paths
-
-### Path A · Brand-New Project (`my-web-app`)
-
-**Step 1 · Preview, then create the project.** The preview writes nothing:
-
-```bash
+# 1. Safe preview (writes nothing yet — check your folder name & title)
 project000 init ~/code/my-web-app --name "My Web App" --github --dry-run
-```
 
-If it looks right, run it for real:
-
-```bash
+# 2. Actually create the project + private GitHub repo
 project000 init ~/code/my-web-app --name "My Web App" --github
 ```
 
-This creates `~/code/my-web-app`, adds the 12 Project 000 files, sets up Git, and creates a **private** GitHub repo (never a public one). **Local-only?** Just leave off `--github`.
+**Option 2 · Local-Only Mode** *(100% on your Mac — zero GitHub account or network needed)*:
 
-**Step 2 · Open it in Antigravity.**
+```bash
+# 1. Safe preview (writes nothing yet — check your folder name & title)
+project000 init ~/code/my-web-app --name "My Web App" --dry-run
 
-1. **File → Open Folder...** → pick `~/code/my-web-app` → **Open**.
-2. Select **Gemini 4 Neon (High)** in the model picker.
+# 2. Actually create the project on your Mac
+project000 init ~/code/my-web-app --name "My Web App"
+
+# 3. Initialize local Git on `main` (plain `init` without `--github` doesn't run `git init`)
+cd ~/code/my-web-app && git init -b main && git add -A && git commit -m "chore: initialize Project 000"
+```
+
+Option 1 creates `~/code/my-web-app`, stamps the 12 Project 000 files, initializes Git, and creates a private GitHub repo automatically; Option 2 stamps the 12 files and sets up local Git on your Mac. Either way, `~/code/my-web-app` sits **right next to** `~/code/project-000/` (never inside it!):
+
+```text
+~/code/
+├── project-000/                     ← The OS engine (from Section 1 — leave alone)
+└── my-web-app/                      ← Created just now (your project folder!)
+    ├── AGENTS.md                    ← [Layer 1 · Zone 1] Shared crew roles, approval gates & OS laws
+    ├── GEMINI.md                    ← [Layer 1 · Zone 1] Architect seat adapter (Antigravity)
+    ├── CLAUDE.md                    ← [Layer 1 · Zone 1] Builder seat adapter (Claude Code)
+    ├── PROFILE.md                   ← [Layer 1 · Zone 1] Your communication tone & founder priorities
+    ├── STATUS.md                    ← [Layer 1 · Zone 2] 2-sentence status & scope fence
+    ├── TASKS.md                     ← [Layer 1 · Zone 2] Active task card & next queue
+    ├── WORKBOOK.md                  ← [Layer 2 · Zone 2] Deep investor-grade blueprint (source for .docx)
+    ├── SECURITY.md                  ← [Layer 2 · Zone 2] Secrets, spend & sandbox guardrails
+    ├── DECISIONS.md                 ← [Layer 2 · Zone 2] Append-only log of key project decisions
+    ├── README.md                    ← Project overview
+    ├── .gitignore                   ← Protects .env, .handoff/, exports/ from Git
+    ├── .github/
+    │   └── pull_request_template.md ← [Zone 1] PR checklist + 30-Second Learning Card
+    ├── .handoff/                    ← (gitignored · auto-created) Briefs, plan-review cards & runs.jsonl
+    └── exports/                     ← (gitignored · auto-created) Exported Light & Dark .docx Workbooks
+```
+
+> **2 Layers & 3 Zones in 20 seconds:** Only the 6 tiny **Layer 1** files load on every session (≤ 200 lines total so AI stays sharp); **Layer 2** loads only on demand. Future `project000 upgrade` commands refresh **Zone 1** (OS rules) while keeping your custom `<!-- PROJECT-SPECIFIC -->` rules safe — and **never touch** Zone 2 (your project brain) or your app code (Zone 3).
+
+### Step 2 · Open It in Antigravity & Start Your Guided Copilot
+
+1. Open **Antigravity** → **File → Open Folder...** → select `~/code/my-web-app` → **Open**.
+2. Confirm **Gemini 4 Neon (High)** is selected in the model picker.
 3. Click **+ New Conversation** and paste this Starter Prompt:
 
 ```text
-You are my Architect for this project. Read AGENTS.md, PROFILE.md, STATUS.md, and TASKS.md first (read-only).
-Then declare your surface, model, and role, and run: pwd && git status --short --branch
-Ask me what I want to build, then propose ONE small first task as a complete, zero-placeholder brief.
-Do not write, commit, or install anything until I say GO.
+You are my Architect and Guided Onboarding Copilot for this NEW Project 000 repo.
+
+OPERATING RULES:
+- Guide me ONE checkpoint at a time and pause for my GO before each write or command:
+  (1) Read-only check: declare your surface, model, and role, run `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`, run `project000 register .` (after my GO) and `project000 check . --strict`.
+  (2) Interview me briefly (3-4 plain-English questions) about what I want to build, then update STATUS.md, TASKS.md, and co-author a deep, investor-grade WORKBOOK.md + export Light/Dark Word files (`project000 workbook . --both`), then commit these setup files after my GO so `git status` is clean.
+  (3) Propose ONE small first task as a complete, zero-placeholder brief in `.handoff/builder.md` and walk me through my first real run.
+- Stay 100% READ-ONLY until I say GO.
+
+Start Checkpoint 1 (read-only check) now.
 ```
-
-### Path B · Existing Project (`my-existing-app` — Coming From Claude, Codex, ChatGPT, or One Model)
-
-> **Never create a second, duplicate copy of your live project.** Project 000 adds its small rule and "brain" files **right inside your existing project folder**, next to your code. One project = one folder.
-
-**Step 1 · Find your project folder.** Not sure where it lives?
-
-- Ask your old Claude or Codex chat: *"What is the full folder path of this project?"* — or
-- Search for a file you know is in it using **Finder** (`⌘ + F`), then right-click the result → **Show in Enclosing Folder**.
-
-**Step 2 · Bring it into `~/code/` — pick one:**
-
-| Choice | What happens | Best when |
-| :--- | :--- | :--- |
-| **Drag** it into `~/code/` in Finder | Moves it cleanly — still 1 folder, old spot is empty | You're confident and want it tidy |
-| **Copy** it into `~/code/`, then rename the old one `my-existing-app-BACKUP` | Untouched rollback copy until you're happy | You want a safety net first |
-
-If you copied, always open and work in the `~/code/my-existing-app` copy — leave the `-BACKUP` folder alone and delete it only once everything works.
-
-**Step 3 · Audit FIRST — 100% read-only.** Before touching Git, GitHub, or `init`:
-
-1. In Antigravity: **File → Open Folder...** → pick `~/code/my-existing-app` → **Open**.
-2. Select **Gemini 4 Neon (High)** → click **+ New Conversation**.
-3. Paste this audit prompt (replace `My Existing App` with your project's name), plus any important notes from your old chats:
-
-```text
-You are my Architect. This is an EXISTING project I'm moving onto Project 000. Stay 100% READ-ONLY until I say GO.
-
-1. Declare your surface, model, and role, then run: pwd && git status --short --branch
-   Tell me in plain English whether this folder already uses Git, and whether it is connected to GitHub.
-2. Safety first: check whether a .gitignore exists and whether it ignores .env, .env.*, and .handoff/.
-   If not, the very first step of your plan must protect secrets BEFORE any Git or GitHub step.
-   Never open, print, or read any .env file.
-3. Audit the repo: what is solid, and what is cluttered, outdated, or duplicated (old rule files, stale
-   AI-instruction files, dead notes). List concrete file paths.
-4. Run these read-only commands and show me the output:
-     project000 doctor
-     project000 init . --name "My Existing App" --dry-run
-   Explain in plain English which Project 000 files would be added and which already exist.
-5. Propose ONE clean plan that:
-   - protects .env in .gitignore first,
-   - sets up Git (and GitHub only if I want it),
-   - adds the missing Project 000 files,
-   - moves old clutter into archive/ (move, never delete),
-   - carries over the important notes and decisions I paste below into STATUS.md, TASKS.md, or DECISIONS.md,
-   - ends with: project000 check . --strict → PASS
-6. Wait for my GO before writing anything.
-
-My notes from earlier chats:
-(paste here, or write "none")
-```
-
-**What `init` does to an existing project:**
-
-- Normal `project000 init .` **never overwrites** an existing file. It only adds the Project 000 files you're missing.
-- If you already have a `.gitignore`, `init` keeps it and prints a reminder to make sure it ignores `.env`, `.env.*`, and `.handoff/`. `project000 check . --strict` then prints a 1-line `FIX` you can copy-paste if anything is missing.
-- `--force` overwrites only the 12 Project 000 files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `PROFILE.md`, `STATUS.md`, `TASKS.md`, `SECURITY.md`, `DECISIONS.md`, `WORKBOOK.md`, `README.md`, `.gitignore`, `.github/pull_request_template.md`). It never touches your app code.
-- **Watch out:** that list includes `README.md` and `.gitignore`. If your project already has its own versions, don't use `--force`. Let the Architect merge them by hand.
 
 ---
 
-## 4. Keeping Projects Updated Later
+## 3. Path B · Existing Project (Example: `my-existing-app` — Coming From Claude, Codex, ChatGPT, or One Model)
 
-Once you have one or more projects, these keep them fresh. All are safe and opt-in.
+> **Example name:** `my-existing-app` and `"My Existing App"` below are just examples — use **your own project's real folder and name**.
+>
+> **One project = one folder.** Project 000 adds its small rule and "brain" files right inside your existing project folder, next to your code.
+>
+> **Coming from Claude + Codex?** Both Claude and Codex point at the **same single project folder** on your Mac — you do **not** bring two folders, and it works identically whether Claude was your planner/builder + Codex your reviewer, or flipped. *(If you ever made a duplicate copy by hand, pick the newest one as your main folder and rename the older one `my-existing-app-BACKUP`.)*
 
-**Register your projects once** (a shared list on your Mac — your project files are never touched):
+### Step 1 · Find Your Project Folder (If You Aren't Sure Where It Lives)
 
-```bash
-project000 register .
-project000 register --scan ~/code
-project000 register --list
-project000 register --remove ~/code/old-app
+Pick whichever is fastest:
+- Open your old Claude or Codex chat and ask: *"What is the exact full folder path of this project on my Mac?"* — OR
+- Press `⌘ + F` in **Finder**, search for a file you know is inside your project, then right-click the result → **Show in Enclosing Folder**.
+
+### Step 2 · Bring the WHOLE Folder Into `~/code/`
+
+> **Important:** Move or copy the **entire folder itself** — never open the folder and drag individual files, because macOS hides `.git` and `.env` by default and dragging individual files leaves them behind.
+
+Pick one:
+
+| Choice | What to do in Finder | Best when |
+| :--- | :--- | :--- |
+| **Safe Copy (Recommended for Day 1)** | Copy your project folder into `~/code/`, then rename the old folder in its original spot to `my-existing-app-BACKUP` | You want an untouched rollback copy until onboarding is 100% green |
+| **Clean Move** | Drag your project folder directly into `~/code/` | You are comfortable and want zero duplicates right away |
+
+If you chose Safe Copy, always work inside `~/code/my-existing-app` from now on. Leave `-BACKUP` untouched until everything works, then delete it when you're ready.
+
+Your `~/code/` folder now has **two separate sibling folders** (never inside each other):
+
+```text
+~/code/project-000/        ← The OS engine (from Section 1 — leave alone)
+~/code/my-existing-app/    ← Your existing project folder (just moved/copied here)
 ```
 
-**Pull GitHub merges back to your Mac** (from inside a project). On a clean `main`, it also prints a friendly, non-blocking `INFO` line whenever an OS upgrade is ready:
+### Step 3 · Grab a 10-Second Handoff Summary From Your Old AI Chat *(Recommended)*
+
+All your code and docs move automatically with your folder, **but** key decisions ("why we avoided X", known gotchas, next priorities) often live only inside old chat history. Paste this 1 line into your old Claude, Codex, ChatGPT, or Grok Build chat, and copy the answer to paste at the bottom of **Step 4**:
+
+```text
+Summarize our project's current architecture, key decisions (including what we ruled out and why), known gotchas, and top next priorities in 10 short bullets so I can hand them to my new Architect.
+```
+
+> *Don't have an old chat anymore? No problem — skip straight to **Step 4** and leave the bottom line as `none`; your Architect reads all your repo files automatically.*
+
+---
+
+### Step 4 · Open in Antigravity & Run Your Read-Only Project Audit First (5-Checkpoint Copilot)
+
+Before touching a single file, Git branch, or `project000 init`, Antigravity runs a **100% read-only audit** of your existing project (Checkpoint 1), then walks you one checkpoint at a time through all 5 steps:
+
+| Stage | Checkpoint | What happens | Can you pause & ask questions? | Can it edit app code? |
+| :--- | :--- | :--- | :--- | :--- |
+| **Stage 1 · Lock the OS (~5 min)** | **1 · Read-Only Project Audit** | 100% read-only inspection of your code, Git/GitHub state, `.gitignore`/`.env` safety, old `CLAUDE.md`/`AGENTS.md` collisions, `doctor`, and `init --dry-run` | Yes — anytime | **No** |
+| **Stage 1 · Lock the OS** | **2 · Safe Foundation** | Protects `.env` in `.gitignore` FIRST → checks tracked/staged filenames for `.env`/`.handoff/` before initializing Git or snapshotting uncommitted work → if connecting GitHub, also scans Git history filenames (stops if found!) before pushing to a private repo | Yes — anytime | **No** |
+| **Stage 1 · Lock the OS** | **3 · Install & Register** | Saves custom rules from old `CLAUDE.md`/`AGENTS.md` → moves colliding files to `archive/` (never deletes) → runs `project000 init .` → places custom rules in `<!-- PROJECT-SPECIFIC -->` → fills `STATUS`/`TASKS`/`DECISIONS` → runs `project000 register .` → **`project000 check . --strict` PASS** | Yes — anytime | **No** *(any bug/feature idea is parked for Checkpoint 5!)* |
+| **Stage 2 · Deepen & Ship** | **4 · Deep Workbook** | Co-authors an investor-grade `WORKBOOK.md` tailored to your project → reviews with you → exports Light & Dark `.docx` (`project000 workbook . --both`) → commits finished setup files after your GO so `git status` is clean | **Yes — open discussion & reshaping** | Docs/Workbook only |
+| **Stage 2 · Deepen & Ship** | **5 · First Real Run** | Picks 1 small task (or your parked idea) → writes `.handoff/builder.md` → optional `plan-review` → `project000 run .` → 30-Second Learning Card → merge & `sync` | **Yes — full control** | **Yes** *(Builder builds, Codex reviews, you give Final GO!)* |
+
+> **What if you close Antigravity halfway through?** No problem. Because `project000 check . --strict` is an automatic mechanical check, the next time you open the folder, your Architect immediately sees onboarding isn't finished yet and picks up right at the incomplete checkpoint.
+
+**Now start Checkpoint 1 (Read-Only Audit):**
+1. Open **Antigravity** → **File → Open Folder...** → select `~/code/my-existing-app` → **Open**.
+2. Confirm **Gemini 4 Neon (High)** is selected in the model picker.
+3. Click **+ New Conversation**, replace `My Existing App` with your real project name, and paste this exact prompt:
+
+```text
+You are my Architect and Guided Onboarding Copilot. This is an EXISTING project I am moving onto Project 000.
+
+HOW WE WILL WORK TOGETHER (FOLLOW STRICTLY):
+1. Guide me ONE checkpoint at a time through these exact 5 checkpoints — never skip ahead, never combine checkpoints, and NEVER write, move, commit, or run state-changing commands until I explicitly reply GO for that checkpoint:
+   - Checkpoint 1 · Read-Only Audit & Safety Check (100% read-only)
+   - Checkpoint 2 · Safe Foundation (.gitignore secrets first → verify tracked and staged filenames via `git ls-files` and `git diff --cached --name-only` contain no `.env`/`.env.*`/`.handoff/` before any `git init` or baseline snapshot commit → if I chose GitHub, also scan full Git history filenames via `git log --all --pretty=format: --name-only` and STOP if any match before creating/pushing a private GitHub repo)
+   - Checkpoint 3 · Clean OS Install (extract custom rules from old CLAUDE.md/AGENTS.md → move colliding old AI files & dead clutter to archive/ without deleting anything → run `project000 init . --name "My Existing App"` → preserve custom rules inside <!-- PROJECT-SPECIFIC --> blocks → fill STATUS.md, TASKS.md, DECISIONS.md → run `project000 register .` → verify `project000 check . --strict` passes)
+   - Checkpoint 4 · Deep Investor-Grade WORKBOOK.md (co-author a deep, project-specific living blueprint covering architecture, engine flow, decisions, risks, and roadmap — review every section with me first, export Light & Dark Word files via `project000 workbook . --both`, then commit the finished onboarding files after my GO and confirm `git status --porcelain` is empty before Checkpoint 5)
+   - Checkpoint 5 · First Real Task Loop (pick 1 small real task, write `.handoff/builder.md`, run optional `plan-review`, run `project000 run .` after my GO, walk me through the 30-Second Learning Card, and merge/sync)
+2. Secrets safety: NEVER open, print, or read any `.env` or `.env.*` file.
+3. Never overwrite my existing `README.md` or app code.
+4. No-Derail Guardrail (CRITICAL — protects me from half-finished setup):
+   - BEFORE Checkpoint 3 passes `project000 check . --strict`, NEVER edit my app code or start building features:
+     * If I ask a question (e.g., "Why is this file clutter?") or request an onboarding tweak (e.g., "Keep my old README", "Skip GitHub"), answer clearly or apply that onboarding tweak right away, then end your reply with a 1-line anchor: `▶ Back to Checkpoint X of 5` + the exact next action so I never lose my place.
+     * If I bring up a bug fix or new feature for my app mid-setup, DO NOT touch app code yet. Instead, record it as a candidate Task #1 (so we don't lose it), remind me we are ~2 minutes away from locking the OS safety net, and snap back to `▶ Back to Checkpoint X of 5` so we build that exact idea safely in Checkpoint 5.
+   - ONCE Checkpoint 3 passes `project000 check . --strict`, Checkpoints 4 and 5 are completely open for free questions, debate, and reshaping before we export or run anything.
+5. At the end of every checkpoint, tell me in plain English: (a) what we just finished, (b) what the next checkpoint will do, and (c) give me a 1-click copy-paste `GO` reply — or invite me to ask/tweak anything first.
+
+START CHECKPOINT 1 (100% READ-ONLY) NOW:
+1. Declare your surface, model, and role, then run:
+   pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch
+   Explain in plain English whether this folder already uses Git, has uncommitted work, or is connected to GitHub.
+2. Check whether `.gitignore` exists and whether it ignores `.env`, `.env.*`, `.handoff/`, and `exports/`.
+3. Audit the folder: list concrete file paths for (a) solid app code/docs, (b) colliding AI rule files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, old prompt files), and (c) dead clutter that should move to `archive/`.
+4. Run these two read-only commands and explain the output in plain English:
+   project000 doctor
+   project000 init . --name "My Existing App" --dry-run
+5. Ask me one simple question: whether I want GitHub connected or Local-Only Mode, and whether I have any questions or want to proceed to Checkpoint 2.
+
+Unwritten decisions from old chats (leave as "none" if everything is in my files):
+none
+```
+
+---
+
+### What `project000 init` Adds in Checkpoint 3 (and Never Touches)
+
+When Checkpoint 3 runs `project000 init .`, it adds **only the missing Project 000 files** right next to your existing code (and never touches your app code or overwrites your existing `README.md` or `.gitignore`):
+
+```text
+~/code/my-existing-app/
+├── AGENTS.md                    ← [Layer 1 · Zone 1] Shared crew roles, approval gates & OS laws
+├── GEMINI.md                    ← [Layer 1 · Zone 1] Architect seat adapter (Antigravity)
+├── CLAUDE.md                    ← [Layer 1 · Zone 1] Builder seat adapter (Claude Code)
+├── PROFILE.md                   ← [Layer 1 · Zone 1] Your communication tone & founder priorities
+├── STATUS.md                    ← [Layer 1 · Zone 2] 2-sentence status & scope fence
+├── TASKS.md                     ← [Layer 1 · Zone 2] Active task card & next queue
+├── WORKBOOK.md                  ← [Layer 2 · Zone 2] Deep investor-grade blueprint (source for .docx)
+├── SECURITY.md                  ← [Layer 2 · Zone 2] Secrets, spend & sandbox guardrails
+├── DECISIONS.md                 ← [Layer 2 · Zone 2] Append-only log of key project decisions
+├── README.md                    ← Your existing README.md (kept untouched!)
+├── .gitignore                   ← Your existing .gitignore (updated safely in Checkpoint 2!)
+├── .github/
+│   └── pull_request_template.md ← [Zone 1] PR checklist + 30-Second Learning Card
+├── archive/                     ← Old colliding rule files (e.g. old CLAUDE.md) moved here safely
+├── .handoff/                    ← (gitignored · auto-created) Briefs, plan-review cards & runs.jsonl
+├── exports/                     ← (gitignored · auto-created) Exported Light & Dark .docx Workbooks
+└── src/ ...                     ← [Zone 3] Your existing app code — completely untouched!
+```
+
+> **2 Layers & 3 Zones in 20 seconds:** Only the 6 tiny **Layer 1** files load on every session (≤ 200 lines total so AI stays sharp); **Layer 2** loads only on demand. Future `project000 upgrade` commands refresh **Zone 1** (OS rules) while keeping your custom `<!-- PROJECT-SPECIFIC -->` rules safe — and **never touch** Zone 2 (your project brain) or Zone 3 (your app code).
+
+- Normal `project000 init .` **never overwrites** an existing file — it only adds missing Project 000 files.
+- That is why **Checkpoint 3 moves old colliding rule files (like an old `CLAUDE.md` or `AGENTS.md`) to `archive/` BEFORE running `init`**, after copying any useful project rules into `<!-- PROJECT-SPECIFIC -->` blocks.
+- If you already have a `.gitignore`, `init` keeps it and prints a reminder; `project000 check . --strict` prints a 1-line `FIX` if `.env`, `.env.*`, or `.handoff/` is missing.
+- `--force` overwrites only the 12 Project 000 template files (which includes `README.md` and `.gitignore`). **Do not use `--force` on an existing project** — let Checkpoint 3 handle it cleanly without touching your `README.md`.
+
+---
+
+> **You're Done With Day-1 Setup!**
+> Sections 4–8 below are your **Day-2+ Reference Guide**. You do **not** need to memorize these today — come back whenever you need them, and remember that after you say `GO`, your Architect runs these local commands for you inside Antigravity.
+
+---
+
+## 4. Keeping Your Projects Updated Later
+
+Three simple everyday moments once you're up and running:
+
+### A. After You Merge a PR on GitHub → Auto-Sync Your Mac (`project000 sync`)
+
+After every PR opens, your Architect always hands you a **1-click copy-paste `merged` reply box**. Once you click **Merge** on GitHub (from your Mac or phone), just paste `merged` in Antigravity — your Architect automatically runs `project000 sync` to pull the merged code back to your Mac, clean up the finished feature branch, and leave `main` spotless for your next task. *(Prefer running it yourself in Terminal?)*
 
 ```bash
 project000 sync
 ```
 
-**See what's new** (read-only, never changes your files; add `--all` for the full history):
+*Bonus:* On a clean `main`, `sync` also checks whether a newer Project 000 release is waiting on your Mac and prints a friendly reminder line (never interrupts or blocks your work).
 
-```bash
-project000 whats-new .
-```
+### B. When a New Project 000 Release Comes Out → `whats-new` & `upgrade`
 
-**Upgrade your OS rules** — preview first (nothing is written), then apply:
+1. First, pull the latest Project 000 engine once on your Mac:
+   ```bash
+   cd ~/code/project-000 && git checkout main && git pull
+   ```
+2. Then, inside your project folder, check what changed and upgrade safely:
+   ```bash
+   project000 whats-new .           # Read-only summary of what's new (add --all for full history)
+   project000 upgrade . --dry-run   # Safe preview — shows what would change without writing anything
+   project000 upgrade .             # Apply the OS rule update to this project
+   project000 upgrade --all         # Or update every project in your address book at once
+   ```
 
-```bash
-project000 upgrade . --dry-run
-project000 upgrade .
-```
+What `upgrade` touches (and never touches):
+- **Zone 1 · OS Rules** (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `PROFILE.md`, `.github/pull_request_template.md`) — refreshed from the latest template while keeping your Project Name, Owner Name, and anything inside `<!-- PROJECT-SPECIFIC --> ... <!-- /PROJECT-SPECIFIC -->` blocks.
+- **Zone 2 · Project Brain** (`STATUS.md`, `TASKS.md`, `DECISIONS.md`, `WORKBOOK.md`) — **never touched**.
+- **Zone 3 · App Code** — **never touched**.
+- `upgrade` never stages, commits, or pushes — you review the changes first.
 
-Or upgrade every registered project at once (Project 000 itself is always skipped):
-
-```bash
-project000 upgrade --all
-```
-
-What `upgrade` touches, in plain English:
-
-- **Zone 1 · OS Rules** (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `PROFILE.md`, `.github/pull_request_template.md`) — refreshed from the latest template. Your Project Name, Owner Name, and anything inside `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` blocks are kept.
-- **Zone 2 · Project Brain** (`STATUS.md`, `TASKS.md`, `DECISIONS.md`, `WORKBOOK.md`, and friends) — never touched.
-- **Zone 3 · App Code** — never touched.
-
-**Keep your custom rules safe:** wrap any project-specific rule you added to a Zone 1 file like this (each marker on its own line):
+**How your custom project rules stay protected (automatic!):**
+Whenever you tell your Architect to add a special rule just for this project (for example, *"always run our payment tests before merging"*), **your Architect automatically places it inside a `<!-- PROJECT-SPECIFIC -->` safe box** so future `project000 upgrade` commands always keep it intact. *(If you ever edit a Zone 1 file by hand, just keep your custom line between those two markers — each on its own line:)*
 
 ```markdown
 <!-- PROJECT-SPECIFIC -->
-- Always run the data-validation script before any merge.
+- Example custom rule: Always run `npm run test:payments` before any merge.
 <!-- /PROJECT-SPECIFIC -->
 ```
 
-`upgrade` never stages, commits, or pushes — you review the changes and commit them yourself.
+### C. Your Project Address Book → `project000 register`
+
+Project 000 keeps a small **address book** of your project folders on your Mac so **Mission Studio** and **`project000 upgrade --all`** know where your projects live. *(It only updates that list — it never touches your project files, and Checkpoint 3 already registers your project for you.)*
+
+```bash
+project000 register .                  # Add the current project to your address book
+project000 register --scan ~/code      # Auto-find and add all Project 000 folders inside ~/code
+project000 register --list             # Show every registered project and whether its OS is up to date
+project000 register --remove ~/code/old-app  # Remove an old project from the list
+```
 
 ---
 
-## 5. Your Living `WORKBOOK.md` (Customizable, Not Rigid)
+## 5. Your Living `WORKBOOK.md` (Deep Investor-Grade Blueprint)
 
-`init` gives you a starter `WORKBOOK.md`. It's a starting point, not a form you have to fill in. Add, rename, cut, or reshape sections with your Architect anytime.
-
-When you want a shareable copy, export Light and Dark Word files (zero dependencies):
+`WORKBOOK.md` is not a throwaway form — it is the living master map of your entire project (vision, architecture, how the engine works, data/security guardrails, key decisions, risks, and roadmap). Keep `WORKBOOK.md` in Git as the single source of truth, reshape sections anytime with your Architect, and export clean Light & Dark Word files whenever you want to read or share it:
 
 ```bash
 project000 workbook . --both
 ```
 
-The `.docx` files go to `exports/` (keep `exports/` in your `.gitignore`). Git keeps `WORKBOOK.md` as the source of truth.
+The `.docx` files save into `exports/` (which stays in `.gitignore`).
 
 ---
 
-## 6. Pre-Build Plan Review — Sanity-Check the Plan Before Any Code
+## 6. Pre-Build Plan Review & The 3 Gears
 
-For risky or multi-file briefs only (skip it for small, obvious tasks), ask Codex to red-team the plan **before** anything gets built:
+### Pre-Build Plan Review (Risky or Multi-File Briefs Only)
+
+Before writing a single line of code on a complex brief, let Codex red-team `.handoff/builder.md` against your real repo (100% read-only, saves a **15-Second Plan Check Card** to `.handoff/plan-review.md`):
 
 ```bash
 project000 plan-review .
 ```
 
-It reads `.handoff/builder.md` against your real project — read-only, zero code changes, zero branches, zero PRs — and saves a **15-Second Plan Check Card** to `.handoff/plan-review.md`.
+The **3 Anti-Hypnosis Guardrails** prevent endless plan debates:
+1. **1 pass only** — never a loop.
+2. **Max 3 blockers** — only real risks.
+3. **Architect triage (no blind obedience)** — if Codex flags any blockers, your Architect reviews each one with you in chat and marks it **`ACCEPT`** *(fix in the brief now)*, **`REJECT`** *(false alarm — skip)*, or **`DEFER`** *(good idea — park in `TASKS.md` for later)* before any code is written.
 
-The **3 Anti-Hypnosis Guardrails** keep it from turning into endless debate:
+### The 3 Gears (Always One Simple Command)
 
-1. **1 pass only** — one review, never a loop.
-2. **Max 3 blockers** — only the issues that truly matter.
-3. **Architect triage** — your Architect marks every blocker `ACCEPT / REJECT / DEFER` before any code is written.
-
----
-
-## 7. The 3 Gears (Your Architect Advises Which One Fits)
-
-**Tip — one fixed command.** Put the run settings in a small header (YAML frontmatter) at the top of `.handoff/builder.md`, and a Single Run is the same 4 words every time (`project000 run . --pr`). Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`. Flags you type still win.
+You never have to memorize long Terminal flags. When you approve a task, **your Architect automatically puts a small 4-line header (YAML frontmatter) at the top of `.handoff/builder.md`** — so running Gear 1 is always the exact same 4 words (`project000 run . --pr`). *(Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`; any flag you type manually still wins.)*
 
 ```markdown
 ---
@@ -299,45 +480,45 @@ title: Add the signup form
 test_cmd: npm test
 max_rounds: 2
 ---
-# The approved brief starts here...
+# Your Architect's approved task brief starts here...
 ```
 
-| Gear | Use it when | Command |
-| :--- | :--- | :--- |
-| **Gear 1 · Single Run** | One approved task, start to finish | `project000 run . --pr` |
-| **Gear 2 · Independent Queue** | Several unrelated tasks overnight, each with its own PR | `project000 queue . --pr --on-fail stash` |
-| **Gear 3 · Linked Mission** | Steps that build on each other (A → B → C) on one branch with one combined PR | `project000 queue . --mission-branch feat/my-mission --pr` |
+| Gear | Use it when | Command (GitHub Mode) | Local-Only Mode |
+| :--- | :--- | :--- | :--- |
+| **Gear 1 · Single Run** | One approved task, start to finish | `project000 run . --pr` | `project000 run .` |
+| **Gear 2 · Independent Queue** | Several unrelated briefs in `.handoff/queue/*.md` overnight | `project000 queue . --pr --on-fail stash` | `project000 queue . --on-fail stash` *(1 local brief per pass)* |
+| **Gear 3 · Linked Mission** | Steps A → B → C on one branch, stopping on first failure | `project000 queue . --mission-branch feat/my-mission --pr` | `project000 queue . --mission-branch feat/my-mission` |
 
-Queue briefs go in `.handoff/queue/*.md` and run in filename order. With `--on-fail stash`, a failed task is set aside and the queue moves on. A Linked Mission stops at the first failure, because later steps depend on it.
-
-**When something fails,** read the saved reasons straight from disk:
-
-```bash
-project000 logs . --failures
-```
-
-Every run follows **Single-Pass Review · Max 2 Attempts**: the Reviewer checks each attempt in one pass, and the run stops after at most 2 attempts by default (3 max) and hands the decision back to you. Nothing merges without your GO. Drop `--pr` from any command above for **Zero-GitHub / Local-Only Mode**.
+- **GitHub Mode finish:** Read the **30-Second Learning Card** on the PR → merge on GitHub → paste `merged` in Antigravity (`project000 sync`).
+- **Local-Only Mode finish:** Without `--pr`, a passing Gear 1 run (or Gear 2 local pass, which stops after the first PASS so nothing commits behind your back) leaves verified changes uncommitted on the feature branch. Read the **30-Second Learning Card**, then tell your Architect `GO commit & merge into main` before starting the next local brief. *(Gear 3 `--mission-branch` commits each passing step onto the mission branch locally.)*
+- **If a run fails:** Read saved blockers straight off disk with `project000 logs . --failures`.
+- **Hard Circuit Breaker:** By default, every run enforces **Single-Pass Review · Max 2 Attempts** — if Attempt 2 still doesn't pass, it stops cleanly and hands the decision back to you instead of looping forever.
+- **Anti-Chaos Cap (Max 2 Lanes):** Today's Gear 2 runs queued tasks cleanly one by one in filename order so branches never collide, and our strict OS cap is **never more than 2 parallel lanes** — keeping diffs conflict-free and your review load sharp instead of burying you in "zombie PRs."
 
 ---
 
-## 8. Habits That Keep the Crew Sharp
+## 7. Model Selection & Daily Crew Habits
 
-**Unified 2-Bullet Flight Card.** Before every GO, your Architect opens with one short 2-bullet card: **Mode & Reviews** (which Gear, Plan Review on/off, who reviews the diff, OS status) and **Loop** (`✓` done → `▶` now → next). You always know exactly where things stand.
+Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.5 · xHigh`) Builder · Codex (`GPT-5.6 Luna · High`) Reviewer**. You can pick any model inside each seat:
 
-**Your Architect runs the commands after GO.** Once you say `GO`, the Architect runs local `project000` commands (`plan-review`, `run`, `queue`, `sync`, `upgrade`, `register`, `workbook`) itself inside Antigravity — no copy-pasting into Terminal for you.
+| Seat | How to choose the model |
+| :--- | :--- |
+| Architect (Antigravity) | The model picker inside Antigravity |
+| Builder (Claude Code) | `--model-build <model>` or env `PROJECT000_MODEL_BUILD` |
+| Reviewer (Codex) | `--model-review <model>` or env `PROJECT000_MODEL_REVIEW` |
 
-**Adaptive Builder.** For small, obvious, low-risk steps, you may explicitly tell your Architect to make the change directly instead of handing it to the Builder. The result must be labeled `Self-verified (no independent review)` — or sent to Codex for an independent check. Your explicit GO is still required.
+To make a model choice stick across Terminal restarts, add `export PROJECT000_MODEL_REVIEW="your-model"` to `~/.zshrc` and run `source ~/.zshrc`. Every run logs the exact models used in `.handoff/runs.jsonl`.
 
-**Zero-Amnesia Capture Law.** Whenever you and your Architect lock an idea, fix, rule, or roadmap item in chat, the Architect immediately offers a 1-click GO to log it into `TASKS.md` or `DECISIONS.md`. Nothing you agreed on lives only in a chat window.
+**Daily habits that keep the crew sharp:**
+
+- **Unified 2-Bullet Flight Card:** Before every GO, your Architect shows one clean 2-bullet card (**Mode & Reviews** + **Loop**: `✓` done → `▶` now → next) so you never lose track.
+- **1-Click Copy-Paste Next Actions:** At every checkpoint and after every PR, your Architect gives you a 1-click copy-paste reply box (`GO ...`, `merged`) — so you never have to remember commands or type long prompts.
+- **Architect Runs Local CLI After GO:** Once you say `GO`, your Architect executes local `project000` commands (`plan-review`, `run`, `queue`, `sync`, `upgrade`, `register`, `workbook`) directly inside Antigravity — no copy-pasting local commands into Terminal.
+- **Adaptive Builder:** For small, obvious, low-risk edits, you can explicitly authorize your Architect to edit directly (labeled `Self-verified (no independent review)` or sent to Codex for confirmation).
+- **Zero-Amnesia Capture Law:** Any agreed idea, fix, rule, or roadmap item in chat gets an immediate 1-click GO to land in `TASKS.md` or `DECISIONS.md`.
 
 ---
 
-## 9. Mission Studio — Your Visual Cockpit (v2.3)
+## 8. Coming Next — Mission Studio (Visual Cockpit)
 
-Prefer buttons over Terminal? Open Mission Studio. It runs only on your own computer (`127.0.0.1`):
-
-```bash
-project000 studio
-```
-
-Pick Gear 1 / 2 / 3 to launch a run or queue and watch the live 5-step progress rail, plan work in Cycles & Weeks, and see OS update alerts for every connected project.
+Prefer visual buttons over Terminal? **Mission Studio** (our visual cockpit that runs 100% locally on your Mac for launching Gear 1/2/3 runs, reviewing Cycles & Weeks, and tracking OS updates across projects) is currently in final UX polish and will be available here as soon as it's ready.
