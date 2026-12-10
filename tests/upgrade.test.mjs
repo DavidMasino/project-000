@@ -6,7 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ZONE1_FILES, extractProjectSpecificBlocks, extractRepoIdentity, upgradeRepo } from '../lib/upgrade.mjs';
+import {
+  ZONE1_FILES,
+  extractProjectSpecificBlocks,
+  extractRepoIdentity,
+  findUnwrappedCustomSections,
+  stripProjectSpecificBlocks,
+  upgradeRepo,
+} from '../lib/upgrade.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -61,13 +68,13 @@ function edit(file, fn) {
   fs.writeFileSync(file, fn(fs.readFileSync(file, 'utf8')));
 }
 
-// A customized legacy v2.2 repo (committed, clean): older Zone 1 files + custom Zone 2/3 content.
+// A customized legacy v2.2 repo (committed, clean): older pre-slot Zone 1 files + custom Zone 2/3 content.
 function legacyRepo({ gitInit = true } = {}) {
   const d = path.join(tmp(), 'solar-lab');
   const r = cli(['init', d, '--name', 'Solar Lab']);
   assert.equal(r.status, 0, r.stderr);
   edit(path.join(d, 'AGENTS.md'), (t) =>
-    t
+    stripProjectSpecificBlocks(t)
       .replace(/^\*\*OS Revision:\*\*.*\n/m, '')
       .replace('**Final Approver:** Human Owner.', '**Final Approver:** Ada Lovelace.')
       .replace(/^- \*\*Zero-Amnesia Capture Law:\*\*.*\n/m, ''));
@@ -219,6 +226,222 @@ test('upgrade preserves single + multiple PROJECT-SPECIFIC blocks verbatim in AG
   assert.equal(again.status, 'up-to-date', again.error);
   assert.ok(again.files.every((f) => f.action === 'up-to-date'));
   assert.deepEqual(snapshot(d), after, 'second run is byte-for-byte identical');
+});
+
+const PS_SLOT = '<!-- PROJECT-SPECIFIC -->\n<!-- Repo-specific rules go here — project000 upgrade always preserves this block -->\n<!-- /PROJECT-SPECIFIC -->';
+const wholeLineOpens = (t) => t.split('\n').filter((l) => l.trim() === '<!-- PROJECT-SPECIFIC -->').length;
+
+test('stripProjectSpecificBlocks removes whole-line blocks cleanly and ignores inline backtick mentions', () => {
+  assert.equal(stripProjectSpecificBlocks(`# Rules\n- a\n\n${PS_A}\n\n${PS_B}\n`), '# Rules\n- a\n');
+  assert.equal(stripProjectSpecificBlocks(`top\n\n${PS_A}\n\nbottom\n`), 'top\n\nbottom\n');
+  const inline = 'Wrap rules in `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->`.\n';
+  assert.equal(stripProjectSpecificBlocks(inline), inline);
+  assert.equal(stripProjectSpecificBlocks('no markers\n'), 'no markers\n');
+});
+
+test('fresh init stamps AGENTS.md with the pre-stamped safe-box slot and passes check --strict', () => {
+  const d = path.join(tmp(), 'fresh');
+  assert.equal(cli(['init', d, '--name', 'Fresh']).status, 0);
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.ok(agents.endsWith(`\n\n${PS_SLOT}\n`), 'slot is the last block, after one blank line');
+  assert.equal(wholeLineOpens(agents), 1);
+  assert.match(agents, /Project-Specific Rules \(Auto-Wrapped\)/);
+  const check = cli(['check', d, '--strict']);
+  assert.equal(check.status, 0, check.stdout + check.stderr);
+});
+
+test('legacy pre-slot repo receives the default slot exactly once; re-run is byte-for-byte up-to-date', () => {
+  const d = legacyRepo();
+  assert.equal(wholeLineOpens(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8')), 0, 'legacy fixture is genuinely pre-slot');
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'upgraded', r.error);
+  assert.deepEqual(r.warnings, []);
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.ok(agents.endsWith(`\n\n${PS_SLOT}\n`));
+  assert.equal(wholeLineOpens(agents), 1);
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'upgrade');
+  const after = snapshot(d);
+  const again = upgradeRepo(d);
+  assert.equal(again.status, 'up-to-date', again.error);
+  assert.deepEqual(snapshot(d), after, 'zero duplicate slots, zero bytes changed');
+});
+
+test('untouched default slot is discarded when real custom blocks exist; only custom blocks kept, idempotent', () => {
+  const d = path.join(tmp(), 'mixed');
+  assert.equal(cli(['init', d, '--name', 'Mixed']).status, 0);
+  edit(path.join(d, 'AGENTS.md'), (t) => t.replace('## Boundaries\n', `${PS_A}\n\n## Boundaries\n`));
+  edit(path.join(d, 'CLAUDE.md'), (t) => `${t}\n${PS_SLOT}\n\n${PS_C}\n`);
+  git(d, 'init', '-q', '-b', 'main');
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'mixed');
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'upgraded', r.error);
+  assert.deepEqual(r.warnings, []);
+  const tpl = (rel) => fs.readFileSync(path.join(ROOT, 'project-template', rel), 'utf8');
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.ok(agents.endsWith(`\n\n${PS_A}\n`), 'custom block moved to the end, placeholder dropped');
+  assert.doesNotMatch(agents, /Repo-specific rules go here/);
+  assert.equal(wholeLineOpens(agents), 1);
+  assert.equal(fs.readFileSync(path.join(d, 'CLAUDE.md'), 'utf8'), `${tpl('CLAUDE.md').trimEnd()}\n\n${PS_C}\n`);
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'upgrade');
+  const after = snapshot(d);
+  assert.equal(upgradeRepo(d).status, 'up-to-date');
+  assert.deepEqual(snapshot(d), after);
+});
+
+test('findUnwrappedCustomSections is per-file scoped and ignores wrapped/fenced headings', () => {
+  const tpl = (rel) => fs.readFileSync(path.join(ROOT, 'project-template', rel), 'utf8');
+  assert.deepEqual(findUnwrappedCustomSections(`${tpl('.github/pull_request_template.md')}\n## Checklist\n`, tpl('.github/pull_request_template.md'), '.github/pull_request_template.md'), []);
+  assert.deepEqual(findUnwrappedCustomSections('# PR\n## Verification\n', '# PR\n', '.github/pull_request_template.md'), [], 'historical PR heading');
+  assert.deepEqual(findUnwrappedCustomSections(`${tpl('CLAUDE.md')}\n## Verification\n- x\n`, tpl('CLAUDE.md'), 'CLAUDE.md'), ['## Verification']);
+  assert.deepEqual(findUnwrappedCustomSections('## Verification\n## Verification\n', '', 'CLAUDE.md'), ['## Verification'], 'unique');
+  const agentsTpl = tpl('AGENTS.md');
+  const legacyAgents = `${agentsTpl}\n## Core Operating Laws\n## Explicit Approval Gates\n## Security & Tone Pointers\n`;
+  assert.deepEqual(findUnwrappedCustomSections(legacyAgents, agentsTpl, 'AGENTS.md'), [], 'standard + historical AGENTS headings');
+  assert.deepEqual(findUnwrappedCustomSections(`${agentsTpl}\n${PS_A}\n`, agentsTpl, 'AGENTS.md'), [], 'wrapped heading ignored');
+  const fenced = `${agentsTpl}\n\`\`\`md\n## Not A Heading\n\`\`\`\n~~~\n## Also Not\n~~~\n`;
+  assert.deepEqual(findUnwrappedCustomSections(fenced, agentsTpl, 'AGENTS.md'), [], 'fenced headings ignored');
+  assert.deepEqual(findUnwrappedCustomSections(`${agentsTpl}\n## SolQuante Domain Rules\n`, agentsTpl, 'AGENTS.md'), ['## SolQuante Domain Rules']);
+  assert.deepEqual(findUnwrappedCustomSections('## Communication Style\n', '', 'AGENTS.md'), ['## Communication Style'], 'PROFILE history never exempts AGENTS');
+  const nested = `${agentsTpl}\n~~~markdown\n~~~yaml\n## Example inside code\n~~~\n\n## Deployment Rules\n- Deploy only on Fridays.\n`;
+  assert.deepEqual(findUnwrappedCustomSections(nested, agentsTpl, 'AGENTS.md'), ['## Deployment Rules'], 'info-string line never closes a fence');
+  const claudeTpl = tpl('CLAUDE.md');
+  const inlineSpan = `${claudeTpl}\n\`\`\`npm test\`\`\`\n\n## Deployment Rules\n- Never deploy on Fridays.\n`;
+  assert.deepEqual(findUnwrappedCustomSections(inlineSpan, claudeTpl, 'CLAUDE.md'), ['## Deployment Rules'], 'single-line triple-backtick code span never opens a fence');
+  const listFence4 = `${claudeTpl}\n10. Run checks before PR:\n    \`\`\`sh\n    ## shell comment inside list fence\n    echo ok\n    \`\`\`\n\n## Deployment Rules\n- Require staging sign-off.\n`;
+  assert.deepEqual(findUnwrappedCustomSections(listFence4, claudeTpl, 'CLAUDE.md'), ['## Deployment Rules'], '4-space list-indented fence closes cleanly before custom heading');
+  const listFenceDirect = `${claudeTpl}\n- \`\`\`sh\n  ## comment in direct list fence\n  echo ok\n  \`\`\`\n\n## Deployment Rules\n- Require staging sign-off.\n`;
+  assert.deepEqual(findUnwrappedCustomSections(listFenceDirect, claudeTpl, 'CLAUDE.md'), ['## Deployment Rules'], 'fence starting on list-item line closes cleanly before custom heading');
+  const indentedCode = `${claudeTpl}\nExample fence line:\n\n    \`\`\`sh\n\n## Deployment Rules\n- Keep this.\n`;
+  assert.deepEqual(findUnwrappedCustomSections(indentedCode, claudeTpl, 'CLAUDE.md'), ['## Deployment Rules'], 'non-list 4-space indented code never opens a fence');
+});
+
+test('CLAUDE.md with single-line triple-backtick span or list-indented shell fence still blocks unforced upgrade with zero writes', () => {
+  const inputs = [
+    ['inline-span', '\n```npm test```\n\n## Deployment Rules\n- Never deploy on Fridays.\n'],
+    ['list-shell-fence', '\n10. Run checks:\n    ```sh\n    ## shell comment\n    npm test\n    ```\n\n## Deployment Rules\n- Require staging sign-off.\n'],
+    ['bullet-shell-fence', '\n- ```sh\n  ## shell comment\n  npm test\n  ```\n\n## Deployment Rules\n- Require staging sign-off.\n'],
+    ['tab-indented-list-fence', '\n- ```sh\n\techo ok\n  ```\n\n## Deployment Rules\n- Require staging sign-off.\n'],
+    ['fence-in-html-comment', '\n<!-- Example delimiter\n```\n-->\n\n## Deployment Rules\n- Require staging sign-off.\n'],
+    ['nested-list-unclosed-fence', '\n- parent\n  - child\n  ```sh\n  echo ok\n\n## Deployment Rules\n- Require staging sign-off.\n'],
+  ];
+  for (const [label, snippet] of inputs) {
+    const d = legacyRepo();
+    edit(path.join(d, 'CLAUDE.md'), (t) => `${t}${snippet}`);
+    git(d, 'add', '-A');
+    git(d, 'commit', '-q', '-m', label);
+    const before = snapshot(d);
+    const r = cli(['upgrade', d]);
+    assert.equal(r.status, 1, `${label}: expected fail-closed exit 1, got stdout=${r.stdout}`);
+    assert.match(r.stderr, /^ERROR .*CLAUDE\.md \(## Deployment Rules\)/m, `${label}: missing heading in error`);
+    assert.deepEqual(snapshot(d), before, `${label}: unforced upgrade must write zero files`);
+  }
+});
+
+test('custom comment-only PROJECT-SPECIFIC block is never treated as the default placeholder', () => {
+  const d = path.join(tmp(), 'comment-rule');
+  assert.equal(cli(['init', d, '--name', 'CommentRule']).status, 0);
+  const CUSTOM_COMMENT = '<!-- PROJECT-SPECIFIC -->\n<!-- Require two sign-offs before deployment. -->\n<!-- /PROJECT-SPECIFIC -->';
+  edit(path.join(d, 'AGENTS.md'), (t) => `${t}\n${CUSTOM_COMMENT}\n`);
+  git(d, 'init', '-q', '-b', 'main');
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'custom comment block');
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'upgraded', r.error);
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.ok(agents.endsWith(`\n\n${CUSTOM_COMMENT}\n`), 'custom comment-only block preserved while default slot dropped');
+  assert.doesNotMatch(agents, /Repo-specific rules go here/);
+  assert.equal(wholeLineOpens(agents), 1);
+});
+
+test('a visible rule between two comments is a real block, never a placeholder: both custom blocks survive verbatim', () => {
+  const d = path.join(tmp(), 'signoff');
+  assert.equal(cli(['init', d, '--name', 'SignOff']).status, 0);
+  const SIGN = '<!-- PROJECT-SPECIFIC -->\n<!-- owner --> Require two sign-offs. <!-- required -->\n<!-- /PROJECT-SPECIFIC -->';
+  edit(path.join(d, 'AGENTS.md'), (t) => `${t}\n${SIGN}\n\n${PS_B}\n`);
+  git(d, 'init', '-q', '-b', 'main');
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'signoff');
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'upgraded', r.error);
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.ok(agents.endsWith(`\n\n${SIGN}\n\n${PS_B}\n`), 'both custom blocks preserved verbatim, in order');
+  assert.doesNotMatch(agents, /Repo-specific rules go here/);
+  assert.equal(wholeLineOpens(agents), 2);
+});
+
+test('duplicate default slots collapse to one on first upgrade; second upgrade is byte-for-byte identical', () => {
+  const d = path.join(tmp(), 'dupslot');
+  assert.equal(cli(['init', d, '--name', 'DupSlot']).status, 0);
+  edit(path.join(d, 'AGENTS.md'), (t) => `${t}\n${PS_SLOT}\n`);
+  assert.equal(wholeLineOpens(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8')), 2);
+  git(d, 'init', '-q', '-b', 'main');
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'dup');
+  const dry = upgradeRepo(d, { dryRun: true });
+  assert.equal(dry.files.find((f) => f.rel === 'AGENTS.md').action, 'update', 'duplicate slots never report up-to-date');
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'upgraded', r.error);
+  const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  assert.equal(wholeLineOpens(agents), 1);
+  assert.ok(agents.endsWith(`\n\n${PS_SLOT}\n`));
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'upgrade');
+  const after = snapshot(d);
+  assert.equal(upgradeRepo(d).status, 'up-to-date');
+  assert.deepEqual(snapshot(d), after);
+});
+
+test('unwrapped custom ## sections: dry-run WARNs, real upgrade fails closed, --force applies, wrapping fixes it', () => {
+  const CUSTOM = '## SolQuante Domain Rules\n- Never trade without a stop.\n';
+  const d = legacyRepo();
+  edit(path.join(d, 'AGENTS.md'), (t) => `${t}\n${CUSTOM}`);
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'unwrapped');
+  const warnRe = /^WARN {2}AGENTS\.md: custom section\(s\) outside <!-- PROJECT-SPECIFIC --> \(## SolQuante Domain Rules\)/m;
+
+  let before = snapshot(d);
+  const dry = cli(['upgrade', d, '--dry-run']);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, warnRe);
+  const dryJson = JSON.parse(cli(['upgrade', d, '--dry-run', '--json']).stdout);
+  assert.deepEqual(dryJson.results[0].warnings, [{ rel: 'AGENTS.md', headings: ['## SolQuante Domain Rules'] }]);
+  assert.deepEqual(snapshot(d), before, 'committed dry-run writes nothing');
+
+  edit(path.join(d, 'CLAUDE.md'), (t) => `${t}\n## Verification\n- x\n`); // uncommitted
+  before = snapshot(d);
+  const dirtyDry = cli(['upgrade', d, '--dry-run']);
+  assert.equal(dirtyDry.status, 0, dirtyDry.stderr);
+  assert.match(dirtyDry.stdout, warnRe);
+  assert.match(dirtyDry.stdout, /^WARN {2}CLAUDE\.md: .*\(## Verification\)/m);
+  assert.match(dirtyDry.stdout, /^NOTE {2}uncommitted changes in Zone 1 file\(s\): CLAUDE\.md/m);
+  const dirtyJson = JSON.parse(cli(['upgrade', d, '--dry-run', '--json']).stdout).results[0];
+  assert.deepEqual(dirtyJson.warnings.map((w) => w.rel), ['AGENTS.md', 'CLAUDE.md']);
+  assert.deepEqual(snapshot(d), before, 'uncommitted dry-run writes nothing');
+
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'more unwrapped');
+  before = snapshot(d);
+  const real = cli(['upgrade', d]);
+  assert.equal(real.status, 1, real.stdout);
+  assert.match(real.stderr, /^ERROR .*AGENTS\.md \(## SolQuante Domain Rules\).*CLAUDE\.md \(## Verification\).*wrap them in <!-- PROJECT-SPECIFIC --> or pass --force/m);
+  assert.deepEqual(snapshot(d), before, 'fail closed: zero Zone 1 files written');
+
+  const forced = cli(['upgrade', d, '--force']);
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.match(forced.stdout, warnRe);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.2$/m);
+
+  const w = legacyRepo();
+  edit(path.join(w, 'AGENTS.md'), (t) => `${t}\n<!-- PROJECT-SPECIFIC -->\n${CUSTOM}<!-- /PROJECT-SPECIFIC -->\n`);
+  git(w, 'add', '-A');
+  git(w, 'commit', '-q', '-m', 'wrapped');
+  const ok = cli(['upgrade', w, '--json']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout).results[0].warnings, []);
+  assert.ok(fs.readFileSync(path.join(w, 'AGENTS.md'), 'utf8').endsWith(`\n\n<!-- PROJECT-SPECIFIC -->\n${CUSTOM}<!-- /PROJECT-SPECIFIC -->\n`), 'preserved verbatim');
 });
 
 test('malformed PROJECT-SPECIFIC markers fail closed: exit 1, zero files written (dry-run + real)', () => {
