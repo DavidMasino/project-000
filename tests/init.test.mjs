@@ -274,6 +274,80 @@ test('check reports v2.2 alignment (PASS, zero warnings) on a fresh project and 
   }
 });
 
+test('context-rot detector: 0 dead Layer 1 paths on a fresh project and on Project 000, with and without --strict', () => {
+  for (const target of [freshProject(), '.']) {
+    for (const flags of [[], ['--strict']]) {
+      const res = run('check', target, ...flags);
+      assert.equal(res.status, 0, res.stdout);
+      assert.match(res.stdout, /^PASS {2}Layer 1 path references valid \(0 dead paths\)$/m);
+      assert.doesNotMatch(res.stdout, /Context rot/);
+    }
+  }
+});
+
+test('context-rot detector: dead STATUS.md paths WARN (exit 0) and FAIL with --strict (exit 1); no false positives', () => {
+  const dir = freshProject();
+  fs.mkdirSync(path.join(dir, 'src'));
+  fs.writeFileSync(path.join(dir, 'src', 'live.mjs'), '');
+  const status = path.join(dir, 'STATUS.md');
+  const base = fs.readFileSync(status, 'utf8');
+  fs.writeFileSync(status, `${base}
+- Ignored: \`src/*.js\`, \`.handoff/builder.md\`, \`~/code/\`, \`https://example.com/a.md\`, \`feat/foo\`, \`/tmp/x.md\`, \`a b/c.md\`
+- Live: \`src/live.mjs\`, \`./src/live.mjs:12\`, \`src/live.mjs#L3-L9\`, \`src/\`
+\`\`\`
+src/in-fence.mjs \`src/fenced-ghost.mjs\`
+\`\`\`
+`);
+  const clean = run('check', dir, '--strict');
+  assert.equal(clean.status, 0, clean.stdout);
+  assert.match(clean.stdout, /PASS {2}Layer 1 path references valid \(0 dead paths\)/);
+
+  // `docs/ghost-dir/` is skipped by the branch-prefix rule (docs/...), so only the other two are dead references.
+  fs.appendFileSync(status, '- Gone: `src/deleted-module.mjs`, `ghost/dir/`, and branch-like `docs/ghost-dir/`\n');
+  const soft = run('check', dir);
+  assert.equal(soft.status, 0, soft.stdout);
+  assert.match(soft.stdout, /^WARN {2}Context rot: dead Layer 1 path\(s\) — STATUS\.md: ghost\/dir\/, STATUS\.md: src\/deleted-module\.mjs$/m);
+  assert.match(soft.stdout, /RESULT: PASS \(\d+ checks, 1 warning\)/);
+
+  const strict = run('check', dir, '--strict');
+  assert.equal(strict.status, 1, strict.stdout);
+  assert.match(strict.stdout, /^FAIL {2}Context rot: dead Layer 1 path\(s\) — /m);
+  assert.match(strict.stdout, /RESULT: FAIL \(1 of \d+ checks failed\)/);
+
+  fs.appendFileSync(path.join(dir, 'TASKS.md'), `${['a', 'b', 'c', 'd', 'e'].map((x) => `\`gone/${x}.md\``).join(' ')}\n`);
+  assert.match(run('check', dir).stdout, /Context rot: dead Layer 1 path\(s\) — (?:[^,]+, ){4}[^,]+ \(\+2 more\)$/m);
+
+  const outside = tmp();
+  fs.writeFileSync(path.join(outside, 'x.md'), '');
+  fs.symlinkSync(outside, path.join(dir, 'linked'));
+  fs.appendFileSync(path.join(dir, 'PROFILE.md'), '- Escapes: `linked/x.md`\n');
+  assert.match(run('check', dir).stdout, /Context rot: dead Layer 1 path\(s\) — PROFILE\.md: linked\/x\.md, .* \(\+3 more\)$/m);
+});
+
+test('context-rot detector: longer fences hold shorter inner fences; an ancestor hopping outside the repo is dead', () => {
+  for (const ch of ['`', '~']) {
+    const dir = freshProject();
+    const f4 = ch.repeat(4);
+    const f3 = ch.repeat(3);
+    fs.appendFileSync(path.join(dir, 'STATUS.md'), `${f4}md\n${f3}\n\`ghost/in-long-fence.mjs\`\n${f3}\n${f4}\n`);
+    const res = run('check', dir, '--strict');
+    assert.equal(res.status, 0, res.stdout);
+    assert.match(res.stdout, /PASS {2}Layer 1 path references valid \(0 dead paths\)/);
+  }
+
+  // repo/hop -> outside/ ; outside/back -> repo/real ; `hop/back/x.md` resolves inside but its ancestor escapes.
+  const dir = freshProject();
+  const outside = tmp();
+  fs.mkdirSync(path.join(dir, 'real'));
+  fs.writeFileSync(path.join(dir, 'real', 'x.md'), '');
+  fs.symlinkSync(path.join(dir, 'real'), path.join(outside, 'back'));
+  fs.symlinkSync(outside, path.join(dir, 'hop'));
+  fs.appendFileSync(path.join(dir, 'STATUS.md'), '- Hop: `hop/back/x.md`, `real/x.md`\n');
+  const res = run('check', dir, '--strict');
+  assert.equal(res.status, 1, res.stdout);
+  assert.match(res.stdout, /^FAIL {2}Context rot: dead Layer 1 path\(s\) — STATUS\.md: hop\/back\/x\.md$/m);
+});
+
 test('check notifies v2.1 projects of v2.2 drift: WARN (exit 0), FAIL with --strict (exit 1)', () => {
   const dir = freshProject();
   const agents = path.join(dir, 'AGENTS.md');

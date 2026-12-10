@@ -56,7 +56,8 @@ Commands:
           --repo <slug>           Optional GitHub repo slug (name or owner/name) used with --github.
   check   Verify Project 000 v${OS_VERSION} hygiene (Layer 1/2 files, Layer 1 <= ${LAYER1_MAX_LINES} lines,
           .gitignore rules, no tracked .env or .handoff/ files). Exits 0 on PASS, 1 on FAIL.
-          --strict                Escalate WARN checks (OS version drift, missing WORKBOOK.md) to FAIL.
+          --strict                Escalate WARN checks (OS version drift, missing WORKBOOK.md, dead Layer 1
+                                  file paths in backticks) to FAIL.
   run     Switchboard v1: Builder (claude -p) → sandboxed check + --test-cmd → Reviewer (codex exec -s read-only),
           repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
           [target-dir]            Repository root (default ".").
@@ -431,6 +432,61 @@ function firstLine(s) {
   return (s ?? '').trim().split('\n')[0] || 'unknown error';
 }
 
+// Context-rot detector: explicit repo-relative paths in Layer 1 inline backticks (outside fenced code) that no longer exist.
+const PATH_SKIP_PREFIXES = ['/', '~/', 'http://', 'https://', 'file://', 'feat/', 'fix/', 'chore/', 'docs/', 'release/'];
+const PATH_RUNTIME_PREFIXES = ['.handoff/', 'exports/', 'archive/', 'node_modules/', '.git/'];
+function layer1PathCandidate(span) {
+  if (!span.includes('/') || /[\s*?<>{}|$'"]/.test(span) || span.includes('..')) return null;
+  if (PATH_SKIP_PREFIXES.some((p) => span.startsWith(p))) return null;
+  const rel = span.replace(/^\.\//, '').replace(/(?::\d+|#L\d+(?:-L\d+)?)$/, '');
+  if (!rel.endsWith('/') && !/\.[A-Za-z0-9]{1,8}$/.test(rel)) return null;
+  if (PATH_RUNTIME_PREFIXES.some((p) => rel.startsWith(p))) return null;
+  return rel;
+}
+
+function findDeadLayer1Paths(target) {
+  const realTarget = fs.realpathSync(target);
+  const dead = new Set();
+  for (const file of LAYER1.filter((f) => isRegularFile(path.join(target, f)))) {
+    let fence = null;
+    const seen = new Set();
+    for (const line of fs.readFileSync(path.join(target, file), 'utf8').split(/\r?\n/)) {
+      // CommonMark fences: a closer must use the opener's char, be at least as long, and carry no info string.
+      const f = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+      if (f) {
+        if (!fence) {
+          fence = f[1];
+          continue;
+        }
+        if (f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) {
+          fence = null;
+          continue;
+        }
+      }
+      if (fence) continue;
+      for (const m of line.matchAll(/`([^`]+)`/g)) {
+        const rel = layer1PathCandidate(m[1]);
+        if (rel) seen.add(rel);
+      }
+    }
+    for (const rel of seen) {
+      // Every ancestor (and the target itself) must exist and resolve inside the repo — an outside hop that links back in is dead.
+      const segs = rel.split('/').filter(Boolean);
+      let ok = true;
+      for (let i = 1; ok && i <= segs.length; i++) {
+        const p = path.join(target, ...segs.slice(0, i));
+        try {
+          ok = Boolean(lstatOrNull(p)) && isInside(fs.realpathSync(p), realTarget);
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) dead.add(`${file}: ${rel}`);
+    }
+  }
+  return [...dead].sort();
+}
+
 async function check(argv) {
   let parsed;
   try {
@@ -480,6 +536,13 @@ async function check(argv) {
 
   const total = LAYER1.filter(has).reduce((sum, f) => sum + countLines(path.join(target, f)), 0);
   record(total <= LAYER1_MAX_LINES, `Layer 1 total lines: ${total} (limit ${LAYER1_MAX_LINES})`);
+
+  const deadPaths = findDeadLayer1Paths(target);
+  if (!deadPaths.length) record(true, 'Layer 1 path references valid (0 dead paths)');
+  else {
+    const shown = deadPaths.slice(0, 5).join(', ') + (deadPaths.length > 5 ? ` (+${deadPaths.length - 5} more)` : '');
+    warn(`Context rot: dead Layer 1 path(s) — ${shown}`);
+  }
 
   const appendFix = "FIX   printf '\\n.env\\n.env.*\\n.handoff/\\n' >> .gitignore";
   let gitignoreFix = null;

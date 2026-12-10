@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parsePlanVerdict, parsePlanCard, formatPlanCard } from '../lib/plan-review.mjs';
+import { parsePlanVerdict, parsePlanCard, formatPlanCard, parseAcceptanceCriteria } from '../lib/plan-review.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -46,6 +46,7 @@ fs.writeFileSync(path.join(STATE, 'codex-' + n + '.stdin'), stdin);
 fs.writeFileSync(path.join(STATE, 'codex-' + n + '.args'), JSON.stringify(args));
 if (process.env.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
 if (process.env.FAKE_UNIGNORE) fs.writeFileSync(path.join(process.cwd(), '.gitignore'), '.env\\n');
+if (process.env.FAKE_STDERR) process.stderr.write(process.env.FAKE_STDERR);
 fs.writeFileSync(args[args.indexOf('-o') + 1], process.env.FAKE_REVIEW ?? '');
 process.exit(Number(process.env.FAKE_EXIT ?? 0));
 `;
@@ -173,7 +174,11 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   assert.doesNotMatch(prompt, /model_review: fm-review/);
   assert.match(fs.readFileSync(s.md, 'utf8'), /# 15-Second Plan Check Card[\s\S]*\*\*Verdict:\*\* APPROVE[\s\S]*## Full Codex Review/);
   const [entry] = s.reviews();
-  assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers']);
+  assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers', 'acceptance_criteria']);
+  assert.deepEqual(entry.acceptance_criteria, []);
+  assert.doesNotMatch(fs.readFileSync(s.md, 'utf8'), /Acceptance Rubric/);
+  assert.match(prompt, /ACCEPTANCE_CRITERIA:\n- <concrete checkable criterion 1>/);
+  assert.match(prompt, /If REVISE: then `BLOCKERS:` followed by at most 3 numbered concrete blockers/);
   assert.equal(entry.verdict, 'APPROVE');
   assert.equal(entry.brief, path.join('.handoff', 'builder.md'));
   assert.equal(entry.branch, 'feat/planned');
@@ -311,4 +316,78 @@ test('guards: un-ignored .handoff/ or tracked plan-review.md → WARN, neither h
   assert.match(tracked.stderr, /^WARN .*plan-review\.md is tracked by Git/m);
   assert.equal(fs.readFileSync(t.md, 'utf8'), 'TRACKED\n');
   assert.equal(fs.existsSync(t.log), false);
+});
+
+const RUBRIC = ['`project000 check . --strict` prints RESULT: PASS.', 'runs.jsonl records model_review for default runs.', 'A dead Layer 1 path WARNs.'];
+const reviseWithRubric = (header) => `VERDICT: REVISE
+PLAN_CORE_IDEA: Right idea.
+PLAN_BLIND_SPOTS: None
+PLAN_SCOPE_GAPS: None
+ACCEPTANCE_CRITERIA:
+${RUBRIC.map((c) => `- ${c}`).join('\n')}
+${header}
+1. Blocker one.
+2. Blocker two.
+3. Blocker three.`;
+
+test('parseAcceptanceCriteria: bullets parsed + capped at 5, stops before numbered blockers / markers, absent → []', () => {
+  assert.deepEqual(parseAcceptanceCriteria(reviseWithRubric('BLOCKERS:')), RUBRIC);
+  assert.deepEqual(parseAcceptanceCriteria(reviseWithRubric('')), RUBRIC);
+  const many = `ACCEPTANCE_CRITERIA:\n${[1, 2, 3, 4, 5, 6, 7].map((i) => `* item   ${i}`).join('\n')}`;
+  assert.deepEqual(parseAcceptanceCriteria(many), ['item 1', 'item 2', 'item 3', 'item 4', 'item 5']);
+  assert.equal(parseAcceptanceCriteria(`**ACCEPTANCE_CRITERIA:**\n- ${'x'.repeat(300)}`)[0].length, 240);
+  assert.deepEqual(parseAcceptanceCriteria('## Acceptance Rubric (Fail-Closed)\n- a\n- b\nPLAN_SCOPE_GAPS: None\n- c'), ['a', 'b']);
+  assert.deepEqual(parseAcceptanceCriteria('ACCEPTANCE_CRITERIA:\n1. numbered is never a criterion\n- b'), []);
+  assert.deepEqual(parseAcceptanceCriteria(APPROVE), []);
+  assert.deepEqual(parseAcceptanceCriteria(REVISE), []);
+  assert.deepEqual(parseAcceptanceCriteria(undefined), []);
+});
+
+test('REVISE with ACCEPTANCE_CRITERIA + 3 numbered blockers (with/without BLOCKERS: header): both lists parse without colliding', () => {
+  for (const header of ['BLOCKERS:', '', '**BLOCKERS:**']) {
+    const s = setup();
+    s.env.FAKE_REVIEW = reviseWithRubric(header);
+    const res = s.cli(s.repo, '--json');
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    const obj = JSON.parse(res.stdout);
+    assert.equal(obj.verdict, 'REVISE');
+    assert.deepEqual(obj.acceptance_criteria, RUBRIC);
+    assert.deepEqual(obj.blockers, ['Blocker one.', 'Blocker two.', 'Blocker three.']);
+  }
+  // A model that numbers its criteria: they are skipped as blockers and never displace the real ones after BLOCKERS:.
+  const n = setup();
+  n.env.FAKE_REVIEW = 'VERDICT: REVISE\nPLAN_CORE_IDEA: x\nACCEPTANCE_CRITERIA:\n1. crit a\n2. crit b\n3. crit c\nBLOCKERS:\n1. Real blocker.';
+  const obj = JSON.parse(n.cli(n.repo, '--json').stdout);
+  assert.deepEqual(obj.blockers, ['Real blocker.']);
+  assert.deepEqual(obj.acceptance_criteria, []);
+  // Repeated Markdown numbering (every criterion `1.`): an explicit BLOCKERS: section wins, all 3 real blockers kept.
+  const r = setup();
+  r.env.FAKE_REVIEW = 'VERDICT: REVISE\nPLAN_CORE_IDEA: x\nACCEPTANCE_CRITERIA:\n1. crit a\n1. crit b\n1. crit c\nBLOCKERS:\n1. B one.\n1. B two.\n1. B three.';
+  assert.deepEqual(JSON.parse(r.cli(r.repo, '--json').stdout).blockers, ['B one.', 'B two.', 'B three.']);
+});
+
+test('default model: codex banner `model: gpt-6.2-astra` on stderr + 3 criteria land in plan-review.md, plan-reviews.jsonl, and --json', () => {
+  const s = setup();
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'builder.md'), '---\nbranch: feat/planned\n---\n# Planned Brief\n\n## Objective\nDo it.\n');
+  s.env.FAKE_STDERR = 'OpenAI Codex v9\n--------\nworkdir: /repo\nmodel: gpt-6.2-astra\nsandbox: read-only\n';
+  s.env.FAKE_REVIEW = `VERDICT: APPROVE
+PLAN_CORE_IDEA: Clean.
+PLAN_BLIND_SPOTS: None
+PLAN_SCOPE_GAPS: None
+ACCEPTANCE_CRITERIA:
+${RUBRIC.map((c) => `- ${c}`).join('\n')}`;
+  const res = s.cli(s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.ok(!s.argsOf(1).includes('-m'), 'no -m passed when no flag/brief/env model is set');
+  assert.match(res.stdout, /Acceptance Rubric \(Fail-Closed\)\n {2}- `project000 check/);
+  const md = fs.readFileSync(s.md, 'utf8');
+  assert.match(md, /^- \*\*Model:\*\* gpt-6\.2-astra$/m);
+  assert.ok(md.includes(`## Acceptance Rubric (Fail-Closed)\n${RUBRIC.map((c) => `- ${c}`).join('\n')}\n`), md);
+  assert.ok(md.indexOf('## Acceptance Rubric') < md.indexOf('## Full Codex Review'));
+  const [entry] = s.reviews();
+  assert.equal(entry.model_review, 'gpt-6.2-astra');
+  assert.deepEqual(entry.acceptance_criteria, RUBRIC);
+  const obj = JSON.parse(s.cli(s.repo, '--json').stdout);
+  assert.equal(obj.model_review, 'gpt-6.2-astra');
+  assert.deepEqual(obj.acceptance_criteria, RUBRIC);
 });
