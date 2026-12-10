@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS } from '../lib/sandbox.mjs';
 import {
   parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure,
-  parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries,
+  parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries, parseReportedModel, loadMatchingAcceptanceRubric,
 } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -951,6 +951,134 @@ test('anti-amnesia: PROJECT000_MODEL_BUILD/REVIEW env defaults apply; CLI flags 
   assert.deepEqual(s.argsOf('claude', 3), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
   assert.ok(!s.argsOf('codex', 3).includes('-m'));
   assert.deepEqual([s.runs()[2].model_build, s.runs()[2].model_review], [null, null]);
+});
+
+test('parseReportedModel: codex `model:` banner slug; ignores -flags, (default)/none/unknown, and prose', () => {
+  assert.equal(parseReportedModel('OpenAI Codex v9\n--------\nworkdir: /r\nmodel: gpt-6.2-astra\nprovider: openai\n'), 'gpt-6.2-astra');
+  assert.equal(parseReportedModel('  Model:  claude-opus-5-5  \r\nmodel: second'), 'claude-opus-5-5');
+  assert.equal(parseReportedModel('model: -m\nmodel: (default)\nmodel: none\nmodel: Unknown\nmodel: real/slug:v1@x'), 'real/slug:v1@x');
+  assert.equal(parseReportedModel('The model: gpt-x is great'), null);
+  assert.equal(parseReportedModel('model: two words'), null);
+  assert.equal(parseReportedModel(''), null);
+  assert.equal(parseReportedModel(undefined), null);
+});
+
+test('resolved models: no flag/brief/env → runs.jsonl logs the slugs claude/codex printed on stderr (argv unchanged)', () => {
+  const s = setup({
+    claude: `process.stderr.write('model: claude-opus-5-5\\n'); process.stdout.write('model: prose-not-a-banner\\n');\n${BODIES.claudeEdit}`,
+    codex: `process.stderr.write('workdir: x\\nmodel: gpt-6.2-astra\\n');\n${BODIES.codex(['VERDICT: PASS'])}`,
+  });
+  delete s.env.PROJECT000_MODEL_BUILD;
+  delete s.env.PROJECT000_MODEL_REVIEW;
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/resolved', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.deepEqual(s.argsOf('claude', 1), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
+  assert.ok(!s.argsOf('codex', 1).includes('-m'));
+  assert.deepEqual([s.runs()[0].model_build, s.runs()[0].model_review], ['claude-opus-5-5', 'gpt-6.2-astra']);
+  assert.equal('rubric_items' in s.runs()[0], false);
+});
+
+const RUN_RUBRIC = ['Criterion one is met.', 'Criterion two is met.', 'Criterion three is met.'];
+const planReviewMd = (branch, items = RUN_RUBRIC) => `# 15-Second Plan Check Card
+
+- **Verdict:** APPROVE
+- **Brief:** .handoff/builder.md
+- **Branch:** ${branch}
+- **Model:** gpt-6.2-astra
+- **Timestamp:** 2026-12-10T00:00:00.000Z
+
+- **Core idea:** Clean.
+- **Blind spots:** None
+- **Scope gaps:** None
+
+## Acceptance Rubric (Fail-Closed)
+${items.map((c) => `- ${c}`).join('\n')}
+
+## Full Codex Review
+
+VERDICT: APPROVE
+`;
+
+test('loadMatchingAcceptanceRubric: matching branch only, ≤ 5 items, symlink / missing / wrong branch → []', () => {
+  const root = tmp();
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
+  fs.mkdirSync(path.join(root, '.handoff'));
+  const file = path.join(root, '.handoff', 'plan-review.md');
+  fs.writeFileSync(file, planReviewMd('feat/x', ['a', 'b', 'c', 'd', 'e', 'f']));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), ['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/other'), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x-longer'), []);
+  fs.writeFileSync(file, planReviewMd('feat/x').replace(/## Acceptance Rubric[\s\S]*?\n\n/, ''));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
+  const real = path.join(tmp(), 'real.md');
+  fs.writeFileSync(real, planReviewMd('feat/x'));
+  fs.rmSync(file);
+  fs.symlinkSync(real, file);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
+  // A failed plan review saves no rubric; a rubric heading echoed in the raw transcript must never be locked.
+  fs.rmSync(file);
+  fs.writeFileSync(file, `# Plan Review
+
+- **Branch:** feat/x
+- **Verdict:** PLAN_REVIEW_ERROR
+
+## Full Codex Review
+
+## Acceptance Rubric (Fail-Closed)
+- smuggled from transcript
+`);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
+  // A Branch line echoed inside `## Full Codex Review` (or below any section heading) must never supply card metadata.
+  fs.writeFileSync(file, `# Plan Review
+
+- **Verdict:** APPROVE
+
+## Acceptance Rubric (Fail-Closed)
+- should not match without top branch metadata
+
+## Full Codex Review
+
+- **Branch:** feat/x
+`);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
+  // Even an indented section heading before `## Full Codex Review` ends the metadata header.
+  fs.writeFileSync(file, `# Plan Review
+
+- **Verdict:** APPROVE
+
+ ## Acceptance Rubric (Fail-Closed)
+- **Branch:** feat/x
+- should not match via indented rubric section
+`);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
+});
+
+test('fail-closed rubric: matching plan-review.md is locked pre-run; a Builder rewriting it mid-build cannot weaken it', () => {
+  const s = setup({
+    claude: `fs.writeFileSync(path.join(process.cwd(), '.handoff', 'plan-review.md'), ${JSON.stringify(planReviewMd('feat/rubric', ['Anything goes.']))});\n${BODIES.claudeEdit}`,
+  });
+  fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-review.md'), planReviewMd('feat/rubric'));
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rubric', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^RUBRIC {2}3 fail-closed criterion\/criteria loaded from \.handoff\/plan-review\.md$/m);
+  const rp = s.stdinOf('codex', 1);
+  assert.ok(rp.includes(`## Locked Acceptance Rubric (Fail-Closed)\n1. ${RUN_RUBRIC[0]}\n2. ${RUN_RUBRIC[1]}\n3. ${RUN_RUBRIC[2]}\n`), rp);
+  assert.ok(rp.includes('If ANY item is missing, unimplemented, or unverified, you MUST return VERDICT: FAIL citing the exact unmet rubric item(s)'), rp);
+  assert.doesNotMatch(rp, /Anything goes/);
+  assert.doesNotMatch(s.stdinOf('claude', 1), /Locked Acceptance Rubric/);
+  assert.equal(s.runs()[0].rubric_items, 3);
+});
+
+test('fail-closed rubric: plan-review.md for a different branch is never injected and rubric_items is omitted', () => {
+  const s = setup();
+  fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-review.md'), planReviewMd('feat/other'));
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rubric', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout, /^RUBRIC/m);
+  assert.doesNotMatch(s.stdinOf('codex', 1), /Locked Acceptance Rubric|Criterion one/);
+  assert.equal('rubric_items' in s.runs()[0], false);
 });
 
 test('anti-amnesia: model slugs starting with "-" (flag or env) are rejected before any CLI call', () => {
