@@ -35,7 +35,11 @@ If `project000 check` or `project000 doctor` prints an OS update notice, flag it
 ## Boundaries
 - Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).
 - Adaptive path, fixed North Star: pivot cleanly only on verified evidence.
-- **Project-Specific Rules:** Wrap repo-specific domain rules in `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` (each marker on its own line) so `project000 upgrade` preserves them automatically.
+- **Project-Specific Rules (Auto-Wrapped):** Whenever the owner asks to add a repo-specific rule to any Zone 1 file (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `PROFILE.md`), the Architect/Builder MUST place it inside `<!-- PROJECT-SPECIFIC -->` ... `<!-- /PROJECT-SPECIFIC -->` (each marker on its own line) automatically so `project000 upgrade` always preserves it — never expect the human to remember the tags.
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **OS Upgrade Priority & Active-Use Law:** Never postpone an OS upgrade past the next clean `main` window, and actively use newly upgraded OS tools (e.g. `project000 plan-review` before coding risky or rule-design briefs) instead of leaving them idle.
+
+<!-- PROJECT-SPECIFIC -->
+<!-- Repo-specific rules go here — project000 upgrade always preserves this block -->
+<!-- /PROJECT-SPECIFIC -->
