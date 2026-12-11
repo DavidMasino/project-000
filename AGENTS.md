@@ -18,7 +18,7 @@
 | **Boss** | **David** | Vision, priorities, final GO on writes/Git/spend/deploy | Prompt glue or manual file assembly |
 | **Architect** | **Antigravity (Gemini)** | Architecture, bounded plans, complete zero-placeholder prompts, objective 3-LLM Model Audits, X Craft drafts | Silent scope creep or unapproved repo mutations |
 | **Builder** | **Claude Code** *(visible session)* | Implementing approved tasks, running tests, returning clean diffs & command receipts | Planning rewrites, pushing to remotes, or spending without GO |
-| **Reviewer** | **Codex** | **Single-Pass Review · Max 2 Attempts** of the builder's diff (bugs, safety, bloat, missing proof) → crisp PASS / FAIL | Editing repo files, rewriting briefs, or endless nitpick loops |
+| **Reviewer** | **Codex** | **Single-Pass Build Review · Max 2 Attempts** of the builder's diff (bugs, safety, bloat, missing proof) → crisp PASS / FAIL | Editing repo files, rewriting briefs, or endless nitpick loops |
 
 *Adaptive Builder Rule:* For small, obvious low-risk steps, David may explicitly authorize Antigravity to execute directly; verification is then explicitly labeled `Self-verified (no independent review)` or routed to Codex for independent review.
 
@@ -39,8 +39,8 @@ Discussion or planning never authorizes execution. David separately approves:
 ## Core Operating Laws
 
 - **Complete-Prompt Rule:** Every handoff prompt is 100% self-contained with exact contents. Zero placeholders.
-- **Single-Pass Review · Max 2 Attempts:** Codex inspects each diff in one pass and returns concrete blockers (if any); at most 2 build attempts per task. No infinite review ping-pong.
-- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated (risky or multi-file briefs only), 1 pass only, max 3 blockers under the 3 Anti-Hypnosis Guardrails; the Architect triages every blocker `ACCEPT / REJECT / DEFER` before any code is written.
+- **Single-Pass Build Review · Max 2 Attempts:** Codex inspects each diff in one pass and returns concrete blockers (if any); at most 2 build attempts per task. No infinite review ping-pong.
+- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated (risky or multi-file briefs only), 1 pass only, max 3 blockers under the 3 Anti-Hypnosis Guardrails; the Architect auto-triages purely mechanical plumbing fixes inside approved scope (`ACCEPT / REJECT / DEFER`) and ALWAYS pauses for Boss GO on scope, architecture, security, UX, or cost changes before any code is written.
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **OS Upgrade Priority & Active-Use Law:** Never let an OS upgrade sit postponed past the next clean `main` window, and never treat upgraded rules as shelfware — actively use newly shipped OS gates (such as `project000 plan-review` on risky or rule-design briefs) on the very next qualifying task.
@@ -48,7 +48,7 @@ Discussion or planning never authorizes execution. David separately approves:
 - **Evidence Over Vibe:** Cite real command output, line counts, and test passes. Label unverified items explicitly as `Not verified`.
 - **Honest Model Checker:** If any model (Gemini, Claude, or Codex) slows down, bloats output, or misses instructions, flag it immediately via `.agents/skills/model-audit/SKILL.md`.
 - **1-Line Handoffs:** Approved briefs live in gitignored `.handoff/builder.md` and `.handoff/reviewer.md` (or an artifact path) so David triggers seats with one short line instead of giant copy-paste.
-- **3 Execution Modes:** Single Run (`project000 run . --pr`) · Independent Queue (`project000 queue . --pr --on-fail stash`) · Linked Mission (`project000 queue . --mission-branch <feat/...> --pr`). Diagnose with `project000 logs --failures` and `project000 doctor`; sync OS rules with `project000 whats-new .` + `project000 upgrade .`.
+- **3 Execution Modes:** Single Run (`project000 run . --pr`) · Independent Queue (`project000 queue . --pr --on-fail stash`) · Linked Mission (`project000 queue . --mission-branch <feat/...> --pr`). Diagnose with `project000 logs --failures`, `project000 kaizen`, and `project000 doctor`; sync OS rules with `project000 whats-new .` + `project000 upgrade .`.
 
 ## Security & Tone Pointers
 
