@@ -163,6 +163,29 @@ test('parseMarkdown parses headings, code, hr, tables, lists, and checklists', (
   ]);
 });
 
+test('D1-11: parseMarkdown splits table rows on unescaped | only and keeps escaped \\| as a literal pipe inside the cell', () => {
+  const blocks = parseMarkdown([
+    '| Flag | Meaning \\| Notes |',
+    '| :--- | :--- |',
+    '| `--on-fail stop\\|stash` | halt \\| park |',
+    '| a \\| b \\| c | plain |',
+    '| no trailing pipe | ends escaped \\|',
+  ].join('\n'));
+  assert.deepEqual(blocks, [{
+    type: 'table',
+    head: ['Flag', 'Meaning | Notes'],
+    rows: [
+      ['`--on-fail stop|stash`', 'halt | park'],
+      ['a | b | c', 'plain'],
+      ['no trailing pipe', 'ends escaped |'],
+    ],
+  }]);
+  // End to end: the escaped pipe reaches the .docx as one intact cell, never split into an extra column.
+  const xml = readZipEntries(buildDocx('# T\n\n| Flag |\n| :--- |\n| `--on-fail stop\\|stash` |\n', { theme: 'light', title: 'T' }))['word/document.xml'];
+  assert.ok(xml.includes('--on-fail stop|stash'), 'cell text rendered intact');
+  assert.ok(!xml.includes('stop\\'), 'no stray backslash left behind');
+});
+
 test('parseMarkdown maps blockquotes to calm Option B boxes', () => {
   const [short] = parseMarkdown('> **In short.** The answer first.');
   assert.deepEqual(short, { type: 'box', kind: 'in-short', blocks: [{ type: 'paragraph', text: '**In short.** The answer first.' }] });
@@ -340,6 +363,45 @@ test('symlinked WORKBOOK.md, exports dir, --out, dark sibling, and ancestor are 
   assert.equal(r.status, 1);
   assert.match(r.stderr, /output parent is a symlink \(refusing to follow\): .*anc$/m);
   assert.deepEqual(fs.readdirSync(escapeDir), []);
+});
+
+test('P1-13: --out that reaches WORKBOOK.md through a symlinked parent alias or a hard link is refused in --dry-run and real export', () => {
+  // realParent/proj/WORKBOOK.md is also reachable as alias/proj/WORKBOOK.md (like /tmp/... vs /private/tmp/... on macOS).
+  const realParent = fs.realpathSync(tmp());
+  const proj = path.join(realParent, 'proj');
+  fs.mkdirSync(proj);
+  const direct = path.join(proj, 'WORKBOOK.md');
+  fs.writeFileSync(direct, SAMPLE);
+  const alias = path.join(fs.realpathSync(tmp()), 'alias');
+  fs.symlinkSync(realParent, alias);
+  const viaAlias = path.join(alias, 'proj', 'WORKBOOK.md');
+  assert.notEqual(viaAlias, direct, 'control: the two spellings differ as strings');
+
+  // Both directions: real target + aliased --out, and aliased target + real --out.
+  for (const [target, out] of [[proj, viaAlias], [path.join(alias, 'proj'), direct]]) {
+    for (const extra of [['--dry-run'], []]) {
+      const r = cli([target, '--out', out, ...extra]);
+      assert.equal(r.status, 1, `${target} → ${out} ${extra}: ${r.stdout}${r.stderr}`);
+      assert.match(r.stderr, /refusing to overwrite the source WORKBOOK\.md/);
+      assert.equal(r.stdout, '', 'no DRY-RUN EXPORT / EXPORT line');
+      assert.equal(fs.readFileSync(direct, 'utf8'), SAMPLE, 'source bytes untouched');
+    }
+  }
+
+  // Same device + inode under a different name (hard link) is the same file too.
+  const hard = path.join(proj, 'copy.docx');
+  fs.linkSync(direct, hard);
+  for (const extra of [['--dry-run'], []]) {
+    const r = cli([proj, '--out', hard, ...extra]);
+    assert.equal(r.status, 1, `${extra}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /refusing to overwrite the source WORKBOOK\.md/);
+  }
+  assert.equal(fs.readFileSync(direct, 'utf8'), SAMPLE);
+  assert.deepEqual(fs.readdirSync(proj).sort(), ['WORKBOOK.md', 'copy.docx'], 'zero writes');
+
+  // Control: an ordinary new output next to the source is still planned normally.
+  const sibling = cli([proj, '--out', path.join(proj, 'out.docx'), '--dry-run']);
+  assert.equal(sibling.status, 0, sibling.stderr);
 });
 
 // 6. Real exports

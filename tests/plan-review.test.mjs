@@ -388,7 +388,7 @@ test('REVISE with ACCEPTANCE_CRITERIA + 3 numbered blockers (with/without BLOCKE
   assert.deepEqual(JSON.parse(r.cli(r.repo, '--json').stdout).blockers, ['B one.', 'B two.', 'B three.']);
 });
 
-test('default model: codex banner `model: gpt-6.2-astra` on stderr + 3 criteria land in plan-review.md, plan-reviews.jsonl, and --json', () => {
+test('default model: -m gpt-6.3-astra is requested; the codex banner slug on stderr + 3 criteria land in plan-review.md, plan-reviews.jsonl, and --json; auto omits -m', () => {
   const s = setup();
   fs.writeFileSync(path.join(s.repo, '.handoff', 'builder.md'), '---\nbranch: feat/planned\n---\n# Planned Brief\n\n## Objective\nDo it.\n');
   s.env.FAKE_STDERR = 'OpenAI Codex v9\n--------\nworkdir: /repo\nmodel: gpt-6.2-astra\nsandbox: read-only\n';
@@ -400,7 +400,7 @@ ACCEPTANCE_CRITERIA:
 ${RUBRIC.map((c) => `- ${c}`).join('\n')}`;
   const res = s.cli(s.repo);
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.ok(!s.argsOf(1).includes('-m'), 'no -m passed when no flag/brief/env model is set');
+  assert.deepEqual(s.argsOf(1).slice(-3), ['-m', 'gpt-6.3-astra', '-'], 'default Reviewer requested when no flag/brief/env model is set');
   assert.match(res.stdout, /Acceptance Rubric \(Fail-Closed\)\n {2}- `project000 check/);
   const md = fs.readFileSync(s.md, 'utf8');
   assert.match(md, /^- \*\*Model:\*\* gpt-6\.2-astra$/m);
@@ -412,4 +412,133 @@ ${RUBRIC.map((c) => `- ${c}`).join('\n')}`;
   const obj = JSON.parse(s.cli(s.repo, '--json').stdout);
   assert.equal(obj.model_review, 'gpt-6.2-astra');
   assert.deepEqual(obj.acceptance_criteria, RUBRIC);
+  assert.match(s.cli(s.repo, '--dry-run').stdout, /^ {2}model rev {3}gpt-6\.3-astra \(default\)$/m);
+  assert.equal(JSON.parse(s.cli(s.repo, '--dry-run', '--json').stdout).model_review, 'gpt-6.3-astra');
+
+  // Explicit `auto` (case-insensitive; flag, env, or brief) opts out: no -m, Codex falls back to ~/.codex/config.toml,
+  // and the slug its banner reports is still what gets recorded.
+  const auto = s.cli(s.repo, '--json', '--model-review', 'AUTO');
+  assert.equal(auto.status, 0, auto.stdout + auto.stderr);
+  assert.ok(!s.argsOf(3).includes('-m'), 'flag auto → no -m');
+  assert.equal(JSON.parse(auto.stdout).model_review, 'gpt-6.2-astra');
+  s.env.PROJECT000_MODEL_REVIEW = 'auto';
+  delete s.env.FAKE_STDERR;
+  const envAuto = s.cli(s.repo, '--json');
+  assert.equal(envAuto.status, 0, envAuto.stdout + envAuto.stderr);
+  assert.ok(!s.argsOf(4).includes('-m'), 'env auto → no -m');
+  assert.equal(JSON.parse(envAuto.stdout).model_review, null, 'no banner + auto → nothing to record');
+  assert.match(s.cli(s.repo, '--dry-run').stdout, /^ {2}model rev {3}auto \(codex config default\)$/m);
+  assert.equal(JSON.parse(s.cli(s.repo, '--dry-run', '--json').stdout).model_review, null);
+  delete s.env.PROJECT000_MODEL_REVIEW;
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'builder.md'), '---\nbranch: feat/planned\nmodel_review: Auto\n---\n# Planned Brief\n\n## Objective\nDo it.\n');
+  assert.equal(s.cli(s.repo, '--json').status, 0);
+  assert.ok(!s.argsOf(5).includes('-m'), 'brief auto → no -m');
+  assert.equal(s.count(), 5, 'dry-runs never call codex');
+});
+
+// ── Brick H1 — GPT-6.3 Astra hardening ─────────────────────────────────────────────────────────────────────────────
+
+test('S-10: the slug the Codex banner reports overrides the requested alias in plan-review.md, plan-reviews.jsonl, and --json', () => {
+  const s = setup();
+  s.env.FAKE_STDERR = 'OpenAI Codex\nmodel: gpt-6.3-astra-20261211\n';
+  const res = s.cli(s.repo, '--json', '--model-review', 'gpt-6.3-astra');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.deepEqual(s.argsOf(1).slice(-3), ['-m', 'gpt-6.3-astra', '-'], 'the requested alias is still what Codex is asked for');
+  assert.equal(JSON.parse(res.stdout).model_review, 'gpt-6.3-astra-20261211', 'records what actually ran');
+  assert.equal(s.reviews()[0].model_review, 'gpt-6.3-astra-20261211');
+  assert.match(fs.readFileSync(s.md, 'utf8'), /^- \*\*Model:\*\* gpt-6\.3-astra-20261211$/m);
+  // No banner → the requested model is recorded, as before.
+  delete s.env.FAKE_STDERR;
+  assert.equal(JSON.parse(s.cli(s.repo, '--json').stdout).model_review, 'fm-review');
+});
+
+test('S-11: --step-timeout / brief step_timeout feed the plan-review watchdog (flag > brief); invalid values fail before any codex call', () => {
+  const s = setup();
+  const briefFile = path.join(s.repo, '.handoff', 'builder.md');
+  fs.writeFileSync(briefFile, '---\nbranch: feat/planned\nstep_timeout: 45\n---\n# Planned Brief\n\n## Objective\nDo it.\n');
+  assert.match(s.cli(s.repo, '--dry-run').stdout, /^ {2}step timeout 45s$/m);
+  assert.match(s.cli(s.repo, '--dry-run', '--step-timeout', '7').stdout, /^ {2}step timeout 7s$/m);
+  const bad = s.cli(s.repo, '--step-timeout', '0');
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /^ERROR {2}--step-timeout must be an integer 1\.\.7200 seconds \(got 0\)\.$/m);
+  fs.writeFileSync(briefFile, '---\nstep_timeout: never\n---\n# Planned Brief\n');
+  const badBrief = s.cli(s.repo);
+  assert.equal(badBrief.status, 1);
+  assert.match(badBrief.stderr, /--step-timeout must be an integer 1\.\.7200 seconds \(got never\)\./);
+  assert.equal(s.count(), 0);
+  assert.equal(fs.existsSync(s.log), false);
+});
+
+test('S-11: a hung plan reviewer and its same-group worker are SIGKILLed by the process-group watchdog → PLAN_REVIEW_ERROR (timeout), exit 1', { skip: process.platform === 'win32' }, () => {
+  const s = setup();
+  const pidFile = path.join(s.base, 'plan-worker.pid');
+  const hang = path.join(s.base, 'codex-hang');
+  // Ignores SIGTERM, leaves a same-process-group worker running, never writes a verdict.
+  fs.writeFileSync(hang, `#!${NODE}
+const { spawn } = require('node:child_process');
+process.on('SIGTERM', () => {});
+const worker = spawn('sleep', ['30'], { stdio: 'ignore' });
+worker.unref();
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(worker.pid));
+setTimeout(() => {}, 30000);
+`, { mode: 0o755 });
+  s.env.PROJECT000_CODEX_BIN = hang;
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      if (err.code === 'ESRCH') return false;
+      throw err;
+    }
+  };
+  let workerPid = null;
+  try {
+    const t0 = Date.now();
+    const res = s.cli(s.repo, '--json', '--step-timeout', '2');
+    const elapsed = Date.now() - t0;
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.ok(elapsed < 12000, `killed at the 2s deadline, never waited for the 30s hang (${elapsed}ms)`);
+    const obj = JSON.parse(res.stdout);
+    assert.equal(obj.verdict, 'PLAN_REVIEW_ERROR');
+    assert.equal(obj.issue, 'codex plan review timed out after 2s — killed by watchdog (raise --step-timeout or tighten the brief)');
+    assert.deepEqual(obj.blockers, []);
+    assert.ok(fs.existsSync(pidFile), 'reviewer worker started before the deadline');
+    workerPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(Number.isInteger(workerPid) && workerPid > 0, `valid worker pid: ${workerPid}`);
+    assert.equal(isAlive(workerPid), false, 'the whole reviewer process group was terminated before plan-review returned');
+    const [logged] = s.reviews();
+    assert.equal(logged.verdict, 'PLAN_REVIEW_ERROR');
+    assert.match(fs.readFileSync(s.md, 'utf8'), /^- \*\*Issue:\*\* codex plan review timed out after 2s — killed by watchdog/m);
+  } finally {
+    if (workerPid && isAlive(workerPid)) {
+      try { process.kill(workerPid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+    }
+  }
+});
+
+test('Tier 2 nudge: plan-review prints the calm INFO for a brief naming ≥ 4 core code files (dry-run + real run), never in --json or once a Builder model is chosen', () => {
+  const s = setup();
+  delete s.env.PROJECT000_MODEL_BUILD;
+  const briefFile = path.join(s.repo, '.handoff', 'builder.md');
+  const heavy = '# Heavy Plan\n\n## Objective\nEdit lib/sandbox.mjs, lib/runner.mjs, lib/queue.mjs and lib/kaizen.mjs (covered by tests/run.test.mjs).\n';
+  fs.writeFileSync(briefFile, `---\nbranch: feat/heavy\n---\n${heavy}`);
+  const nudgeRe = /^INFO {4}Tier 2 nudge: brief references 4 core code files — consider --model-build fable for heavy multi-file work\.$/m;
+  const dry = s.cli(s.repo, '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, nudgeRe);
+  const real = s.cli(s.repo);
+  assert.equal(real.status, 0, real.stdout + real.stderr);
+  const at = real.stdout.search(nudgeRe);
+  assert.ok(at >= 0 && at < real.stdout.indexOf('REVIEW  '), real.stdout);
+  const json = s.cli(s.repo, '--json');
+  assert.equal(json.status, 0, json.stdout + json.stderr);
+  assert.equal(JSON.parse(json.stdout).verdict, 'APPROVE', '--json stays one clean object');
+  assert.doesNotMatch(json.stdout + s.cli(s.repo, '--dry-run', '--json').stdout, /Tier 2 nudge/);
+
+  fs.writeFileSync(briefFile, `---\nbranch: feat/heavy\nmodel_build: fable\n---\n${heavy}`);
+  assert.doesNotMatch(s.cli(s.repo, '--dry-run').stdout, /Tier 2 nudge/, 'silent once a Builder model is chosen');
+  const light = setup();
+  delete light.env.PROJECT000_MODEL_BUILD;
+  assert.doesNotMatch(light.cli(light.repo, '--dry-run').stdout, /Tier 2 nudge/, 'the default 1-file brief is not heavy');
 });

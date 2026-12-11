@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeKaizen, classifyRun, formatKaizenReport, isReviewSkipped } from '../lib/kaizen.mjs';
+import { analyzeKaizen, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence } from '../lib/kaizen.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -377,4 +377,117 @@ test('kaizen: post-PASS PR_ERROR / guard failures never inflate CAUGHT; REVIEWER
   const text = formatKaizenReport(report);
   assert.match(text, /2 APPROVED, then a git\/PR\/guard step failed \(not a Reviewer catch\)/);
   assert.match(text, /1 CAUGHT & STOPPED by Reviewer/);
+});
+
+// ── Brick H1 — GPT-6.3 Astra hardening ─────────────────────────────────────────────────────────────────────────────
+
+test('classifyRun / isReviewSkipped: BRANCH_INTEGRITY_FAILED and QUEUE_BRIEF_CHANGED are integrity hard-stops, never Reviewer outcomes', () => {
+  const moved = { verdict: 'BRANCH_INTEGRITY_FAILED', issue: 'HEAD/branch moved during run: expected feat/x, found main' };
+  assert.deepEqual(classifyRun(moved), { key: 'branch_integrity', label: 'Branch / HEAD integrity violation' });
+  assert.equal(isReviewSkipped(moved), true);
+  assert.equal(isReviewSkipped({ verdict: 'BRANCH_INTEGRITY_FAILED', issue: '', reviewed_hash: 'abc' }), true, 'never credited to the Reviewer, even post-review');
+  const changed = { verdict: 'QUEUE_BRIEF_CHANGED', issue: 'queued brief changed since queue preflight (SHA-256 mismatch) — refusing to parse or run it: /q/b.md' };
+  assert.deepEqual(classifyRun(changed), { key: 'queue_brief_changed', label: 'Queued brief changed after queue preflight' });
+  assert.equal(isReviewSkipped(changed), true);
+  // A legacy pre-H1 record (NEEDS_HUMAN + the same issue text) keeps its old bucket.
+  assert.equal(classifyRun({ verdict: 'NEEDS_HUMAN', issue: moved.issue }).key, 'lock_tests_violation');
+});
+
+test("kaizen: Tony Bui's Evidence-Bearing Renewal Rule — a bare custom block is flagged even when freshly edited; a PR/incident ref or dated trigger/revisit passes", () => {
+  for (const ok of [
+    '- Never deploy on Fridays (PR #42).',
+    '- Added after incident 7.',
+    '- See Issue #123 for context.',
+    '- Evidence: 2026-11-30 postmortem.',
+    '- Cache the fixtures.\n- Trigger: flaky CI on 2026-12-01',
+    '- Revisit: 2027-01-15 after the load test.',
+  ]) assert.equal(hasRenewalEvidence(ok), true, ok);
+  for (const bare of [
+    '- Always run the data validator before merge.',
+    '- Still relevant.',
+    '- Still relevant as of 2026-12-01.', // a date without an evidence / trigger / revisit label
+    '- PR 42 taught us this.', // no `#` → not a reference
+    '- Revisit: soon.', // label without an ISO date
+    '- Revisit:\n- 2027-01-15', // date on a different line than its label
+    '',
+  ]) assert.equal(hasRenewalEvidence(bare), false, bare);
+  assert.equal(hasRenewalEvidence(undefined), false);
+
+  const { base, repo } = freshRepo();
+  assert.deepEqual(analyzeKaizen(repo).prune_check.unverified_custom_files, [], 'the default placeholder slot needs no evidence');
+  const block = (...lines) => `\n<!-- PROJECT-SPECIFIC -->\n${lines.join('\n')}\n<!-- /PROJECT-SPECIFIC -->\n`;
+  fs.appendFileSync(path.join(repo, 'AGENTS.md'), block('- Always run the data validator before merge.', '- Still relevant.'));
+  fs.appendFileSync(path.join(repo, 'CLAUDE.md'), block('- Never deploy on Fridays (PR #42).'));
+  fs.appendFileSync(path.join(repo, 'GEMINI.md'), block('- Cache the fixtures.', '- Revisit: 2027-01-15 after the next load test.'));
+  fs.appendFileSync(path.join(repo, 'PROFILE.md'), block('- Incident 7: never skip the dry run.') + block('- Prefer short answers.'));
+  const env = gitEnv(base);
+  for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-q', '-m', 'init']]) {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  }
+
+  // Committed seconds ago: nothing is stale, yet the bare blocks are still flagged (one entry per file, counting bare blocks only).
+  const expected = [{ file: 'AGENTS.md', custom_blocks: 1 }, { file: 'PROFILE.md', custom_blocks: 1 }];
+  const pc = analyzeKaizen(repo).prune_check;
+  assert.equal(pc.custom_rule_blocks, 5);
+  assert.deepEqual(pc.stale_custom_files, []);
+  assert.deepEqual(pc.unverified_custom_files, expected);
+  const res = cli('kaizen', repo, '--json');
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout).prune_check.unverified_custom_files, expected);
+
+  const text = formatKaizenReport(analyzeKaizen(repo));
+  assert.ok(text.includes('  ⚠ Renewal evidence missing (AGENTS.md): add a PR/incident ref or dated trigger/revisit (YYYY-MM-DD) — bare "still relevant" edits do not reset the 30-day clock.'), text);
+  assert.match(text, /Renewal evidence missing \(PROFILE\.md\)/);
+  assert.doesNotMatch(text, /Renewal evidence missing \((?:CLAUDE|GEMINI)\.md\)/);
+
+  // A bare "still relevant" touch-up changes nothing; a dated trigger (or PR / incident ref) clears the warning.
+  const agents = path.join(repo, 'AGENTS.md');
+  fs.writeFileSync(agents, fs.readFileSync(agents, 'utf8').replace('- Still relevant.', '- Still relevant, reviewed again.'));
+  assert.deepEqual(analyzeKaizen(repo).prune_check.unverified_custom_files, expected, 'a bare edit is not evidence');
+  fs.writeFileSync(agents, fs.readFileSync(agents, 'utf8').replace('- Still relevant, reviewed again.', '- Trigger: 2026-12-01 validator outage.'));
+  assert.deepEqual(analyzeKaizen(repo).prune_check.unverified_custom_files, [{ file: 'PROFILE.md', custom_blocks: 1 }]);
+  assert.doesNotMatch(formatKaizenReport(analyzeKaizen(repo)), /Renewal evidence missing \(AGENTS\.md\)/);
+});
+
+test('kaizen: Tier 3 Milestone Audit counter — N / 15 commits since the last dual-vendor sweep, ⚠ DUE at ≥ 15, reset by an audit commit or audits.jsonl', () => {
+  const { base, repo } = freshRepo();
+  // No Git history yet → the counter is simply unavailable (never an error).
+  assert.equal(analyzeKaizen(repo).milestone_audit, null);
+  assert.match(formatKaizenReport(analyzeKaizen(repo)), /\nMilestone Audit \(Tier 3\)\n {2}Not available \(no countable Git history in this target\)\.\n/);
+
+  const env = gitEnv(base);
+  const g = (args) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const commit = (msg) => g(['commit', '-q', '--allow-empty', '-m', msg]);
+  g(['init', '-q', '-b', 'main']);
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'init']);
+  for (let i = 0; i < 13; i++) commit(`chore ${i}`); // 14 commits total, never audited
+  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 14, threshold: 15, due: false });
+  assert.match(formatKaizenReport(analyzeKaizen(repo)), /\nMilestone Audit \(Tier 3\)\n {2}14 \/ 15 commits since last dual-vendor sweep\n/);
+
+  commit('chore 13'); // 15 total
+  const json = cli('kaizen', repo, '--json');
+  assert.equal(json.status, 0, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).milestone_audit, { commits: 15, threshold: 15, due: true });
+  const human = cli('kaizen', repo);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^Milestone Audit \(Tier 3\)\n {2}15 \/ 15 commits since last dual-vendor sweep {2}⚠ DUE/m);
+
+  // An audit commit resets the counter (matched case-insensitively, P000-v2-010 included).
+  commit('docs: milestone audit sweep (p000-v2-010)');
+  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 0, threshold: 15, due: false });
+  commit('post 0');
+  commit('post 1');
+  commit('post 2');
+  assert.equal(analyzeKaizen(repo).milestone_audit.commits, 3);
+
+  // The newest .handoff/audits.jsonl entry wins over commit-message history.
+  fs.mkdirSync(path.join(repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.handoff', 'audits.jsonl'), `${JSON.stringify({ commit: g(['rev-parse', 'HEAD~1']), models: ['astra', 'fable-5.2'] })}\n`);
+  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 1, threshold: 15, due: false });
 });
