@@ -49,7 +49,7 @@ const BODIES = {
 fs.writeFileSync(args[args.indexOf('-o') + 1], v[Math.min(n, v.length) - 1] + '\\n');`,
   gh: `console.log('https://github.com/example/repo/pull/' + n);`,
   srt: `if (args[0] !== '--settings') process.exit(97);
-const rest = args.slice(2);
+const rest = args[2] === '--' ? args.slice(3) : args.slice(2);
 const r = rest[0] === '-c' ? spawnSync('sh', ['-c', rest[1]], { stdio: 'inherit' }) : spawnSync(rest[0], rest.slice(1), { stdio: 'inherit' });
 process.exit(r.status ?? 1);`,
 };
@@ -60,7 +60,7 @@ function writeMock(dir, name, body) {
   return p;
 }
 
-function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PASS']), gh = BODIES.gh } = {}) {
+function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PASS']), gh = BODIES.gh, srt = BODIES.srt } = {}) {
   const base = tmp();
   const state = path.join(base, 'state');
   const binDir = path.join(base, 'bin');
@@ -74,7 +74,7 @@ function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PAS
     PROJECT000_CLAUDE_BIN: writeMock(binDir, 'claude', claude),
     PROJECT000_CODEX_BIN: writeMock(binDir, 'codex', codex),
     PROJECT000_GH_BIN: writeMock(binDir, 'gh', gh),
-    PROJECT000_SRT_BIN: writeMock(binDir, 'srt', BODIES.srt),
+    PROJECT000_SRT_BIN: writeMock(binDir, 'srt', srt),
     GIT_CONFIG_GLOBAL: gitconfig,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_AUTHOR_NAME: 'Test',
@@ -197,7 +197,7 @@ test('e2e: early failing test in >5,000 chars of --test-cmd output reaches round
   assert.match(round2, /not ok 5 - early failure/);
   assert.match(round2, /AssertionError: expected v2\.2/);
   const [entry] = s.runs();
-  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
   assert.ok(entry.last_blockers.length <= 2000, `last_blockers length ${entry.last_blockers.length}`);
   assert.match(entry.last_blockers, /^### Test command FAILED/);
   assert.match(entry.last_blockers, /not ok 5 - early failure/);
@@ -222,7 +222,7 @@ test('e2e: when both project000 check (verbose) and --test-cmd fail, last_blocke
     '--test-cmd', `'${NODE}' '${verify}'`);
   assert.equal(res.status, 1, res.stdout + res.stderr);
   const [entry] = s.runs();
-  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
   assert.equal(entry.check_passed, false);
   assert.equal(entry.tests_passed, false);
   assert.ok(entry.last_blockers.length <= 2000, `last_blockers length ${entry.last_blockers.length}`);
@@ -249,7 +249,7 @@ test('fix 2 e2e: Codex "VERDICT: PASS pending fixes" never passes and never open
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/qualified', '--sandbox', 'none', '--max-rounds', '1', '--pr');
   assert.equal(res.status, 1);
   assert.equal(s.count('gh'), 0);
-  assert.equal(s.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.equal(s.runs()[0].verdict, 'NEEDS_HUMAN');
 });
 
 test('fix 1: --brief .env / .env.local rejected (dry-run and real) before any read; .env.example and .handoff/builder.md allowed', () => {
@@ -457,7 +457,7 @@ test('happy path: round 1 PASS through srt adapter, JSONL logbook entry, and log
   assert.match(res.stdout, /^GOAL {3}Test Brief$/m);
   assert.match(res.stdout, /^NOW {4}PASS after 1\/2 round/m);
   assert.match(res.stdout, /^ISSUE {2}none$/m);
-  assert.match(res.stdout, /^DAVID {2}/m);
+  assert.match(res.stdout, /^NEXT {3}/m);
 
   fs.appendFileSync(s.logFile, 'not json\n');
   const logs = s.cli('logs', s.repo);
@@ -501,7 +501,7 @@ if (!t.includes('FIXED')) { console.error('TEST-BROKEN-MARKER: README lacks FIXE
   assert.equal(entry.tests_passed, true);
 });
 
-test('hard breaker: --max-rounds 2 with two Codex FAILs stops after round 2 with NEEDS_DAVID', () => {
+test('hard breaker: --max-rounds 2 with two Codex FAILs stops after round 2 with NEEDS_HUMAN', () => {
   const s = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/breaker', '--sandbox', 'none', '--max-rounds', '2', '--pr');
   assert.equal(res.status, 1);
@@ -510,8 +510,8 @@ test('hard breaker: --max-rounds 2 with two Codex FAILs stops after round 2 with
   assert.equal(s.count('gh'), 0);
   const [entry] = s.runs();
   assert.equal(entry.rounds, 2);
-  assert.equal(entry.verdict, 'NEEDS_DAVID');
-  assert.match(res.stdout, /^NOW {4}NEEDS_DAVID after 2\/2/m);
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
+  assert.match(res.stdout, /^NOW {4}NEEDS_HUMAN after 2\/2/m);
 });
 
 test('reviewer tamper guard: Codex modifying files aborts with REVIEWER_TAMPER and never opens a PR', () => {
@@ -535,12 +535,12 @@ fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
   assert.notEqual(entry.tamper_before_hash, entry.tamper_after_hash);
 });
 
-test('tamper hashes are absent on non-tamper runs (PASS and NEEDS_DAVID)', () => {
+test('tamper hashes are absent on non-tamper runs (PASS and NEEDS_HUMAN)', () => {
   const pass = setup();
   assert.equal(pass.cli('run', pass.repo, '--brief', pass.brief, '--branch', 'feat/clean', '--sandbox', 'none').status, 0);
   const needs = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
   assert.equal(needs.cli('run', needs.repo, '--brief', needs.brief, '--branch', 'feat/stuck', '--sandbox', 'none').status, 1);
-  for (const [s, verdict] of [[pass, 'PASS'], [needs, 'NEEDS_DAVID']]) {
+  for (const [s, verdict] of [[pass, 'PASS'], [needs, 'NEEDS_HUMAN']]) {
     const [entry] = s.runs();
     assert.equal(entry.verdict, verdict);
     assert.equal(entry.tamper_before_hash, undefined);
@@ -668,7 +668,7 @@ test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidan
   assert.ok(n.stdinOf('claude', 1).includes('Switchboard automatically runs `project000 check` right after you finish'), n.stdinOf('claude', 1));
 });
 
-test('v2.2.2: runs.jsonl records reviewed_hash + commit_sha (PASS local / PASS --pr / NEEDS_DAVID)', () => {
+test('v2.2.2: runs.jsonl records reviewed_hash + commit_sha (PASS local / PASS --pr / NEEDS_HUMAN)', () => {
   const local = setup();
   assert.equal(local.cli('run', local.repo, '--brief', local.brief, '--branch', 'feat/hash-local', '--sandbox', 'none').status, 0);
   const le = local.runs()[0];
@@ -691,7 +691,7 @@ test('v2.2.2: runs.jsonl records reviewed_hash + commit_sha (PASS local / PASS -
   const nd = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
   assert.equal(nd.cli('run', nd.repo, '--brief', nd.brief, '--branch', 'feat/hash-fail', '--sandbox', 'none', '--max-rounds', '1').status, 1);
   const ne = nd.runs()[0];
-  assert.equal(ne.verdict, 'NEEDS_DAVID');
+  assert.equal(ne.verdict, 'NEEDS_HUMAN');
   assert.equal(ne.reviewed_hash, null);
   assert.equal(ne.commit_sha, null);
 });
@@ -948,8 +948,8 @@ process.exit(1);`,
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rev-err', '--sandbox', 'none', '--max-rounds', '1');
   assert.equal(res.status, 1);
   assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
-  assert.equal(s.runs()[0].verdict, 'NEEDS_DAVID');
-  assert.match(res.stdout, /^DAVID {2}Pass --model-review <slug> \(or set PROJECT000_MODEL_REVIEW\) and re-run\.$/m);
+  assert.equal(s.runs()[0].verdict, 'NEEDS_HUMAN');
+  assert.match(res.stdout, /^NEXT {3}Pass --model-review <slug> \(or set PROJECT000_MODEL_REVIEW\) and re-run\.$/m);
 });
 
 test('anti-amnesia: --model-build/--model-review reach claude/codex, land in runs.jsonl, and show in the logs MODELS column', () => {
@@ -1155,13 +1155,13 @@ process.exit(1);`,
   fs.writeFileSync(s.logFile, [
     { verdict: 'PASS', model_review: 'gpt-older' },
     { verdict: 'PASS', model_review: 'gpt-last-good' },
-    { verdict: 'NEEDS_DAVID', model_review: 'gpt-broken' },
+    { verdict: 'NEEDS_DAVID', model_review: 'gpt-broken' }, // legacy spelling still parses
   ].map((r) => JSON.stringify(r)).join('\n') + '\nnot json\n');
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/mnf', '--sandbox', 'none', '--max-rounds', '1',
     '--model-review', 'gpt-gone');
   assert.equal(res.status, 1);
   assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
-  assert.match(res.stdout, /^DAVID {2}Retry with --model-review gpt-last-good \(last PASS in \.handoff\/runs\.jsonl\), or pass --model-review <slug>\.$/m);
+  assert.match(res.stdout, /^NEXT {3}Retry with --model-review gpt-last-good \(last PASS in \.handoff\/runs\.jsonl\), or pass --model-review <slug>\.$/m);
   assert.equal(JSON.parse(fs.readFileSync(s.logFile, 'utf8').trim().split('\n').at(-1)).model_review, 'gpt-gone');
 });
 
@@ -1184,7 +1184,7 @@ test('diagnostics: Codex FAIL / local test failure / BUILDER_ERROR record exact 
   const a = setup({ codex: BODIES.codex([long]) });
   assert.equal(a.cli('run', a.repo, '--brief', a.brief, '--branch', 'feat/diag-fail', '--sandbox', 'none', '--max-rounds', '1').status, 1);
   const ea = a.runs()[0];
-  assert.equal(ea.verdict, 'NEEDS_DAVID');
+  assert.equal(ea.verdict, 'NEEDS_HUMAN');
   assert.equal(ea.issue, 'reviewer FAIL: 1. BLOCKER-ABC: missing guard');
   assert.ok(ea.last_blockers.length <= 2000, `last_blockers length ${ea.last_blockers.length}`);
   assert.match(ea.last_blockers, /TAIL-MARKER: last blocker$/);
@@ -1196,7 +1196,7 @@ test('diagnostics: Codex FAIL / local test failure / BUILDER_ERROR record exact 
   assert.equal(b.cli('run', b.repo, '--brief', b.brief, '--branch', 'feat/diag-tests', '--sandbox', 'none', '--max-rounds', '1',
     '--test-cmd', `'${NODE}' '${verify}'`).status, 1);
   const eb = b.runs()[0];
-  assert.equal(eb.verdict, 'NEEDS_DAVID');
+  assert.equal(eb.verdict, 'NEEDS_HUMAN');
   assert.equal(eb.issue, 'local verification failed (test cmd); reviewer skipped');
   assert.match(eb.last_blockers, /### Test command FAILED/);
   assert.match(eb.last_blockers, /TEST-RED-MARKER: 1 failing/);
@@ -1213,7 +1213,7 @@ test('diagnostics: Codex FAIL / local test failure / BUILDER_ERROR record exact 
   // logs --verbose prints the diagnostic block straight off disk.
   const v = a.cli('logs', a.repo, '--verbose');
   assert.equal(v.status, 0, v.stderr);
-  assert.match(v.stdout, /^── \S+ · feat\/diag-fail · NEEDS_DAVID ──$/m);
+  assert.match(v.stdout, /^── \S+ · feat\/diag-fail · NEEDS_HUMAN ──$/m);
   assert.match(v.stdout, /^ISSUE {5}reviewer FAIL: 1\. BLOCKER-ABC: missing guard$/m);
   assert.match(v.stdout, /^BLOCKERS {2}…\(truncated\)/m);
   assert.match(v.stdout, /TAIL-MARKER/);
@@ -1227,11 +1227,11 @@ test('logs --failures filters before --limit and prints ISSUE/BLOCKERS; -v adds 
     duration_ms: 10, pr_url: null, issue, last_blockers: blockers,
   });
   fs.writeFileSync(s.logFile, [
-    row('feat/f1', 'NEEDS_DAVID', 'ISSUE-ONE', 'BLOCK-ONE'),
+    row('feat/f1', 'NEEDS_DAVID', 'ISSUE-ONE', 'BLOCK-ONE'), // legacy spelling still listed as a failure
     row('feat/p2', 'PASS'),
     row('feat/f3', 'BUILDER_ERROR', 'ISSUE-THREE', 'BLOCK-THREE'),
     row('feat/p4', 'PASS'),
-    row('feat/f5', 'NEEDS_DAVID', 'ISSUE-FIVE', null),
+    row('feat/f5', 'NEEDS_HUMAN', 'ISSUE-FIVE', null),
     row('feat/p6', 'PASS'),
   ].map((r) => JSON.stringify(r)).join('\n') + '\n');
 
@@ -1506,38 +1506,212 @@ test('hardening: watchdog completes promptly even when an escaped detached worke
   }
 });
 
-test('hardening: watchdog SIGKILLs a SIGTERM-ignoring reviewer and its worker process group → NEEDS_DAVID (max-rounds 1)', () => {
+test('hardening: watchdog SIGKILLs a SIGTERM-ignoring reviewer and its worker process group → NEEDS_HUMAN (max-rounds 1)', () => {
   const s = setup();
   const pidFile = path.join(s.base, 'reviewer-worker.pid');
   const hangCodex = path.join(s.binDir, 'codex-hang');
   fs.writeFileSync(hangCodex, `#!/usr/bin/env node\n${hangWithWorker(pidFile)}\n`, { mode: 0o755 });
-  // Fast shell builder + 1000ms watchdog: headroom so a loaded parallel suite can't starve the builder,
-  // while still far below the reviewer's 10s hang (proves the process-group SIGKILL).
+  // Fast shell builder + 2000ms watchdog: headroom so a loaded parallel suite can't starve the builder or the
+  // (now also watchdog-bounded) project000 check, while still far below the reviewer's 10s hang (proves the group SIGKILL).
   const fastClaude = path.join(s.binDir, 'claude-fast');
   fs.writeFileSync(fastClaude, '#!/bin/sh\ncat >/dev/null\necho "builder edit" >> README.md\n', { mode: 0o755 });
   s.env.PROJECT000_CLAUDE_BIN = fastClaude;
   s.env.PROJECT000_CODEX_BIN = hangCodex;
-  s.env.PROJECT000_STEP_TIMEOUT_MS = '1000';
+  s.env.PROJECT000_STEP_TIMEOUT_MS = '2000';
   let workerPid = null;
   try {
     const t0 = Date.now();
     const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hang-review', '--sandbox', 'none', '--max-rounds', '1');
-    assert.ok(Date.now() - t0 < 5000, `killed promptly (${Date.now() - t0}ms)`);
+    assert.ok(Date.now() - t0 < 8000, `killed promptly (${Date.now() - t0}ms)`);
     assert.equal(res.status, 1, res.stdout + res.stderr);
-    assert.match(res.stdout, /^FAIL {4}reviewer timed out after 1000ms — killed by watchdog \(treated as FAIL\)$/m);
+    assert.match(res.stdout, /^FAIL {4}reviewer timed out after 2000ms — killed by watchdog \(treated as FAIL\)$/m);
     assert.ok(fs.existsSync(pidFile), 'reviewer child worker started before timeout');
     workerPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
     assert.ok(Number.isInteger(workerPid) && workerPid > 0, `valid reviewer worker pid: ${workerPid}`);
     assert.equal(isPidAlive(workerPid), false, 'reviewer child worker process was terminated before run returned');
     const [entry] = s.runs();
-    assert.equal(entry.verdict, 'NEEDS_DAVID');
-    assert.match(entry.issue, /^reviewer timed out after 1000ms/);
+    assert.equal(entry.verdict, 'NEEDS_HUMAN');
+    assert.match(entry.issue, /^reviewer timed out after 2000ms/);
     assert.equal(entry.check_passed, true);
   } finally {
     if (workerPid && isPidAlive(workerPid)) {
       try { process.kill(workerPid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
     }
   }
+});
+
+// sh ignores SIGTERM, records its PID, then runs a SIGTERM-ignoring node script that spawns a same-group worker.
+// `; echo after` keeps sh from exec-ing node so the shell PID stays a distinct process. Hangs only while `gate` is absent.
+function hangingTestCmd(s, gate = null) {
+  const shellPid = path.join(s.base, 'test-shell.pid');
+  const workerPid = path.join(s.base, 'test-worker.pid');
+  const script = path.join(s.base, 'hang-test.cjs');
+  fs.writeFileSync(script, hangWithWorker(workerPid));
+  const gateCheck = gate ? `if [ -f '${gate}' ]; then exit 0; fi; touch '${gate}'; ` : '';
+  return { shellPid, workerPid, cmd: `${gateCheck}trap '' TERM; echo $$ > '${shellPid}'; '${NODE}' '${script}'; echo after` };
+}
+
+test('hardening: watchdog SIGKILLs a hanging --test-cmd (shell + worker group) → NEEDS_HUMAN, reviewer skipped (max-rounds 1)', () => {
+  const s = setup();
+  const h = hangingTestCmd(s);
+  const pids = [];
+  try {
+    const t0 = Date.now();
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hang-test', '--sandbox', 'none', '--max-rounds', '1',
+      '--test-cmd', h.cmd, '--step-timeout', '2');
+    assert.ok(Date.now() - t0 < 9000, `killed promptly (${Date.now() - t0}ms)`);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stdout, /^PASS {4}project000 check \(none\)$/m);
+    assert.match(res.stdout, /^FAIL {4}test cmd timed out after 2s: .* \(none\)$/m);
+    for (const f of [h.shellPid, h.workerPid]) {
+      assert.ok(fs.existsSync(f), `${path.basename(f)} written before timeout`);
+      const pid = Number(fs.readFileSync(f, 'utf8').trim());
+      assert.ok(Number.isInteger(pid) && pid > 0, `valid pid in ${path.basename(f)}`);
+      pids.push(pid);
+      assert.equal(isPidAlive(pid), false, `${path.basename(f)} process gone (ESRCH) when run returned`);
+    }
+    assert.equal(s.count('codex'), 0, 'reviewer never called');
+    const [entry] = s.runs();
+    assert.equal(entry.verdict, 'NEEDS_HUMAN');
+    assert.equal(entry.tests_passed, false);
+    assert.equal(entry.issue, 'local verification timed out after 2s (test cmd) — killed by watchdog; reviewer skipped');
+    assert.match(entry.last_blockers, /^### Test command TIMED OUT after 2s: `/);
+    assert.match(res.stdout, /^NOW {4}NEEDS_HUMAN after 1\/1/m);
+    assert.match(res.stdout, /^NEXT {3}Read the blockers above/m);
+  } finally {
+    for (const pid of pids) if (isPidAlive(pid)) try { process.kill(pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+  }
+});
+
+test('hardening: a local test-cmd timeout feeds Round 2 with the command + deadline (max-rounds 2)', () => {
+  const s = setup();
+  const h = hangingTestCmd(s, path.join(s.base, 'hung-once'));
+  const pids = [];
+  try {
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hang-test-r2', '--sandbox', 'none', '--max-rounds', '2',
+      '--test-cmd', h.cmd, '--step-timeout', '2');
+    for (const f of [h.shellPid, h.workerPid]) if (fs.existsSync(f)) pids.push(Number(fs.readFileSync(f, 'utf8').trim()));
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(s.count('claude'), 2);
+    assert.equal(s.count('codex'), 1, 'reviewer skipped in round 1, called once in round 2');
+    const round2 = s.stdinOf('claude', 2);
+    assert.match(round2, /## Previous Round Failure \/ Blockers/);
+    assert.ok(round2.includes(`### Test command TIMED OUT after 2s: \`${h.cmd}\``), round2);
+    assert.equal(s.runs()[0].verdict, 'PASS');
+    for (const pid of pids) assert.equal(isPidAlive(pid), false, `pid ${pid} gone`);
+  } finally {
+    for (const pid of pids) if (isPidAlive(pid)) try { process.kill(pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+  }
+});
+
+test('sandbox: timeoutMs runs under the group watchdog; env reaches the child only; no timeoutMs keeps plain spawnSync', () => {
+  const none = resolveSandbox('none');
+  const base = tmp();
+
+  // (a) hanging shell (ignores SIGTERM) is SIGKILLed.
+  const t0 = Date.now();
+  const hung = runSandboxedShell(none, "trap '' TERM; sleep 10; echo never", { cwd: base, timeoutMs: 300 });
+  assert.ok(Date.now() - t0 < 5000, `killed promptly (${Date.now() - t0}ms)`);
+  assert.equal(hung.error?.code, 'ETIMEDOUT');
+  assert.equal(hung.status, null);
+  assert.doesNotMatch(hung.stdout, /never/);
+
+  // (b) caller env reaches the child; an untrusted NODE_OPTIONS preload never runs in the Node supervisor.
+  // Minimal synthetic env (never copying process.env) so no host env vars ever enter child or launcher paths.
+  const marker = path.join(base, 'preload-ran');
+  const preload = path.join(base, 'preload.cjs');
+  fs.writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(marker)}, process.pid + '\\n');\n`);
+  const syntheticPath = '/usr/bin:/bin';
+  const nodeOptsVal = `--require=${preload}`;
+  const env = { PATH: syntheticPath, NODE_OPTIONS: nodeOptsVal, P000_ENV_MARK: 'child-sees-it' };
+  const shRes = runSandboxed(none, '/bin/sh', ['-c', 'printf %s "$P000_ENV_MARK"'], { cwd: base, env, timeoutMs: 5000 });
+  assert.equal(shRes.error, null, shRes.stderr);
+  assert.equal(shRes.status, 0, shRes.stderr);
+  assert.equal(shRes.stdout, 'child-sees-it');
+  assert.equal(fs.existsSync(marker), false, 'NODE_OPTIONS preload must not execute in the watchdog supervisor');
+  const shellRes = runSandboxedShell(none, 'printf %s "$P000_ENV_MARK"', { cwd: base, env, timeoutMs: 5000 });
+  assert.equal(shellRes.stdout, 'child-sees-it');
+  assert.equal(fs.existsSync(marker), false, 'shell variant: supervisor isolated too');
+  // Control: the same preload DOES fire when the child itself is Node (proves the marker mechanism is live).
+  const nodeRes = runSandboxed(none, NODE, ['-e', 'process.stdout.write(String(process.pid))'], { cwd: base, env, timeoutMs: 5000 });
+  assert.equal(nodeRes.status, 0, nodeRes.stderr);
+  assert.deepEqual(fs.readFileSync(marker, 'utf8').trim().split('\n'), [nodeRes.stdout], 'only the child Node process loaded the preload');
+
+  // (b2) srt adapter boundary: srt itself is a Node launcher, so caller env (including NODE_OPTIONS) must NOT
+  // execute in either the watchdog supervisor OR srt itself, env values must NEVER appear in srt's argv,
+  // and Bash shell syntax (arrays) must continue to work inside runSandboxedShell(..., { env }).
+  const srtDir = path.join(base, 'srt-bin');
+  const srtState = path.join(base, 'srt-state');
+  fs.mkdirSync(srtDir);
+  fs.mkdirSync(srtState);
+  const srtBin = writeMock(srtDir, 'srt', BODIES.srt);
+  const prevState = process.env.MOCK_STATE;
+  process.env.MOCK_STATE = srtState;
+  try {
+    const srt = resolveSandbox('srt', { srtBin });
+    fs.rmSync(marker, { force: true });
+    const srtSh = runSandboxed(srt, '/bin/sh', ['-c', 'printf %s "$P000_ENV_MARK"'], { cwd: base, env, timeoutMs: 5000 });
+    assert.equal(srtSh.error, null, srtSh.stderr);
+    assert.equal(srtSh.status, 0, srtSh.stderr);
+    assert.equal(srtSh.stdout, 'child-sees-it');
+    assert.equal(fs.existsSync(marker), false, 'NODE_OPTIONS must not execute in supervisor or srt launcher (runSandboxed + timeout)');
+
+    const srtShell = runSandboxedShell(srt, 'a=(zero "$P000_ENV_MARK"); printf %s "${a[1]}"', { cwd: base, env, timeoutMs: 5000 });
+    assert.equal(srtShell.error, null, srtShell.stderr);
+    assert.equal(srtShell.status, 0, srtShell.stderr);
+    assert.equal(srtShell.stdout, 'child-sees-it', 'Bash array syntax works inside srt + env with timeout');
+    assert.equal(fs.existsSync(marker), false, 'NODE_OPTIONS must not execute in supervisor or srt launcher (runSandboxedShell + timeout)');
+
+    const srtPlain = runSandboxedShell(srt, 'a=(zero "$P000_ENV_MARK"); printf %s "${a[1]}"', { cwd: base, env });
+    assert.equal(srtPlain.error, undefined, srtPlain.stderr);
+    assert.equal(srtPlain.status, 0, srtPlain.stderr);
+    assert.equal(srtPlain.stdout, 'child-sees-it', 'Bash array syntax works inside srt + env without timeout');
+    assert.equal(fs.existsSync(marker), false, 'NODE_OPTIONS must not execute in srt launcher (no timeout path)');
+
+    // Control inside srt: when the inner sandboxed command itself IS Node, ONLY that inner PID runs the preload.
+    const srtNode = runSandboxed(srt, NODE, ['-e', 'process.stdout.write(String(process.pid))'], { cwd: base, env, timeoutMs: 5000 });
+    assert.equal(srtNode.status, 0, srtNode.stderr);
+    assert.deepEqual(fs.readFileSync(marker, 'utf8').trim().split('\n'), [srtNode.stdout], 'only the inner Node child inside srt loaded the preload');
+
+    // Verify ZERO supplied env keys or values (PATH, NODE_OPTIONS, P000_ENV_MARK) leaked into ANY srt argv.
+    const argFiles = fs.readdirSync(srtState).filter((f) => f.endsWith('.args'));
+    assert.equal(argFiles.length, 4, 'all 4 srt calls recorded');
+    for (const f of argFiles) {
+      const recorded = fs.readFileSync(path.join(srtState, f), 'utf8');
+      for (const secret of [syntheticPath, nodeOptsVal, preload, 'child-sees-it', 'P000_ENV_MARK', 'NODE_OPTIONS']) {
+        assert.equal(recorded.includes(secret), false, `${f} must never expose ${secret} in argv`);
+      }
+    }
+  } finally {
+    if (prevState === undefined) delete process.env.MOCK_STATE;
+    else process.env.MOCK_STATE = prevState;
+  }
+
+  // (c) no timeoutMs → plain spawnSync result (has `output` + `pid`); the watchdog result shape has neither.
+  const plain = runSandboxedShell(none, 'echo plain', { cwd: base });
+  assert.ok(Array.isArray(plain.output), 'spawnSync result');
+  assert.equal(typeof plain.pid, 'number');
+  assert.equal(plain.stdout.trim(), 'plain');
+  const plainCmd = runSandboxed(none, '/bin/sh', ['-c', 'echo direct'], { cwd: base });
+  assert.ok(Array.isArray(plainCmd.output), 'spawnSync result');
+  assert.equal(plainCmd.stdout.trim(), 'direct');
+  assert.equal(runSandboxedShell(none, 'echo w', { cwd: base, timeoutMs: 5000 }).output, undefined, 'watchdog path');
+});
+
+test('hardening: watchdog supervisor crash returns ECLEANUP → WATCHDOG_CLEANUP_FAILED (skips test-cmd, Round 2, and Codex)', () => {
+  // Mock srt kills its parent (the watchdog supervisor) so termination cannot be confirmed.
+  const s = setup({ srt: `process.kill(process.ppid, 'SIGKILL');` });
+  const testRan = path.join(s.base, 'test-ran');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/sup-crash', '--sandbox', 'srt', '--max-rounds', '2',
+    '--test-cmd', `touch ${JSON.stringify(testRan)}`, '--step-timeout', '10');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 1, 'must NOT launch Round 2 after unconfirmed watchdog cleanup');
+  assert.equal(s.count('codex'), 0, 'reviewer skipped');
+  assert.equal(fs.existsSync(testRan), false, 'must NOT launch --test-cmd after check watchdog cleanup failed');
+  const entry = s.runs()[0];
+  assert.equal(entry.verdict, 'WATCHDOG_CLEANUP_FAILED');
+  assert.match(entry.issue, /local verification watchdog cleanup failed \(project000 check\)/);
+  assert.match(res.stdout, /^NOW {4}WATCHDOG_CLEANUP_FAILED after 1\/2/m);
 });
 
 const APP_TEST = "import { add } from '../src/app.js';\nif (add(1, 2) !== 3) throw new Error('add');\n";
@@ -1563,7 +1737,7 @@ test('hardening: lock_tests blocks Builder test edits before Codex; round 2 rest
   assert.match(res.stdout, /^FAIL {4}locked test file\(s\) modified \(lock_tests: true\): tests\/app\.test\.js$/m);
   assert.equal(blocked.count('codex'), 0, 'Codex never called on a test-lock violation');
   const [be] = blocked.runs();
-  assert.equal(be.verdict, 'NEEDS_DAVID');
+  assert.equal(be.verdict, 'NEEDS_HUMAN');
   assert.equal(be.issue, 'locked test file(s) modified (lock_tests: true): tests/app.test.js');
   assert.match(be.last_blockers, /^### Test-lock guard FAILED \(lock_tests: true\)\nYou modified locked test file\(s\): tests\/app\.test\.js\./);
 
@@ -1599,7 +1773,7 @@ test('hardening: lock_tests with --allow-dirty keeps pre-existing test WIP as ba
   const res = bad.cli('run', bad.repo, '--brief', bad.brief, '--branch', 'feat/lock-dirty2', '--sandbox', 'none', '--max-rounds', '1', '--lock-tests', '--allow-dirty');
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.equal(bad.count('codex'), 0);
-  assert.equal(bad.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.equal(bad.runs()[0].verdict, 'NEEDS_HUMAN');
   assert.equal(bad.runs()[0].issue, 'locked test file(s) modified (lock_tests: true): tests/app.test.js');
 
   // Pre-existing dirty executable test script whose executable bit is stripped (identical bytes) must be caught.
@@ -1613,7 +1787,7 @@ test('hardening: lock_tests with --allow-dirty keeps pre-existing test WIP as ba
   const chmodRes = chmodCase.cli('run', chmodCase.repo, '--brief', chmodCase.brief, '--branch', 'feat/lock-chmod', '--sandbox', 'none', '--max-rounds', '1', '--lock-tests', '--allow-dirty');
   assert.equal(chmodRes.status, 1, chmodRes.stdout + chmodRes.stderr);
   assert.equal(chmodCase.count('codex'), 0, 'Codex skipped when executable bit on locked test changes');
-  assert.equal(chmodCase.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.equal(chmodCase.runs()[0].verdict, 'NEEDS_HUMAN');
   assert.equal(chmodCase.runs()[0].issue, 'locked test file(s) modified (lock_tests: true): tests/run.sh');
 });
 
@@ -1632,7 +1806,7 @@ execFileSync('git', ['commit', '-q', '-m', 'sneaky test commit']);`,
   assert.equal(s.count('claude'), 1, 'must stop immediately — never launch round 2 after HEAD movement');
   assert.equal(s.count('codex'), 0, 'Codex must never be called when Builder moves HEAD under lock_tests');
   const [entry] = s.runs();
-  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
   assert.equal(entry.rounds, 1);
   assert.match(entry.issue, /^HEAD\/branch moved during run/);
 
@@ -1647,7 +1821,7 @@ process.exit(1);`,
   assert.equal(hRes.status, 1, hRes.stdout + hRes.stderr);
   assert.equal(hijack.count('claude'), 1, 'must never launch round 2 on main after nonzero exit');
   assert.equal(hijack.count('codex'), 0);
-  assert.equal(hijack.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.equal(hijack.runs()[0].verdict, 'NEEDS_HUMAN');
   assert.equal(hijack.runs()[0].rounds, 1);
 
   // 3. Builder marks a tracked test assume-unchanged and modifies its bytes (invisible to git status) → caught by tracked test scan.
@@ -1660,7 +1834,7 @@ fs.appendFileSync('tests/app.test.js', '// hidden assume-unchanged edit\\n');`,
   const auRes = hidden.cli('run', hidden.repo, '--brief', hidden.brief, '--branch', 'feat/lock-au', '--sandbox', 'none', '--max-rounds', '1', '--lock-tests');
   assert.equal(auRes.status, 1, auRes.stdout + auRes.stderr);
   assert.equal(hidden.count('codex'), 0, 'Codex skipped when assume-unchanged test file bytes change');
-  assert.equal(hidden.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.equal(hidden.runs()[0].verdict, 'NEEDS_HUMAN');
   assert.equal(hidden.runs()[0].issue, 'locked test file(s) modified (lock_tests: true): tests/app.test.js');
 
   // 4. Configured --test-cmd mutates a locked test before Codex runs → caught by post-verification lock recheck.
@@ -1672,7 +1846,7 @@ fs.appendFileSync('tests/app.test.js', '// hidden assume-unchanged edit\\n');`,
     '--test-cmd', `'${NODE}' '${mutator}'`);
   assert.equal(tcRes.status, 1, tcRes.stdout + tcRes.stderr);
   assert.equal(tc.count('codex'), 0, 'Codex skipped when --test-cmd modifies a locked test');
-  assert.equal(tc.runs()[0].verdict, 'NEEDS_DAVID');
+  assert.equal(tc.runs()[0].verdict, 'NEEDS_HUMAN');
   assert.equal(tc.runs()[0].issue, 'locked test file(s) modified during local verification (lock_tests: true): tests/app.test.js');
 });
 
@@ -1823,7 +1997,7 @@ setTimeout(() => {}, 10000);
   }
 });
 
-test('hardening: branch switch during review stops immediately (NEEDS_DAVID, exactly 1 Builder call, never launches round 2 on main)', () => {
+test('hardening: branch switch during review stops immediately (NEEDS_HUMAN, exactly 1 Builder call, never launches round 2 on main)', () => {
   const s = setup({
     codex: `const { execFileSync } = require('node:child_process');
 execFileSync('git', ['checkout', '-q', 'main']);
@@ -1836,7 +2010,7 @@ else console.log('VERDICT: FAIL\\n1. Switched branch');`,
   assert.equal(s.count('claude'), 1, 'round 2 must never start after branch moved to main during review');
   assert.equal(s.count('codex'), 1);
   const [entry] = s.runs();
-  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
   assert.equal(entry.rounds, 1);
   assert.match(entry.issue, /^HEAD\/branch moved during run/);
 });
@@ -1855,7 +2029,7 @@ fs.symlinkSync(${JSON.stringify(outside)}, 'tests');`,
     assert.equal(res.status, 1, res.stdout + res.stderr);
     assert.equal(s.count('codex'), 0, 'Codex skipped on symlinked ancestor');
     const [entry] = s.runs();
-    assert.equal(entry.verdict, 'NEEDS_DAVID');
+    assert.equal(entry.verdict, 'NEEDS_HUMAN');
     assert.match(entry.issue, /refusing to read locked test through symlinked ancestor tests: tests\/app\.test\.js/);
   } finally {
     fs.chmodSync(externalFile, 0o600);

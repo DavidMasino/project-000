@@ -95,7 +95,7 @@ Commands:
           --test-cmd <cmd>        Default verification command (brief test_cmd wins).
           --max-rounds <1-3>      Default breaker per brief (brief max_rounds wins; default 2).
           --max-items <1-10>      Max briefs per queue run (default 5).
-          --on-fail stop|stash    NEEDS_DAVID: stop the queue (default), or stash WIP, move brief to failed/, continue.
+          --on-fail stop|stash    NEEDS_HUMAN: stop the queue (default), or stash WIP, move brief to failed/, continue.
                                   Hard-stop verdicts (BUILDER_ERROR, REVIEWER_TAMPER, ...) always stop.
           --sandbox <mode>        auto | srt | none (default auto).
           --model-build <model>   Overrides brief model_build / env PROJECT000_MODEL_BUILD.

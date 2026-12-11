@@ -338,3 +338,15 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   assert.match(text, /Quick Guide/);
   assert.match(text, /lock ONE strict Reviewer/);
 });
+
+test('classifyRun: local watchdog timeout → local_timeout (reviewer skipped); NEEDS_HUMAN + legacy NEEDS_DAVID empty-issue → legacy_stop', () => {
+  const timeout = { verdict: 'NEEDS_HUMAN', issue: 'local verification timed out after 2000ms (test cmd) — killed by watchdog; reviewer skipped' };
+  assert.deepEqual(classifyRun(timeout), { key: 'local_timeout', label: 'Local check / test watchdog timeout' });
+  assert.equal(isReviewSkipped(timeout), true);
+  const both = { verdict: 'NEEDS_HUMAN', issue: 'local verification timed out after 5m (project000 check + test cmd) — killed by watchdog; reviewer skipped' };
+  assert.equal(classifyRun(both).key, 'local_timeout');
+  for (const verdict of ['NEEDS_HUMAN', 'NEEDS_DAVID']) {
+    assert.equal(classifyRun({ verdict, issue: '' }).key, 'legacy_stop', verdict);
+    assert.equal(classifyRun({ verdict, issue: 'local verification failed (test cmd); reviewer skipped' }).key, 'local_test_failure', verdict);
+  }
+});

@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/ARCHITECT-GEMINI%204%20NEON%20(HIGH)-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Gemini 4 Neon (High)" />
   <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20OPUS%205.5%20(XHIGH)-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Opus 5.5 (xHigh)" />
-  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20GPT--5.6%20LUNA%20(HIGH)-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex GPT-5.6 Luna (High)" />
+  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20GPT--6.2%20ASTRA%20(HIGH)-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex GPT-6.2 Astra (High)" />
   <img src="https://img.shields.io/badge/GATE-HUMAN%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: Human Final GO" />
 </p>
 
@@ -34,15 +34,15 @@
 
 Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped in multi-round review pressure. Project 000 puts the guardrails in **code**, not wishes:
 
-1. **No context bloat:** Always-on Layer 1 files are hard-capped at **200 lines** (`project000 check --strict`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
-2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Review · Max 2 Attempts** in code — a read-only cross-vendor review on every attempt and a hard cap of 2 build attempts (`Claude Code` builds → `srt` sandbox runs checks & tests → `Codex` reviews in one pass → stops cleanly for human decision).
+1. **No context bloat or dead links:** Always-on Layer 1 files are hard-capped at **200 lines** and checked for dead file paths (`project000 check --strict`, Context-Rot Detector `arXiv:2606.09090`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
+2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Build Review · Max 2 Attempts** in code — a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Build Review**) that stops cleanly for human decision (`NEEDS_HUMAN`) instead of looping forever.
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Model choice in every seat & zero chat amnesia:** Our tested production lineup is **Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-5.6 Luna (High) Reviewer (Single-Pass Review · Max 2 Attempts)**. Pick the model in each seat: the Antigravity model picker for the Architect, and `--model-build` / `--model-review` (or env `PROJECT000_MODEL_BUILD` / `PROJECT000_MODEL_REVIEW`) for the Builder and Reviewer. Every run logs exact models, rounds, verdicts, and failure blockers (`issue` / `last_blockers`) to `.handoff/runs.jsonl`, readable straight off disk with `project000 logs --failures`.
+4. **Cross-lab specialist seats & zero chat amnesia:** Our empirically tested production lineup uses **3 separate labs** (eliminating same-family self-preference bias, `arXiv:2604.06996` / `arXiv:2506.02592`): **Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-6.2 Astra (High) Reviewer** (`gpt-6.2-astra` caught **5/5** real bugs vs. **0/5** on our head-to-head A/B benchmark, and **86%** non-overlapping catches alongside Fable 5.2 in a blind dual-vendor repo audit — see `DECISIONS.md` `P000-v2-009`). Every run logs resolved models, rounds, verdicts, and blockers to `.handoff/runs.jsonl`, readable via `project000 logs --failures` and `project000 kaizen`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
-6. **Mission Studio v2.3 & OS update alerts:** `project000 studio` opens a local visual cockpit on `127.0.0.1` (Dark/Day themes, Gear 1/2/3 launcher with a live 5-step progress rail, Cycles & Weeks), and `project000 whats-new` shows exactly which OS releases your repo is behind on.
-7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` and everything — `init`, `run`, `queue`, review, logs — runs 100% locally with zero GitHub access.
-8. **Red-team the plan before any code (`v2.3.1`):** `project000 plan-review` runs a risk-gated, read-only Codex check on the brief and saves a **15-Second Plan Check Card** — before a single line is written.
-9. **Opt-in OS upgrades without losing your rules (`v2.3.1`):** `project000 upgrade` syncs only Zone 1 OS rule files and keeps your `<!-- PROJECT-SPECIFIC -->` blocks intact.
+6. **Mission Studio & OS update alerts:** `project000 studio` opens a local visual cockpit on `127.0.0.1` *(currently in final UX polish)*, `project000 whats-new` shows OS releases your repo is behind on, and `project000 sync` prints a calm `INFO` nudge when `README.md` or `WORKBOOK.md` drifts >15 commits behind `main`.
+7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` and everything — `init`, `run`, `queue`, review, `kaizen`, logs — runs 100% locally with zero GitHub access.
+8. **Red-team the plan + fail-closed rubric:** `project000 plan-review` runs a 1-pass read-only Codex check on the brief, saves a **15-Second Plan Check Card**, and locks a **Fail-Closed Acceptance Rubric** (`arXiv:2607.17937`) enforced automatically during Build Review.
+9. **Opt-in OS upgrades + Weekly Kaizen:** `project000 upgrade` syncs Zone 1 OS rules while preserving `<!-- PROJECT-SPECIFIC -->` blocks (fail-closed on unwrapped custom sections), and `project000 kaizen` gives a zero-LLM-spend weekly funnel, `Builder → Reviewer` scorecard, repeated-mistake radar, and 30-day rule-pruning check (`arXiv:2510.19897`).
 
 ---
 
@@ -59,7 +59,7 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 - **Boss (David):** vision, priorities, and the final GO on every write, Git action, spend, or deploy.
 - **Architect (Antigravity · Gemini 4 Neon · High):** bounded plans and complete, zero-placeholder briefs.
 - **Builder (Claude Code · Claude Opus 5.5 · xHigh):** implements the approved brief and returns real diffs and test receipts.
-- **Reviewer (Codex · GPT-5.6 Luna · High):** **Single-Pass Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
+- **Reviewer (Codex · GPT-6.2 Astra · High):** **Single-Pass Build Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
 - **Adaptive Builder Rule:** for small, obvious, low-risk steps — and only with the owner's explicit GO — the Architect may build directly; the result is labeled `Self-verified (no independent review)` or routed to Codex for confirmation.
 - **Zero-Amnesia Capture Law:** any idea, fix, rule, or roadmap item locked in chat gets a 1-click GO to land in `TASKS.md` or `DECISIONS.md` — nothing agreed lives only in chat.
 - **Release Sync Law:** no milestone ships until code/version stamps, docs/Workbook, and public visuals move together.
@@ -96,7 +96,7 @@ npm link
 
 ---
 
-## Quickstart (`project000` v2.3.2 CLI — all 13 commands)
+## Quickstart (`project000` v2.3.2 CLI — all 14 commands)
 
 > **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below to run 100% locally with zero GitHub access.
 >
@@ -155,6 +155,10 @@ project000 upgrade ../my-app
 #     repo files never touched). --scan registers every initialized repo 1 level deep; --list shows OS status
 project000 register --scan ~/code
 project000 register --list
+
+# 14. Weekly Kaizen reflection (100% read-only, zero LLM spend): Planner summary, job funnel,
+#     Builder → Reviewer pairing scorecard, repeated-mistake radar, and 30-day rule-pruning check
+project000 kaizen ../my-app
 ```
 
 ---
@@ -180,7 +184,7 @@ project000 register --list
 | `DECISIONS.md` / `CONSTITUTION.md` | **Layer 2** *(On-Demand)* | Append-only decision log and stable mission principles |
 | `presets/document-style/` | **Layer 2** *(On-Demand)* | Locked Word Premium Style v3.1 & writing grammar shared by all projects |
 | `.agents/skills/` | **Layer 2** *(On-Demand)* | Progressive-disclosure skills (`model-audit`, `x-craft`) |
-| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep 13-command CLI (`init`, `check`, `doctor`, `plan-review`, `run`, `queue`, `logs`, `sync`, `workbook`, `studio`, `whats-new`, `upgrade`, `register`), Switchboard, sandbox & native OOXML builder |
+| `bin/project000.mjs` / `lib/` | **Tooling** | Zero-dep 14-command CLI (`init`, `check`, `doctor`, `plan-review`, `run`, `queue`, `logs`, `kaizen`, `sync`, `workbook`, `studio`, `whats-new`, `upgrade`, `register`), Switchboard, sandbox & native OOXML builder |
 | `project-template/` | **Starter Kit** | Canonical 12-file v2.2 template stamped onto every new project |
 | `srt/` & `tests/` | **Verification** | Verified `srt` sandbox config and cross-platform `node:test` suite |
 
@@ -191,8 +195,8 @@ project000 register --list
 - **Secrets are human-only:** `.env` and `.env.*` are blocked from staging, PRs, `--brief` reads, and `srt` sandbox reads.
 - **Private by default:** `project000 init --github` ALWAYS creates a `--private` repository — you decide later if a project goes public.
 - **Symlink & tamper defense:** `init`, `run`, and `workbook` refuse symlinks (`lstatSync` + `O_NOFOLLOW`), and `run` hashes the working tree around Codex to abort on any reviewer tampering (`REVIEWER_TAMPER`).
-- **Max 2 Attempts:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code and escalates cleanly to the human (`NEEDS_DAVID`) instead of looping endlessly.
-- **Test-Tampering Audit:** Codex rejects any diff that dodges tests — `.skip`, `@Disabled`, early-return guards, excluded files, or weakened assertions.
+- **Max 2 Attempts & Process-Group Watchdog:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code (`NEEDS_HUMAN`) and wraps Builder, Local Fence (`check` + `--test-cmd`), and Reviewer with a `SIGKILL` process-group watchdog (`--step-timeout`, default `20m`; unconfirmed cleanup hard-stops with `WATCHDOG_CLEANUP_FAILED`).
+- **Anti-Cheating & Security Alerts:** `lock_tests: true` fingerprints test files + `HEAD` before Builder runs; Codex audits test weakening, swallowed errors, Zone-1 edits, hidden comments, and invisible Unicode characters (`arXiv:2511.21654` / `2611.28763`).
 - **Cryptographic Audit Integrity:** every `PASS` logs the full SHA-256 `reviewed_hash` plus the 40-character `commit_sha`; every `REVIEWER_TAMPER` logs `reviewed_hash: null` plus forensic `tamper_before_hash` / `tamper_after_hash` so you can see exactly what changed.
 - **Pre-Build Anti-Hypnosis Guardrails:** `plan-review` is read-only, 1 pass only, max 3 blockers, and every blocker gets an Architect `ACCEPT / REJECT / DEFER` call — no endless plan ping-pong.
 - **Upgrade fence:** `project000 upgrade` is opt-in, writes only Zone 1 OS rule files, refuses dirty Zone 1 files without `--force`, and never stages, commits, or pushes.

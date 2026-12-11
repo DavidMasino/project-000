@@ -69,7 +69,7 @@ git --version
 
 **Optional AI Seats (for automated building & reviewing):**
 - **Claude Code CLI** (`Claude Opus 5.5 · xHigh`) — the **Builder** seat that writes code and runs tests during automated runs.
-- **Codex CLI** (`GPT-5.6 Luna · High`) — the **Reviewer** seat that double-checks the Builder's diff in one read-only pass (**Single-Pass Review · Max 2 Attempts**).
+- **Codex CLI** (`GPT-6.2 Astra · High`) — the **Reviewer** seat that double-checks the Builder's diff in one read-only pass (**Single-Pass Build Review · Max 2 Attempts**).
 
 > *You can start onboarding and planning with Antigravity + Node + Git alone, and add Claude Code / Codex later — or use them right away if you already have them.*
 
@@ -135,7 +135,7 @@ It checks each tool and prints one of 3 clear labels:
 | `node` (>= 22), `git` | **Required** (`FAIL` if missing) | Runs Project 000 and tracks your work safely |
 | `gh` (+ logged in) | Optional (`WARN` if missing) | Creates private GitHub repos and opens PRs |
 | `claude` (Claude Code CLI) | Optional (`WARN` if missing) | Builder seat (`Claude Opus 5.5 · xHigh`) for automated runs |
-| `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-5.6 Luna · High · Single-Pass Review · Max 2 Attempts`) |
+| `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-6.2 Astra · High · Single-Pass Build Review · Max 2 Attempts`) |
 | `srt` (sandbox runtime) | Optional (`WARN` if missing) | Runs checks and tests inside a safe OS sandbox |
 
 **What good output looks like:**
@@ -467,7 +467,7 @@ project000 plan-review .
 The **3 Anti-Hypnosis Guardrails** prevent endless plan debates:
 1. **1 pass only** — never a loop.
 2. **Max 3 blockers** — only real risks.
-3. **Architect triage (no blind obedience)** — if Codex flags any blockers, your Architect reviews each one with you in chat and marks it **`ACCEPT`** *(fix in the brief now)*, **`REJECT`** *(false alarm — skip)*, or **`DEFER`** *(good idea — park in `TASKS.md` for later)* before any code is written.
+3. **Architect triage (no blind obedience)** — if Codex flags any blockers, your Architect auto-triages purely mechanical plumbing fixes inside your approved scope (`ACCEPT` / `REJECT` / `DEFER`), and **always pauses for your GO** on any scope, architecture, security, UX, or cost change before any code is written. `plan-review` also saves a **Fail-Closed Acceptance Rubric** (3–5 concrete criteria) that is automatically enforced during Build Review.
 
 ### The 3 Gears (Always One Simple Command)
 
@@ -491,29 +491,30 @@ max_rounds: 2
 
 - **GitHub Mode finish:** Read the **30-Second Learning Card** on the PR → merge on GitHub → paste `merged` in Antigravity (`project000 sync`).
 - **Local-Only Mode finish:** Without `--pr`, a passing Gear 1 run (or Gear 2 local pass, which stops after the first PASS so nothing commits behind your back) leaves verified changes uncommitted on the feature branch. Read the **30-Second Learning Card**, then tell your Architect `GO commit & merge into main` before starting the next local brief. *(Gear 3 `--mission-branch` commits each passing step onto the mission branch locally.)*
-- **If a run fails:** Read saved blockers straight off disk with `project000 logs . --failures`.
-- **Hard Circuit Breaker:** By default, every run enforces **Single-Pass Review · Max 2 Attempts** — if Attempt 2 still doesn't pass, it stops cleanly and hands the decision back to you instead of looping forever.
+- **If a run fails:** Read saved blockers straight off disk with `project000 logs . --failures`, and run `project000 kaizen .` weekly (100% read-only, zero LLM spend) to see your funnel, crew pairing score (`Builder → Reviewer`), repeated mistakes, and 30-day rule-pruning alerts.
+- **Hard Circuit Breaker & Watchdog:** Every run follows a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Single-Pass Build Review**). By default, it enforces **Max 2 Attempts** (stopping cleanly on `NEEDS_HUMAN`) and kills hanging Builder/check/test/Reviewer process groups automatically (`--step-timeout`, default `20m`).
 - **Anti-Chaos Cap (Max 2 Lanes):** Today's Gear 2 runs queued tasks cleanly one by one in filename order so branches never collide, and our strict OS cap is **never more than 2 parallel lanes** — keeping diffs conflict-free and your review load sharp instead of burying you in "zombie PRs."
 
 ---
 
 ## 7. Model Selection & Daily Crew Habits
 
-Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.5 · xHigh`) Builder · Codex (`GPT-5.6 Luna · High`) Reviewer**. You can pick any model inside each seat:
+Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.5 · xHigh`) Builder · Codex (`GPT-6.2 Astra · High`) Reviewer** *(3 separate labs so no model reviews its own family — see `DECISIONS.md` `P000-v2-009`)*. You can pick any model inside each seat:
 
 | Seat | How to choose the model |
 | :--- | :--- |
 | Architect (Antigravity) | The model picker inside Antigravity |
-| Builder (Claude Code) | `--model-build <model>` or env `PROJECT000_MODEL_BUILD` |
-| Reviewer (Codex) | `--model-review <model>` or env `PROJECT000_MODEL_REVIEW` |
+| Builder (Claude Code) | `--model-build <model>` or env `PROJECT000_MODEL_BUILD` *(escalate to Fable 5.2 only for heavy multi-file core engines)* |
+| Reviewer (Codex) | `--model-review <model>` or env `PROJECT000_MODEL_REVIEW` *(recommended default: `gpt-6.2-astra`)* |
 
-To make a model choice stick across Terminal restarts, add `export PROJECT000_MODEL_REVIEW="your-model"` to `~/.zshrc` and run `source ~/.zshrc`. Every run logs the exact models used in `.handoff/runs.jsonl`.
+To make your Reviewer model stick across Terminal restarts, add `export PROJECT000_MODEL_REVIEW="gpt-6.2-astra"` to `~/.zshrc` and run `source ~/.zshrc`. Every run logs the real resolved models used in `.handoff/runs.jsonl`.
 
 **Daily habits that keep the crew sharp:**
 
-- **Unified 2-Bullet Flight Card:** Before every GO, your Architect shows one clean 2-bullet card (**Mode & Reviews** + **Loop**: `✓` done → `▶` now → next) so you never lose track.
+- **Unified 2-Bullet Flight Card & Live Heartbeat:** Before every GO, your Architect shows one clean 2-bullet card (**Mode & Reviews** + **Loop**: `✓` done → `▶` now → next), and posts a 2-line live heartbeat during long async Gear runs so you're never guessing.
+- **Rooms, Tools & Dominoes (Complex Systems):** On multi-server or multi-file projects, your Architect pairs memorable plain-English nicknames with real hosts/files and opens checkpoints with 2 short Domino lines so you never lose the mental thread.
 - **1-Click Copy-Paste Next Actions:** At every checkpoint and after every PR, your Architect gives you a 1-click copy-paste reply box (`GO ...`, `merged`) — so you never have to remember commands or type long prompts.
-- **Architect Runs Local CLI After GO:** Once you say `GO`, your Architect executes local `project000` commands (`plan-review`, `run`, `queue`, `sync`, `upgrade`, `register`, `workbook`) directly inside Antigravity — no copy-pasting local commands into Terminal.
+- **Architect Runs Local CLI After GO:** Once you say `GO`, your Architect executes local `project000` commands (`plan-review`, `run`, `queue`, `sync`, `kaizen`, `upgrade`, `register`, `workbook`) directly inside Antigravity — no copy-pasting local commands into Terminal.
 - **Adaptive Builder:** For small, obvious, low-risk edits, you can explicitly authorize your Architect to edit directly (labeled `Self-verified (no independent review)` or sent to Codex for confirmation).
 - **Zero-Amnesia Capture Law:** Any agreed idea, fix, rule, or roadmap item in chat gets an immediate 1-click GO to land in `TASKS.md` or `DECISIONS.md`.
 
