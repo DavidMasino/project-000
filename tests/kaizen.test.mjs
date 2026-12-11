@@ -78,7 +78,7 @@ test('kaizen: fresh repo with no runs.jsonl → exit 0, valid JSON, friendly emp
 
   const human = cli('kaizen', repo);
   assert.equal(human.status, 0, human.stderr);
-  for (const h of ['Project 000 Kaizen', 'Planner (pre-build checks)', 'Model Health', 'Heads-Up Drift Alerts', 'Repeated Mistakes (2+ times — fix at the surface!)', 'Rule Hygiene (30-Day Prune Check)', 'Quick Guide']) {
+  for (const h of ['Project 000 Kaizen', 'Planner (pre-build checks)', 'Where Your 0 Job(s) Went', 'Heads-Up Drift Alerts', 'Repeated Mistakes (2+ times — fix at the surface!)', 'Rule Hygiene (30-Day Prune Check)', 'Quick Guide']) {
     assert.match(human.stdout, new RegExp(h.replace(/[()+]/g, '\\$&')));
   }
   assert.match(human.stdout, /No jobs in this window yet/);
@@ -168,8 +168,10 @@ test('kaizen: model scorecard, skipped-review isolation, and both drift alerts w
     'reviewer (r1): end-to-end median duration jumped 1.0s → 3.0s',
   ]);
   const text = formatKaizenReport(report);
-  assert.match(text, /whole-run outcomes grouped by configured model; end-to-end run duration/);
-  assert.match(text, /Reviewer \(reviewed runs only — 6 reviewed · 4 failed before review\)/);
+  assert.match(text, /whole-run outcomes; end-to-end run duration/);
+  assert.match(text, /4 stopped at Step 1–2/);
+  assert.match(text, /6 passed local tests → sent to Reviewer/);
+  assert.match(text, /b1 → r1/);
 });
 
 test('kaizen: repeated mistake radar clusters 2× patterns (different line refs) and never promotes 1-off failures', () => {
@@ -321,14 +323,18 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   const report = analyzeKaizen(repo, { nowMs, days: 7 });
   assert.deepEqual(report.gear_counts, { gear1: 2, queue: 1 });
   assert.deepEqual(report.review_counts, { reviewed: 2, skipped_before_review: 1 });
+  assert.deepEqual(report.funnel, {
+    started: 3, stopped_before_review: 1, reached_reviewer: 2, approved: 1, approved_try1: 1, approved_try2_plus: 0, caught_by_reviewer: 1,
+  });
   assert.deepEqual(report.planner, { total_reviews: 2, approved: 1, revised: 1, errors: 0, traps_caught: 3, malformed_lines: 0 });
   const text = formatKaizenReport(report);
   assert.match(text, /3 of 3 logged job\(s\) \(2 Gear 1 · 1 Queue\)/);
   assert.match(text, /2 plan\(s\) audited · 1 approved cleanly · 1 revised \(3 pre-build trap\(s\) caught\)/);
-  assert.match(text, /MODEL\s+JOBS\s+PASSED\s+1ST TRY\s+TYPICAL TIME/);
-  assert.match(text, /MODEL\s+REVIEWED\s+APPROVED\s+CAUGHT BUGS\s+TYPICAL TIME/);
-  assert.match(text, /2 reviewed · 1 failed before review/);
-  assert.match(text, /\(not recorded\)/);
+  assert.match(text, /1 stopped at Step 1–2 \(Builder crashed or local tests failed — saved Reviewer tokens\)/);
+  assert.match(text, /2 passed local tests → sent to Reviewer/);
+  assert.match(text, /PAIRING\s+REVIEWED\s+APPROVED\s+1ST TRY\s+CAUGHT\s+TYPICAL TIME/);
+  assert.match(text, /\(not recorded\) → gpt-6\.2-astra/);
+  assert.match(text, /opus-5\.5 → gpt-6\.2-astra/);
   assert.match(text, /Quick Guide/);
   assert.match(text, /lock ONE strict Reviewer/);
 });
