@@ -74,6 +74,7 @@ const RUNS = [
     learning: { what: 'Added alpha', how: 'Via beta', why: 'Prevents gamma', watch: 'Delta edge' }, issue: null, last_blockers: null,
   },
   {
+    // Legacy pre-rename spelling (NEEDS_DAVID → NEEDS_HUMAN): old logbook rows must keep parsing.
     timestamp: '2026-12-06T08:00:00.000Z', branch: 'feat/bravo', verdict: 'NEEDS_DAVID', rounds: 2, max_rounds: 2, sandbox: 'srt',
     duration_ms: 90000, pr_url: null, brief: 'bravo.md', learning: null,
     issue: 'Reviewer still FAIL after 2 rounds', last_blockers: 'BLOCKER: missing test for <script>alert(1)</script>',

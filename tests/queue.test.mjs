@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseQueueBrief } from '../lib/queue.mjs';
+import { parseQueueBrief, NEEDS_HUMAN_VERDICTS, HARD_STOP_VERDICTS } from '../lib/queue.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -50,7 +50,7 @@ function writeMock(dir, name, body) {
   return p;
 }
 
-function setup({ claude = BODIES.claudeNewFile, codex = BODIES.codex(['VERDICT: PASS']), gh = BODIES.gh, remote = false } = {}) {
+function setup({ claude = BODIES.claudeNewFile, codex = BODIES.codex(['VERDICT: PASS']), gh = BODIES.gh, srt = BODIES.srt, remote = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-queue-'));
   tmpDirs.push(base);
   const state = path.join(base, 'state');
@@ -65,7 +65,7 @@ function setup({ claude = BODIES.claudeNewFile, codex = BODIES.codex(['VERDICT: 
     PROJECT000_CLAUDE_BIN: writeMock(binDir, 'claude', claude),
     PROJECT000_CODEX_BIN: writeMock(binDir, 'codex', codex),
     PROJECT000_GH_BIN: writeMock(binDir, 'gh', gh),
-    PROJECT000_SRT_BIN: writeMock(binDir, 'srt', BODIES.srt),
+    PROJECT000_SRT_BIN: writeMock(binDir, 'srt', srt),
     GIT_CONFIG_GLOBAL: gitconfig,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_AUTHOR_NAME: 'Test',
@@ -292,7 +292,7 @@ test('happy path --pr: each brief branches fresh off main, opens its own PR, log
   assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')).sort(), ['a.md', 'b.md', 'c.md']);
   const digest = fs.readFileSync(s.digestFile, 'utf8');
   assert.match(digest, new RegExp(`Queue ID:\\*\\* \`${entries[0].queue_id}\``));
-  assert.match(digest, /PASS 3 · FAIL\/NEEDS_DAVID 0 · SKIPPED 0/);
+  assert.match(digest, /PASS 3 · FAIL\/NEEDS_HUMAN 0 · SKIPPED 0/);
   assert.match(digest, /\| a\.md \| feat\/queue-a \| PASS \| 1\/2 \| https:\/\/github\.com\/example\/repo\/pull\/1 \|/);
   assert.match(digest, /\*\*NEXT:\*\* Review 3 PR\(s\)/);
   assert.match(res.stdout, /# Morning Coffee Digest/);
@@ -351,7 +351,7 @@ test('existing branch with unmerged commits ahead of main is refused fail-fast (
   assert.equal(fs.existsSync(s.logFile), false);
 });
 
-test('--on-fail stop (default): NEEDS_DAVID halts, keeps branch + WIP, later briefs SKIPPED, exit 1', () => {
+test('--on-fail stop (default): NEEDS_HUMAN halts, keeps branch + WIP, later briefs SKIPPED, exit 1', () => {
   const s = setup({ remote: true, codex: BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-STOP: nope']) });
   s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
   const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--max-rounds', '1');
@@ -364,16 +364,16 @@ test('--on-fail stop (default): NEEDS_DAVID halts, keeps branch + WIP, later bri
   assert.equal(s.g(['stash', 'list']), '');
   assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], 'nothing archived');
   const [entry] = s.runs();
-  assert.equal(entry.verdict, 'NEEDS_DAVID');
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
   assert.match(entry.last_blockers, /BLOCKER-STOP/);
   const digest = fs.readFileSync(s.digestFile, 'utf8');
-  assert.match(digest, /PASS 0 · FAIL\/NEEDS_DAVID 1 · SKIPPED 1/);
-  assert.match(digest, /\| a\.md \| feat\/queue-a \| NEEDS_DAVID \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-STOP: nope \|/);
-  assert.match(digest, /\| b\.md \| feat\/queue-b \| SKIPPED \| - \| SKIPPED: queue halted at a\.md \(NEEDS_DAVID\) \|/);
-  assert.match(digest, /\*\*NEXT:\*\* Start with a\.md \(NEEDS_DAVID\) on feat\/queue-a/);
+  assert.match(digest, /PASS 0 · FAIL\/NEEDS_HUMAN 1 · SKIPPED 1/);
+  assert.match(digest, /\| a\.md \| feat\/queue-a \| NEEDS_HUMAN \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-STOP: nope \|/);
+  assert.match(digest, /\| b\.md \| feat\/queue-b \| SKIPPED \| - \| SKIPPED: queue halted at a\.md \(NEEDS_HUMAN\) \|/);
+  assert.match(digest, /\*\*NEXT:\*\* Start with a\.md \(NEEDS_HUMAN\) on feat\/queue-a/);
 });
 
-test('--on-fail stash: NEEDS_DAVID WIP is stashed, brief moved to failed/, brief #2 runs clean off main and opens its PR', () => {
+test('--on-fail stash: NEEDS_HUMAN WIP is stashed, brief moved to failed/, brief #2 runs clean off main and opens its PR', () => {
   const s = setup({ remote: true, codex: BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-STASH: nope', 'VERDICT: PASS']) });
   s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
   const mainSha = s.g(['rev-parse', 'main']);
@@ -391,8 +391,8 @@ test('--on-fail stash: NEEDS_DAVID WIP is stashed, brief moved to failed/, brief
   assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')), ['b.md']);
   const stashRef = s.g(['rev-parse', '--short', 'stash@{0}']);
   const digest = fs.readFileSync(s.digestFile, 'utf8');
-  assert.match(digest, /PASS 1 · FAIL\/NEEDS_DAVID 1 · SKIPPED 0/);
-  assert.match(digest, new RegExp(`\\| a\\.md \\| feat/queue-a \\| NEEDS_DAVID \\(parked\\) \\| 1/1 \\| reviewer FAIL: 1\\. BLOCKER-STASH: nope · stash:${stashRef} \\|`));
+  assert.match(digest, /PASS 1 · FAIL\/NEEDS_HUMAN 1 · SKIPPED 0/);
+  assert.match(digest, new RegExp(`\\| a\\.md \\| feat/queue-a \\| NEEDS_HUMAN \\(parked\\) \\| 1/1 \\| reviewer FAIL: 1\\. BLOCKER-STASH: nope · stash:${stashRef} \\|`));
   assert.match(digest, /\| b\.md \| feat\/queue-b \| PASS \| 1\/1 \| https:\/\/github\.com\/example\/repo\/pull\/1 \|/);
   assert.match(digest, /Parked WIP: `git stash list`/);
 });
@@ -423,6 +423,18 @@ fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
   assert.equal(t.g(['stash', 'list']), '', 'tampered tree is left untouched for inspection');
   assert.equal(t.g(['symbolic-ref', '--short', 'HEAD']), 'feat/queue-a');
   assert.match(fs.readFileSync(t.digestFile, 'utf8'), /\| b\.md \| feat\/queue-b \| SKIPPED \|/);
+
+  // WATCHDOG_CLEANUP_FAILED is also a hard stop — never stash WIP or run brief #2 while a stray process may exist.
+  const w = setup({ remote: true, srt: `process.kill(process.ppid, 'SIGKILL');` });
+  w.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const r3 = w.cli('queue', w.repo, '--sandbox', 'srt', '--pr', '--max-rounds', '2', '--on-fail', 'stash');
+  assert.equal(r3.status, 1, r3.stdout + r3.stderr);
+  assert.equal(w.count('claude'), 1, 'brief #2 never runs after WATCHDOG_CLEANUP_FAILED');
+  assert.equal(w.runs()[0].verdict, 'WATCHDOG_CLEANUP_FAILED');
+  assert.equal(w.g(['stash', 'list']), '', 'WIP is never stashed on WATCHDOG_CLEANUP_FAILED');
+  assert.equal(w.g(['symbolic-ref', '--short', 'HEAD']), 'feat/queue-a');
+  assert.match(fs.readFileSync(w.digestFile, 'utf8'), /\| a\.md \| feat\/queue-a \| WATCHDOG_CLEANUP_FAILED \|/);
+  assert.match(fs.readFileSync(w.digestFile, 'utf8'), /\| b\.md \| feat\/queue-b \| SKIPPED \|/);
 });
 
 test('--mission-branch pre-flight + --dry-run: rejects stash/main/blank/unmerged branch; prints the linked plan with zero writes', () => {
@@ -528,7 +540,7 @@ test('linked mission happy path: step 2 builds on step 1 commit; one push + ONE 
   assert.match(digest, new RegExp(`- \\*\\*Combined PR:\\*\\* ${url}`));
   const tip = s.g(['rev-parse', '--short', b]);
   assert.match(digest, new RegExp(`\\| 02-consumer\\.md \\| feat/mission-ab \\| PASS \\| 1/2 \\| commit ${tip} · ${url} \\|`));
-  assert.match(digest, /PASS 2 · FAIL\/NEEDS_DAVID 0 · SKIPPED 0/);
+  assert.match(digest, /PASS 2 · FAIL\/NEEDS_HUMAN 0 · SKIPPED 0/);
   assert.match(digest, /\*\*NEXT:\*\* Review combined PR/);
 });
 
@@ -547,13 +559,13 @@ test('linked mission mid-chain failure: step 1 commit kept, step 2 WIP kept, ste
   assert.notEqual(s.gitRaw(['rev-parse', '--verify', '--quiet', `refs/heads/${b}`], s.remoteDir).status, 0, 'nothing pushed');
   assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['02-fail.md', '03-after.md', 'done']);
   assert.deepEqual(fs.readdirSync(path.join(s.queueDir, 'done')), ['01-ok.md']);
-  assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS', 'NEEDS_DAVID']);
+  assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS', 'NEEDS_HUMAN']);
   const digest = fs.readFileSync(s.digestFile, 'utf8');
-  assert.match(digest, /PASS 1 · FAIL\/NEEDS_DAVID 1 · SKIPPED 1/);
+  assert.match(digest, /PASS 1 · FAIL\/NEEDS_HUMAN 1 · SKIPPED 1/);
   assert.match(digest, /- \*\*Combined PR:\*\* not opened \(mission did not finish\)/);
-  assert.match(digest, /\| 02-fail\.md \| feat\/mission-stop \| NEEDS_DAVID \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-MID: nope \|/);
-  assert.match(digest, /\| 03-after\.md \| feat\/mission-stop \| SKIPPED \| - \| SKIPPED: queue halted at 02-fail\.md \(NEEDS_DAVID\) \|/);
-  assert.match(digest, /\*\*NEXT:\*\* Mission stopped at 02-fail\.md \(NEEDS_DAVID\) on feat\/mission-stop/);
+  assert.match(digest, /\| 02-fail\.md \| feat\/mission-stop \| NEEDS_HUMAN \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-MID: nope \|/);
+  assert.match(digest, /\| 03-after\.md \| feat\/mission-stop \| SKIPPED \| - \| SKIPPED: queue halted at 02-fail\.md \(NEEDS_HUMAN\) \|/);
+  assert.match(digest, /\*\*NEXT:\*\* Mission stopped at 02-fail\.md \(NEEDS_HUMAN\) on feat\/mission-stop/);
 });
 
 test('linked mission: a stale 0-ahead local mission branch is recreated from the latest main before step 1', () => {
@@ -597,4 +609,11 @@ test('local-only PASS (no --pr): brief #1 PASS keeps uncommitted WIP and halts b
   const ok = one.cli('queue', one.repo, '--sandbox', 'none');
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(fs.readFileSync(one.digestFile, 'utf8'), /\*\*NEXT:\*\* Review the uncommitted diff on feat\/queue-solo/);
+});
+
+test('NEEDS_HUMAN and legacy NEEDS_DAVID are both stashable (non-hard-stop) verdicts', () => {
+  assert.equal(NEEDS_HUMAN_VERDICTS.has('NEEDS_HUMAN'), true);
+  assert.equal(NEEDS_HUMAN_VERDICTS.has('NEEDS_DAVID'), true, 'legacy spelling still accepted');
+  for (const v of NEEDS_HUMAN_VERDICTS) assert.equal(HARD_STOP_VERDICTS.has(v), false, v);
+  assert.equal(NEEDS_HUMAN_VERDICTS.has('BUILDER_ERROR'), false);
 });
