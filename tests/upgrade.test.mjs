@@ -557,8 +557,12 @@ test('security & input guards: symlinks, uninitialized dirs, bad args → exit 1
   fs.writeFileSync(path.join(uninit, 'README.md'), 'hi\n');
   const file = path.join(tmp(), 'f.txt');
   fs.writeFileSync(file, 'x');
+  // Unrelated repo whose AGENTS.md is bullet-only (no `## ` headings, no Project 000 marker) — never overwritten.
+  const unrelated = tmp();
+  fs.writeFileSync(path.join(unrelated, 'AGENTS.md'), '- Use pnpm.\n- Run lint before commit.\n');
 
   const cases = [
+    [[unrelated], /AGENTS\.md is not a Project 000 rules file[\s\S]*run project000 init/],
     [[link], /target is a symlink/],
     [[linkedAgents], /refusing to follow symlink: AGENTS\.md/],
     [[linkedGithub], /refusing to write through symlink: \.github/],
@@ -571,7 +575,7 @@ test('security & input guards: symlinks, uninitialized dirs, bad args → exit 1
     [[real, '--bogus'], /Unknown option/],
     [[real, '--name', '  '], /--name must not be empty/],
   ];
-  const watched = [real, linkedAgents, linkedGithub, linkedClaude, uninit, outsideDir];
+  const watched = [real, linkedAgents, linkedGithub, linkedClaude, uninit, outsideDir, unrelated];
   const before = watched.map((w) => snapshot(w));
   const outsideBefore = [fs.readFileSync(outside, 'utf8'), fs.readFileSync(outsideClaude, 'utf8')];
   for (const [args, re] of cases) {

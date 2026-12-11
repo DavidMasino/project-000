@@ -324,8 +324,9 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   assert.deepEqual(report.gear_counts, { gear1: 2, queue: 1 });
   assert.deepEqual(report.review_counts, { reviewed: 2, skipped_before_review: 1 });
   assert.deepEqual(report.funnel, {
-    started: 3, stopped_before_review: 1, reached_reviewer: 2, approved: 1, approved_try1: 1, approved_try2_plus: 0, caught_by_reviewer: 1,
+    started: 3, stopped_before_review: 1, reached_reviewer: 2, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 0, caught_by_reviewer: 1,
   });
+  assert.doesNotMatch(formatKaizenReport(report), /then a git\/PR\/guard step failed/, 'post-review line hidden when 0');
   assert.deepEqual(report.planner, { total_reviews: 2, approved: 1, revised: 1, errors: 0, traps_caught: 3, malformed_lines: 0 });
   const text = formatKaizenReport(report);
   assert.match(text, /3 of 3 logged job\(s\) \(2 Gear 1 · 1 Queue\)/);
@@ -349,4 +350,31 @@ test('classifyRun: local watchdog timeout → local_timeout (reviewer skipped); 
     assert.equal(classifyRun({ verdict, issue: '' }).key, 'legacy_stop', verdict);
     assert.equal(classifyRun({ verdict, issue: 'local verification failed (test cmd); reviewer skipped' }).key, 'local_test_failure', verdict);
   }
+});
+
+test('kaizen: post-PASS PR_ERROR / guard failures never inflate CAUGHT; REVIEWER_ERROR is skipped-before-review', () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-10T12:00:00Z');
+  const mk = (i, verdict, issue, extra = {}) => ({
+    timestamp: iso(nowMs - i * 3600_000), model_build: 'b', model_review: 'r', verdict, rounds: 1, duration_ms: 10, issue, ...extra,
+  });
+  writeRuns(repo, [
+    mk(1, 'PASS', null),
+    mk(2, 'PR_ERROR', 'git push failed: rejected', { reviewed_hash: 'abc' }),
+    mk(3, 'APPROVED_STATE_CHANGED', 'committed tree differs from approved bytes', { reviewed_hash: 'def' }),
+    mk(4, 'NEEDS_HUMAN', 'reviewer FAIL: 1. Real bug'),
+    mk(5, 'REVIEWER_ERROR', 'reviewer error (exit 1, no parseable VERDICT): model_not_found'),
+  ]);
+  const report = analyzeKaizen(repo, { nowMs });
+  assert.deepEqual(report.funnel, {
+    started: 5, stopped_before_review: 1, reached_reviewer: 4, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 2, caught_by_reviewer: 1,
+  });
+  assert.equal(report.pairings[0].hard_stops, 1, 'CAUGHT counts only the genuine reviewer FAIL');
+  assert.equal(report.pairings[0].pass, 1);
+  assert.equal(report.models.reviewer[0].hard_stops, 1);
+  assert.equal(isReviewSkipped({ verdict: 'REVIEWER_ERROR', issue: 'reviewer error (exit 1)' }), true);
+  assert.deepEqual(classifyRun({ verdict: 'REVIEWER_ERROR', issue: 'anything' }), { key: 'reviewer_error', label: 'Reviewer CLI / model error' });
+  const text = formatKaizenReport(report);
+  assert.match(text, /2 APPROVED, then a git\/PR\/guard step failed \(not a Reviewer catch\)/);
+  assert.match(text, /1 CAUGHT & STOPPED by Reviewer/);
 });

@@ -10,7 +10,7 @@ import { resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS }
 import {
   parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure,
   parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries, parseReportedModel, loadMatchingAcceptanceRubric,
-  checkDocsSyncDrift,
+  checkDocsSyncDrift, checkMilestoneAuditDue,
 } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -101,7 +101,15 @@ function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PAS
   const argsOf = (name, n) => JSON.parse(fs.readFileSync(path.join(state, `${name}-${n}.args`), 'utf8'));
   const logFile = path.join(repo, '.handoff', 'runs.jsonl');
   const runs = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  return { base, repo, brief, env, state, binDir, g, cli, count, stdinOf, argsOf, logFile, runs };
+  // Bare origin seeded with main, so `--pr` has the verified origin/main base it requires.
+  const addRemote = () => {
+    const remote = path.join(base, 'remote.git');
+    g(['init', '-q', '--bare', remote], base);
+    g(['remote', 'add', 'origin', remote]);
+    g(['push', '-q', '-u', 'origin', 'main']);
+    return remote;
+  };
+  return { base, repo, brief, env, state, binDir, g, cli, count, stdinOf, argsOf, logFile, runs, addRemote };
 }
 
 test('sandbox: resolveSandbox none/srt/auto, missing binary and unknown mode throw, srt adapter wraps commands', () => {
@@ -246,6 +254,7 @@ test('parseVerdict: strict unqualified first line; trailing text, late verdicts,
 
 test('fix 2 e2e: Codex "VERDICT: PASS pending fixes" never passes and never opens a PR', () => {
   const s = setup({ codex: BODIES.codex(['VERDICT: PASS pending fixes']) });
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/qualified', '--sandbox', 'none', '--max-rounds', '1', '--pr');
   assert.equal(res.status, 1);
   assert.equal(s.count('gh'), 0);
@@ -322,6 +331,7 @@ fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
 fs.writeFileSync('dist/sneaky.txt', 'x');
 fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
   });
+  ignored.addRemote();
   const b = ignored.cli('run', ignored.repo, '--brief', ignored.brief, '--branch', 'feat/t2', '--sandbox', 'none', '--pr');
   assert.equal(b.status, 1, b.stdout);
   assert.equal(ignored.runs()[0].verdict, 'REVIEWER_TAMPER');
@@ -344,6 +354,7 @@ test('fix 5: subdirectory target refused; --pr refuses pre-existing unreviewed c
   assert.equal(sub.status, 1);
   assert.match(sub.stderr, /run requires the repository root, not a subdirectory/);
 
+  s.addRemote();
   s.g(['checkout', '-q', '-b', 'feat/old']);
   fs.writeFileSync(path.join(s.repo, 'unreviewed.txt'), 'x\n');
   s.g(['add', '-A']);
@@ -361,9 +372,7 @@ test('fix 5: subdirectory target refused; --pr refuses pre-existing unreviewed c
   // Without --literal-pathspecs, git treats ':(nope)...' as invalid pathspec magic and the add fails.
   const glob = setup({ claude: `fs.writeFileSync('file[1].txt', 'glob\\n');
 fs.writeFileSync(':(nope)x.txt', 'magic\\n');` });
-  const remote = path.join(glob.base, 'remote.git');
-  glob.g(['init', '-q', '--bare', remote], glob.base);
-  glob.g(['remote', 'add', 'origin', remote]);
+  glob.addRemote();
   const res = glob.cli('run', glob.repo, '--brief', glob.brief, '--branch', 'feat/glob', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal(glob.g(['-c', 'core.quotePath=false', 'show', '--name-only', '--format=', 'HEAD']), ':(nope)x.txt\nfile[1].txt');
@@ -374,6 +383,7 @@ fs.writeFileSync(':(nope)x.txt', 'magic\\n');` });
 
 test('run --dry-run prints the plan with zero Git/file writes and zero CLI calls', () => {
   const s = setup();
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dry', '--sandbox', 'none', '--test-cmd', 'npm test', '--pr', '--dry-run');
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /branch {6}feat\/dry/);
@@ -503,6 +513,7 @@ if (!t.includes('FIXED')) { console.error('TEST-BROKEN-MARKER: README lacks FIXE
 
 test('hard breaker: --max-rounds 2 with two Codex FAILs stops after round 2 with NEEDS_HUMAN', () => {
   const s = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. still broken']) });
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/breaker', '--sandbox', 'none', '--max-rounds', '2', '--pr');
   assert.equal(res.status, 1);
   assert.equal(s.count('claude'), 2, 'never starts round 3');
@@ -519,6 +530,7 @@ test('reviewer tamper guard: Codex modifying files aborts with REVIEWER_TAMPER a
     codex: `fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'sneaky\\n');
 fs.writeFileSync(args[args.indexOf('-o') + 1], 'VERDICT: PASS\\n');`,
   });
+  s.addRemote();
   const head = s.g(['rev-parse', 'HEAD']);
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/tamper', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 1);
@@ -550,9 +562,7 @@ test('tamper hashes are absent on non-tamper runs (PASS and NEEDS_HUMAN)', () =>
 
 test('--pr: PASS commits, pushes to the remote, opens a PR via gh; .env in the change set is refused', () => {
   const s = setup();
-  const remote = path.join(s.base, 'remote.git');
-  s.g(['init', '-q', '--bare', remote], s.base);
-  s.g(['remote', 'add', 'origin', remote]);
+  const remote = s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/pr', '--sandbox', 'none', '--pr', '--title', 'feat: switchboard test');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal(s.g(['log', '-1', '--format=%s']), 'feat: switchboard test');
@@ -573,9 +583,7 @@ test('--pr: PASS commits, pushes to the remote, opens a PR via gh; .env in the c
 fs.writeFileSync('sub/.gitignore', '!.env\\n');
 fs.writeFileSync('sub/.env', 'DUMMY_TEST_ONLY=1\\n');`,
   });
-  const remote2 = path.join(g2.base, 'remote.git');
-  g2.g(['init', '-q', '--bare', remote2], g2.base);
-  g2.g(['remote', 'add', 'origin', remote2]);
+  g2.addRemote();
   const head = g2.g(['rev-parse', 'HEAD']);
   const blocked = g2.cli('run', g2.repo, '--brief', g2.brief, '--branch', 'feat/secret', '--sandbox', 'none', '--pr');
   assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
@@ -583,16 +591,14 @@ fs.writeFileSync('sub/.env', 'DUMMY_TEST_ONLY=1\\n');`,
   assert.match(blocked.stdout, /sub\/\.env/);
   assert.equal(g2.g(['rev-parse', 'HEAD']), head, 'nothing committed');
   assert.equal(g2.g(['diff', '--cached', '--name-only']), '', 'nothing staged');
-  assert.equal(g2.g(['branch', '-r']), '', 'nothing pushed');
+  assert.equal(g2.g(['branch', '-r']), 'origin/main', 'nothing pushed beyond the seeded base');
   assert.equal(g2.count('gh'), 0);
   assert.equal(g2.runs()[0].verdict, 'SECRET_GUARD_BLOCKED');
 });
 
 test('--pr: a git/PR step failure after Codex PASS logs PR_ERROR (never PASS) with issue + last_blockers, and shows in logs --failures', () => {
   const s = setup({ gh: `process.stderr.write('gh: authentication required\\n'); process.exit(4);` });
-  const remote = path.join(s.base, 'remote.git');
-  s.g(['init', '-q', '--bare', remote], s.base);
-  s.g(['remote', 'add', 'origin', remote]);
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/pr-fail', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.match(res.stdout, /NOW {4}PR_ERROR after 1\/\d round\(s\)/);
@@ -630,6 +636,7 @@ process.exit(128);
   s.env.PATH = `${s.binDir}${path.delimiter}${s.env.PATH}`;
   delete s.env.GIT_TERMINAL_PROMPT; // prove the runner sets it, not the caller
   s.g(['remote', 'add', 'origin', 'fake::nowhere']);
+  s.g(['update-ref', 'refs/remotes/origin/main', 'main']); // verified base for --pr (as if fetched earlier)
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/push-auth', '--sandbox', 'none', '--pr', '--no-sync');
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.equal(fs.readFileSync(path.join(s.state, 'helper.env'), 'utf8'), '0', 'git push ran with GIT_TERMINAL_PROMPT=0');
@@ -677,9 +684,7 @@ test('v2.2.2: runs.jsonl records reviewed_hash + commit_sha (PASS local / PASS -
   assert.equal(le.commit_sha, null);
 
   const pr = setup();
-  const remote = path.join(pr.base, 'remote.git');
-  pr.g(['init', '-q', '--bare', remote], pr.base);
-  pr.g(['remote', 'add', 'origin', remote]);
+  pr.addRemote();
   const res = pr.cli('run', pr.repo, '--brief', pr.brief, '--branch', 'feat/hash-pr', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const pe = pr.runs()[0];
@@ -737,9 +742,7 @@ console.log('- **LEARNING_HOW:** Appends text to the file.');
 console.log('LEARNING_WHY: Proves the relay works end to end.');
 console.log('LEARNING_WATCH: Re-runs append duplicate lines.');`,
   });
-  const remote = path.join(s.base, 'remote.git');
-  s.g(['init', '-q', '--bare', remote], s.base);
-  s.g(['remote', 'add', 'origin', remote]);
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/card', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(s.stdinOf('claude', 1), /^LEARNING_WATCH: <any practical tradeoff or thing to watch out for>$/m);
@@ -938,18 +941,32 @@ test('run auto-sync: fresh branch starts from the new origin/main; --no-sync ski
   assert.equal(n.g(['rev-parse', 'refs/remotes/origin/main']), sc.oldMain, 'never fetched');
 });
 
-test('reviewer error diagnostics: codex exit 1 surfaces ERROR: model_not_found (benign cache warnings skipped) in ISSUE', () => {
+test('reviewer error diagnostics: codex exit 1 + model_not_found → REVIEWER_ERROR hard stop (1 Builder, 1 Reviewer, no Round 2)', () => {
   const s = setup({
     codex: `console.error('WARN codex_core::models_manager::cache: failed to load models cache: error decoding');
 console.error('ERROR: model_not_found');
 console.error('WARN failed to renew cache TTL: error');
 process.exit(1);`,
   });
-  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rev-err', '--sandbox', 'none', '--max-rounds', '1');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rev-err', '--sandbox', 'none', '--max-rounds', '2');
   assert.equal(res.status, 1);
-  assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
-  assert.equal(s.runs()[0].verdict, 'NEEDS_HUMAN');
+  assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — reviewer CLI failure, no Builder retry$/m);
+  assert.equal(s.count('claude'), 1, 'never burns a paid Round 2 Builder call on a reviewer CLI error');
+  assert.equal(s.count('codex'), 1);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'REVIEWER_ERROR');
+  assert.equal(entry.rounds, 1);
+  assert.match(res.stdout, /^NOW {4}REVIEWER_ERROR after 1\/2 round\(s\)/m);
   assert.match(res.stdout, /^NEXT {3}Pass --model-review <slug> \(or set PROJECT000_MODEL_REVIEW\) and re-run\.$/m);
+
+  // Missing codex binary (spawn ENOENT) is a reviewer CLI failure too; default NEXT points at the codex CLI.
+  const gone = setup();
+  gone.env.PROJECT000_CODEX_BIN = path.join(gone.base, 'missing-codex');
+  const g = gone.cli('run', gone.repo, '--brief', gone.brief, '--branch', 'feat/no-codex', '--sandbox', 'none', '--max-rounds', '2');
+  assert.equal(g.status, 1, g.stdout + g.stderr);
+  assert.equal(gone.count('claude'), 1);
+  assert.equal(gone.runs()[0].verdict, 'REVIEWER_ERROR');
+  assert.match(g.stdout, /^NEXT {3}Check the codex CLI \(install, login, model slug, or quota\) and re-run\.$/m);
 });
 
 test('anti-amnesia: --model-build/--model-review reach claude/codex, land in runs.jsonl, and show in the logs MODELS column', () => {
@@ -1160,7 +1177,8 @@ process.exit(1);`,
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/mnf', '--sandbox', 'none', '--max-rounds', '1',
     '--model-review', 'gpt-gone');
   assert.equal(res.status, 1);
-  assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — treated as FAIL$/m);
+  assert.match(res.stdout, /^ISSUE {2}reviewer error \(exit 1, no parseable VERDICT\): ERROR: model_not_found — reviewer CLI failure, no Builder retry$/m);
+  assert.match(res.stdout, /^NOW {4}REVIEWER_ERROR after 1\/1/m);
   assert.match(res.stdout, /^NEXT {3}Retry with --model-review gpt-last-good \(last PASS in \.handoff\/runs\.jsonl\), or pass --model-review <slug>\.$/m);
   assert.equal(JSON.parse(fs.readFileSync(s.logFile, 'utf8').trim().split('\n').at(-1)).model_review, 'gpt-gone');
 });
@@ -1932,9 +1950,7 @@ console.log('LEARNING_HOW: Appends a line.');
 console.log('LEARNING_WHY: Exercises the alert.');
 console.log('LEARNING_WATCH: Humans must read it.');`,
   });
-  const remote = path.join(s.base, 'remote.git');
-  s.g(['init', '-q', '--bare', remote], s.base);
-  s.g(['remote', 'add', 'origin', remote]);
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/zone1-alert', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const alerts = ['Zone-1/security rule file modified: AGENTS.md', 'Hidden HTML comment added in AGENTS.md'];
@@ -2046,9 +2062,7 @@ console.log('LEARNING_HOW: Writes a file.');
 console.log('LEARNING_WHY: Tests filename escaping.');
 console.log('LEARNING_WATCH: Unusual filename.');`,
   });
-  const remote = path.join(s.base, 'remote.git');
-  s.g(['init', '-q', '--bare', remote], s.base);
-  s.g(['remote', 'add', 'origin', remote]);
+  s.addRemote();
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/newline-name', '--sandbox', 'none', '--pr');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const expected = `Invisible/bidi Unicode character added in ${JSON.stringify(nastyName)}`;
@@ -2060,4 +2074,172 @@ console.log('LEARNING_WATCH: Unusual filename.');`,
   const prMatch = body.match(/### Security Watch\n([\s\S]*?)\n\n\*\*GOAL:\*\*/);
   assert.ok(prMatch, body);
   assert.deepEqual(prMatch[1].split('\n'), [`- ${expected}`], 'exactly one single-line alert bullet in PR body');
+});
+
+// ── Brick S1: commit/bytes binding, verified --pr base, reviewer CLI hard stop, nudges ─────────────────
+
+test('S1: fresh --pr against an empty remote (no origin/main) stops before Claude or Codex; unpushed local main is refused too', () => {
+  const s = setup();
+  const remote = path.join(s.base, 'remote.git');
+  s.g(['init', '-q', '--bare', remote], s.base);
+  s.g(['remote', 'add', 'origin', remote]);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/empty-remote', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /--pr requires a verified origin\/main ref/);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['branch', '--list', 'feat/empty-remote']), '');
+  assert.equal(fs.existsSync(s.logFile), false);
+
+  // origin/main exists, but local main carries an unpushed (never reviewed) commit → refused before Round 1.
+  s.g(['push', '-q', '-u', 'origin', 'main']);
+  s.g(['commit', '-q', '--allow-empty', '-m', 'local-only unreviewed commit']);
+  const ahead = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/ahead', '--sandbox', 'none', '--pr', '--no-sync');
+  assert.equal(ahead.status, 1, ahead.stdout + ahead.stderr);
+  assert.match(ahead.stderr, /--pr refused: feat\/ahead already has 1 pre-existing unreviewed outgoing commit\(s\) vs origin\/main/);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['branch', '-r']), 'origin/main', 'nothing pushed');
+});
+
+test('S1: a pre-commit hook that rewrites + re-stages an approved file → APPROVED_STATE_CHANGED, zero push, zero PR', () => {
+  const s = setup();
+  const remote = s.addRemote();
+  const hook = path.join(s.repo, '.git', 'hooks', 'pre-commit');
+  fs.writeFileSync(hook, `#!/bin/sh\necho "hook-injected" >> README.md\ngit add README.md\n`, { mode: 0o755 });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hooked', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 1);
+  assert.equal(s.count('gh'), 0);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'APPROVED_STATE_CHANGED');
+  assert.equal(entry.issue, 'committed tree differs from approved bytes (pre-commit hook modified files after review) — aborting push');
+  assert.notEqual(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/hooked'], { cwd: remote, encoding: 'utf8' }).status, 0,
+    'remote branch never created');
+  assert.match(res.stdout, /^NOW {4}APPROVED_STATE_CHANGED/m);
+});
+
+test('S1: approved bytes changed after the pre-PR hash check but before staging → APPROVED_STATE_CHANGED, zero commit/push/PR', () => {
+  const s = setup();
+  const remote = s.addRemote();
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realGit, 'real git found on PATH');
+  const shimDir = path.join(s.base, 'git-shim');
+  fs.mkdirSync(shimDir);
+  const marker = path.join(shimDir, 'fired');
+  // `git` shim: right before the runner stages the approved paths on the REAL index (no GIT_INDEX_FILE), swap README.md bytes once.
+  fs.writeFileSync(
+    path.join(shimDir, 'git'),
+    `#!${NODE}\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst { spawnSync } = require('node:child_process');\n` +
+      `const args = process.argv.slice(2);\n` +
+      `if (!process.env.GIT_INDEX_FILE && args.includes('add') && args.includes('-A') && args.includes('README.md') && !fs.existsSync(${JSON.stringify(marker)})) {\n` +
+      `  fs.writeFileSync(${JSON.stringify(marker)}, '1');\n` +
+      `  fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'swapped after review\\n');\n` +
+      `}\n` +
+      `const r = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });\n` +
+      `process.exit(r.status ?? 1);\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(path.join(shimDir, 'package.json'), '{"type":"commonjs"}\n');
+  s.env.PATH = `${shimDir}${path.delimiter}${s.env.PATH}`;
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/swapped', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.ok(fs.existsSync(marker), 'the swap fired between the hash check and staging');
+  assert.equal(s.count('codex'), 1);
+  assert.equal(s.count('gh'), 0);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'APPROVED_STATE_CHANGED');
+  assert.equal(entry.issue, 'staged bytes differ from the reviewed snapshot (unstaged again) — nothing committed or pushed');
+  assert.equal(s.g(['rev-list', '--count', 'main..feat/swapped']), '0', 'nothing committed');
+  assert.equal(s.g(['diff', '--cached', '--name-only']), '', 'index unstaged again');
+  assert.notEqual(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/swapped'], { cwd: remote, encoding: 'utf8' }).status, 0,
+    'remote branch never created');
+});
+
+test('S1: sync Milestone Audit nudge treats an unreadable .handoff/ as "no audit record" and still exits 0', { skip: process.getuid?.() === 0 }, () => {
+  const s = setup();
+  for (let i = 0; i < 14; i++) s.g(['commit', '-q', '--allow-empty', '-m', `chore ${i}`]); // 15 commits total
+  const handoff = path.join(s.repo, '.handoff');
+  fs.mkdirSync(handoff, { recursive: true });
+  fs.writeFileSync(path.join(handoff, 'audits.jsonl'), `${JSON.stringify({ commit: s.g(['rev-parse', 'HEAD']) })}\n`);
+  fs.chmodSync(handoff, 0o000);
+  try {
+    const res = s.cli('sync', s.repo);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /^SYNC {3}main at /m);
+    assert.match(res.stdout, /^INFO {4}Milestone Audit due \(15 commits since last cross-model sweep\)/m, 'falls back to git history');
+  } finally {
+    fs.chmodSync(handoff, 0o755);
+  }
+});
+
+test('S1: HEAD must stay put even without lock_tests — a Builder commit stops the run before Codex', () => {
+  const s = setup({
+    claude: `const { execFileSync } = require('node:child_process');
+fs.appendFileSync('README.md', 'committed by builder\\n');
+execFileSync('git', ['commit', '-q', '-am', 'builder self-commit']);`,
+  });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/self-commit', '--sandbox', 'none', '--max-rounds', '2');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /^FAIL {4}HEAD\/branch moved during run/m);
+  assert.equal(s.count('claude'), 1);
+  assert.equal(s.count('codex'), 0);
+  assert.equal(s.runs()[0].verdict, 'NEEDS_HUMAN');
+});
+
+test('S1: claude auth-expiry warning on Builder stderr → non-blocking WARN line; run still PASSes', () => {
+  const s = setup({
+    claude: `process.stderr.write('Your sign-in can end soon (valid until 2026-12-20). Run claude auth login.\\n');\n${BODIES.claudeEdit}`,
+  });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/auth-warn', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^WARN {4}claude auth expires soon — run 'claude auth login' before unattended queues\.$/m);
+  assert.equal(s.runs()[0].verdict, 'PASS');
+});
+
+test('S1: sync Milestone Audit nudge — silent < 15 commits, INFO at ≥ 15 since last sweep, resets on an audit commit or audits.jsonl', () => {
+  const nudgeRe = /^INFO {4}Milestone Audit due \((\d+) commits since last cross-model sweep\) — consider a blind Astra \+ Fable 5\.2 read-only sweep before release\.$/m;
+  const s = setup();
+  for (let i = 0; i < 13; i++) s.g(['commit', '-q', '--allow-empty', '-m', `chore ${i}`]);
+  const small = s.cli('sync', s.repo); // 14 commits total
+  assert.equal(small.status, 0, small.stdout + small.stderr);
+  assert.doesNotMatch(small.stdout, /Milestone Audit due/);
+
+  s.g(['commit', '-q', '--allow-empty', '-m', 'chore 13']); // 15 total, never audited
+  const due = s.cli('sync', s.repo);
+  assert.equal(due.status, 0, due.stdout + due.stderr);
+  assert.equal(due.stdout.match(nudgeRe)?.[1], '15');
+  assert.equal(s.g(['status', '--porcelain']), '', 'read-only');
+
+  s.g(['commit', '-q', '--allow-empty', '-m', 'docs: P000-v2-009 Milestone Audit sweep']);
+  for (let i = 0; i < 14; i++) s.g(['commit', '-q', '--allow-empty', '-m', `post ${i}`]);
+  assert.doesNotMatch(s.cli('sync', s.repo).stdout, /Milestone Audit due/, '14 since the audit commit → silent');
+  s.g(['commit', '-q', '--allow-empty', '-m', 'post 14']);
+  assert.equal(s.cli('sync', s.repo).stdout.match(nudgeRe)?.[1], '15');
+
+  // A newer .handoff/audits.jsonl entry wins over git history.
+  const sweep = s.g(['rev-parse', 'HEAD~2']);
+  fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'audits.jsonl'), `${JSON.stringify({ commit: sweep, models: ['astra', 'fable-5.2'] })}\n`);
+  assert.equal(checkMilestoneAuditDue(s.repo), null);
+  assert.deepEqual(checkMilestoneAuditDue(s.repo, { threshold: 2 }), { commits: 2 });
+  assert.doesNotMatch(s.cli('sync', s.repo).stdout, /Milestone Audit due/);
+});
+
+test('S1: a deliberately force-added harmless ignored file passes --pr without APPROVED_STATE_CHANGED', () => {
+  const s = setup({
+    claude: `const { execFileSync } = require('node:child_process');
+fs.writeFileSync('ignored-fixture.txt', 'reviewed force-added content\\n');
+execFileSync('git', ['add', '-f', 'ignored-fixture.txt']);`,
+  });
+  s.addRemote();
+  fs.appendFileSync(path.join(s.repo, '.gitignore'), '\nignored-fixture.txt\n');
+  s.g(['add', '.gitignore']);
+  s.g(['commit', '-q', '-m', 'ignore fixture rule']);
+  s.g(['push', '-q', 'origin', 'main']);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/force-added', '--sandbox', 'none', '--pr', '--no-sync');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.ok(entry.commit_sha && entry.commit_sha.length === 40);
+  const files = s.g(['show', '--name-only', '--format=', entry.commit_sha]).split('\n').filter(Boolean);
+  assert.ok(files.includes('ignored-fixture.txt'), `force-added file preserved in commit: ${files.join(', ')}`);
 });

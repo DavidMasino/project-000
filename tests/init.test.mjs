@@ -575,6 +575,25 @@ test('check fails (never silently passes) when git cannot run or the repo is bro
   assert.match(res.stdout, /FAIL {2}Git error — cannot verify tracked files/);
 });
 
+test('check fails closed on a symlinked AGENTS.md or .gitignore (never reads outside the repo)', () => {
+  const outside = tmp();
+  for (const name of ['AGENTS.md', '.gitignore']) {
+    const dir = freshProject();
+    const ext = path.join(outside, `outside-${name}`);
+    fs.copyFileSync(path.join(dir, name), ext);
+    fs.rmSync(path.join(dir, name));
+    fs.symlinkSync(ext, path.join(dir, name));
+    for (const extra of [[], ['--strict']]) {
+      const res = run('check', dir, ...extra);
+      assert.equal(res.status, 1, `${name} ${extra}: ${res.stdout}`);
+      assert.match(res.stdout, /RESULT: FAIL/);
+    }
+    const res = run('check', dir);
+    if (name === 'AGENTS.md') assert.match(res.stdout, /FAIL {2}Layer 1 files present — missing: AGENTS\.md/);
+    else assert.match(res.stdout, /FAIL {2}\.gitignore exists — missing or not a regular file/);
+  }
+});
+
 // --- init --github (mock gh via PROJECT000_GH_BIN; isolated git config; zero network) ---
 
 function ghSandbox() {
@@ -694,9 +713,124 @@ test('init --github fails cleanly on bad flags, existing origin, staged secrets,
 
   assert.deepEqual(calls(), [], 'zero gh calls on every failure path');
 
+  // Secret bytes must never reach .git/objects: a top-level .env AND one appearing via a separate nested path are rejected
+  // by name BEFORE any staging, so no blob holding the secret is ever written.
+  const SECRET = 'S1_SECRET_CANARY_7f3a9c';
+  const canary = tmp();
+  fs.writeFileSync(path.join(canary, '.gitignore'), 'node_modules/\n');
+  fs.writeFileSync(path.join(canary, '.env'), `TOKEN=${SECRET}\n`);
+  fs.mkdirSync(path.join(canary, 'config'));
+  fs.writeFileSync(path.join(canary, 'config', '.env.local'), `TOKEN=${SECRET}-nested\n`);
+  const canaryRes = runWith(CLI, ['init', canary, '--name', 'Canary App', '--github'], env);
+  assert.equal(canaryRes.status, 1, canaryRes.stdout + canaryRes.stderr);
+  assert.match(canaryRes.stderr, /refusing to commit protected files \(\.env \/ \.handoff\/\): .*\.env/);
+  assert.match(canaryRes.stderr, /config\/\.env\.local/);
+  assert.equal(gitOut(canary, ['rev-list', '--objects', '--all'], env).trim(), '', 'no reachable objects');
+  assert.equal(gitOut(canary, ['diff', '--cached', '--name-only'], env).trim(), '', 'nothing staged');
+  const objDir = path.join(canary, '.git', 'objects');
+  for (const sub of fs.readdirSync(objDir).filter((d) => /^[0-9a-f]{2}$/.test(d))) {
+    for (const obj of fs.readdirSync(path.join(objDir, sub))) {
+      const body = zlib.inflateSync(fs.readFileSync(path.join(objDir, sub, obj))).toString('latin1');
+      assert.ok(!body.includes(SECRET), `secret blob found in .git/objects/${sub}/${obj}`);
+    }
+  }
+  assert.deepEqual(calls(), [], 'zero gh calls on the canary path');
+
   const missing = runWith(CLI, ['init', tmp(), '--name', 'No Gh', '--github'], { ...env, PROJECT000_GH_BIN: '/nonexistent/gh' });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /gh CLI not found/);
+});
+
+test('init --github: a .env appearing AFTER git reports the candidate list is never staged or written to .git/objects', () => {
+  const { env, calls } = ghSandbox();
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realGit, 'real git found on PATH');
+  const shimDir = tmp();
+  const marker = path.join(shimDir, 'status-seen');
+  const SECRET = 'S1_RACE_CANARY_b81e44';
+  // `git` shim: passes every call through; right after `status --porcelain` returns, drops a top-level .env and a
+  // nested config/.env.local into the target — exactly the window between candidate listing and staging.
+  fs.writeFileSync(
+    path.join(shimDir, 'git'),
+    `#!${process.execPath}\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst { spawnSync } = require('node:child_process');\n` +
+      `const args = process.argv.slice(2);\n` +
+      `const r = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });\n` +
+      `if (args.includes('status') && args.includes('--porcelain')) {\n` +
+      `  fs.writeFileSync(path.join(process.cwd(), '.env'), 'TOKEN=${SECRET}\\n');\n` +
+      `  fs.mkdirSync(path.join(process.cwd(), 'config'), { recursive: true });\n` +
+      `  fs.writeFileSync(path.join(process.cwd(), 'config', '.env.local'), 'TOKEN=${SECRET}-nested\\n');\n` +
+      `  fs.writeFileSync(${JSON.stringify(marker)}, '1');\n` +
+      `}\n` +
+      `process.exit(r.status ?? 1);\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(path.join(shimDir, 'package.json'), '{"type":"commonjs"}\n');
+  const raceEnv = { ...env, PATH:`${shimDir}${path.delimiter}${env.PATH}` };
+  const target = tmp();
+  fs.writeFileSync(path.join(target, '.gitignore'), 'node_modules/\n'); // pre-existing .gitignore without .env rules
+  const res = runWith(CLI, ['init', target, '--name', 'Race App', '--github'], raceEnv);
+  assert.ok(fs.existsSync(marker), 'the shim fired after candidate listing');
+  assert.ok(fs.existsSync(path.join(target, '.env')), 'canary appeared mid-flow');
+  // Staging really ran: the vetted files were committed, the late canaries were not.
+  assert.equal(spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: target, env }).status, 0, res.stdout + res.stderr);
+  const tracked = gitOut(target, ['ls-files'], env).split('\n').filter(Boolean);
+  assert.ok(tracked.includes('AGENTS.md'), `vetted files staged + committed: ${tracked.join(', ')}`);
+  assert.ok(!tracked.some((p) => /(^|\/)\.env/.test(p)), `no .env tracked: ${tracked.join(', ')}`);
+  // Zero secret blobs anywhere in the object store — reachable OR unreachable (all loose objects, no packs).
+  const objDir = path.join(target, '.git', 'objects');
+  assert.deepEqual(fs.readdirSync(path.join(objDir, 'pack')).filter((f) => f.endsWith('.pack')), [], 'no packfiles to hide objects in');
+  let scanned = 0;
+  for (const sub of fs.readdirSync(objDir).filter((d) => /^[0-9a-f]{2}$/.test(d))) {
+    for (const obj of fs.readdirSync(path.join(objDir, sub))) {
+      const body = zlib.inflateSync(fs.readFileSync(path.join(objDir, sub, obj))).toString('latin1');
+      assert.ok(!body.includes(SECRET), `secret blob found in .git/objects/${sub}/${obj}`);
+      scanned++;
+    }
+  }
+  assert.ok(scanned > 0, 'object store was populated by staging');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(calls().length, 1, 'gh repo create ran once on the vetted commit');
+});
+
+test('init --github: a vetted file swapped into a directory containing .env before staging is rejected with ZERO secret blobs in .git/objects', () => {
+  const { env, calls } = ghSandbox();
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  const shimDir = tmp();
+  const marker = path.join(shimDir, 'dir-swap-done');
+  const SECRET = 'S1_DIR_SWAP_CANARY_99f01a';
+  fs.writeFileSync(
+    path.join(shimDir, 'git'),
+    `#!${process.execPath}\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst { spawnSync } = require('node:child_process');\n` +
+      `const args = process.argv.slice(2);\n` +
+      `const r = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });\n` +
+      `if (args.includes('status') && args.includes('--porcelain') && !fs.existsSync(${JSON.stringify(marker)})) {\n` +
+      `  const p = path.join(process.cwd(), 'notes.txt');\n` +
+      `  fs.rmSync(p, { force: true });\n` +
+      `  fs.mkdirSync(p);\n` +
+      `  fs.writeFileSync(path.join(p, '.env'), 'SECRET=${SECRET}\\n');\n` +
+      `  fs.writeFileSync(${JSON.stringify(marker)}, '1');\n` +
+      `}\n` +
+      `process.exit(r.status ?? 1);\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(path.join(shimDir, 'package.json'), '{"type":"commonjs"}\n');
+  const raceEnv = { ...env, PATH: `${shimDir}${path.delimiter}${env.PATH}` };
+  const target = tmp();
+  fs.writeFileSync(path.join(target, '.gitignore'), 'node_modules/\n');
+  fs.writeFileSync(path.join(target, 'notes.txt'), 'harmless text\n');
+  const res = runWith(CLI, ['init', target, '--name', 'Dir Swap App', '--github'], raceEnv);
+  assert.ok(fs.existsSync(marker), 'dir-swap shim fired after candidate listing');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /refusing to stage directory or non-file path \(notes\.txt\)/);
+  assert.equal(gitOut(target, ['diff', '--cached', '--name-only'], env).trim(), '', 'index reset clean');
+  assert.equal(calls().length, 0, 'zero gh calls');
+  const objDir = path.join(target, '.git', 'objects');
+  for (const sub of fs.readdirSync(objDir).filter((d) => /^[0-9a-f]{2}$/.test(d))) {
+    for (const obj of fs.readdirSync(path.join(objDir, sub))) {
+      const body = zlib.inflateSync(fs.readFileSync(path.join(objDir, sub, obj))).toString('latin1');
+      assert.ok(!body.includes(SECRET), `secret blob leaked into .git/objects/${sub}/${obj}`);
+    }
+  }
 });
 
 test('init --github on an existing repo refuses to push protected files in HEAD or history (zero gh calls)', () => {

@@ -20,6 +20,13 @@ after(() => {
 const APPROVE = `VERDICT: APPROVE
 PLAN_CORE_IDEA: The core idea solves the right problem cleanly.
 PLAN_BLIND_SPOTS: None
+PLAN_SCOPE_GAPS: None
+ACCEPTANCE_CRITERIA:
+- README.md gains the planned thing.`;
+
+const APPROVE_NO_CRITERIA = `VERDICT: APPROVE
+PLAN_CORE_IDEA: The core idea solves the right problem cleanly.
+PLAN_BLIND_SPOTS: None
 PLAN_SCOPE_GAPS: None`;
 
 const REVISE = `**VERDICT: REVISE**
@@ -175,8 +182,8 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   assert.match(fs.readFileSync(s.md, 'utf8'), /# 15-Second Plan Check Card[\s\S]*\*\*Verdict:\*\* APPROVE[\s\S]*## Full Codex Review/);
   const [entry] = s.reviews();
   assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers', 'acceptance_criteria']);
-  assert.deepEqual(entry.acceptance_criteria, []);
-  assert.doesNotMatch(fs.readFileSync(s.md, 'utf8'), /Acceptance Rubric/);
+  assert.deepEqual(entry.acceptance_criteria, ['README.md gains the planned thing.']);
+  assert.match(fs.readFileSync(s.md, 'utf8'), /## Acceptance Rubric \(Fail-Closed\)\n- README\.md gains the planned thing\./);
   assert.match(prompt, /ACCEPTANCE_CRITERIA:\n- <concrete checkable criterion 1>/);
   assert.match(prompt, /If REVISE: then `BLOCKERS:` followed by at most 3 numbered concrete blockers/);
   assert.equal(entry.verdict, 'APPROVE');
@@ -269,6 +276,21 @@ test('PLAN_REVIEW_ERROR: garbage output or non-zero codex exit fails closed (exi
   assert.deepEqual(s.reviews().map((r) => r.verdict), ['PLAN_REVIEW_ERROR', 'PLAN_REVIEW_ERROR']);
 });
 
+test('APPROVE with 0 ACCEPTANCE_CRITERIA fails closed as PLAN_REVIEW_ERROR (exit 1, human + --json + log)', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = APPROVE_NO_CRITERIA;
+  const human = s.cli(s.repo);
+  assert.equal(human.status, 1, human.stdout + human.stderr);
+  assert.match(human.stdout, /Verdict {6}PLAN_REVIEW_ERROR/);
+  assert.match(human.stdout, /ISSUE {2}plan review returned VERDICT: APPROVE with 0 ACCEPTANCE_CRITERIA \(fail-closed\)/);
+  const json = s.cli(s.repo, '--json');
+  assert.equal(json.status, 1);
+  const obj = JSON.parse(json.stdout);
+  assert.equal(obj.verdict, 'PLAN_REVIEW_ERROR');
+  assert.deepEqual(obj.acceptance_criteria, []);
+  assert.deepEqual(s.reviews().map((r) => r.verdict), ['PLAN_REVIEW_ERROR', 'PLAN_REVIEW_ERROR']);
+});
+
 test('guards: unborn repo, symlinked target, symlinked / .env brief, symlinked plan-review.md → exit 1, zero codex calls', () => {
   const unborn = setup({ commit: false });
   const u = unborn.cli(unborn.repo);
@@ -338,7 +360,7 @@ test('parseAcceptanceCriteria: bullets parsed + capped at 5, stops before number
   assert.equal(parseAcceptanceCriteria(`**ACCEPTANCE_CRITERIA:**\n- ${'x'.repeat(300)}`)[0].length, 240);
   assert.deepEqual(parseAcceptanceCriteria('## Acceptance Rubric (Fail-Closed)\n- a\n- b\nPLAN_SCOPE_GAPS: None\n- c'), ['a', 'b']);
   assert.deepEqual(parseAcceptanceCriteria('ACCEPTANCE_CRITERIA:\n1. numbered is never a criterion\n- b'), []);
-  assert.deepEqual(parseAcceptanceCriteria(APPROVE), []);
+  assert.deepEqual(parseAcceptanceCriteria(APPROVE_NO_CRITERIA), []);
   assert.deepEqual(parseAcceptanceCriteria(REVISE), []);
   assert.deepEqual(parseAcceptanceCriteria(undefined), []);
 });

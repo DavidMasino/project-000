@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runDoctorChecks, FIXES } from '../lib/doctor.mjs';
+import { runDoctorChecks, FIXES, detectClaudeAuthExpiry } from '../lib/doctor.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -179,6 +179,27 @@ test('[target-dir]: PASS on fresh project, WARN on empty dir, refuses symlink', 
   assert.equal(s.status, 1);
   assert.match(s.stderr, /ERROR {2}target is a symlink/);
   assert.equal(s.stdout, '');
+});
+
+test('claude auth-expiry warning on --version → WARN claude_auth with date + login fix; detectClaudeAuthExpiry unit', () => {
+  assert.deepEqual(detectClaudeAuthExpiry('Heads up: your sign-in can end soon — valid until 2026-12-20.'), { date: '2026-12-20' });
+  assert.deepEqual(detectClaudeAuthExpiry('Please run claude auth login to refresh.'), { date: null });
+  assert.equal(detectClaudeAuthExpiry('1.2.3 (Claude Code)'), null);
+  assert.equal(detectClaudeAuthExpiry(undefined), null);
+
+  const dir = tmp();
+  const warnClaude = fake(dir, 'claude', `console.log('1.2.3 (Claude Code fake)');
+process.stderr.write('Note: your sign-in can end before long (valid until 2026-12-20). Run claude auth login to renew.\\n');`);
+  const env = fakeEnv({ extra: { PROJECT000_CLAUDE_BIN: warnClaude } });
+  const r = doctor([], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /WARN {2}claude_auth +claude auth expires soon \(2026-12-20\) — run 'claude auth login' before unattended queues/);
+  assert.ok(r.stdout.includes('claude_auth: Run: claude auth login'));
+  const auth = byId(JSON.parse(doctor(['--json'], env).stdout), 'claude_auth');
+  assert.equal(auth.status, 'WARN');
+  assert.equal(auth.required, false);
+  assert.equal(auth.fix, 'Run: claude auth login');
+  assert.equal(byId(JSON.parse(doctor(['--json'], fakeEnv()).stdout), 'claude_auth'), undefined, 'no warning → no extra check');
 });
 
 test('invalid arguments → exit 1 with ERROR', () => {
