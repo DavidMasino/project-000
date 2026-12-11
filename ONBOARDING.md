@@ -108,7 +108,7 @@ What each line does in plain English:
 
 ```text
 ~/code/project-000/                         ← Created right now by `git clone` (the OS tool — leave it alone except `git pull`)
-├── bin/ & lib/                             ← The 13-command `project000` CLI, Switchboard & Mission Studio
+├── bin/ & lib/                             ← The 14-command `project000` CLI, Switchboard & Mission Studio
 ├── project-template/                       ← The canonical 12-file starter kit stamped by `init` & `upgrade`
 ├── srt/                                    ← Safe OS sandbox runtime config
 ├── presets/ & tests/                       ← Word v3.1 workbook presets & automated test suite
@@ -299,7 +299,7 @@ Before touching a single file, Git branch, or `project000 init`, Antigravity run
 | Stage | Checkpoint | What happens | Can you pause & ask questions? | Can it edit app code? |
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 1 · Lock the OS (~5 min)** | **1 · Read-Only Project Audit** | 100% read-only inspection of your code, Git/GitHub state, `.gitignore`/`.env` safety, old `CLAUDE.md`/`AGENTS.md` collisions, `doctor`, and `init --dry-run` | Yes — anytime | **No** |
-| **Stage 1 · Lock the OS** | **2 · Safe Foundation** | Protects `.env` in `.gitignore` FIRST → checks tracked/staged filenames for `.env`/`.handoff/` before initializing Git or snapshotting uncommitted work → if connecting GitHub, also scans Git history filenames (stops if found!) before pushing to a private repo | Yes — anytime | **No** |
+| **Stage 1 · Lock the OS** | **2 · Safe Foundation** | Protects `.env` in `.gitignore` FIRST → checks filenames on disk (and if `.git` already exists, checks tracked/staged filenames via `git ls-files` / `git diff --cached`) for `.env`/`.handoff/` before initializing Git or snapshotting uncommitted work → if connecting GitHub, also scans Git history filenames (stops if found!) before pushing to a private repo | Yes — anytime | **No** |
 | **Stage 1 · Lock the OS** | **3 · Install & Register** | Saves custom rules from old `CLAUDE.md`/`AGENTS.md` → moves colliding files to `archive/` (never deletes) → runs `project000 init .` → places custom rules in `<!-- PROJECT-SPECIFIC -->` → fills `STATUS`/`TASKS`/`DECISIONS` → runs `project000 register .` → **`project000 check . --strict` PASS** | Yes — anytime | **No** *(any bug/feature idea is parked for Checkpoint 5!)* |
 | **Stage 2 · Deepen & Ship** | **4 · Deep Workbook** | Co-authors an investor-grade `WORKBOOK.md` tailored to your project → reviews with you → exports Light & Dark `.docx` (`project000 workbook . --both`) → commits finished setup files after your GO so `git status` is clean | **Yes — open discussion & reshaping** | Docs/Workbook only |
 | **Stage 2 · Deepen & Ship** | **5 · First Real Run** | Picks 1 small task (or your parked idea) → writes `.handoff/builder.md` → optional `plan-review` → `project000 run .` → 30-Second Learning Card → merge & `sync` | **Yes — full control** | **Yes** *(Builder builds, Codex reviews, you give Final GO!)* |
@@ -317,7 +317,7 @@ You are my Architect and Guided Onboarding Copilot. This is an EXISTING project 
 HOW WE WILL WORK TOGETHER (FOLLOW STRICTLY):
 1. Guide me ONE checkpoint at a time through these exact 5 checkpoints — never skip ahead, never combine checkpoints, and NEVER write, move, commit, or run state-changing commands until I explicitly reply GO for that checkpoint:
    - Checkpoint 1 · Read-Only Audit & Safety Check (100% read-only)
-   - Checkpoint 2 · Safe Foundation (.gitignore secrets first → verify tracked and staged filenames via `git ls-files` and `git diff --cached --name-only` contain no `.env`/`.env.*`/`.handoff/` before any `git init` or baseline snapshot commit → if I chose GitHub, also scan full Git history filenames via `git log --all --pretty=format: --name-only` and STOP if any match before creating/pushing a private GitHub repo)
+   - Checkpoint 2 · Safe Foundation (.gitignore secrets first → verify no unignored `.env`/`.env.*`/`.handoff/` files on disk before any `git init`, and if `.git` already exists also check `git ls-files` and `git diff --cached --name-only` before any baseline snapshot commit → if I chose GitHub, also scan full Git history filenames via `git log --all --pretty=format: --name-only` and STOP if any match before creating/pushing a private GitHub repo)
    - Checkpoint 3 · Clean OS Install (extract custom rules from old CLAUDE.md/AGENTS.md → move colliding old AI files & dead clutter to archive/ without deleting anything → run `project000 init . --name "My Existing App"` → preserve custom rules inside <!-- PROJECT-SPECIFIC --> blocks → fill STATUS.md, TASKS.md, DECISIONS.md → run `project000 register .` → verify `project000 check . --strict` passes)
    - Checkpoint 4 · Deep Investor-Grade WORKBOOK.md (co-author a deep, project-specific living blueprint covering architecture, engine flow, decisions, risks, and roadmap — review every section with me first, export Light & Dark Word files via `project000 workbook . --both`, then commit the finished onboarding files after my GO and confirm `git status --porcelain` is empty before Checkpoint 5)
    - Checkpoint 5 · First Real Task Loop (pick 1 small real task, write `.handoff/builder.md`, run optional `plan-review`, run `project000 run .` after my GO, walk me through the 30-Second Learning Card, and merge/sync)
@@ -392,7 +392,7 @@ Three simple everyday moments once you're up and running:
 
 ### A. After You Merge a PR on GitHub → Auto-Sync Your Mac (`project000 sync`)
 
-After every PR opens, your Architect always hands you a **1-click copy-paste `merged` reply box**. Once you click **Merge** on GitHub (from your Mac or phone), just paste `merged` in Antigravity — your Architect automatically runs `project000 sync` to pull the merged code back to your Mac, clean up the finished feature branch, and leave `main` spotless for your next task. *(Prefer running it yourself in Terminal?)*
+After every PR opens, your Architect always hands you a **1-click copy-paste `merged` reply box**. Once you click **Merge pull request** on GitHub *(use a standard merge commit rather than Squash-merge so `git branch --merged` can auto-prune your local branch cleanly)*, just paste `merged` in Antigravity — your Architect automatically runs `project000 sync` to pull the merged code back to your Mac, clean up the finished feature branch, and leave `main` spotless for your next task. *(Prefer running it yourself in Terminal?)*
 
 ```bash
 project000 sync
@@ -471,7 +471,7 @@ The **3 Anti-Hypnosis Guardrails** prevent endless plan debates:
 
 ### The 3 Gears (Always One Simple Command)
 
-You never have to memorize long Terminal flags. When you approve a task, **your Architect automatically puts a small 4-line header (YAML frontmatter) at the top of `.handoff/builder.md`** — so running Gear 1 is always the exact same 4 words (`project000 run . --pr`). *(Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`; any flag you type manually still wins.)*
+You never have to memorize long Terminal flags. When you approve a task, **your Architect automatically puts a small header (YAML frontmatter) at the top of `.handoff/builder.md`** — so running Gear 1 is always the exact same 4 words (`project000 run . --pr`). *(Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`, `lock_tests`, `step_timeout`; any flag you type manually still wins.)*
 
 ```markdown
 ---
@@ -492,7 +492,7 @@ max_rounds: 2
 - **GitHub Mode finish:** Read the **30-Second Learning Card** on the PR → merge on GitHub → paste `merged` in Antigravity (`project000 sync`).
 - **Local-Only Mode finish:** Without `--pr`, a passing Gear 1 run (or Gear 2 local pass, which stops after the first PASS so nothing commits behind your back) leaves verified changes uncommitted on the feature branch. Read the **30-Second Learning Card**, then tell your Architect `GO commit & merge into main` before starting the next local brief. *(Gear 3 `--mission-branch` commits each passing step onto the mission branch locally.)*
 - **If a run fails:** Read saved blockers straight off disk with `project000 logs . --failures`, and run `project000 kaizen .` weekly (100% read-only, zero LLM spend) to see your funnel, crew pairing score (`Builder → Reviewer`), repeated mistakes, and 30-day rule-pruning alerts.
-- **Hard Circuit Breaker & Watchdog:** Every run follows a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Single-Pass Build Review**). By default, it enforces **Max 2 Attempts** (stopping cleanly on `NEEDS_HUMAN`) and kills hanging Builder/check/test/Reviewer process groups automatically (`--step-timeout`, default `20m`).
+- **Hard Circuit Breaker & Watchdog:** Every run follows a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Single-Pass Build Review**). By default, it enforces **Max 2 Attempts** (`--max-rounds`, default `2`, hard cap `3`, stopping cleanly on `NEEDS_HUMAN`) and kills hanging Builder/check/test/Reviewer process groups automatically (`--step-timeout`, default `20m`). Note: `srt` sandboxes Step 2 (`project000 check` and `--test-cmd`) and falls back to `none` if `srt` isn't installed yet.
 - **Anti-Chaos Cap (Max 2 Lanes):** Today's Gear 2 runs queued tasks cleanly one by one in filename order so branches never collide, and our strict OS cap is **never more than 2 parallel lanes** — keeping diffs conflict-free and your review load sharp instead of burying you in "zombie PRs."
 
 ---
@@ -520,6 +520,6 @@ To make your Reviewer model stick across Terminal restarts, add `export PROJECT0
 
 ---
 
-## 8. Coming Next — Mission Studio (Visual Cockpit)
+## 8. Local Preview — Mission Studio (Visual Cockpit)
 
-Prefer visual buttons over Terminal? **Mission Studio** (our visual cockpit that runs 100% locally on your Mac for launching Gear 1/2/3 runs, reviewing Cycles & Weeks, and tracking OS updates across projects) is currently in final UX polish and will be available here as soon as it's ready.
+Prefer visual buttons over Terminal? **Mission Studio** (`project000 studio` — our local visual cockpit on `127.0.0.1` for launching Gear 1/2/3 runs, reviewing Cycles & Weeks, and tracking OS updates across projects) ships as a local preview today and is currently in final UX polish (`T06.7`).

@@ -35,12 +35,12 @@
 Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped in multi-round review pressure. Project 000 puts the guardrails in **code**, not wishes:
 
 1. **No context bloat or dead links:** Always-on Layer 1 files are hard-capped at **200 lines** and checked for dead file paths (`project000 check --strict`, Context-Rot Detector `arXiv:2606.09090`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
-2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Build Review · Max 2 Attempts** in code — a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Build Review**) that stops cleanly for human decision (`NEEDS_HUMAN`) instead of looping forever.
+2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Build Review · Max 2 Attempts** by default (`--max-rounds`, default `2`, hard cap `3`) in code — a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Build Review**) that stops cleanly for human decision (`NEEDS_HUMAN`) instead of looping forever.
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
 4. **Cross-lab specialist seats & zero chat amnesia:** Our empirically tested production lineup uses **3 separate labs** (eliminating same-family self-preference bias, `arXiv:2604.06996` / `arXiv:2506.02592`): **Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-6.2 Astra (High) Reviewer** (`gpt-6.2-astra` caught **5/5** real bugs vs. **0/5** on our head-to-head A/B benchmark, and **86%** non-overlapping catches alongside Fable 5.2 in a blind dual-vendor repo audit — see `DECISIONS.md` `P000-v2-009`). Every run logs resolved models, rounds, verdicts, and blockers to `.handoff/runs.jsonl`, readable via `project000 logs --failures` and `project000 kaizen`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
-6. **Mission Studio & OS update alerts:** `project000 studio` opens a local visual cockpit on `127.0.0.1` *(currently in final UX polish)*, `project000 whats-new` shows OS releases your repo is behind on, and `project000 sync` prints a calm `INFO` nudge when `README.md` or `WORKBOOK.md` drifts >15 commits behind `main`.
-7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` and everything — `init`, `run`, `queue`, review, `kaizen`, logs — runs 100% locally with zero GitHub access.
+6. **Mission Studio (local preview) & proactive OS nudges:** `project000 studio` opens a local visual cockpit preview on `127.0.0.1` *(currently in final UX polish)*, `project000 whats-new` shows OS releases your repo is behind on, `project000 doctor` warns early on expiring Claude auth, and `project000 sync` prints calm `INFO` nudges when docs drift >15 commits or a Milestone Dual-Vendor Audit is due.
+7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` (and add `--no-sync` on `run`/`queue` if working offline in a repo that already has a GitHub `origin`) and everything — `init`, `run`, `queue`, review, `kaizen`, logs — runs 100% locally with zero GitHub access.
 8. **Red-team the plan + fail-closed rubric:** `project000 plan-review` runs a 1-pass read-only Codex check on the brief, saves a **15-Second Plan Check Card**, and locks a **Fail-Closed Acceptance Rubric** (`arXiv:2607.17937`) enforced automatically during Build Review.
 9. **Opt-in OS upgrades + Weekly Kaizen:** `project000 upgrade` syncs Zone 1 OS rules while preserving `<!-- PROJECT-SPECIFIC -->` blocks (fail-closed on unwrapped custom sections), and `project000 kaizen` gives a zero-LLM-spend weekly funnel, `Builder → Reviewer` scorecard, repeated-mistake radar, and 30-day rule-pruning check (`arXiv:2510.19897`).
 
@@ -98,9 +98,9 @@ npm link
 
 ## Quickstart (`project000` v2.3.2 CLI — all 14 commands)
 
-> **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below to run 100% locally with zero GitHub access.
+> **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below (and pass `--no-sync` to `run` / `queue` when offline in an already-connected GitHub repo) to run 100% locally with zero network or GitHub access.
 >
-> **Fixed 4-word Gear 1 command:** put `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, and `model_review` in YAML frontmatter at the top of `.handoff/builder.md`, then just run `project000 run . --pr` every time (explicit flags still win).
+> **Fixed 4-word Gear 1 command:** put `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`, `lock_tests`, and `step_timeout` in YAML frontmatter at the top of `.handoff/builder.md`, then just run `project000 run . --pr` every time (explicit flags still win).
 
 ```bash
 # 1. Check your machine & setup (node >= 22 + git required; gh, claude, codex, srt recommended)
@@ -192,7 +192,7 @@ project000 kaizen ../my-app
 
 ## Security & Hard Guardrails
 
-- **Secrets are human-only:** `.env` and `.env.*` are blocked from staging, PRs, `--brief` reads, and `srt` sandbox reads.
+- **Secrets & Step-2 Sandbox Boundary:** `.env` and `.env.*` are blocked from staging, Git objects (`init --github`), PRs, `--brief` reads, and `srt` sandbox reads. Note: `srt` sandboxes Step 2 (`project000 check` and `--test-cmd`, with caller-env isolation) and falls back to `(none)` if `srt` is not installed; the Builder itself (`claude -p`) runs outside `srt` under repo/branch/HEAD guards.
 - **Private by default:** `project000 init --github` ALWAYS creates a `--private` repository — you decide later if a project goes public.
 - **Symlink & tamper defense:** `init`, `run`, and `workbook` refuse symlinks (`lstatSync` + `O_NOFOLLOW`), and `run` hashes the working tree around Codex to abort on any reviewer tampering (`REVIEWER_TAMPER`).
 - **Max 2 Attempts & Process-Group Watchdog:** `project000 run` enforces `--max-rounds` (default `2`, max `3`) in code (`NEEDS_HUMAN`) and wraps Builder, Local Fence (`check` + `--test-cmd`), and Reviewer with a `SIGKILL` process-group watchdog (`--step-timeout`, default `20m`; unconfirmed cleanup hard-stops with `WATCHDOG_CLEANUP_FAILED`).

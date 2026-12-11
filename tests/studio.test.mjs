@@ -509,6 +509,70 @@ test('studio buildLaunchArgv: exact argv per gear, single-token free text, never
   }
 });
 
+const isPidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+};
+
+test('studio safety: POST /sync is 409 while a run is live; Stop terminates the Builder + nested worker process group promptly', { skip: process.platform === 'win32' }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const builderPidFile = path.join(base, 'builder.pid');
+  const workerPidFile = path.join(base, 'worker.pid');
+  const workerSrc = `const fs = require('node:fs'); process.on('SIGTERM', () => {}); fs.writeFileSync(${JSON.stringify(workerPidFile)}, String(process.pid)); setTimeout(() => {}, 60000);`;
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-hang', `const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+process.on('SIGTERM', () => {});
+fs.writeFileSync(${JSON.stringify(builderPidFile)}, String(process.pid));
+spawn(process.execPath, ['-e', ${JSON.stringify(workerSrc)}], { stdio: 'ignore' }).unref();
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '# Hang\nNever finishes.\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/studio-stop' }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+
+  let builderPid = null;
+  let workerPid = null;
+  try {
+    const ready = Date.now() + 15000;
+    while (Date.now() < ready && (!fs.existsSync(builderPidFile) || !fs.existsSync(workerPidFile))) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(fs.existsSync(builderPidFile) && fs.existsSync(workerPidFile), 'builder + nested worker started');
+    builderPid = Number(fs.readFileSync(builderPidFile, 'utf8'));
+    workerPid = Number(fs.readFileSync(workerPidFile, 'utf8'));
+    assert.equal(isPidAlive(builderPid) && isPidAlive(workerPid), true);
+
+    const sync = await call('POST', `/api/projects/${id}/sync`, { headers: MUT });
+    assert.equal(sync.status, 409);
+    assert.equal(sync.json.error, 'cannot sync while a run is in progress for this project');
+    assert.equal(g(['symbolic-ref', '--short', 'HEAD']), 'feat/studio-stop', 'sync never touched the live branch');
+
+    const cancel = await call('POST', `/api/projects/${id}/job/cancel`, { headers: MUT });
+    assert.equal(cancel.status, 200);
+    const gone = Date.now() + 8000;
+    let job = cancel.json.job;
+    while (Date.now() < gone && (isPidAlive(builderPid) || isPidAlive(workerPid) || job.status === 'running')) {
+      await new Promise((r) => setTimeout(r, 50));
+      job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+    }
+    assert.equal(isPidAlive(builderPid), false, 'Builder (ignores SIGTERM) killed via its process group');
+    assert.equal(isPidAlive(workerPid), false, 'nested worker killed too');
+    assert.notEqual(job.status, 'running');
+    assert.equal(job.cancelled, true);
+  } finally {
+    for (const pid of [workerPid, builderPid]) {
+      if (pid && isPidAlive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+      }
+    }
+  }
+});
+
 test('studio launch: CSRF, strict validation, real Gear 1 dry run to done, 409 while running, job API never leaks the child', async () => {
   const base = tmp();
   const env = studioEnv(base);

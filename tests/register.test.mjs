@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isSensitivePath, readRegistry, writeRegistry, hasRealAgentsMd, scanProjects } from '../lib/registry.mjs';
+import { isSensitivePath, readRegistry, writeRegistry, hasRealAgentsMd, scanProjects, isProject000AgentsMd } from '../lib/registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -111,6 +111,31 @@ test('register --dry-run previews register / scan / remove with zero registry wr
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, rx('WOULD REMOVE ', a));
   assert.equal(fs.readFileSync(config, 'utf8'), before);
+});
+
+test('register --scan / register: an unrelated repo with a bullet-only AGENTS.md is skipped / refused (zero writes)', () => {
+  const parent = tmp();
+  const a = initRepo(parent, 'alpha');
+  const other = path.join(parent, 'other-tool');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, 'AGENTS.md'), '- Use pnpm.\n- Run lint before commit.\n');
+
+  assert.equal(isProject000AgentsMd('- Use pnpm.\n'), false);
+  assert.equal(isProject000AgentsMd('# Project 000 — Operating Rules\n'), true);
+  assert.equal(isProject000AgentsMd('**OS Version:** v2.2\n'), true);
+  assert.equal(isProject000AgentsMd('**Parent OS:** Project 000 (`AGENTS.md`)\n'), true);
+  assert.equal(hasRealAgentsMd(real(other)), false);
+  assert.deepEqual(scanProjects(parent), { parent: real(parent), projects: [real(a)] });
+
+  const config = path.join(tmp(), 'studio-projects.json');
+  const env = envFor(config);
+  const r = cli(['register', other], env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /AGENTS\.md is not a Project 000 rules file/);
+  assert.equal(fs.existsSync(config), false, 'zero registry writes');
+  const scan = cli(['register', '--scan', parent], env);
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.deepEqual(projectsIn(config), [real(a)]);
 });
 
 test('register --scan: finds initialized repos 1 level deep; skips dot-dirs, symlinks, files, non-Project-000 dirs', () => {

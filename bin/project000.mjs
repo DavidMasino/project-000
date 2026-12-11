@@ -22,6 +22,15 @@ const TEMPLATE_MANIFEST = [
   'TASKS.md',
   'WORKBOOK.md',
 ];
+function readCliVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.3.2';
+  } catch (err) {
+    if (err.code === 'ENOENT') return '2.3.2';
+    throw err;
+  }
+}
+const CLI_VERSION = readCliVersion();
 const OS_VERSION = '2.2';
 const LAYER1 = ['AGENTS.md', 'PROFILE.md', 'STATUS.md', 'TASKS.md', 'GEMINI.md', 'CLAUDE.md'];
 const LAYER2 = ['SECURITY.md', 'DECISIONS.md'];
@@ -30,10 +39,10 @@ const GITIGNORE_REQUIRED = ['.env', '.env.*', '.handoff/'];
 const GIT_IGNORE_PROBES = ['.env', '.env.local', '.handoff/probe.md']; // synthetic paths, never created
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
-const HELP = `project000 — Project 000 v2.2 CLI
+const HELP = `project000 — Project 000 v${CLI_VERSION} CLI (OS v${OS_VERSION})
 
 Usage:
-  project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force] [--github] [--repo <slug>]
+  project000 init <target-dir> --name "<Project Name>" [--owner "<Owner Name>"] [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
   project000 run [target-dir] [--brief <file>] [--branch <feat/...>] [options]
   project000 plan-review [target-dir] [--brief <file>] [--model-review <m>] [--json] [--dry-run]
@@ -47,11 +56,13 @@ Usage:
   project000 whats-new [target-dir] [--json] [--all]
   project000 upgrade [target-dir] [--dry-run] [--force] [--all] [--json] [--name "<Project Name>"]
   project000 register [dir...] [--scan <parent-dir>] [--list] [--remove] [--dry-run] [--json]
+  project000 --version | -V
   project000 --help
 
 Commands:
-  init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name> and YYYY-MM-DD.
+  init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name>, <Owner Name>, and YYYY-MM-DD.
           Existing files are never overwritten unless --force is passed; symlinks are never followed.
+          --owner <name>          Owner name stamped into PROFILE.md (default "Human Owner").
           --dry-run makes zero filesystem writes.
           --github                Initialize Git (main) + create a PRIVATE GitHub repo via gh and push (never public).
           --repo <slug>           Optional GitHub repo slug (name or owner/name) used with --github.
@@ -63,12 +74,15 @@ Commands:
           repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
           [target-dir]            Repository root (default ".").
           --brief <file>          Approved Builder brief (default <target-dir>/.handoff/builder.md). Optional
-                                  frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review)
-                                  fills any flag not passed, so Gear 1 is one fixed command: project000 run . --pr
+                                  frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review,
+                                  lock_tests, step_timeout) fills any flag not passed, so Gear 1 is always:
+                                  project000 run . --pr
           --branch <name>         Feature branch (or brief branch:; main/master/HEAD forbidden).
           --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
-          --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2).
-          --sandbox <mode>        auto | srt | none (default auto).
+          --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2, hard cap 3).
+          --step-timeout <dur>    Watchdog SIGKILL timeout per step (default 20m; e.g. 10m, 900s, 30m).
+          --lock-tests            Fail closed if Builder or --test-cmd modifies any test file or moves HEAD.
+          --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd).
           --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD).
           --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW).
           --title <text>          Commit/PR title (default "chore: <branch>").
@@ -171,11 +185,24 @@ function lstatOrNull(p) {
   }
 }
 
+// Regular file and NOT a symlink (a symlinked rule file / .gitignore must fail closed in `check`).
 function isRegularFile(p) {
   try {
-    return fs.statSync(p).isFile();
+    const st = fs.lstatSync(p);
+    return !st.isSymbolicLink() && st.isFile();
   } catch {
     return false;
+  }
+}
+
+// O_NOFOLLOW read: a symlink swapped in after the lstat check fails with ELOOP instead of reading outside the repo.
+function readNoFollow(p) {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | O_NOFOLLOW);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`not a regular file: ${p}`);
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -208,6 +235,7 @@ function init(argv) {
       allowPositionals: true,
       options: {
         name: { type: 'string' },
+        owner: { type: 'string' },
         'dry-run': { type: 'boolean' },
         force: { type: 'boolean' },
         github: { type: 'boolean' },
@@ -221,6 +249,8 @@ function init(argv) {
   if (positionals.length !== 1) return fail('init requires exactly one <target-dir>. See --help.');
   const name = (values.name ?? '').trim();
   if (!name) return fail('--name "<Project Name>" is required and must not be empty.');
+  const owner = values.owner === undefined ? 'Human Owner' : values.owner.trim();
+  if (!owner) return fail('--owner "<Owner Name>" must not be empty.');
   if (values.repo !== undefined && !values.github) return fail('--repo requires --github.');
   let slug = null;
   if (values.github) {
@@ -283,6 +313,7 @@ function init(argv) {
     const content = fs
       .readFileSync(path.join(TEMPLATE_DIR, rel), 'utf8')
       .replaceAll('<Project Name>', () => name)
+      .replaceAll('<Owner Name>', () => owner)
       .replaceAll('YYYY-MM-DD', () => today);
     // Re-check parents right before writing (blocks a symlink swapped in after the pre-scan), then create them.
     const ancestorErr = checkAncestorDirs(target, rel, realTarget);
@@ -350,7 +381,7 @@ function isProtectedPath(f) {
 // Initializes Git on main (if needed), makes the initial commit, then creates a PRIVATE GitHub repo via gh.
 function initGitHubRepo(target, projectName, slug) {
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
-  const git = (args) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env });
+  const git = (args, opts = {}) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env, ...opts });
   const gitErr = (r) => firstLine(r.stderr || r.stdout || r.error?.message);
 
   const rp = git(['rev-parse', '--is-inside-work-tree']);
@@ -371,14 +402,86 @@ function initGitHubRepo(target, projectName, slug) {
   }
 
   if (git(['rev-parse', '--verify', 'HEAD']).status !== 0) {
-    const add = git(['add', '-A']);
-    if (add.error || add.status !== 0) return fail(`git add failed: ${gitErr(add)}`);
+    // Vet candidates BEFORE staging (never `git add -A`): staging writes blobs into .git/objects, so a protected file
+    // must be rejected by name first, and only the exact vetted paths are ever added.
+    const st = git(['status', '--porcelain', '-uall', '-z']);
+    if (st.error || st.status !== 0) return fail(`git status failed: ${gitErr(st)}`);
+    const parts = st.stdout.split('\0');
+    const candidates = [];
+    for (let i = 0; i < parts.length; i++) {
+      const rec = parts[i];
+      if (!rec) continue;
+      const xy = rec.slice(0, 2);
+      candidates.push(rec.slice(3));
+      if (xy.includes('R') || xy.includes('C')) candidates.push(parts[++i]);
+    }
+    const vetted = [...new Set(candidates.filter(Boolean))];
+    const preBlocked = vetted.filter(isProtectedPath);
+    if (preBlocked.length) return fail(`refusing to commit protected files (.env / .handoff/): ${preBlocked.join(', ')}`);
+    if (vetted.length) {
+      // Stage each vetted file individually without directory recursion (hash-object + update-index):
+      // if a vetted path became a directory before staging, reject immediately without writing any child blobs.
+      const realTarget = fs.realpathSync(target);
+      for (const rel of vetted) {
+        const abs = path.join(target, ...rel.split('/'));
+        let st;
+        try {
+          st = fs.lstatSync(abs);
+        } catch (err) {
+          git(['reset', '-q']);
+          return fail(`vetted file disappeared before staging (${rel}): ${err.message}`);
+        }
+        let mode;
+        let buf;
+        if (st.isSymbolicLink()) {
+          mode = '120000';
+          buf = Buffer.from(fs.readlinkSync(abs), 'utf8');
+        } else if (st.isFile()) {
+          // Verify parent path stays inside target and open with O_NOFOLLOW to prevent symlink swap.
+          let fd;
+          try {
+            fd = fs.openSync(abs, fs.constants.O_RDONLY | O_NOFOLLOW);
+            const fst = fs.fstatSync(fd);
+            if (!fst.isFile()) {
+              git(['reset', '-q']);
+              return fail(`refusing to stage non-regular path (${rel})`);
+            }
+            if (!isInside(fs.realpathSync(abs), realTarget)) {
+              git(['reset', '-q']);
+              return fail(`refusing to stage path outside target (${rel})`);
+            }
+            buf = fs.readFileSync(fd);
+            mode = process.platform !== 'win32' && (fst.mode & 0o111) ? '100755' : '100644';
+          } catch (err) {
+            git(['reset', '-q']);
+            return fail(`refusing to stage path (${rel}): ${err.message}`);
+          } finally {
+            if (fd !== undefined) fs.closeSync(fd);
+          }
+        } else {
+          git(['reset', '-q']);
+          return fail(`refusing to stage directory or non-file path (${rel})`);
+        }
+        const ho = git(['hash-object', '-w', '--stdin'], { input: buf });
+        if (ho.error || ho.status !== 0 || !ho.stdout.trim()) {
+          git(['reset', '-q']);
+          return fail(`git hash-object failed (${rel}): ${gitErr(ho)}`);
+        }
+        const ui = git(['update-index', '--add', '--cacheinfo', `${mode},${ho.stdout.trim()},${rel}`]);
+        if (ui.error || ui.status !== 0) {
+          git(['reset', '-q']);
+          return fail(`git update-index failed (${rel}): ${gitErr(ui)}`);
+        }
+      }
+    }
+    // Defense in depth: anything protected or outside the vetted set in the index → unstage and stop.
     const staged = git(['diff', '--cached', '--name-only', '-z']);
     if (staged.error || staged.status !== 0) return fail(`git diff --cached failed: ${gitErr(staged)}`);
-    const blocked = staged.stdout.split('\0').filter(Boolean).filter(isProtectedPath);
+    const vettedSet = new Set(vetted);
+    const blocked = staged.stdout.split('\0').filter(Boolean).filter((p) => isProtectedPath(p) || !vettedSet.has(p));
     if (blocked.length) {
       git(['reset', '-q']); // unstage everything; nothing was committed
-      return fail(`refusing to commit protected files (.env / .handoff/): ${blocked.join(', ')}`);
+      return fail(`refusing to commit protected or unvetted files (.env / .handoff/): ${blocked.join(', ')}`);
     }
     const commit = git(['commit', '-m', `chore: initialize ${projectName} under Project 000 v${OS_VERSION}`]);
     if (commit.error || commit.status !== 0) return fail(`git commit failed: ${gitErr(commit)}`);
@@ -410,7 +513,7 @@ function initGitHubRepo(target, projectName, slug) {
 }
 
 function countLines(file) {
-  const text = fs.readFileSync(file, 'utf8');
+  const text = readNoFollow(file);
   return (text.match(/\n/g) ?? []).length; // same as `wc -l`
 }
 
@@ -457,7 +560,7 @@ function findDeadLayer1Paths(target) {
   for (const file of LAYER1.filter((f) => isRegularFile(path.join(target, f)))) {
     let fence = null;
     const seen = new Set();
-    for (const line of fs.readFileSync(path.join(target, file), 'utf8').split(/\r?\n/)) {
+    for (const line of readNoFollow(path.join(target, file)).split(/\r?\n/)) {
       // CommonMark fences: a closer must use the opener's char, be at least as long, and carry no info string.
       const f = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
       if (f) {
@@ -525,7 +628,7 @@ async function check(argv) {
   else warn('WORKBOOK.md missing (recommended in v2.2; required with --strict)');
 
   if (has('AGENTS.md')) {
-    const m = fs.readFileSync(path.join(target, 'AGENTS.md'), 'utf8').match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m);
+    const m = readNoFollow(path.join(target, 'AGENTS.md')).match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m);
     const found = m?.[1];
     if (found && (found === OS_VERSION || found.startsWith(`${OS_VERSION}.`))) {
       record(true, `OS Version: v${OS_VERSION} (current)`);
@@ -554,7 +657,7 @@ async function check(argv) {
   const appendFix = "FIX   printf '\\n.env\\n.env.*\\n.handoff/\\n' >> .gitignore";
   let gitignoreFix = null;
   if (has('.gitignore')) {
-    const { missing, negated } = gitignoreGaps(fs.readFileSync(path.join(target, '.gitignore'), 'utf8'));
+    const { missing, negated } = gitignoreGaps(readNoFollow(path.join(target, '.gitignore')));
     let detail = '';
     if (missing.length) detail = ` — missing: ${missing.join(', ')}${negated.length ? ` (negated by later rule: ${negated.join(', ')})` : ''}`;
     record(missing.length === 0, `.gitignore has ${GITIGNORE_REQUIRED.join(', ')}${detail}`);
@@ -566,7 +669,7 @@ async function check(argv) {
   }
 
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
-  const git = (args) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env });
+  const git = (args, opts = {}) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env, ...opts });
   let gitNote = null;
   const rp = git(['rev-parse', '--is-inside-work-tree']);
   if (rp.error) {
@@ -623,6 +726,10 @@ async function main(argv) {
   const [cmd, ...rest] = argv;
   if (!cmd || ['--help', '-h', 'help'].includes(cmd) || rest.includes('--help') || rest.includes('-h')) {
     console.log(HELP);
+    return 0;
+  }
+  if (cmd === '--version' || cmd === '-V') {
+    console.log(`project000 v${CLI_VERSION}`);
     return 0;
   }
   try {
