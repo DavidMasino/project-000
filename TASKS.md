@@ -12,16 +12,18 @@
   - [x] Published: Pre-Build Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails X Article
   - [ ] Add spotless Mission Studio Day & Dark screenshots to `README.md` (after `T06.7`)
   - [ ] Run `project000 upgrade --all` across registered repos
-  - [ ] Publish queued X Articles: (1) Cross-Lab Model Benchmarks (`Astra 5–0 Luna` + Dual-Vendor 86% non-overlap), (2) 3-Gear Automation & Kaizen Loop, (3) Mirror-Gloss Yacht Varnish + Mission Studio launch
+  - [ ] Publish 3-Article X Series (with creative Dan Koe / Dean Cohen–style editorial covers): (1) *"86% Non-Overlapping Bugs Across 2 Repos (0 False Alarms)"* + 3-Gear Model Routing, (2) *"Zero-Token Weekly Kaizen & 80/20 Last Mile"*, (3) *"Hardening a Multi-AI OS + Mission Studio Launch"*
 
-## Next Up (v2.4+ Roadmap · Every Parked Item Has a `Revisit when` Trigger)
-- **Optional `project000 audit` (Milestone Dual-Vendor Blind Sweep: Astra + Fable 5.2):** *Revisit when `T06.8` public launch ships and Project 000's own Dual-Vendor Super-Review confirms non-overlapping catch rate.*
-- **Swappable Seats & Local Open-Weight Models (Ollama / LM Studio):** *Revisit when an external user requests non-Claude/Codex CLIs or local open-weight models match Opus 5.5 / Astra quality on our Kaizen scorecard.*
+## Next Up (v2.4+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
+- **Optional `project000 audit` (Automated Milestone Dual-Vendor Sweep: Astra + Fable 5.2 in parallel):** *Revisit when `T06.8` public launch ships (double-replicated `21 / 86%` non-overlap already proved value).*
+- **Bi-Weekly Lab Radar (`/schedule` check of Anthropic/OpenAI/Google official changelogs + `srt`):** *Revisit when `T06.6` finishes so major model/CLI changes trigger blind A/B tests early.*
+- **Swappable Seats & Local Open-Weight Models (Ollama / LM Studio):** *Revisit when an external user requests non-Claude/Codex CLIs or local open-weight models match Opus 5.5 / Astra on our Kaizen scorecard.*
 - **Parallel Gear 2 via Git worktrees (max 2 lanes + scope-overlap guard, `arXiv:2604.03551`):** *Revisit when sequential overnight `project000 queue` durations exceed 30 minutes across 4+ independent briefs.*
 - **1-tap `Merge & Sync`, `REVIEW.md` auto-load & local MCP diary bridge:** *Revisit when `T06.7` Mission Studio UX polish is merged and daily cockpit use reveals top friction.*
 - **Mission Studio Pro / Cloud (`v2.5+`, see `P000-v2-007` — Mobile Bridge PWA, Pro Intelligence Tab, Team Seats):** *Revisit when `T06.8` public launch proves external founder demand (≥50 GitHub stars or ≥10 active external users).*
 
 ## Done
+- **PR #45 · Dual-Vendor Super-Review Hardening & Day-1 Stranger Polish:** Closed all 21/21 verified catches from Project 000's blind `Astra` vs. `Fable 5.2` sweep (10 P1 security/Git/Studio fixes, 6 Stranger Friction fixes incl. `<Owner Name>` template + `GPT-6.2 Astra` PNG refresh + `--version`, 5 blind spots + Claude auth-expiry & Milestone Audit nudges).
 - **PR #40–#44 · Hardened Switchboard, Telemetry, Kaizen & Cross-Lab Calibration (`v2.3.2` Hardening):** Process-group `SIGKILL` watchdog across Builder/Local Fence/Reviewer + `WATCHDOG_CLEANUP_FAILED` hard stop + `srt` env isolation, `lock_tests: true`, Zone-1/hidden-comment security alerts, real resolved model logging, Layer 1 Context-Rot Detector (`arXiv:2606.09090`), Fail-Closed Acceptance Rubric (`arXiv:2607.17937`), `project000 kaizen` Weekly Reflection CLI (`arXiv:2510.19897`), Milestone Docs Sync nudge, `NEEDS_HUMAN`, `Build Review` / Live Heartbeat / Rooms-Tools-Dominoes rules, `P000-v2-008` + `P000-v2-009` (`gpt-6.2-astra` default Reviewer).
 - **PR #36–#39 · Day-1 Onboarding & Zone-1 Shield:** 2-Part `ONBOARDING.md`, Zone-1 unwrapped-section fail-closed guard (`lib/upgrade.mjs`), `P000-v2-007` Open-Core vs. Pro, `P000-v2-008` 80/20 Human Last-Mile Principle.
 - **T06.6a–b (`v2.3.2`, PR #29–#34):** `project000 register`, `sync` OS upgrade nudge, Unified 2-Bullet Flight Card, `.gitignore` `FIX` hints, macOS `/tmp` guard.

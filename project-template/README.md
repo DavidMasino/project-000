@@ -63,7 +63,8 @@ project000 run . --pr                  # Builder → sandboxed tests → 1-round
 project000 queue . --pr --on-fail stash  # run 2–5 briefs from .handoff/queue/*.md
 project000 sync                        # sync main and prune merged branches
 project000 workbook . --both           # export WORKBOOK.md to Light & Dark Word .docx in exports/
-project000 studio                      # open the local Mission Studio cockpit
+project000 kaizen                      # weekly zero-token funnel, pairing score & rule pruning
+project000 studio                      # open local Mission Studio preview (in final UX polish)
 ```
 
 | File | Layer | Purpose |

@@ -78,7 +78,7 @@ function legacyRepo({ gitInit = true } = {}) {
       .replace(/^\*\*OS Revision:\*\*.*\n/m, '')
       .replace('**Final Approver:** Human Owner.', '**Final Approver:** Ada Lovelace.')
       .replace(/^- \*\*Zero-Amnesia Capture Law:\*\*.*\n/m, ''));
-  edit(path.join(d, 'PROFILE.md'), (t) => t.replace('# David Masino — Partner Profile', '# Ada Lovelace — Partner Profile'));
+  edit(path.join(d, 'PROFILE.md'), (t) => t.replace(/^# .+ — Partner Profile/m, '# Ada Lovelace — Partner Profile'));
   edit(path.join(d, 'GEMINI.md'), (t) => t.replace(/^- \*\*Plan, run, capture:\*\*.*\n/m, ''));
   edit(path.join(d, '.github', 'pull_request_template.md'), (t) => t.replace('Independent Single-Pass Review · Max 2 Attempts', 'Independent 1-round review'));
   fs.writeFileSync(path.join(d, 'STATUS.md'), '# Solar Lab — Status\n\nCustom status: panels at 92%.\n');

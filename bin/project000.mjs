@@ -22,6 +22,15 @@ const TEMPLATE_MANIFEST = [
   'TASKS.md',
   'WORKBOOK.md',
 ];
+function readCliVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.3.2';
+  } catch (err) {
+    if (err.code === 'ENOENT') return '2.3.2';
+    throw err;
+  }
+}
+const CLI_VERSION = readCliVersion();
 const OS_VERSION = '2.2';
 const LAYER1 = ['AGENTS.md', 'PROFILE.md', 'STATUS.md', 'TASKS.md', 'GEMINI.md', 'CLAUDE.md'];
 const LAYER2 = ['SECURITY.md', 'DECISIONS.md'];
@@ -30,10 +39,10 @@ const GITIGNORE_REQUIRED = ['.env', '.env.*', '.handoff/'];
 const GIT_IGNORE_PROBES = ['.env', '.env.local', '.handoff/probe.md']; // synthetic paths, never created
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
-const HELP = `project000 — Project 000 v2.2 CLI
+const HELP = `project000 — Project 000 v${CLI_VERSION} CLI (OS v${OS_VERSION})
 
 Usage:
-  project000 init <target-dir> --name "<Project Name>" [--dry-run] [--force] [--github] [--repo <slug>]
+  project000 init <target-dir> --name "<Project Name>" [--owner "<Owner Name>"] [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
   project000 run [target-dir] [--brief <file>] [--branch <feat/...>] [options]
   project000 plan-review [target-dir] [--brief <file>] [--model-review <m>] [--json] [--dry-run]
@@ -47,11 +56,13 @@ Usage:
   project000 whats-new [target-dir] [--json] [--all]
   project000 upgrade [target-dir] [--dry-run] [--force] [--all] [--json] [--name "<Project Name>"]
   project000 register [dir...] [--scan <parent-dir>] [--list] [--remove] [--dry-run] [--json]
+  project000 --version | -V
   project000 --help
 
 Commands:
-  init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name> and YYYY-MM-DD.
+  init    Copy the canonical project-template/ files into <target-dir>, substituting <Project Name>, <Owner Name>, and YYYY-MM-DD.
           Existing files are never overwritten unless --force is passed; symlinks are never followed.
+          --owner <name>          Owner name stamped into PROFILE.md (default "Human Owner").
           --dry-run makes zero filesystem writes.
           --github                Initialize Git (main) + create a PRIVATE GitHub repo via gh and push (never public).
           --repo <slug>           Optional GitHub repo slug (name or owner/name) used with --github.
@@ -63,12 +74,15 @@ Commands:
           repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
           [target-dir]            Repository root (default ".").
           --brief <file>          Approved Builder brief (default <target-dir>/.handoff/builder.md). Optional
-                                  frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review)
-                                  fills any flag not passed, so Gear 1 is one fixed command: project000 run . --pr
+                                  frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review,
+                                  lock_tests, step_timeout) fills any flag not passed, so Gear 1 is always:
+                                  project000 run . --pr
           --branch <name>         Feature branch (or brief branch:; main/master/HEAD forbidden).
           --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
-          --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2).
-          --sandbox <mode>        auto | srt | none (default auto).
+          --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2, hard cap 3).
+          --step-timeout <dur>    Watchdog SIGKILL timeout per step (default 20m; e.g. 10m, 900s, 30m).
+          --lock-tests            Fail closed if Builder or --test-cmd modifies any test file or moves HEAD.
+          --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd).
           --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD).
           --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW).
           --title <text>          Commit/PR title (default "chore: <branch>").
@@ -221,6 +235,7 @@ function init(argv) {
       allowPositionals: true,
       options: {
         name: { type: 'string' },
+        owner: { type: 'string' },
         'dry-run': { type: 'boolean' },
         force: { type: 'boolean' },
         github: { type: 'boolean' },
@@ -234,6 +249,8 @@ function init(argv) {
   if (positionals.length !== 1) return fail('init requires exactly one <target-dir>. See --help.');
   const name = (values.name ?? '').trim();
   if (!name) return fail('--name "<Project Name>" is required and must not be empty.');
+  const owner = values.owner === undefined ? 'Human Owner' : values.owner.trim();
+  if (!owner) return fail('--owner "<Owner Name>" must not be empty.');
   if (values.repo !== undefined && !values.github) return fail('--repo requires --github.');
   let slug = null;
   if (values.github) {
@@ -296,6 +313,7 @@ function init(argv) {
     const content = fs
       .readFileSync(path.join(TEMPLATE_DIR, rel), 'utf8')
       .replaceAll('<Project Name>', () => name)
+      .replaceAll('<Owner Name>', () => owner)
       .replaceAll('YYYY-MM-DD', () => today);
     // Re-check parents right before writing (blocks a symlink swapped in after the pre-scan), then create them.
     const ancestorErr = checkAncestorDirs(target, rel, realTarget);
@@ -708,6 +726,10 @@ async function main(argv) {
   const [cmd, ...rest] = argv;
   if (!cmd || ['--help', '-h', 'help'].includes(cmd) || rest.includes('--help') || rest.includes('-h')) {
     console.log(HELP);
+    return 0;
+  }
+  if (cmd === '--version' || cmd === '-V') {
+    console.log(`project000 v${CLI_VERSION}`);
     return 0;
   }
   try {
