@@ -53,6 +53,7 @@ Usage:
   project000 doctor [target-dir] [--json]
   project000 kaizen [target-dir] [--days N | --all] [--json]
   project000 studio [project-dir...] [--port <n>] [--no-open]
+  project000 ui-check [target-dir] [--ui-url <url>] [--ui-cmd <cmd>] [--out-dir <path>] [--no-screenshots] [--json] [--timeout <sec>]
   project000 whats-new [target-dir] [--json] [--all]
   project000 upgrade [target-dir] [--dry-run] [--force] [--all] [--json] [--name "<Project Name>"]
   project000 register [dir...] [--scan <parent-dir>] [--list] [--remove] [--dry-run] [--json]
@@ -154,6 +155,14 @@ Commands:
                                   env PROJECT000_STUDIO_CONFIG). Default: "." when nothing is registered yet.
           --port <n>              Port 0..65535 (default 4310).
           --no-open               Do not open the browser automatically.
+  ui-check  Standalone, human-invoked headless-Chrome UI verifier (v2.4 Pillar 3; zero deps, host-side like studio, never run
+          by run/queue). Chrome is confined to loopback; every console error, exception, bad HTTP status, off-loopback
+          request/redirect, collapsed layout, overflow, or clipped button fails the gate. Default: an isolated Studio fixture
+          (the target's own lib/studio.mjs when it is a Project 000 checkout). Needs Chrome/Chromium (PROJECT000_CHROME_BIN).
+          --ui-url <url>          Verify your own loopback page (http://127.0.0.1|localhost|[::1] only).
+          --ui-cmd <cmd>          Start your dev server first (requires --ui-url; refused if the URL is already listening).
+          --out-dir <path>        Screenshot dir (default <target-dir>/.handoff/ui-check; must be gitignored and untracked).
+          --no-screenshots        Skip PNG capture.   --json  Print one JSON object.   --timeout <5-600>  Seconds (default 60).
   whats-new  Show Project 000 releases (read-only, never modifies files). With [target-dir], compare the repo's
           AGENTS.md OS Revision to this CLI and split upgrades into live-in-engine vs optional template updates.
           --json                  Print a single JSON object.
@@ -730,9 +739,25 @@ async function check(argv) {
   return failed ? 1 : 0;
 }
 
+// Flags that consume the next argv entry as their value: `--ui-cmd "srv --help"` must never be mistaken for a help request.
+const VALUE_FLAGS = new Set([
+  '--ui-cmd', '--ui-url', '--out-dir', '--timeout', '--test-cmd', '--title', '--brief', '--branch', '--name', '--owner', '--repo', '--out',
+  '--model-build', '--model-review', '--step-timeout', '--idle-timeout', '--max-rounds', '--max-items', '--on-fail', '--sandbox', '--port',
+  '--days', '--limit', '--dir', '--mission-branch', '--scan',
+]);
+function hasHelpFlag(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') return false;
+    if (a === '--help' || a === '-h') return true;
+    if (VALUE_FLAGS.has(a)) i++;
+  }
+  return false;
+}
+
 async function main(argv) {
   const [cmd, ...rest] = argv;
-  if (!cmd || ['--help', '-h', 'help'].includes(cmd) || rest.includes('--help') || rest.includes('-h')) {
+  if (!cmd || ['--help', '-h', 'help'].includes(cmd) || hasHelpFlag(rest)) {
     console.log(HELP);
     return 0;
   }
@@ -772,6 +797,10 @@ async function main(argv) {
     if (cmd === 'studio') {
       const { runStudio } = await import('../lib/studio.mjs');
       return runStudio(rest);
+    }
+    if (cmd === 'ui-check') {
+      const { runUiCheck } = await import('../lib/ui-check.mjs');
+      return runUiCheck(rest);
     }
     if (cmd === 'whats-new') {
       const { runWhatsNew } = await import('../lib/updates.mjs');
