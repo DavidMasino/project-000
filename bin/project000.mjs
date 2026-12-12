@@ -78,12 +78,14 @@ Commands:
           [target-dir]            Repository root (default ".").
           --brief <file>          Approved Builder brief (default <target-dir>/.handoff/builder.md). Optional
                                   frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review,
-                                  lock_tests, step_timeout, allow_domains, pass_env) fills any flag not passed, so Gear 1 is always:
+                                  lock_tests, step_timeout, idle_timeout, allow_domains, pass_env) fills any flag not passed, so Gear 1 is always:
                                   project000 run . --pr
           --branch <name>         Feature branch (or brief branch:; main/master/HEAD forbidden).
           --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
           --max-rounds <1-3>      Hard breaker on Builder→Reviewer cycles (default 2, hard cap 3).
-          --step-timeout <dur>    Watchdog SIGKILL timeout per step (default 20m; e.g. 10m, 900s, 30m).
+          --step-timeout <sec>    Hard-cap watchdog SIGKILL timeout per step (default 60m = 3600s).
+          --idle-timeout <sec>    Observable-activity idle watchdog per step (default 10m = 600s; output or workspace
+                                  writes reset it — raise for silent compute-bound tests; brief key idle_timeout).
           --lock-tests            Fail closed if Builder or --test-cmd modifies any test file or moves HEAD.
           --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd).
           --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD).
