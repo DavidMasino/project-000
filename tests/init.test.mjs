@@ -253,7 +253,7 @@ test('check passes on a freshly initialized project (plain and git repo) and on 
   gitInit(repo);
   const inRepo = run('check', repo);
   assert.equal(inRepo.status, 0, inRepo.stdout);
-  assert.match(inRepo.stdout, /PASS {2}Git confirms ignored: \.env, \.env\.local, \.handoff\/probe\.md/);
+  assert.match(inRepo.stdout, /PASS {2}Git confirms ignored: \.env, \.env\.local, nested\/\.env, nested\/\.env\.local, \.handoff\/probe\.md/);
 
   const self = run('check', '.');
   assert.equal(self.status, 0, self.stdout);
@@ -533,6 +533,32 @@ test('check fails when a later .gitignore rule negates .env or .handoff/ (plain 
   const res = run('check', repo);
   assert.equal(res.status, 1);
   assert.match(res.stdout, /FAIL {2}Git confirms ignored: .*NOT ignored: \.env\.local/);
+});
+
+test('check --strict fails on root-anchored /.env rules; the nested/.env Git probe catches them', () => {
+  for (const asRepo of [false, true]) {
+    const dir = freshProject();
+    if (asRepo) gitInit(dir);
+    const gi = path.join(dir, '.gitignore');
+    const anchored = fs.readFileSync(gi, 'utf8').replace(/^\.env$/m, '/.env').replace(/^\.env\.\*$/m, '/.env.*');
+    assert.match(anchored, /^\/\.env$/m);
+    assert.doesNotMatch(anchored, /^\.env$/m);
+    fs.writeFileSync(gi, anchored);
+    const res = run('check', dir, '--strict');
+    assert.equal(res.status, 1, `root-anchored /.env (repo=${asRepo}) must fail:\n${res.stdout}`);
+    assert.match(res.stdout, /FAIL {2}\.gitignore .*\.env/);
+    if (asRepo) {
+      assert.match(res.stdout, /FAIL {2}Git confirms ignored: .*NOT ignored: nested\/\.env, nested\/\.env\.local/);
+      assert.doesNotMatch(res.stdout, /NOT ignored: \.env,/, 'the top-level .env itself is still ignored by /.env');
+    }
+  }
+  // Recursive `**/.env` + `**/.env.*` rules still satisfy the requirement.
+  const ok = freshProject();
+  gitInit(ok);
+  const gi = path.join(ok, '.gitignore');
+  fs.writeFileSync(gi, fs.readFileSync(gi, 'utf8').replace(/^\.env$/m, '**/.env').replace(/^\.env\.\*$/m, '**/.env.*'));
+  const pass = run('check', ok, '--strict');
+  assert.equal(pass.status, 0, pass.stdout);
 });
 
 test('check fails when a Layer 1 file is missing', () => {
@@ -865,7 +891,7 @@ test('init --github on an existing repo refuses to push protected files in HEAD 
   assert.equal(calls().length, 0, 'gh must never be invoked');
 });
 
-test('S2: init stamps neutral Human Owner by default (or --owner), never David Masino; --version & --help report v2.3.3', () => {
+test('S2: init stamps neutral Human Owner by default (or --owner), never David Masino; --version & --help report v2.4.0', () => {
   const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   const ver = run('--version');
   assert.equal(ver.status, 0, ver.stderr);

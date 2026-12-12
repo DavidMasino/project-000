@@ -570,7 +570,15 @@ test('linked mission happy path: step 2 builds on step 1 commit; one push + ONE 
   assert.match(body, /\| STEP \| BRIEF \| COMMIT \| ROUNDS \| VERDICT \|/);
   assert.match(body, /### Step 1 · 01-foundation\.md\n- \*\*What changed:\*\* foundation added[\s\S]*\*\*Watch out for:\*\* foundation watch/);
   assert.match(body, /### Step 2 · 02-consumer\.md\n- \*\*What changed:\*\* consumer added[\s\S]*\*\*Watch out for:\*\* consumer watch/);
-  assert.match(body, /Opened by `project000 queue --mission-branch` — David gives the final merge GO\.$/);
+  assert.match(body, /Opened by `project000 queue --mission-branch` — Owner gives the final merge GO\.$/);
+  assert.doesNotMatch(body, /David/, 'owner-neutral PR footer');
+
+  // Linked Mission cumulative base: Step 1 reviews a plain diff; Step 2's Reviewer is handed the commit the mission
+  // branch started from so it also checks coherence with everything Step 1 already committed.
+  const reviewPrompt = (n) => fs.readFileSync(path.join(s.state, `codex-${n}.stdin`), 'utf8');
+  assert.doesNotMatch(reviewPrompt(1), /Mission cumulative base/, 'Step 1 has no earlier mission commits');
+  assert.ok(reviewPrompt(2).includes(`## Mission cumulative base\n${mainSha}\n`), reviewPrompt(2));
+  assert.ok(reviewPrompt(2).includes(`\`git diff ${mainSha}..HEAD\``), 'Step 2 is told how to read the cumulative mission diff');
 
   const entries = s.runs();
   assert.deepEqual(entries.map((e) => [e.brief, e.branch, e.verdict, e.pr_url]), [
@@ -934,4 +942,36 @@ test('S-05: a no-op PASSing mission step gets no commit receipt (never the pre-e
     assert.doesNotMatch(ld, /2 step\(s\) committed|2 local commit\(s\)/);
     if (extra.length) assert.match(lr.stdout, /^INFO {4}linked mission feat\/mission-local: 1 queued brief\(s\) remain beyond --max-items 2 — this batch's 1 commit\(s\) stay local, /m);
   }
+});
+
+test('v2.4.0 A5: queue refuses to write a tracked or un-ignored .handoff/queue-last.md digest (ERROR digest write failed, exit 1, file untouched)', () => {
+  // Tracked by mistake: the digest is still printed to the terminal, but the tracked file is never rewritten.
+  const s = setup();
+  fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(s.digestFile, 'OLD TRACKED DIGEST\n');
+  s.g(['add', '-f', '.handoff/queue-last.md']);
+  s.g(['commit', '-q', '-m', 'track the digest by mistake']);
+  s.writeBriefs({ 'a.md': brief('A') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /^ERROR {2}digest write failed: \.handoff\/queue-last\.md is tracked by Git/m);
+  assert.match(res.stdout, /# Morning Coffee Digest — project000 queue/);
+  assert.doesNotMatch(res.stdout, /^DIGEST {2}/m);
+  assert.equal(fs.readFileSync(s.digestFile, 'utf8'), 'OLD TRACKED DIGEST\n');
+  assert.equal(s.g(['status', '--porcelain', '--', '.handoff/queue-last.md']), '');
+
+  // Not gitignored at all: neither the logbook nor the digest is written, and no .handoff/ directory is created.
+  const u = setup();
+  const gitignore = path.join(u.repo, '.gitignore');
+  fs.writeFileSync(gitignore, fs.readFileSync(gitignore, 'utf8').replace(/^\.handoff\/\n/m, ''));
+  u.g(['commit', '-q', '-am', 'un-ignore .handoff']);
+  const outside = path.join(u.base, 'outside-queue');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'a.md'), brief('A'));
+  const r2 = u.cli('queue', u.repo, '--sandbox', 'none', '--max-rounds', '1', '--dir', outside);
+  assert.equal(r2.status, 1, r2.stdout + r2.stderr);
+  assert.equal(u.count('claude'), 1, 'control: the brief really ran');
+  assert.match(r2.stderr, /^ERROR {2}logbook write failed: \.handoff\/runs\.jsonl is not gitignored/m);
+  assert.match(r2.stderr, /^ERROR {2}digest write failed: \.handoff\/queue-last\.md is not gitignored/m);
+  assert.equal(fs.existsSync(path.join(u.repo, '.handoff')), false, 'no un-ignored .handoff/ is ever created');
 });

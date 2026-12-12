@@ -30,7 +30,8 @@ function repoWith(agents) {
 }
 
 const LEGACY = '# Demo — Operating Rules\n\n**OS Version:** v2.2\n**Source of Truth:** This Git repository.\n';
-const CURRENT = '# Demo — Operating Rules\n\n**OS Version:** v2.2\n**OS Revision:** 2.3.3\n';
+const CURRENT = '# Demo — Operating Rules\n\n**OS Version:** v2.2\n**OS Revision:** 2.4.0\n';
+const NEWER = '# Demo — Operating Rules\n\n**OS Version:** v2.2\n**OS Revision:** 9.9.9\n';
 
 function cli(args, env = process.env) {
   return spawnSync(NODE, [CLI, ...args], { encoding: 'utf8', env });
@@ -76,8 +77,10 @@ function initRepo(env, { legacy = false } = {}) {
 test('CLI_VERSION matches package.json and RELEASES is newest-first', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.equal(CLI_VERSION, pkg.version);
-  assert.equal(CLI_VERSION, '2.3.3');
-  assert.deepEqual(RELEASES.slice(0, 7).map((r) => r.version), ['2.3.3', '2.3.2', '2.3.1', '2.3.0', '2.2.3', '2.2.2', '2.2.1']);
+  assert.equal(CLI_VERSION, '2.4.0');
+  assert.deepEqual(RELEASES.slice(0, 8).map((r) => r.version), ['2.4.0', '2.3.3', '2.3.2', '2.3.1', '2.3.0', '2.2.3', '2.2.2', '2.2.1']);
+  assert.equal(RELEASES[0].scope, 'both');
+  assert.equal(RELEASES[0].date, '2026-12-12');
   for (let i = 1; i < RELEASES.length; i++) assert.equal(compareSemver(RELEASES[i - 1].version, RELEASES[i].version), 1);
   for (const r of RELEASES) {
     assert.ok(['engine', 'templates', 'both'].includes(r.scope));
@@ -100,24 +103,51 @@ test('compareSemver', () => {
 test('checkOsUpdate: legacy repo (OS Version v2.2 only) has pending updates', () => {
   const u = checkOsUpdate(repoWith(LEGACY));
   assert.equal(u.repoVersion, '2.2');
-  assert.equal(u.cliVersion, '2.3.3');
+  assert.equal(u.cliVersion, '2.4.0');
   assert.equal(u.updateAvailable, true);
-  assert.deepEqual(u.pendingReleases.map((r) => r.version), ['2.3.3', '2.3.2', '2.3.1', '2.3.0', '2.2.3', '2.2.2', '2.2.1']);
+  assert.equal(u.ahead, false);
+  assert.deepEqual(u.pendingReleases.map((r) => r.version), ['2.4.0', '2.3.3', '2.3.2', '2.3.1', '2.3.0', '2.2.3', '2.2.2', '2.2.1']);
   assert.equal(u.hasTemplateUpdates, true);
-  assert.match(u.summary, /^repo is v2\.2, CLI is v2\.3\.3 \(7 release\(s\) newer — run: project000 whats-new \.\)$/);
+  assert.match(u.summary, /^repo is v2\.2, CLI is v2\.4\.0 \(8 release\(s\) newer — run: project000 whats-new \.\)$/);
 });
 
-test('checkOsUpdate: OS Revision 2.3.3 is up to date; cliVersion override works', () => {
+test('checkOsUpdate: OS Revision 2.4.0 is up to date; cliVersion override works', () => {
   const d = repoWith(CURRENT);
   const u = checkOsUpdate(d);
-  assert.equal(u.repoVersion, '2.3.3');
+  assert.equal(u.repoVersion, '2.4.0');
   assert.equal(u.updateAvailable, false);
+  assert.equal(u.ahead, false);
   assert.deepEqual(u.pendingReleases, []);
   assert.equal(u.hasTemplateUpdates, false);
   assert.equal(u.summary, null);
   const engineOnly = checkOsUpdate(repoWith(LEGACY.replace('v2.2', 'v2.2.0')), { cliVersion: '2.2.1' });
   assert.deepEqual(engineOnly.pendingReleases.map((r) => r.version), ['2.2.1']);
   assert.equal(engineOnly.hasTemplateUpdates, false);
+});
+
+test('checkOsUpdate + whats-new: a repo stamped by a NEWER CLI is AHEAD (never "update available"); --json carries ahead', () => {
+  const d = repoWith(NEWER);
+  const u = checkOsUpdate(d);
+  assert.equal(u.repoVersion, '9.9.9');
+  assert.equal(u.ahead, true);
+  assert.equal(u.updateAvailable, false);
+  assert.deepEqual(u.pendingReleases, []);
+  assert.equal(u.summary, null);
+  // ahead is relative to the CLI version being compared; equal versions are neither ahead nor behind.
+  assert.equal(checkOsUpdate(repoWith(CURRENT), { cliVersion: '2.3.3' }).ahead, true);
+  assert.equal(checkOsUpdate(repoWith(CURRENT), { cliVersion: '2.4.0' }).ahead, false);
+  assert.equal(checkOsUpdate(repoWith(LEGACY), { cliVersion: '2.2.0' }).ahead, false);
+
+  const before = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
+  const r = cli(['whats-new', d]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^Status: {7}AHEAD — repo v9\.9\.9 is newer than CLI v2\.4\.0 \(downgrade refused by default\)$/m);
+  assert.doesNotMatch(r.stdout, /UP TO DATE|BEHIND/);
+  const j = JSON.parse(cli(['whats-new', d, '--json']).stdout);
+  assert.equal(j.ahead, true);
+  assert.equal(j.updateAvailable, false);
+  assert.deepEqual(j.releases, []);
+  assert.equal(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), before, 'whats-new never modifies files');
 });
 
 test('checkOsUpdate: missing, symlinked, or unstamped AGENTS.md is safe (null, no update)', () => {
@@ -133,15 +163,15 @@ test('checkOsUpdate: missing, symlinked, or unstamped AGENTS.md is safe (null, n
   for (const d of [empty, linkedFile, linkedDir, unstamped, dirAsFile, path.join(empty, 'nope')]) {
     assert.equal(readRepoOsVersion(d), null, d);
     const u = checkOsUpdate(d);
-    assert.deepEqual(u, { cliVersion: '2.3.3', repoVersion: null, updateAvailable: false, pendingReleases: [], hasTemplateUpdates: false, summary: null });
+    assert.deepEqual(u, { cliVersion: '2.4.0', repoVersion: null, updateAvailable: false, ahead: false, pendingReleases: [], hasTemplateUpdates: false, summary: null });
   }
 });
 
 test('whats-new (no target): newest release only by default; --all shows history; --json has all releases', () => {
   const r = cli(['whats-new']);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^v2\.3\.3 /m);
-  assert.doesNotMatch(r.stdout, /^v2\.3\.2 /m);
+  assert.match(r.stdout, /^v2\.4\.0 /m);
+  assert.doesNotMatch(r.stdout, /^v2\.3\.3 /m);
   assert.doesNotMatch(r.stdout, /8-chapter executive white-paper/);
   assert.ok(r.stdout.includes(`(+ ${RELEASES.length - 1} older release(s) — pass --all to view full history)`));
   const all = cli(['whats-new', '--all']);
@@ -153,7 +183,7 @@ test('whats-new (no target): newest release only by default; --all shows history
   const j = cli(['whats-new', '--json']);
   assert.equal(j.status, 0, j.stderr);
   const data = JSON.parse(j.stdout);
-  assert.equal(data.cliVersion, '2.3.3');
+  assert.equal(data.cliVersion, '2.4.0');
   assert.deepEqual(data.releases, RELEASES);
 });
 
@@ -162,27 +192,29 @@ test('whats-new <legacy repo>: reports update available, engine vs template spli
   const before = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
   const r = cli(['whats-new', d]);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /CLI version:\s+v2\.3\.3/);
+  assert.match(r.stdout, /CLI version:\s+v2\.4\.0/);
   assert.match(r.stdout, /Repo version:\s+v2\.2\n/);
   assert.match(r.stdout, /BEHIND/);
-  assert.match(r.stdout, /Already live automatically through the CLI engine: v2\.3\.3 \(\+ 5 older\)\n/);
-  assert.match(r.stdout, /Optional template\/rule updates you can adopt:\s+v2\.3\.3 \(\+ 5 older\)\n/);
+  assert.doesNotMatch(r.stdout, /AHEAD/);
+  assert.match(r.stdout, /Already live automatically through the CLI engine: v2\.4\.0 \(\+ 6 older\)\n/);
+  assert.match(r.stdout, /Optional template\/rule updates you can adopt:\s+v2\.4\.0 \(\+ 6 older\)\n/);
   assert.doesNotMatch(r.stdout, /v2\.2\.\d/, 'default view never lists older pending versions');
   assert.ok(r.stdout.includes('preview with: project000 upgrade . --dry-run, or apply with: project000 upgrade .'));
-  assert.match(r.stdout, /^v2\.3\.3 /m);
-  assert.doesNotMatch(r.stdout, /^v2\.3\.2 /m);
-  assert.ok(r.stdout.includes('(+ 6 older release(s) — pass --all to view full history)'));
+  assert.match(r.stdout, /^v2\.4\.0 /m);
+  assert.doesNotMatch(r.stdout, /^v2\.3\.3 /m);
+  assert.ok(r.stdout.includes('(+ 7 older release(s) — pass --all to view full history)'));
   const full = cli(['whats-new', d, '--all']);
-  assert.match(full.stdout, /Already live automatically through the CLI engine: v2\.3\.3, v2\.3\.2, v2\.3\.1, v2\.3\.0, v2\.2\.2, v2\.2\.1/);
-  assert.match(full.stdout, /Optional template\/rule updates you can adopt:\s+v2\.3\.3, v2\.3\.2, v2\.3\.1, v2\.3\.0, v2\.2\.3, v2\.2\.2/);
+  assert.match(full.stdout, /Already live automatically through the CLI engine: v2\.4\.0, v2\.3\.3, v2\.3\.2, v2\.3\.1, v2\.3\.0, v2\.2\.2, v2\.2\.1/);
+  assert.match(full.stdout, /Optional template\/rule updates you can adopt:\s+v2\.4\.0, v2\.3\.3, v2\.3\.2, v2\.3\.1, v2\.3\.0, v2\.2\.3, v2\.2\.2/);
   assert.match(full.stdout, /^v2\.2\.3 /m);
   assert.match(full.stdout, /^v2\.2\.0 /m);
   assert.doesNotMatch(full.stdout, /older release\(s\)/);
   const j = JSON.parse(cli(['whats-new', d, '--json']).stdout);
   assert.equal(j.updateAvailable, true);
+  assert.equal(j.ahead, false);
   assert.equal(j.repoVersion, '2.2');
   assert.equal(j.hasTemplateUpdates, true);
-  assert.deepEqual(j.releases.map((x) => x.version), ['2.3.3', '2.3.2', '2.3.1', '2.3.0', '2.2.3', '2.2.2', '2.2.1']);
+  assert.deepEqual(j.releases.map((x) => x.version), ['2.4.0', '2.3.3', '2.3.2', '2.3.1', '2.3.0', '2.2.3', '2.2.2', '2.2.1']);
   assert.equal(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), before, 'whats-new never modifies files');
 });
 
@@ -191,8 +223,10 @@ test('whats-new <current repo>: up to date; --all returns full RELEASES', () => 
   const r = cli(['whats-new', d]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /UP TO DATE/);
+  assert.doesNotMatch(r.stdout, /AHEAD/);
   const j = JSON.parse(cli(['whats-new', d, '--json']).stdout);
   assert.equal(j.updateAvailable, false);
+  assert.equal(j.ahead, false);
   assert.deepEqual(j.releases, []);
   const all = JSON.parse(cli(['whats-new', d, '--json', '--all']).stdout);
   assert.deepEqual(all.releases, RELEASES);
@@ -217,7 +251,7 @@ test('check --strict + doctor --json on a legacy v2.2 repo: PASS with INFO updat
   const r = cli(['check', d, '--strict'], env);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /^PASS  OS Version: v2\.2 \(current\)$/m);
-  assert.match(r.stdout, /^INFO  Project 000 update available: repo is v2\.2, CLI is v2\.3\.3/m);
+  assert.match(r.stdout, /^INFO  Project 000 update available: repo is v2\.2, CLI is v2\.4\.0/m);
   assert.match(r.stdout, /^RESULT: PASS/m);
   assert.doesNotMatch(r.stdout, /^(WARN|FAIL) /m);
   const doc = cli(['doctor', d, '--json'], env);
@@ -227,19 +261,19 @@ test('check --strict + doctor --json on a legacy v2.2 repo: PASS with INFO updat
   assert.equal(report.osUpdate.repoVersion, '2.2');
   assert.equal(report.checks.find((c) => c.id === 'project').status, 'PASS');
   const human = cli(['doctor', d], env);
-  assert.match(human.stdout, /^INFO  os_update\s+repo is v2\.2, CLI is v2\.3\.3/m);
+  assert.match(human.stdout, /^INFO  os_update\s+repo is v2\.2, CLI is v2\.4\.0/m);
 });
 
 test('check --strict + doctor --json on a fresh init repo: no update notice', () => {
   const env = fakeEnv();
   const d = initRepo(env);
-  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.3$/m);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.4\.0$/m);
   const r = cli(['check', d, '--strict'], env);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.doesNotMatch(r.stdout, /update available/);
   const report = JSON.parse(cli(['doctor', d, '--json'], env).stdout);
   assert.equal(report.osUpdate.updateAvailable, false);
-  assert.equal(report.osUpdate.repoVersion, '2.3.3');
+  assert.equal(report.osUpdate.repoVersion, '2.4.0');
   assert.doesNotMatch(cli(['doctor', d], env).stdout, /os_update/);
   assert.equal(JSON.parse(cli(['doctor', '--json'], env).stdout).osUpdate, null);
 });

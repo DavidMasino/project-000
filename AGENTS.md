@@ -1,7 +1,7 @@
 # Project 000 — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.3.3
+**OS Revision:** 2.4.0
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
@@ -40,7 +40,9 @@ Discussion or planning never authorizes execution. David separately approves:
 
 - **Complete-Prompt Rule:** Every handoff prompt is 100% self-contained with exact contents. Zero placeholders.
 - **Single-Pass Build Review · Max 2 Attempts:** Codex inspects each diff in one pass and returns concrete blockers (if any); at most 2 build attempts per task. No infinite review ping-pong.
-- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated (risky or multi-file briefs only), 1 pass only, max 3 blockers under the 3 Anti-Hypnosis Guardrails; the Architect auto-triages purely mechanical plumbing fixes inside approved scope (`ACCEPT / REJECT / DEFER`) and ALWAYS pauses for Boss GO on scope, architecture, security, UX, or cost changes before any code is written.
+- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated (risky or multi-file briefs only), 1 pass only, uncapped genuine `[S0]`/`[S1]` blockers (0 `S2`/`S3` nitpicks) under the Severity-Gated Anti-Hypnosis Guardrails, with a `Brief SHA-256`-bound Fail-Closed Rubric (loads only on `VERDICT: APPROVE` + same branch + same brief); the Architect auto-triages purely mechanical plumbing fixes inside approved scope (`ACCEPT / REJECT / DEFER`) and ALWAYS pauses for Boss GO on scope, architecture, security, UX, or cost changes before any code is written.
+- **3-Line Neighbor Seam & Invariant Check:** Every risky brief and review names (1) callers/consumers 1 hop away, (2) the invariant / leakage boundary that must hold, and (3) the seam proof (the test or command that exercises it).
+- **`S0`–`S3` Severity Rubric & Audit Stopping Law:** `S0` stop-ship (secrets, unreviewed push, silent data loss, temporal leakage) · `S1` real bug / broken seam / weakened tests · `S2` polish · `S3` sci-fi paranoia. Per-PR Max 2 Attempts block on `S0`/`S1` only; Milestone Dual-Vendor Sweep → 1 consolidation PR → STOP & SHIP — never a 3rd consecutive hardening pass without shipping features.
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **OS Upgrade Priority & Active-Use Law:** Never let an OS upgrade sit postponed past the next clean `main` window, and never treat upgraded rules as shelfware — actively use newly shipped OS gates (such as `project000 plan-review` on risky or rule-design briefs) on the very next qualifying task.

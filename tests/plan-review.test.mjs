@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parsePlanVerdict, parsePlanCard, formatPlanCard, parseAcceptanceCriteria } from '../lib/plan-review.mjs';
+import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -37,7 +39,7 @@ PLAN_SCOPE_GAPS: The brief never names the test file.
 1. Missing test file tests/foo.test.mjs.
 2. Writes through a symlink are not refused.
 3. Exit code contradicts the spec.
-4. Extra blocker that must be dropped.`;
+4. [S1] Fourth genuine blocker is kept too.`;
 
 // Fake codex: records argv + stdin, then writes $FAKE_REVIEW to the -o file, optionally tampering / exiting non-zero.
 const CODEX = `const fs = require('node:fs');
@@ -175,17 +177,30 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   const prompt = s.stdinOf(1);
   assert.match(prompt, /READ-ONLY/);
   assert.match(prompt, /Inspect the actual repository files and tests referenced by the brief/);
-  assert.match(prompt, /Max 3 concrete blockers/);
+  // Severity-gated anti-hypnosis: genuine S0/S1 blockers are never capped; S2/S3 are capped at zero.
+  assert.doesNotMatch(prompt, /Max 3 concrete blockers|at most 3 numbered/);
+  assert.match(prompt, /## Guardrails \(Severity-Gated Anti-Hypnosis\)/);
+  assert.match(prompt, /Flag ALL genuine \[S0\] blockers \(security \/ secret leak, silent data loss, temporal ML leakage, unreviewed push\)/);
+  assert.match(prompt, /genuine \[S1\] blockers \(flawed core idea, crash, broken caller\/seam contract, guaranteed broken test or file omission\)/);
+  assert.match(prompt, /Never cap real S0\/S1 blockers\./);
+  assert.match(prompt, /Hard 0 cap on S2 \(polish, scope expansion, extra flags or docs\) and S3 \(sci-fi paranoia, style nitpicks\)/);
+  assert.match(prompt, /If 0 S0\/S1 blockers exist, APPROVE\./);
+  assert.match(prompt, /## 1-Hop Neighbor Seam & Invariant Check\nDo not stop at the files the brief names: trace 1 hop into the neighboring callers, consumers, schemas, and temporal\/data\nboundaries the brief does NOT name/);
   assert.match(prompt, /# Planned Brief/);
   assert.match(prompt, /Planned branch: feat\/planned/);
   assert.doesNotMatch(prompt, /model_review: fm-review/);
   assert.match(fs.readFileSync(s.md, 'utf8'), /# 15-Second Plan Check Card[\s\S]*\*\*Verdict:\*\* APPROVE[\s\S]*## Full Codex Review/);
   const [entry] = s.reviews();
-  assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers', 'acceptance_criteria']);
+  assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'brief_sha256', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers', 'acceptance_criteria']);
   assert.deepEqual(entry.acceptance_criteria, ['README.md gains the planned thing.']);
   assert.match(fs.readFileSync(s.md, 'utf8'), /## Acceptance Rubric \(Fail-Closed\)\n- README\.md gains the planned thing\./);
+  // Brief SHA-256 of the exact reviewed bytes lands in the card header (right after Brief) and the JSONL log.
+  const briefSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(s.repo, '.handoff', 'builder.md'))).digest('hex');
+  assert.equal(entry.brief_sha256, briefSha);
+  assert.ok(fs.readFileSync(s.md, 'utf8').includes(`- **Brief:** ${path.join('.handoff', 'builder.md')}\n- **Brief SHA-256:** ${briefSha}\n- **Branch:** feat/planned\n`), fs.readFileSync(s.md, 'utf8'));
+  assert.match(prompt, /acceptance rubric of 3–6 concrete, verifiable criteria the finished diff must meet \(at least 1 adversarial or\nseam-boundary check\)/);
   assert.match(prompt, /ACCEPTANCE_CRITERIA:\n- <concrete checkable criterion 1>/);
-  assert.match(prompt, /If REVISE: then `BLOCKERS:` followed by at most 3 numbered concrete blockers/);
+  assert.match(prompt, /If REVISE: then `BLOCKERS:` followed by every genuine S0\/S1 blocker as a numbered line prefixed with its severity \(`1\. \[S0\] \.\.\.` \/ `2\. \[S1\] \.\.\.`\)\./);
   assert.equal(entry.verdict, 'APPROVE');
   assert.equal(entry.brief, path.join('.handoff', 'builder.md'));
   assert.equal(entry.branch, 'feat/planned');
@@ -195,7 +210,7 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   assert.equal(s.g(['status', '--porcelain']), 'M README.md\n?? TASKS.md'); // dirty WIP untouched (g() trims)
 });
 
-test('REVISE: exit 1, max 3 blockers printed + logged, --json is one clean parseable object', () => {
+test('REVISE: exit 1, every genuine blocker (no 3-cap) printed + logged, --json is one clean parseable object with brief_sha256', () => {
   const s = setup();
   s.env.FAKE_REVIEW = REVISE;
   const res = s.cli(s.repo);
@@ -203,17 +218,60 @@ test('REVISE: exit 1, max 3 blockers printed + logged, --json is one clean parse
   assert.match(res.stdout, /Verdict {6}REVISE/);
   assert.match(res.stdout, /1\. Missing test file tests\/foo\.test\.mjs\./);
   assert.match(res.stdout, /3\. Exit code contradicts the spec\./);
-  assert.doesNotMatch(res.stdout, /Extra blocker/);
+  assert.match(res.stdout, /4\. \[S1\] Fourth genuine blocker is kept too\./, 'a 4th genuine blocker is no longer dropped');
   const json = s.cli(s.repo, '--json', '--brief', path.join(s.repo, '.handoff', 'builder.md'));
   assert.equal(json.status, 1);
   const obj = JSON.parse(json.stdout);
   assert.equal(obj.verdict, 'REVISE');
-  assert.equal(obj.blockers.length, 3);
+  assert.equal(obj.blockers.length, 4);
+  assert.equal(obj.blockers[3], '[S1] Fourth genuine blocker is kept too.');
   assert.equal(obj.card.blind_spots, 'A dirty tree could be committed by accident.');
   assert.equal(obj.saved, '.handoff/plan-review.md');
+  const briefSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(s.repo, '.handoff', 'builder.md'))).digest('hex');
+  assert.equal(obj.brief_sha256, briefSha);
   const logged = s.reviews();
   assert.deepEqual(logged.map((r) => r.verdict), ['REVISE', 'REVISE']);
-  assert.equal(logged[0].blockers.length, 3);
+  assert.equal(logged[0].blockers.length, 4);
+  assert.deepEqual(logged.map((r) => r.brief_sha256), [briefSha, briefSha]);
+  const md = fs.readFileSync(s.md, 'utf8');
+  assert.match(md, /^- \*\*Verdict:\*\* REVISE$/m);
+  assert.ok(md.includes(`- **Brief SHA-256:** ${briefSha}\n`), md);
+  assert.match(md, /## Blockers\n1\. Missing test file[\s\S]*\n4\. \[S1\] Fourth genuine blocker is kept too\.\n/);
+  // Seam: `run` never loads a rubric from a REVISE card, even for the same branch and the same brief bytes.
+  assert.deepEqual(loadMatchingAcceptanceRubric(s.repo, 'feat/planned', briefSha), []);
+});
+
+test('S0/S1 blockers: uncapped count preserved (all 14 kept), each ≤ 400 chars; a saved APPROVE card feeds run only for the same branch + brief hash', () => {
+  const s = setup();
+  const lines = Array.from({ length: 14 }, (_, i) => `${i + 1}. [${i % 2 ? 'S1' : 'S0'}] Genuine blocker number ${i + 1}${i === 1 ? ` ${'y'.repeat(500)}` : ''}.`);
+  s.env.FAKE_REVIEW = `VERDICT: REVISE\nPLAN_CORE_IDEA: Many real problems.\nPLAN_BLIND_SPOTS: None\nPLAN_SCOPE_GAPS: None\nBLOCKERS:\n${lines.join('\n')}`;
+  const res = s.cli(s.repo, '--json');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const obj = JSON.parse(res.stdout);
+  assert.equal(obj.blockers.length, 14, 'all genuine S0/S1 blockers preserved without truncation');
+  assert.equal(obj.blockers[0], '[S0] Genuine blocker number 1.');
+  assert.equal(obj.blockers[13], '[S1] Genuine blocker number 14.');
+  assert.equal(obj.blockers[1].length, 400);
+  assert.ok(obj.blockers[1].startsWith('[S1] Genuine blocker number 2 yyy') && obj.blockers[1].endsWith('…'));
+  assert.equal(s.reviews()[0].blockers.length, 14);
+
+  // APPROVE with 10 criteria: 8 are saved, and `run` binds them to this branch + these exact brief bytes.
+  const criteria = Array.from({ length: 10 }, (_, i) => `Criterion ${i + 1} holds.`);
+  s.env.FAKE_REVIEW = `VERDICT: APPROVE\nPLAN_CORE_IDEA: Clean.\nPLAN_BLIND_SPOTS: None\nPLAN_SCOPE_GAPS: None\nACCEPTANCE_CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
+  const ok = s.cli(s.repo, '--json');
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const approved = JSON.parse(ok.stdout);
+  assert.deepEqual(approved.acceptance_criteria, criteria.slice(0, 8));
+  const briefFile = path.join(s.repo, '.handoff', 'builder.md');
+  const briefSha = crypto.createHash('sha256').update(fs.readFileSync(briefFile)).digest('hex');
+  assert.equal(approved.brief_sha256, briefSha);
+  assert.deepEqual(loadMatchingAcceptanceRubric(s.repo, 'feat/planned', briefSha), criteria.slice(0, 8));
+  assert.deepEqual(loadMatchingAcceptanceRubric(s.repo, 'feat/other', briefSha), []);
+  // Adversarial: the brief is edited after approval → the saved rubric is stale and is never loaded.
+  fs.appendFileSync(briefFile, '\nSneaky scope change after approval.\n');
+  const editedSha = crypto.createHash('sha256').update(fs.readFileSync(briefFile)).digest('hex');
+  assert.notEqual(editedSha, briefSha);
+  assert.deepEqual(loadMatchingAcceptanceRubric(s.repo, 'feat/planned', editedSha), []);
 });
 
 test('REVIEWER_TAMPER: codex editing a file during review → exit 1, tamper verdict logged', () => {
@@ -352,11 +410,11 @@ ${header}
 2. Blocker two.
 3. Blocker three.`;
 
-test('parseAcceptanceCriteria: bullets parsed + capped at 5, stops before numbered blockers / markers, absent → []', () => {
+test('parseAcceptanceCriteria: bullets parsed + capped at 8, stops before numbered blockers / markers, absent → []', () => {
   assert.deepEqual(parseAcceptanceCriteria(reviseWithRubric('BLOCKERS:')), RUBRIC);
   assert.deepEqual(parseAcceptanceCriteria(reviseWithRubric('')), RUBRIC);
-  const many = `ACCEPTANCE_CRITERIA:\n${[1, 2, 3, 4, 5, 6, 7].map((i) => `* item   ${i}`).join('\n')}`;
-  assert.deepEqual(parseAcceptanceCriteria(many), ['item 1', 'item 2', 'item 3', 'item 4', 'item 5']);
+  const many = `ACCEPTANCE_CRITERIA:\n${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((i) => `* item   ${i}`).join('\n')}`;
+  assert.deepEqual(parseAcceptanceCriteria(many), ['item 1', 'item 2', 'item 3', 'item 4', 'item 5', 'item 6', 'item 7', 'item 8']);
   assert.equal(parseAcceptanceCriteria(`**ACCEPTANCE_CRITERIA:**\n- ${'x'.repeat(300)}`)[0].length, 240);
   assert.deepEqual(parseAcceptanceCriteria('## Acceptance Rubric (Fail-Closed)\n- a\n- b\nPLAN_SCOPE_GAPS: None\n- c'), ['a', 'b']);
   assert.deepEqual(parseAcceptanceCriteria('ACCEPTANCE_CRITERIA:\n1. numbered is never a criterion\n- b'), []);
