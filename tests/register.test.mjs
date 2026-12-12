@@ -196,8 +196,8 @@ test('register --list: up to date, update available, missing, uninitialized, and
   let r = cli(['register', '--list'], env);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^Registered projects \(4\)/m);
-  assert.match(r.stdout, /current {2}— {2}v2\.3\.2 · up to date$/m);
-  assert.match(r.stdout, /legacy {2}— {2}v2\.2 → v2\.3\.2 · update available$/m);
+  assert.match(r.stdout, /current {2}— {2}v2\.3\.3 · up to date$/m);
+  assert.match(r.stdout, /legacy {2}— {2}v2\.2 → v2\.3\.3 · update available$/m);
   assert.match(r.stdout, /gone {2}— {2}missing$/m);
   assert.match(r.stdout, /plain {2}— {2}uninitialized$/m);
 
@@ -380,7 +380,7 @@ test('end-to-end: register --scan → upgrade --all --dry-run → upgrade --all 
 
   r = cli(['upgrade', '--all'], env);
   assert.equal(r.status, 0, r.stderr);
-  for (const d of [one, two]) assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.2$/m);
+  for (const d of [one, two]) assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.3$/m);
 
   r = cli(['register', '--list', '--json'], env);
   assert.deepEqual(JSON.parse(r.stdout).projects.map((p) => p.status), ['up-to-date', 'up-to-date']);

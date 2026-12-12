@@ -1,13 +1,13 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-11
-**Phase:** `v2.3.2` Hardened OS & Telemetry Complete (PRs #36–#44) — ready for Blind Dual-Vendor Super-Review → `T06.6` Live Path B Onboarding → `T06.7` Mission Studio UX Polish
+**Last Updated:** 2026-12-12
+**Phase:** `v2.3.3` Hardened CLI, Studio & Telemetry Complete (PRs #36–#46 + `v2.3.3` release) — ready for `T06.6` Live Path B Onboarding → `T06.7` Mission Studio UX Polish → `T06.8` Public Launch
 
 ## 2-Sentence Coffee Brief
-Project 000 now runs with a hardened 14-command CLI: process-group `SIGKILL` watchdog across Builder/Local Fence/Reviewer (`WATCHDOG_CLEANUP_FAILED` hard stop), `lock_tests: true`, Zone-1/hidden-comment security alerts, Layer 1 Context-Rot Detector, Fail-Closed Acceptance Rubric, `project000 kaizen` Weekly Reflection CLI, Milestone Docs Sync nudge, `NEEDS_HUMAN`, and empirically verified `gpt-6.2-astra` default Build Review (`P000-v2-009`). Next up is the Blind Dual-Vendor Super-Review (`Astra` vs. `Fable 5.2`), then live Path B stranger-onboarding (`T06.6`) and Mission Studio UX polish (`T06.7`).
+Project 000 `v2.3.3` ships a hardened 14-command CLI and Mission Studio — sanitized child env, `plan-review` watchdog, immutable queue brief hashes, Studio cycles/delete safety fixes — with `gpt-6.3-astra` as the default Reviewer (`P000-v2-010`, `auto` opt-out), Tier 2/3 model & Milestone Audit nudges, and Tony Bui's Evidence-Bearing Renewal Rule in `kaizen`. The immediate active task is `T06.6`: live Path B stranger-onboarding on a safe copy of an external repo, then Mission Studio UX polish (`T06.7`).
 
 ## Scope Fence
-- **In scope now:** Blind Dual-Vendor Super-Review on clean `main` → `T06.6` live Path B stranger-onboarding test on a fresh external repo.
+- **In scope now:** `T06.6` live Path B stranger-onboarding test on a safe copy of an external repo, on hardened `v2.3.3`.
 - **Next:** `T06.7` Mission Studio UX Polish + wiring `project000 kaizen` dashboard + UI PR screenshots (`P000-v2-008`) → `T06.8` Public Launch & Release Sync.
 - **Not now:** `v2.4+` Optional `project000 audit` (Milestone Dual-Vendor Sweep), Swappable Seats / Local Open-Weight Models, MCP diary bridge, Mobile Bridge.
 
