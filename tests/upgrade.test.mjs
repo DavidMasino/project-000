@@ -117,7 +117,7 @@ test('upgrade --dry-run on a legacy v2.2 repo previews UPDATEs with zero writes'
   const before = snapshot(d);
   const r = cli(['upgrade', d, '--dry-run']);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /v2\.2 → v2\.3\.3/);
+  assert.match(r.stdout, /v2\.2 → v2\.4\.0/);
   assert.match(r.stdout, /UPDATE\s+AGENTS\.md/);
   assert.match(r.stdout, /UPDATE\s+GEMINI\.md/);
   assert.match(r.stdout, /UP-TO-DATE\s+CLAUDE\.md/);
@@ -141,7 +141,7 @@ test('upgrade applies Zone 1 only, preserves identity, never commits, is idempot
 
   const agents = fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8');
   assert.match(agents, /^# Solar Lab — Operating Rules$/m);
-  assert.match(agents, /^\*\*OS Revision:\*\* 2\.3\.3$/m);
+  assert.match(agents, /^\*\*OS Revision:\*\* 2\.4\.0$/m);
   assert.match(agents, /^\*\*Final Approver:\*\* Ada Lovelace\.$/m);
   assert.match(agents, /Zero-Amnesia Capture Law/);
   assert.match(fs.readFileSync(path.join(d, 'PROFILE.md'), 'utf8'), /^# Ada Lovelace — Partner Profile/);
@@ -174,7 +174,7 @@ test('upgrade is idempotent on a clean repo (all UP-TO-DATE, status up-to-date)'
   const r = upgradeRepo(d);
   assert.equal(r.status, 'up-to-date', r.error);
   assert.ok(r.files.every((f) => f.action === 'up-to-date'));
-  assert.equal(r.fromVersion, '2.3.3');
+  assert.equal(r.fromVersion, '2.4.0');
 });
 
 test('idempotency compares raw bytes: invalid UTF-8 in a Zone 1 file is rewritten, never reported up-to-date', () => {
@@ -432,7 +432,7 @@ test('unwrapped custom ## sections: dry-run WARNs, real upgrade fails closed, --
   const forced = cli(['upgrade', d, '--force']);
   assert.equal(forced.status, 0, forced.stderr);
   assert.match(forced.stdout, warnRe);
-  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.3$/m);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.4\.0$/m);
 
   const w = legacyRepo();
   edit(path.join(w, 'AGENTS.md'), (t) => `${t}\n<!-- PROJECT-SPECIFIC -->\n${CUSTOM}<!-- /PROJECT-SPECIFIC -->\n`);
@@ -512,7 +512,7 @@ test('self-repo protection: explicit target refused; --all skips Project 000 and
   assert.equal(all.status, 0, all.stderr);
   assert.match(all.stdout, /^SKIP {2}.* \(Project 000 source repo\)$/m);
   assert.match(all.stdout, /UPDATE\s+AGENTS\.md/);
-  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.3\.3$/m);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.4\.0$/m);
   assert.equal(fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8'), agentsBefore, 'Project 000 AGENTS.md untouched');
 
   git(d, 'add', '-A');
@@ -521,14 +521,14 @@ test('self-repo protection: explicit target refused; --all skips Project 000 and
   assert.equal(json.status, 0, json.stderr);
   const data = JSON.parse(json.stdout);
   assert.equal(data.dry_run, false);
-  assert.equal(data.cli_version, '2.3.3');
+  assert.equal(data.cli_version, '2.4.0');
   assert.deepEqual(data.results.map((x) => x.status), ['skipped-self', 'up-to-date']);
 
   const empty = cli(['upgrade', '--all'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
   assert.equal(empty.status, 0, empty.stderr);
   assert.match(empty.stdout, /No registered projects in .*\. Register with: project000 register <dir\.\.\.> \(or: project000 register --scan ~\/code\)/);
   const emptyJson = cli(['upgrade', '--all', '--json', '--dry-run'], baseEnv({ PROJECT000_STUDIO_CONFIG: path.join(tmp(), 'missing.json') }));
-  assert.deepEqual(JSON.parse(emptyJson.stdout), { dry_run: true, cli_version: '2.3.3', results: [] });
+  assert.deepEqual(JSON.parse(emptyJson.stdout), { dry_run: true, cli_version: '2.4.0', results: [] });
 });
 
 test('security & input guards: symlinks, uninitialized dirs, bad args → exit 1 with zero writes', () => {
@@ -597,13 +597,13 @@ test('--json single target is clean parseable JSON; --name overrides Project Nam
   assert.equal(dry.status, 0, dry.stderr);
   const data = JSON.parse(dry.stdout);
   assert.equal(data.dry_run, true);
-  assert.equal(data.cli_version, '2.3.3');
+  assert.equal(data.cli_version, '2.4.0');
   assert.equal(data.results.length, 1);
   const [res] = data.results;
   assert.equal(res.status, 'dry-run');
   assert.equal(res.projectName, 'Solar Lab');
   assert.equal(res.fromVersion, '2.2');
-  assert.equal(res.toVersion, '2.3.3');
+  assert.equal(res.toVersion, '2.4.0');
   assert.equal(res.error, null);
   assert.deepEqual(res.files.map((f) => f.rel), ZONE1_FILES);
   assert.equal(res.files.find((f) => f.rel === 'AGENTS.md').action, 'update');
@@ -616,4 +616,108 @@ test('--json single target is clean parseable JSON; --name overrides Project Nam
   const bad = cli(['upgrade', ROOT, '--json']);
   assert.equal(bad.status, 1);
   assert.equal(JSON.parse(bad.stdout).results[0].status, 'error');
+});
+
+// A clean committed repo whose AGENTS.md is stamped by a NEWER CLI (v9.9.9) than this one.
+function aheadRepo() {
+  const d = legacyRepo();
+  edit(path.join(d, 'AGENTS.md'), (t) => t.replace(/^(# .+ — Operating Rules\n)/m, '$1\n**OS Revision:** 9.9.9\n'));
+  edit(path.join(d, 'GEMINI.md'), (t) => `${t}\n- newer-cli rule\n`);
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'stamped by newer cli');
+  return d;
+}
+
+test('downgrade guard: a repo stamped by a newer CLI is refused (zero writes); dry-run WARNs; --force overrides', () => {
+  const d = aheadRepo();
+  const before = snapshot(d);
+
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'error');
+  assert.equal(r.ahead, true);
+  assert.equal(r.fromVersion, '9.9.9');
+  assert.match(r.error, /refusing to downgrade repo from v9\.9\.9 to older CLI v2\.4\.0 \(upgrade the CLI first, or pass --force\)/);
+  assert.deepEqual(snapshot(d), before, 'refused downgrade writes nothing');
+
+  const human = cli(['upgrade', d]);
+  assert.equal(human.status, 1);
+  assert.match(human.stderr, /^ERROR .*refusing to downgrade repo from v9\.9\.9/m);
+  assert.deepEqual(snapshot(d), before);
+
+  const dry = cli(['upgrade', d, '--dry-run']);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /^WARN {2}repo is v9\.9\.9 \(newer than CLI v2\.4\.0\) — a real upgrade will refuse to downgrade unless --force is passed$/m);
+  const dryJson = JSON.parse(cli(['upgrade', d, '--dry-run', '--json']).stdout);
+  assert.equal(dryJson.results[0].ahead, true);
+  assert.equal(dryJson.results[0].status, 'dry-run');
+  assert.deepEqual(snapshot(d), before, 'dry-run stays read-only');
+
+  const forced = upgradeRepo(d, { force: true });
+  assert.equal(forced.status, 'upgraded', forced.error);
+  assert.equal(forced.ahead, true);
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /^\*\*OS Revision:\*\* 2\.4\.0$/m);
+
+  // Equal or older repos are never flagged ahead.
+  assert.equal(upgradeRepo(legacyRepo(), { dryRun: true }).ahead, false);
+});
+
+test('dirtyZone1 fails closed: a broken Git repo is never assumed clean (zero writes, even when dry-run)', () => {
+  const d = legacyRepo();
+  edit(path.join(d, 'GEMINI.md'), (t) => `${t}\n- uncommitted local rule\n`);
+  // Point .git at a missing gitdir: git reports "not a git repository", but a .git entry exists → must throw.
+  fs.rmSync(path.join(d, '.git'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(d, '.git'), `gitdir: ${path.join(tmp(), 'missing-gitdir')}\n`);
+  const before = snapshot(d);
+  for (const opts of [{}, { dryRun: true }]) {
+    const r = upgradeRepo(d, opts);
+    assert.equal(r.status, 'error', JSON.stringify(opts));
+    assert.match(r.error, /^git rev-parse failed \(refusing to assume clean Zone 1\): /);
+  }
+  const res = cli(['upgrade', d]);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /refusing to assume clean Zone 1/);
+  assert.deepEqual(snapshot(d), before, 'zero writes on a broken repo');
+
+  // A genuine non-repo (no .git entry) is still upgradable.
+  assert.equal(upgradeRepo(legacyRepo({ gitInit: false })).status, 'upgraded');
+});
+
+test('atomic writes: sibling temp file + rename, AGENTS.md (OS Revision stamp) written LAST, failures leave dest intact', (t) => {
+  const d = legacyRepo();
+  fs.rmSync(path.join(d, '.github'), { recursive: true });
+  git(d, 'add', '-A');
+  git(d, 'commit', '-q', '-m', 'drop .github');
+  const realRename = fs.renameSync;
+  const renames = [];
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    renames.push({ from, to });
+    return realRename(from, to);
+  });
+  const r = upgradeRepo(d);
+  assert.equal(r.status, 'upgraded', r.error);
+  const rels = renames.map(({ to }) => path.relative(d, to));
+  assert.deepEqual([...rels].sort(), ['.github/pull_request_template.md', 'AGENTS.md', 'GEMINI.md'].sort());
+  assert.equal(rels.at(-1), 'AGENTS.md', 'AGENTS.md is renamed into place last');
+  for (const { from, to } of renames) {
+    assert.equal(path.dirname(from), path.dirname(to), 'temp file is a sibling (same filesystem, atomic rename)');
+    assert.match(path.basename(from), /^\..+\.p000-[0-9a-f]{12}\.tmp$/);
+    assert.ok(!fs.existsSync(from), 'temp file consumed by rename');
+  }
+  assert.equal(fs.statSync(path.join(d, 'GEMINI.md')).mode & 0o777, 0o644);
+
+  // A failure mid-pass (GEMINI.md rename throws) leaves GEMINI.md + AGENTS.md untouched and no temp litter.
+  const d2 = legacyRepo();
+  const before = snapshot(d2);
+  t.mock.restoreAll();
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(to) === 'GEMINI.md') throw Object.assign(new Error('simulated disk full'), { code: 'ENOSPC' });
+    return realRename(from, to);
+  });
+  const fail = upgradeRepo(d2);
+  assert.equal(fail.status, 'error');
+  assert.match(fail.error, /upgrade failed on GEMINI\.md: simulated disk full/);
+  const after = snapshot(d2);
+  assert.equal(after['GEMINI.md'], before['GEMINI.md'], 'dest never truncated in place');
+  assert.equal(after['AGENTS.md'], before['AGENTS.md'], 'OS Revision stamp not moved: AGENTS.md is written last');
+  assert.deepEqual(Object.keys(after).filter((k) => k.endsWith('.tmp')), [], 'no temp files left behind');
 });

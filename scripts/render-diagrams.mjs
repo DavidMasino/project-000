@@ -377,17 +377,29 @@ function assertPng(file, expW, expH) {
 function renderOne(chrome, work, htmlContent, out, w, h) {
   const html = path.join(work, `${path.basename(out, '.png')}.html`);
   fs.writeFileSync(html, htmlContent);
-  fs.rmSync(out, { force: true });
+  // Render into the private work dir and validate there first: the published PNG is never deleted up front and is only
+  // replaced (atomically) by a screenshot that already passed assertPng.
+  const tmpPng = path.join(work, path.basename(out));
+  fs.rmSync(tmpPng, { force: true });
   const r = spawnSync(chrome, [
     '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-extensions', `--user-data-dir=${path.join(work, 'profile')}`,
-    `--force-device-scale-factor=${SCALE}`, `--window-size=${w},${h}`, `--screenshot=${out}`,
+    `--force-device-scale-factor=${SCALE}`, `--window-size=${w},${h}`, `--screenshot=${tmpPng}`,
     `file://${html}`,
   ], { encoding: 'utf8', timeout: 60_000 });
-  if (r.status !== 0 || !fs.existsSync(out)) {
+  if (r.status !== 0 || !fs.existsSync(tmpPng)) {
     throw new Error(`Chrome failed for ${out} (status ${r.status}): ${(r.stderr || r.error?.message || '').trim().slice(-400)}`);
   }
-  const { width, height, bytes } = assertPng(out, w * SCALE, h * SCALE);
+  const { width, height, bytes } = assertPng(tmpPng, w * SCALE, h * SCALE);
+  // Sibling temp file + rename: `work` lives under os.tmpdir() (possibly another device), so copy next to `out` first.
+  const sibling = path.join(path.dirname(out), `.${path.basename(out)}.${process.pid}.tmp`);
+  try {
+    fs.copyFileSync(tmpPng, sibling);
+    fs.renameSync(sibling, out);
+  } catch (err) {
+    fs.rmSync(sibling, { force: true });
+    throw err;
+  }
   console.log(`RENDER  ${path.relative(ROOT, out)}  ${width}×${height}  ${bytes} bytes`);
 }
 

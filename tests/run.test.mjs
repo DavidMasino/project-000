@@ -4,15 +4,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolveSandbox, runSandboxed, runSandboxedShell, DEFAULT_SRT_SETTINGS, runWithGroupWatchdog, sanitizedChildEnv, WATCHDOG_DRIVER,
+  scrubbedVerificationEnv, scrubbedBuilderEnv,
 } from '../lib/sandbox.mjs';
 import {
   parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure,
   parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries, parseReportedModel, loadMatchingAcceptanceRubric,
   checkDocsSyncDrift, checkMilestoneAuditDue, detectHeavyEngineBrief, resolveReviewModel, DEFAULT_MODEL_REVIEW,
+  buildClaudeSettings, clipHead, handoffWriteBlocker,
 } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -84,6 +87,9 @@ function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PAS
     GIT_COMMITTER_NAME: 'Test',
     GIT_COMMITTER_EMAIL: 'test@example.invalid',
   };
+  // Hermetic: an owner's exported model defaults must never leak into the "(default)" assertions (same as queue tests).
+  delete env.PROJECT000_MODEL_BUILD;
+  delete env.PROJECT000_MODEL_REVIEW;
   const repo = path.join(base, 'repo');
   const init = spawnSync(NODE, [CLI, 'init', repo, '--name', 'Run Test'], { encoding: 'utf8', env });
   assert.equal(init.status, 0, init.stderr);
@@ -113,6 +119,21 @@ function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PAS
   };
   return { base, repo, brief, env, state, binDir, g, cli, count, stdinOf, argsOf, logFile, runs, addRemote };
 }
+
+// SawStop Builder argv: the fixed flags, then an ephemeral `p000-claude-*/settings.json` path, then optional extras (--model).
+const CLAUDE_BASE_ARGS = [
+  '-p', '--no-session-persistence', '--permission-mode', 'acceptEdits',
+  '--permission-prompts', 'none', '--setting-sources', '',
+  '--disallowedTools', 'WebFetch,WebSearch',
+  '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+  '--settings',
+];
+function assertClaudeArgs(args, extra = []) {
+  assert.deepEqual(args.slice(0, CLAUDE_BASE_ARGS.length), CLAUDE_BASE_ARGS);
+  assert.match(args[CLAUDE_BASE_ARGS.length], /p000-claude-[^/\\]+[/\\]settings\.json$/);
+  assert.deepEqual(args.slice(CLAUDE_BASE_ARGS.length + 1), extra);
+}
+const sha256File = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 test('sandbox: resolveSandbox none/srt/auto, missing binary and unknown mode throw, srt adapter wraps commands', () => {
   assert.deepEqual(resolveSandbox('none'), { name: 'none', available: true, settingsPath: null });
@@ -214,7 +235,7 @@ test('e2e: early failing test in >5,000 chars of --test-cmd output reaches round
   assert.match(entry.last_blockers, /AssertionError: expected v2\.2/);
 });
 
-test('e2e: when both project000 check (verbose) and --test-cmd fail, last_blockers keeps both check and early test failure within 2000 chars', () => {
+test('e2e: when project000 check fails (verbose), --test-cmd is skipped and last_blockers keeps the check failure within 2000 chars', () => {
   const s = setup();
   // Create >2,000 chars of project000 check failure output (tracked .handoff/ paths, zero .env touched).
   const handoffDir = path.join(s.repo, '.handoff');
@@ -226,20 +247,47 @@ test('e2e: when both project000 check (verbose) and --test-cmd fail, last_blocke
   s.g(['commit', '-q', '-m', 'seed verbose check failure']);
   const fixture = path.join(s.base, 'tap.txt');
   fs.writeFileSync(fixture, BIG_TAP());
+  const ranMarker = path.join(s.base, 'test-cmd-ran.txt');
+  const verify = path.join(s.base, 'verify.cjs');
+  fs.writeFileSync(verify, `require('fs').writeFileSync(${JSON.stringify(ranMarker)}, 'ran');
+process.stdout.write(require('fs').readFileSync(${JSON.stringify(fixture)}, 'utf8')); process.exit(1);`);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/both-fail', '--sandbox', 'none', '--max-rounds', '1',
+    '--test-cmd', `'${NODE}' '${verify}'`);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(fs.existsSync(ranMarker), false, 'the test script never ran once project000 check failed');
+  assert.match(res.stdout, /^FAIL {4}project000 check \(none\)$/m);
+  assert.doesNotMatch(res.stdout, /test cmd:/, 'no test cmd PASS/FAIL line is printed for a skipped test command');
+  assert.equal(s.count('codex'), 0);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
+  assert.equal(entry.check_passed, false);
+  assert.equal(entry.tests_passed, null, 'skipped, not failed');
+  assert.equal(entry.issue, 'local verification failed (project000 check); reviewer skipped');
+  assert.ok(entry.last_blockers.length <= 2000, `last_blockers length ${entry.last_blockers.length}`);
+  assert.match(entry.last_blockers, /^### project000 check FAILED\n/);
+  assert.match(entry.last_blockers, /extra-check-output-padding-file-060\.md/);
+  assert.match(entry.last_blockers, /RESULT: FAIL/);
+  assert.doesNotMatch(entry.last_blockers, /### Test command FAILED|not ok 5 - early failure/);
+});
+
+test('e2e: verbose --test-cmd failure still reaches last_blockers in full when project000 check passes', () => {
+  const s = setup();
+  const fixture = path.join(s.base, 'tap.txt');
+  fs.writeFileSync(fixture, BIG_TAP());
   const verify = path.join(s.base, 'verify.cjs');
   fs.writeFileSync(verify, `process.stdout.write(require('fs').readFileSync(${JSON.stringify(fixture)}, 'utf8')); process.exit(1);`);
-  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/both-fail', '--sandbox', 'none', '--max-rounds', '1',
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/tests-only-fail', '--sandbox', 'none', '--max-rounds', '1',
     '--test-cmd', `'${NODE}' '${verify}'`);
   assert.equal(res.status, 1, res.stdout + res.stderr);
   const [entry] = s.runs();
   assert.equal(entry.verdict, 'NEEDS_HUMAN');
-  assert.equal(entry.check_passed, false);
+  assert.equal(entry.check_passed, true);
   assert.equal(entry.tests_passed, false);
   assert.ok(entry.last_blockers.length <= 2000, `last_blockers length ${entry.last_blockers.length}`);
-  assert.match(entry.last_blockers, /### project000 check FAILED/);
-  assert.match(entry.last_blockers, /### Test command FAILED/);
+  assert.match(entry.last_blockers, /^### Test command FAILED/);
   assert.match(entry.last_blockers, /not ok 5 - early failure/);
   assert.match(entry.last_blockers, /AssertionError: expected v2\.2/);
+  assert.doesNotMatch(entry.last_blockers, /### project000 check FAILED/);
 });
 
 test('parseVerdict: strict unqualified first line; trailing text, late verdicts, and contradictions → null', () => {
@@ -444,9 +492,21 @@ test('run refuses a dirty working tree by default and proceeds with --allow-dirt
   assert.equal(s.count('claude'), 0);
   assert.equal(fs.existsSync(s.logFile), false);
 
+  // --allow-dirty is local-only: combined with --pr it is refused (dry-run and real) before any Builder call or Git write.
+  s.addRemote();
+  for (const extra of [['--dry-run'], []]) {
+    const both = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dirty', '--sandbox', 'none', '--allow-dirty', '--pr', ...extra);
+    assert.equal(both.status, 1, `${extra}: ${both.stdout}${both.stderr}`);
+    assert.match(both.stderr, /^ERROR {2}--allow-dirty cannot be combined with --pr \(commit or stash pre-existing WIP first so unrelated changes are never published\)\.$/m);
+  }
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(fs.existsSync(s.logFile), false);
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+
   const ok = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dirty', '--sandbox', 'none', '--allow-dirty');
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.equal(s.runs()[0].verdict, 'PASS');
+  assert.equal(s.count('gh'), 0);
 });
 
 test('happy path: round 1 PASS through srt adapter, JSONL logbook entry, and logs table', () => {
@@ -460,7 +520,7 @@ test('happy path: round 1 PASS through srt adapter, JSONL logbook entry, and log
   assert.equal(s.count('srt'), 2, 'check + test cmd both run inside the srt adapter');
   assert.equal(s.count('gh'), 0);
 
-  assert.deepEqual(s.argsOf('claude', 1), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
+  assertClaudeArgs(s.argsOf('claude', 1));
   assert.match(s.stdinOf('claude', 1), /^# Test Brief/);
   assert.match(s.stdinOf('claude', 1), /Do NOT commit, push, or read\/touch any \.env file/);
   const codexArgs = s.argsOf('codex', 1);
@@ -591,6 +651,8 @@ test('--pr: PASS commits, pushes to the remote, opens a PR via gh; .env in the c
   assert.deepEqual(ghArgs.slice(0, 4), ['pr', 'create', '--title', 'feat: switchboard test']);
   assert.deepEqual(ghArgs.slice(-2), ['--head', 'feat/pr']);
   assert.match(ghArgs[5], /\*\*GOAL:\*\*[\s\S]*\*\*NOW:\*\*[\s\S]*\*\*VERIFICATION:\*\*[\s\S]*\*\*CODEX VERDICT:\*\* VERDICT: PASS/);
+  assert.match(ghArgs[5], /Opened by `project000 run` — Owner gives the final merge GO\.$/, 'owner-neutral PR footer');
+  assert.doesNotMatch(ghArgs[5], /David/);
   const [entry] = s.runs();
   assert.equal(entry.verdict, 'PASS');
   assert.equal(entry.pr_url, 'https://github.com/example/repo/pull/1');
@@ -673,14 +735,21 @@ test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidan
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const rp = s.stdinOf('codex', 1);
   assert.match(rp, /## git diff --stat\n[\s\S]*\n## Verified local checks \(already run by Switchboard\)\n- project000 check \(none\): PASS\n/);
+  assert.match(rp, /## git diff --stat\nREADME\.md \|[\s\S]*?\n\n## git diff --cached --stat\n\(no staged changes\)\n\n## Verified local checks/);
+  assert.doesNotMatch(rp, /Mission cumulative base/, 'no cumulative hint outside a Linked Mission');
   assert.ok(rp.includes(`- test cmd (\`'${NODE}' -e 'process.exit(0)'\`, none): PASS`), rp);
   assert.doesNotMatch(rp, /test cmd: not configured/);
-  assert.match(rp, /Inspect the actual diff \(git diff, untracked files\) yourself\.\nSwitchboard already ran and passed the local checks above before calling you\. Do NOT fail a run solely because this read-only sandbox blocks temp-directory or socket tests — audit the diff, security, spec, and test quality instead\./);
+  assert.ok(rp.includes('Inspect the actual change yourself: staged changes (`git diff --cached`), unstaged changes (`git diff`), AND untracked files.\n1-hop Neighbor Seam & Invariant Check:'), rp);
+  assert.match(rp, /\nSwitchboard already ran and passed the local checks above before calling you\. Do NOT fail a run solely because this read-only sandbox blocks temp-directory or socket tests — audit the diff, security, spec, and test quality instead\./);
   assert.ok(rp.includes('Inspect test-file changes separately and FAIL if the Builder weakened, skipped, or deleted assertions (including .skip/@Disabled annotations, early-return guards, or test-runner config excludes) just to make tests pass.'), rp);
 
   const bp = s.stdinOf('claude', 1);
   assert.ok(bp.includes('Switchboard automatically runs `project000 check` and the test suite right after you finish'), bp);
-  assert.ok(bp.includes('never claim the change is "untested" just because your builder shell blocked running tests'), bp);
+  assert.ok(!bp.includes('just because your builder shell blocked running tests'), 'obsolete blocked-shell wording is gone');
+  assert.ok(bp.includes('In LEARNING_WATCH, name a real behavioral limit, tradeoff, or edge case of the change itself.'), bp);
+  assert.ok(bp.includes('Bash test execution is RESTRICTED in this run (no OS sandbox)'), '--sandbox none: the Builder is told Bash is restricted');
+  assert.ok(!bp.includes('Sandboxed Bash test execution is ACTIVE'), bp);
+  assert.ok(bp.includes('Before finishing, check the 1-hop neighbors of every change: callers, consumers, and invariants'), bp);
   assert.ok(bp.includes('written for a non-technical co-founder over coffee — NO function names, file paths, CLI flags, or code jargon'), bp);
   for (const line of ['LEARNING_WHAT: <what changed in plain English>', 'LEARNING_HOW: <how it works in everyday words>',
     'LEARNING_WHY: <why it matters or what problem it prevents>', 'LEARNING_WATCH: <any practical tradeoff or thing to watch out for>']) {
@@ -885,7 +954,7 @@ test('sync OS upgrade nudge: legacy v2.2 repo gets a read-only INFO hint; up-to-
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
   assert.match(
     legacy.stdout,
-    /^INFO {3}OS update available: v2\.2 → v2\.3\.3 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
+    /^INFO {3}OS update available: v2\.2 → v2\.4\.0 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
   );
   assert.deepEqual(osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), before, 'zero OS file mutations');
   assert.equal(s.g(['status', '--porcelain']), '');
@@ -995,7 +1064,7 @@ test('anti-amnesia: --model-build/--model-review reach claude/codex, land in run
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/models', '--sandbox', 'none',
     '--model-build', 'claude-x', '--model-review', 'gpt-y');
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.deepEqual(s.argsOf('claude', 1), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits', '--model', 'claude-x']);
+  assertClaudeArgs(s.argsOf('claude', 1), ['--model', 'claude-x']);
   assert.deepEqual(s.argsOf('codex', 1).slice(-3), ['-m', 'gpt-y', '-']);
   const [entry] = s.runs();
   assert.equal(entry.model_build, 'claude-x');
@@ -1029,7 +1098,7 @@ test('anti-amnesia: PROJECT000_MODEL_BUILD/REVIEW env defaults apply; CLI flags 
   delete s.env.PROJECT000_MODEL_REVIEW;
   const c = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none', '--allow-dirty');
   assert.equal(c.status, 0, c.stdout + c.stderr);
-  assert.deepEqual(s.argsOf('claude', 3), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
+  assertClaudeArgs(s.argsOf('claude', 3));
   // D1-07: no flag/brief/env → the Reviewer defaults to gpt-6.3-astra (the Builder still has no default model).
   assert.equal(DEFAULT_MODEL_REVIEW, 'gpt-6.3-astra');
   assert.deepEqual(s.argsOf('codex', 3).slice(-3), ['-m', 'gpt-6.3-astra', '-']);
@@ -1079,7 +1148,7 @@ test('resolved models: no flag/brief/env → runs.jsonl logs the slugs claude/co
   delete s.env.PROJECT000_MODEL_REVIEW;
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/resolved', '--sandbox', 'none');
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.deepEqual(s.argsOf('claude', 1), ['-p', '--no-session-persistence', '--permission-mode', 'acceptEdits']);
+  assertClaudeArgs(s.argsOf('claude', 1));
   assert.deepEqual(s.argsOf('codex', 1).slice(-3), ['-m', 'gpt-6.3-astra', '-'], 'default Reviewer is requested explicitly');
   assert.deepEqual([s.runs()[0].model_build, s.runs()[0].model_review], ['claude-opus-5-5', 'gpt-6.2-astra'], 'the slug the CLI reported is what gets logged');
   assert.equal('rubric_items' in s.runs()[0], false);
@@ -1147,11 +1216,12 @@ test('P1-09: the Reviewer gets the verified brief content, never a pointer to th
 });
 
 const RUN_RUBRIC = ['Criterion one is met.', 'Criterion two is met.', 'Criterion three is met.'];
-const planReviewMd = (branch, items = RUN_RUBRIC) => `# 15-Second Plan Check Card
+const FIXTURE_BRIEF_HASH = 'ab'.repeat(32);
+const planReviewMd = (branch, items = RUN_RUBRIC, { verdict = 'APPROVE', hash = FIXTURE_BRIEF_HASH } = {}) => `# 15-Second Plan Check Card
 
-- **Verdict:** APPROVE
+- **Verdict:** ${verdict}
 - **Brief:** .handoff/builder.md
-- **Branch:** ${branch}
+${hash === null ? '' : `- **Brief SHA-256:** ${hash}\n`}- **Branch:** ${branch}
 - **Model:** gpt-6.2-astra
 - **Timestamp:** 2026-12-10T00:00:00.000Z
 
@@ -1167,13 +1237,14 @@ ${items.map((c) => `- ${c}`).join('\n')}
 VERDICT: APPROVE
 `;
 
-test('loadMatchingAcceptanceRubric: matching branch only, ≤ 5 items, symlink / missing / wrong branch → []', () => {
+test('loadMatchingAcceptanceRubric: matching branch only, ≤ 8 items, symlink / missing / wrong branch → []', () => {
   const root = tmp();
   assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), []);
   fs.mkdirSync(path.join(root, '.handoff'));
   const file = path.join(root, '.handoff', 'plan-review.md');
-  fs.writeFileSync(file, planReviewMd('feat/x', ['a', 'b', 'c', 'd', 'e', 'f']));
-  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), ['a', 'b', 'c', 'd', 'e']);
+  fs.writeFileSync(file, planReviewMd('feat/x', ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', FIXTURE_BRIEF_HASH), ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
   assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/other'), []);
   assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x-longer'), []);
   fs.writeFileSync(file, planReviewMd('feat/x').replace(/## Acceptance Rubric[\s\S]*?\n\n/, ''));
@@ -1226,7 +1297,7 @@ test('fail-closed rubric: matching plan-review.md is locked pre-run; a Builder r
     claude: `fs.writeFileSync(path.join(process.cwd(), '.handoff', 'plan-review.md'), ${JSON.stringify(planReviewMd('feat/rubric', ['Anything goes.']))});\n${BODIES.claudeEdit}`,
   });
   fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
-  fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-review.md'), planReviewMd('feat/rubric'));
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-review.md'), planReviewMd('feat/rubric', RUN_RUBRIC, { hash: sha256File(s.brief) }));
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rubric', '--sandbox', 'none');
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /^RUBRIC {2}3 fail-closed criterion\/criteria loaded from \.handoff\/plan-review\.md$/m);
@@ -1310,8 +1381,10 @@ test('diagnostics: Codex FAIL / local test failure / BUILDER_ERROR record exact 
   assert.equal(ea.verdict, 'NEEDS_HUMAN');
   assert.equal(ea.issue, 'reviewer FAIL: 1. BLOCKER-ABC: missing guard');
   assert.ok(ea.last_blockers.length <= 2000, `last_blockers length ${ea.last_blockers.length}`);
-  assert.match(ea.last_blockers, /TAIL-MARKER: last blocker$/);
-  assert.match(ea.last_blockers, /^…\(truncated\)/);
+  // Head-preserving: blocker #1 at the top survives; the overflow is cut from the END.
+  assert.match(ea.last_blockers, /^VERDICT: FAIL\n1\. BLOCKER-ABC: missing guard\n/);
+  assert.match(ea.last_blockers, /\n…\(truncated\)$/);
+  assert.doesNotMatch(ea.last_blockers, /TAIL-MARKER/);
 
   const b = setup();
   const verify = path.join(b.base, 'verify.cjs');
@@ -1338,8 +1411,8 @@ test('diagnostics: Codex FAIL / local test failure / BUILDER_ERROR record exact 
   assert.equal(v.status, 0, v.stderr);
   assert.match(v.stdout, /^── \S+ · feat\/diag-fail · NEEDS_HUMAN ──$/m);
   assert.match(v.stdout, /^ISSUE {5}reviewer FAIL: 1\. BLOCKER-ABC: missing guard$/m);
-  assert.match(v.stdout, /^BLOCKERS {2}…\(truncated\)/m);
-  assert.match(v.stdout, /TAIL-MARKER/);
+  assert.match(v.stdout, /^BLOCKERS {2}VERDICT: FAIL\n1\. BLOCKER-ABC: missing guard$/m);
+  assert.match(v.stdout, /^…\(truncated\)$/m);
 });
 
 test('logs --failures filters before --limit and prints ISSUE/BLOCKERS; -v adds details; default table unchanged', () => {
@@ -1823,6 +1896,51 @@ test('sandbox: timeoutMs runs under the group watchdog; env reaches the child on
   assert.equal(runSandboxedShell(none, 'echo w', { cwd: base, timeoutMs: 5000 }).output, undefined, 'watchdog path');
 });
 
+test('sandbox: srt isolated env never forwards an unwritable host TMPDIR/TMP/TEMP (srt temp vars win, else /tmp fallback)', () => {
+  const base = tmp();
+  const srtDir = path.join(base, 'srt-bin');
+  const srtState = path.join(base, 'srt-state');
+  fs.mkdirSync(srtDir);
+  fs.mkdirSync(srtState);
+  const badTmp = path.join(base, 'missing', 'host-tmp');
+  const badInherited = path.join(base, 'missing', 'inherited-tmp');
+  // Mock srt simulates macOS srt: forwards unwritable inherited TMP/TEMP (and optional TMPDIR override via MOCK_SRT_TMPDIR).
+  const srtBin = writeMock(srtDir, 'srt', `process.env.TMP = ${JSON.stringify(badInherited)};
+process.env.TEMP = ${JSON.stringify(badInherited)};
+if (process.env.MOCK_SRT_CLEAR_TMPDIR === '1') delete process.env.TMPDIR;
+${BODIES.srt}`);
+  const prevState = process.env.MOCK_STATE;
+  const prevTmpDir = process.env.TMPDIR;
+  const prevClear = process.env.MOCK_SRT_CLEAR_TMPDIR;
+  process.env.MOCK_STATE = srtState;
+  delete process.env.MOCK_SRT_CLEAR_TMPDIR;
+  const env = { ...scrubbedVerificationEnv(), TMPDIR: badTmp, TMP: badTmp, TEMP: badTmp, P000_TMP_MARK: '1' };
+  try {
+    const srt = resolveSandbox('srt', { srtBin });
+    // (a) srt's own TMPDIR (the launcher env) overrides the caller's host TMPDIR, and unwritable inherited TMP/TEMP are replaced.
+    const a = runSandboxedShell(srt, 'printf "%s|%s|%s|%s" "$TMPDIR" "$TMP" "$TEMP" "$P000_TMP_MARK"', { cwd: base, env, timeoutMs: 5000 });
+    assert.equal(a.status, 0, a.stderr);
+    const [tmpA, tmpVarA, tempVarA, markA] = a.stdout.split('|');
+    assert.notEqual(tmpA, badTmp, 'caller host TMPDIR must not reach the sandboxed child');
+    if (prevTmpDir !== undefined) assert.equal(tmpA, prevTmpDir, 'srt-provided TMPDIR wins');
+    assert.notEqual(tmpVarA, badTmp, 'caller TMP must not reach child');
+    assert.notEqual(tmpVarA, badInherited, 'unwritable inherited TMP must not reach child');
+    assert.notEqual(tempVarA, badTmp, 'caller TEMP must not reach child');
+    assert.notEqual(tempVarA, badInherited, 'unwritable inherited TEMP must not reach child');
+    assert.equal(markA, '1', 'other caller env still applies');
+    // (b) srt clears TMPDIR and inherits unwritable TMP/TEMP → all three fall back to /tmp.
+    process.env.MOCK_SRT_CLEAR_TMPDIR = '1';
+    const b = runSandboxedShell(srt, 'printf "%s|%s|%s" "$TMPDIR" "$TMP" "$TEMP"', { cwd: base, env, timeoutMs: 5000 });
+    assert.equal(b.status, 0, b.stderr);
+    assert.equal(b.stdout, '/tmp|/tmp|/tmp');
+  } finally {
+    if (prevClear === undefined) delete process.env.MOCK_SRT_CLEAR_TMPDIR;
+    else process.env.MOCK_SRT_CLEAR_TMPDIR = prevClear;
+    if (prevState === undefined) delete process.env.MOCK_STATE;
+    else process.env.MOCK_STATE = prevState;
+  }
+});
+
 test('hardening: watchdog supervisor crash returns ECLEANUP → WATCHDOG_CLEANUP_FAILED (skips test-cmd, Round 2, and Codex)', () => {
   // Mock srt kills its parent (the watchdog supervisor) so termination cannot be confirmed.
   const s = setup({ srt: `process.kill(process.ppid, 'SIGKILL');` });
@@ -2175,7 +2293,7 @@ console.log('LEARNING_WATCH: Unusual filename.');`,
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const expected = `Invisible/bidi Unicode character added in ${JSON.stringify(nastyName)}`;
   const rp = s.stdinOf('codex', 1);
-  const rpMatch = rp.match(/## Automated Security Signals \(Audit Carefully\)\n([\s\S]*?)\n\nInspect the actual diff/);
+  const rpMatch = rp.match(/## Automated Security Signals \(Audit Carefully\)\n([\s\S]*?)\n\nInspect the actual change yourself/);
   assert.ok(rpMatch, rp);
   assert.deepEqual(rpMatch[1].split('\n'), [`- ${expected}`], 'exactly one single-line alert bullet in Reviewer prompt');
   const body = s.argsOf('gh', 1)[5];
@@ -2386,9 +2504,10 @@ test('P1-04 e2e: NODE_OPTIONS in the runner env never reaches the watchdog, srt 
 
     const seen = fs.readFileSync(marker, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     const ranIn = (name) => seen.filter((a) => path.basename(a[0] ?? '') === name).length;
-    // Control: the preload is live — it ran in the CLI itself and in the Builder / Reviewer CLIs (their env is untouched).
+    // Control: the preload is live — it ran in the CLI itself and in the Reviewer CLI (its env is untouched).
     assert.ok(seen.some((a) => path.basename(a[0] ?? '') === 'project000.mjs' && a[1] === 'run'), `${mode}: preload ran in the runner`);
-    assert.ok(ranIn('claude') >= 1, `${mode}: Builder CLI keeps the parent env`);
+    assert.equal(s.count('claude'), 1, `${mode}: control — the Builder CLI really ran`);
+    assert.equal(ranIn('claude'), 0, `${mode}: Builder CLI gets the scrubbed env (loader/preload variables never reach it)`);
     assert.ok(ranIn('codex') >= 1, `${mode}: Reviewer CLI keeps the parent env`);
     // Stripped everywhere on the verification path: bare-argv Node processes are the watchdog supervisor (node -e <driver>)
     // and the node -e test command; plus the `project000 check` child and the (Node) srt launcher.
@@ -2510,4 +2629,483 @@ test('Tier 2 nudge: detectHeavyEngineBrief counts distinct core code files (test
   delete light.env.PROJECT000_MODEL_BUILD;
   const lightDry = light.cli('run', light.repo, '--brief', light.brief, '--branch', 'feat/light', '--sandbox', 'none', '--dry-run');
   assert.doesNotMatch(lightDry.stdout, /Tier 2 nudge/);
+});
+
+// ── v2.4.0 — SawStop Builder, secret-env scrubbing, seam prevention & CLI Bucket A ──────────────────────────────────
+
+// Synthetic, obviously fake credentials (never real secrets): exported into the runner env to prove they never propagate.
+const SYNTHETIC_SECRETS = {
+  OPENAI_API_KEY: 'SYNTHETIC_OPENAI_KEY',
+  AWS_SECRET_ACCESS_KEY: 'SYNTHETIC_AWS_SECRET',
+  GH_TOKEN: 'SYNTHETIC_GH_TOKEN',
+  GITHUB_TOKEN: 'SYNTHETIC_GITHUB_TOKEN',
+  NPM_TOKEN: 'SYNTHETIC_NPM_TOKEN',
+  SSH_AUTH_SOCK: '/tmp/synthetic-agent.sock',
+};
+
+test('v2.4.0: scrubbedVerificationEnv / scrubbedBuilderEnv strip secret-shaped + loader vars, keep runtime vars, and honor allowEnv for non-loader vars only', () => {
+  const runtime = {
+    PATH: '/usr/bin', HOME: '/h', TMPDIR: '/t', USER: 'u', SHELL: '/bin/zsh', LANG: 'en_US.UTF-8', LC_ALL: 'C', TERM: 'xterm', CI: '1',
+    VIRTUAL_ENV: '/venv', CONDA_PREFIX: '/conda', PYTHONPATH: '/py', GIT_AUTHOR_NAME: 'Test', GIT_CONFIG_GLOBAL: '/g',
+    PROJECT000_CLAUDE_BIN: '/bin/claude', MOCK_STATE: '/state',
+    // Git env-injected config names a config KEY (not a secret); dropping KEY_0 while COUNT=1 breaks every child git.
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*',
+    // Look-alikes that are NOT secret-shaped (the secret word must be a whole `_`-bounded segment).
+    KEYBOARD_LAYOUT: 'us', MONKEY: 'see', TOKENIZER_PATH: '/tok',
+    ANTHROPIC_BASE_URL: 'https://example.invalid', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '0',
+  };
+  const base = {
+    ...runtime,
+    ...SYNTHETIC_SECRETS,
+    DB_PASSWORD: 'x', MYSQL_PASSWD: 'x', SESSION_COOKIE: 'x', GOOGLE_APPLICATION_CREDENTIALS: '/c.json', AZURE_CREDENTIAL: 'x',
+    HTTP_AUTH: 'x', api_key: 'lowercase', Secret_Value: 'mixed-case', MY_SERVICE_TOKEN: 'svc',
+    ANTHROPIC_API_KEY: 'SYNTHETIC_ANTHROPIC_KEY', ANTHROPIC_AUTH_TOKEN: 'SYNTHETIC_ANTHROPIC_TOKEN',
+    NODE_OPTIONS: '--require=/x.cjs', NODE_EXTRA_CA_CERTS: '/ca.pem', LD_PRELOAD: '/l.so', LD_LIBRARY_PATH: '/lib',
+    DYLD_INSERT_LIBRARIES: '/d.dylib', DYLD_LIBRARY_PATH: '/dl', BASH_ENV: '/b.sh', ENV: '/e.sh', PYTHONSTARTUP: '/p.py',
+  };
+  const snapshot = { ...base };
+
+  assert.deepEqual(scrubbedVerificationEnv(base), runtime, 'only runtime vars survive the Local Fence scrub');
+  assert.deepEqual(base, snapshot, 'input is never mutated');
+  assert.deepEqual(
+    scrubbedBuilderEnv(base),
+    { ...runtime, ANTHROPIC_API_KEY: 'SYNTHETIC_ANTHROPIC_KEY', ANTHROPIC_AUTH_TOKEN: 'SYNTHETIC_ANTHROPIC_TOKEN' },
+    'the Builder additionally keeps only Claude\'s own auth vars',
+  );
+  assert.deepEqual(scrubbedBuilderEnv({ PATH: '/usr/bin', OPENAI_API_KEY: 'x' }), { PATH: '/usr/bin' }, 'unset Anthropic vars are never invented');
+
+  // allowEnv re-allows a named secret-shaped variable — but never a loader/preload variable.
+  const allowed = scrubbedVerificationEnv(base, { allowEnv: ['MY_SERVICE_TOKEN', 'NODE_OPTIONS', 'LD_PRELOAD', 'BASH_ENV', 'NOT_SET_ANYWHERE'] });
+  assert.deepEqual(allowed, { ...runtime, MY_SERVICE_TOKEN: 'svc' });
+  const allowedBuilder = scrubbedBuilderEnv(base, { allowEnv: ['GH_TOKEN', 'DYLD_INSERT_LIBRARIES'] });
+  assert.equal(allowedBuilder.GH_TOKEN, 'SYNTHETIC_GH_TOKEN');
+  assert.equal(allowedBuilder.ANTHROPIC_API_KEY, 'SYNTHETIC_ANTHROPIC_KEY');
+  for (const k of ['DYLD_INSERT_LIBRARIES', 'OPENAI_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK', 'NODE_OPTIONS']) {
+    assert.equal(k in allowedBuilder, false, k);
+  }
+  if (process.platform !== 'win32') {
+    assert.equal('MY_SERVICE_TOKEN' in scrubbedVerificationEnv(base, { allowEnv: ['my_service_token'] }), false, 'allow set is case-sensitive off win32');
+  }
+
+  // Default base is process.env.
+  const prev = process.env.P000_SYNTHETIC_TEST_TOKEN;
+  process.env.P000_SYNTHETIC_TEST_TOKEN = 'SYNTHETIC';
+  try {
+    assert.equal('P000_SYNTHETIC_TEST_TOKEN' in scrubbedVerificationEnv(), false);
+    assert.equal('P000_SYNTHETIC_TEST_TOKEN' in scrubbedBuilderEnv(), false);
+    assert.equal(scrubbedVerificationEnv(undefined, { allowEnv: ['P000_SYNTHETIC_TEST_TOKEN'] }).P000_SYNTHETIC_TEST_TOKEN, 'SYNTHETIC');
+  } finally {
+    if (prev === undefined) delete process.env.P000_SYNTHETIC_TEST_TOKEN;
+    else process.env.P000_SYNTHETIC_TEST_TOKEN = prev;
+  }
+});
+
+test('v2.4.0: buildClaudeSettings — dual .env/credential deny always; sandbox block only when sandboxed; deny-first network unless domains are approved', () => {
+  const none = buildClaudeSettings({ sandboxed: false });
+  assert.deepEqual(Object.keys(none), ['permissions'], '--sandbox none: no sandbox block, so unsandboxed Bash is never auto-allowed');
+  assert.deepEqual(buildClaudeSettings(), none);
+  const deny = none.permissions.deny;
+  const credPats = ['/**/.env', '/**/.env.*', '.env', '.env.*', '~/.ssh/**', '~/.aws/**', '~/.config/gh/**', '~/.gnupg/**',
+    '~/.npmrc', '~/.git-credentials', '~/.netrc', '~/.pypirc', '~/.docker/config.json', '~/.kube/config'];
+  for (const tool of ['Read', 'Edit', 'Write']) {
+    for (const pat of credPats) {
+      assert.ok(deny.includes(`${tool}(${pat})`), `${tool}(${pat})`);
+    }
+  }
+  for (const rule of ['WebFetch', 'WebSearch', 'Bash(git commit *)', 'Bash(git push *)', 'Bash(git checkout *)', 'Bash(git switch *)',
+    'Bash(git reset *)', 'Bash(git rebase *)', 'Bash(rm -rf /*)']) {
+    assert.ok(deny.includes(rule), rule);
+  }
+  assert.equal(deny.length, 51);
+  assert.equal(new Set(deny).size, 51);
+
+  const boxed = buildClaudeSettings({ sandboxed: true });
+  assert.deepEqual(boxed.permissions, none.permissions, 'file-tool deny rules are identical with and without the sandbox');
+  assert.deepEqual(boxed.sandbox, {
+    enabled: true,
+    failIfUnavailable: true,
+    autoAllowBashIfSandboxed: true,
+    allowUnsandboxedCommands: false,
+    filesystem: {
+      denyRead: [
+        '**/.env', '**/.env.*', '/Users/**/.env', '/Users/**/.env.*',
+        '~/.ssh', '~/.aws', '~/.config/gh', '~/.gnupg',
+        '~/.npmrc', '~/.git-credentials', '~/.netrc', '~/.pypirc', '~/.docker/config.json', '~/.kube/config',
+      ],
+      allowWrite: ['.', '/tmp', '/private/tmp'],
+      denyWrite: ['.env', '**/.env', '**/.env.*', '.git/hooks'],
+    },
+    network: { allowLocalBinding: false, allowedDomains: [], deniedDomains: ['*'] },
+  });
+
+  const domains = ['registry.npmjs.org', '*.example.com'];
+  const open = buildClaudeSettings({ sandboxed: true, allowDomains: domains });
+  assert.deepEqual(open.sandbox.network, { allowLocalBinding: false, allowedDomains: domains, deniedDomains: [] });
+  assert.notEqual(open.sandbox.network.allowedDomains, domains, 'defensive copy');
+  assert.equal(open.sandbox.failIfUnavailable, true);
+
+  // Only a literal `true` switches the sandbox (and its Bash auto-allow) on; approved domains alone never do.
+  assert.equal('sandbox' in buildClaudeSettings({ sandboxed: 'srt' }), false);
+  assert.equal('sandbox' in buildClaudeSettings({ sandboxed: false, allowDomains: domains }), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(boxed)), boxed, 'plain JSON-serializable');
+});
+
+test('v2.4.0: allow_domains / pass_env frontmatter — parsed to arrays; bad hosts and loader variables are rejected; dry-run shows approved domains', () => {
+  const meta = (fm) => parseBriefFrontmatter(`---\n${fm}\n---\n# T\n`, 'b.md').meta;
+  assert.deepEqual(meta('branch: feat/x').allowDomains, []);
+  assert.deepEqual(meta('branch: feat/x').passEnv, []);
+  assert.deepEqual(parseBriefFrontmatter('# No frontmatter\n').meta.allowDomains, []);
+  assert.deepEqual(meta('allow_domains: registry.npmjs.org, *.example.com ,pypi.org').allowDomains, ['registry.npmjs.org', '*.example.com', 'pypi.org']);
+  assert.deepEqual(meta('allow-domains: "a-b.example.co.uk"').allowDomains, ['a-b.example.co.uk']);
+  assert.deepEqual(meta('allow_domains: a.example.com, a.example.com').allowDomains, ['a.example.com'], 'duplicates collapse');
+  assert.deepEqual(meta('pass_env: MY_SERVICE_TOKEN, _private ,CI_JOB_ID2').passEnv, ['MY_SERVICE_TOKEN', '_private', 'CI_JOB_ID2']);
+  assert.deepEqual(meta('pass-env: FOO').passEnv, ['FOO']);
+
+  for (const bad of ['https://example.com', 'example.com:443', 'example.com/path', 'exa mple.com', '-evil.example.com', 'localhost', '*',
+    '*.com', 'a.example.com,,b.example.com', 'a.example.com,', 'example..com', '.example.com', 'exa_mple.com', 'foo.*.com', 'example-.com']) {
+    assert.throws(() => meta(`allow_domains: ${bad}`), /^Error: b\.md: invalid allow_domains entry /, bad);
+  }
+  for (const loader of ['NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
+    'BASH_ENV', 'ENV', 'PYTHONSTARTUP']) {
+    assert.throws(() => meta(`pass_env: SAFE_ONE, ${loader}`), new RegExp(`^Error: b\\.md: pass_env must not include loader/preload variable ${loader}$`), loader);
+  }
+  for (const bad of ['1BAD', 'FOO-BAR', 'A B', 'A=B', 'FOO,,BAR', 'FOO,', '$HOME']) {
+    assert.throws(() => meta(`pass_env: ${bad}`), /^Error: b\.md: invalid pass_env entry /, bad);
+  }
+
+  const s = setup();
+  const dry = () => s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/domains', '--sandbox', 'none', '--dry-run');
+  assert.doesNotMatch(dry().stdout, /allow domains/, 'no line when the brief approves no domains');
+  fs.writeFileSync(s.brief, '---\nallow_domains: registry.npmjs.org, *.example.com\n---\n# Domains\n\n## Objective\nDo it.\n');
+  const shown = dry();
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.match(shown.stdout, /^ {2}allow domains registry\.npmjs\.org, \*\.example\.com$/m);
+  fs.writeFileSync(s.brief, '---\nallow_domains: https://evil.example\n---\n# Domains\n');
+  const badDomain = dry();
+  assert.equal(badDomain.status, 1);
+  assert.match(badDomain.stderr, /^ERROR {2}brief\.md: invalid allow_domains entry .*: https:\/\/evil\.example$/m);
+  fs.writeFileSync(s.brief, '---\npass_env: LD_PRELOAD\n---\n# Env\n');
+  const badEnv = dry();
+  assert.equal(badEnv.status, 1);
+  assert.match(badEnv.stderr, /^ERROR {2}brief\.md: pass_env must not include loader\/preload variable LD_PRELOAD$/m);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+// Mock Builder that records ONLY explicit synthetic assertion keys (never dumps full host process.env to disk).
+const SAWSTOP_RECORD_KEYS = JSON.stringify([
+  'OPENAI_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'GH_TOKEN', 'GITHUB_TOKEN', 'NPM_TOKEN', 'SSH_AUTH_SOCK', 'DB_PASSWORD',
+  'SESSION_COOKIE', 'SERVICE_AUTH', 'CUSTOM_CREDENTIAL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+  'MY_SERVICE_TOKEN', 'OTHER_SERVICE_TOKEN', 'PYTHONSTARTUP', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH_COMMAND', 'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1', 'GIT_CONFIG_KEY_2', 'GIT_CONFIG_VALUE_2',
+  'MOCK_STATE', 'HOME', 'PATH',
+]);
+const SAWSTOP_CLAUDE = `const pick = {};
+for (const k of ${SAWSTOP_RECORD_KEYS}) if (k in process.env) pick[k] = process.env[k];
+fs.writeFileSync(path.join(STATE, 'claude-env-' + n + '.json'), JSON.stringify(pick));
+const settingsPath = args[args.indexOf('--settings') + 1];
+fs.writeFileSync(path.join(STATE, 'claude-settings-' + n + '.json'), JSON.stringify({
+  path: settingsPath,
+  mode: fs.statSync(settingsPath).mode & 0o777,
+  settings: JSON.parse(fs.readFileSync(settingsPath, 'utf8')),
+}));
+${BODIES.claudeEdit}`;
+
+test('v2.4.0 e2e: SawStop Builder gets an ephemeral 0o600 settings file + scrubbed env; Local Fence children receive no exported secrets (none + srt)', { skip: process.platform === 'win32' }, () => {
+  for (const mode of ['none', 'srt']) {
+    const s = setup({ claude: SAWSTOP_CLAUDE });
+    // Fake inherited Claude settings (user-level + project-level) that try to authorize an unapproved domain and Bash.
+    const evil = JSON.stringify({ sandbox: { network: { allowedDomains: ['evil.example'] } }, permissions: { allow: ['Bash(*)', 'WebFetch'] } });
+    const fakeHome = path.join(s.base, 'home');
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, '.claude', 'settings.json'), evil);
+    fs.mkdirSync(path.join(s.repo, '.claude'));
+    fs.writeFileSync(path.join(s.repo, '.claude', 'settings.json'), evil);
+    s.g(['add', '-A']);
+    s.g(['commit', '-q', '-m', 'project-level claude settings']);
+    delete s.env.ANTHROPIC_AUTH_TOKEN;
+    Object.assign(s.env, SYNTHETIC_SECRETS, {
+      HOME: fakeHome,
+      ANTHROPIC_API_KEY: 'SYNTHETIC_ANTHROPIC_KEY',
+      MY_SERVICE_TOKEN: 'SYNTHETIC_SERVICE_TOKEN',
+      OTHER_SERVICE_TOKEN: 'SYNTHETIC_OTHER_TOKEN',
+      PYTHONSTARTUP: '/synthetic/startup.py',
+      GIT_ASKPASS: '/synthetic/askpass.sh',
+      SSH_ASKPASS: '/synthetic/ssh-askpass.sh',
+      GIT_SSH_COMMAND: 'ssh -i /synthetic/key',
+      GIT_CONFIG_PARAMETERS: "'http.extraHeader=Authorization: Bearer SYNTHETIC_PARAM_BEARER'",
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'http.extraHeader',
+      GIT_CONFIG_VALUE_0: 'Authorization: Bearer SYNTHETIC_GIT_BEARER',
+      GIT_CONFIG_KEY_1: 'url.https://user:SYNTHETIC_URL_PASS@git.example.com/.insteadOf',
+      GIT_CONFIG_VALUE_1: 'https://git.example.com/',
+      GIT_CONFIG_KEY_2: 'init.defaultBranch',
+      GIT_CONFIG_VALUE_2: 'main',
+    });
+    fs.writeFileSync(s.brief, '---\npass_env: MY_SERVICE_TOKEN\n---\n# Test Brief\n\n## Objective\nAppend one line to README.md.\n');
+    const dump = path.join(s.base, 'dump-env.cjs');
+    fs.writeFileSync(dump, `const pick = {}; for (const k of ${SAWSTOP_RECORD_KEYS}) if (k in process.env) pick[k] = process.env[k]; require('node:fs').writeFileSync(require('node:path').join(process.env.MOCK_STATE, 'fence-env.json'), JSON.stringify(pick));\n`);
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', `feat/sawstop-${mode}`, '--sandbox', mode, '--test-cmd', `'${NODE}' '${dump}'`);
+    assert.equal(res.status, 0, `${mode}: ${res.stdout}${res.stderr}`);
+    if (mode === 'srt') assert.equal(s.count('srt'), 2, 'check + test cmd both ran through the srt launcher');
+
+    // Env: neither the Builder nor the Local Fence test command ever sees an exported non-Anthropic secret, askpass hook,
+    // sensitive GIT_CONFIG_* entry, or loader var; safe GIT_CONFIG_* entries are compacted to index 0.
+    const builderEnv = JSON.parse(fs.readFileSync(path.join(s.state, 'claude-env-1.json'), 'utf8'));
+    const fenceEnv = JSON.parse(fs.readFileSync(path.join(s.state, 'fence-env.json'), 'utf8'));
+    for (const [label, env] of [['Builder', builderEnv], ['Local Fence', fenceEnv]]) {
+      for (const k of [...Object.keys(SYNTHETIC_SECRETS), 'OTHER_SERVICE_TOKEN', 'PYTHONSTARTUP', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH_COMMAND', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1', 'GIT_CONFIG_KEY_2', 'GIT_CONFIG_VALUE_2']) {
+        assert.equal(k in env, false, `${mode} ${label}: ${k} must be scrubbed`);
+      }
+      assert.equal(env.GIT_CONFIG_COUNT, '1', `${mode} ${label}: safe GIT_CONFIG pair compacted`);
+      assert.equal(env.GIT_CONFIG_KEY_0, 'init.defaultBranch', `${mode} ${label}: safe GIT_CONFIG key kept at index 0`);
+      assert.equal(env.GIT_CONFIG_VALUE_0, 'main', `${mode} ${label}: safe GIT_CONFIG value kept at index 0`);
+      const flat = JSON.stringify(env);
+      for (const v of [...Object.values(SYNTHETIC_SECRETS), 'SYNTHETIC_OTHER_TOKEN', '/synthetic/startup.py', 'SYNTHETIC_GIT_BEARER', 'SYNTHETIC_PARAM_BEARER', 'SYNTHETIC_URL_PASS']) {
+        assert.ok(!flat.includes(v), `${mode} ${label}: synthetic value ${v} leaked`);
+      }
+      assert.equal(env.MY_SERVICE_TOKEN, 'SYNTHETIC_SERVICE_TOKEN', `${mode} ${label}: pass_env opt-in is honored`);
+      assert.equal(env.MOCK_STATE, s.state, `${mode} ${label}: ordinary vars survive`);
+      assert.equal(env.HOME, fakeHome);
+      assert.ok(env.PATH, `${mode} ${label}: PATH survives`);
+    }
+    assert.equal(builderEnv.ANTHROPIC_API_KEY, 'SYNTHETIC_ANTHROPIC_KEY', `${mode}: the Builder keeps Claude's own auth`);
+    assert.equal('ANTHROPIC_API_KEY' in fenceEnv, false, `${mode}: the Local Fence never gets the Builder's auth`);
+
+    // Settings: ephemeral 0o600 file, exact buildClaudeSettings() content, deleted right after the Builder returns.
+    const rec = JSON.parse(fs.readFileSync(path.join(s.state, 'claude-settings-1.json'), 'utf8'));
+    assert.equal(rec.mode, 0o600, `${mode}: settings file mode`);
+    assert.deepEqual(rec.settings, buildClaudeSettings({ sandboxed: mode === 'srt' }));
+    assert.equal('sandbox' in rec.settings, mode === 'srt', `${mode}: sandbox block (and Bash auto-allow) only under the srt adapter`);
+    if (mode === 'srt') {
+      assert.equal(rec.settings.sandbox.autoAllowBashIfSandboxed, true);
+      assert.equal(rec.settings.sandbox.failIfUnavailable, true);
+      assert.equal(rec.settings.sandbox.allowUnsandboxedCommands, false);
+      assert.deepEqual(rec.settings.sandbox.network, { allowLocalBinding: false, allowedDomains: [], deniedDomains: ['*'] });
+    }
+    assert.equal(fs.existsSync(rec.path), false, `${mode}: settings file removed after the Builder step`);
+    assert.equal(fs.existsSync(path.dirname(rec.path)), false, `${mode}: settings temp dir removed`);
+
+    // Inherited settings cannot authorize unapproved domains: no setting source is loaded, and nothing inherited is copied in.
+    const a = s.argsOf('claude', 1);
+    assertClaudeArgs(a);
+    assert.equal(a[a.indexOf('--setting-sources') + 1], '', `${mode}: user/project/local settings sources are disabled`);
+    assert.equal(a[a.indexOf('--permission-prompts') + 1], 'none');
+    assert.equal(a[a.indexOf('--disallowedTools') + 1], 'WebFetch,WebSearch');
+    assert.ok(a.includes('--strict-mcp-config'));
+    assert.equal(a[a.indexOf('--settings') + 1], rec.path);
+    assert.ok(!JSON.stringify(rec.settings).includes('evil.example'), `${mode}: inherited allowedDomains never reach the Builder settings`);
+    assert.ok(!('allow' in rec.settings.permissions), `${mode}: no inherited permission grants`);
+
+    const bp = s.stdinOf('claude', 1);
+    assert.equal(bp.includes('Sandboxed Bash test execution is ACTIVE'), mode === 'srt', `${mode}: footer states the Bash posture`);
+    assert.equal(bp.includes('Bash test execution is RESTRICTED in this run (no OS sandbox)'), mode === 'none');
+    assert.doesNotMatch(bp, /pass_env/, 'frontmatter never reaches the Builder prompt');
+    assert.equal('allow_domains' in s.runs()[0], false, 'no allow_domains key when the brief approves none');
+  }
+});
+
+test('v2.4.0 e2e: allow_domains reaches the sandboxed Builder settings (deniedDomains lifted) and runs.jsonl; --sandbox none still gets no sandbox block', { skip: process.platform === 'win32' }, () => {
+  const domains = ['registry.npmjs.org', '*.example.com'];
+  const withDomains = '---\nallow_domains: registry.npmjs.org, *.example.com\n---\n# Test Brief\n\n## Objective\nAppend one line to README.md.\n';
+  for (const mode of ['srt', 'none']) {
+    const s = setup({ claude: SAWSTOP_CLAUDE });
+    // Replace/clear any inherited Anthropic or Git config credentials so host values never enter test state.
+    s.env.ANTHROPIC_API_KEY = 'SYNTHETIC_DOMAIN_TEST_KEY';
+    delete s.env.ANTHROPIC_AUTH_TOKEN;
+    for (const k of Object.keys(s.env)) {
+      if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/i.test(k)) delete s.env[k];
+    }
+    fs.writeFileSync(s.brief, withDomains);
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', `feat/domains-${mode}`, '--sandbox', mode);
+    assert.equal(res.status, 0, `${mode}: ${res.stdout}${res.stderr}`);
+    const rec = JSON.parse(fs.readFileSync(path.join(s.state, 'claude-settings-1.json'), 'utf8'));
+    assert.deepEqual(rec.settings, buildClaudeSettings({ sandboxed: mode === 'srt', allowDomains: domains }));
+    if (mode === 'srt') {
+      assert.deepEqual(rec.settings.sandbox.network, { allowLocalBinding: false, allowedDomains: domains, deniedDomains: [] });
+    } else {
+      assert.equal('sandbox' in rec.settings, false);
+    }
+    assert.deepEqual(s.runs()[0].allow_domains, domains);
+  }
+});
+
+test('v2.4.0: handoffWriteBlocker fails closed on broken Git repos and allows confirmed non-Git directories', () => {
+  const plain = tmp();
+  assert.equal(handoffWriteBlocker(plain, ['.handoff/runs.jsonl']), null, 'confirmed non-Git directory has no Git tracking');
+  const broken = tmp();
+  fs.writeFileSync(path.join(broken, '.git'), 'gitdir: /nonexistent/broken/gitdir\n');
+  const blocker = handoffWriteBlocker(broken, ['.handoff/runs.jsonl']);
+  assert.match(String(blocker), /cannot verify Git tracking state/, 'broken Git repo must fail closed');
+});
+
+test('v2.4.0 live srt: kernel sandbox blocks reading synthetic .env.* and keeps TMPDIR/TMP/TEMP writable', {
+  skip: process.platform === 'win32' || resolveSandbox('auto').name !== 'srt',
+}, () => {
+  const dir = tmp();
+  const fakeEnv = path.join(dir, '.env.synthetic-test');
+  fs.writeFileSync(fakeEnv, 'SYNTHETIC_ONLY=1\n');
+  const adapter = resolveSandbox('srt');
+  const env = { ...scrubbedVerificationEnv(), TMP: path.join(dir, 'nonexistent-tmp'), TEMP: path.join(dir, 'nonexistent-temp') };
+  const r = runSandboxedShell(
+    adapter,
+    `'${NODE}' -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path"); let blocked=false; try { fs.readFileSync(${JSON.stringify(fakeEnv)},"utf8"); } catch (e) { blocked = e.code==="EPERM"||e.code==="EACCES"; } for (const dir of [os.tmpdir(), process.env.TMP, process.env.TEMP]) { if (!dir) throw new Error("missing temp var"); const d=fs.mkdtempSync(path.join(dir,"p000-srt-ok-")); fs.rmdirSync(d); } if (!blocked) { console.error("NOT_BLOCKED"); process.exit(2); } console.log("KERNEL_OK");'`,
+    { cwd: dir, env, timeoutMs: 20000 },
+  );
+  assert.equal(r.status, 0, `srt kernel check failed: ${r.stdout} ${r.stderr} ${r.error?.message ?? ''}`);
+  assert.match(r.stdout, /KERNEL_OK/);
+});
+
+test('v2.4.0: loadMatchingAcceptanceRubric binds to VERDICT: APPROVE + branch + Brief SHA-256 (REVISE / stale / missing hash → [])', () => {
+  const root = tmp();
+  fs.mkdirSync(path.join(root, '.handoff'));
+  const file = path.join(root, '.handoff', 'plan-review.md');
+  const H = 'c0ffee'.padEnd(64, '0');
+  fs.writeFileSync(file, planReviewMd('feat/x', RUN_RUBRIC, { hash: H }));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H), RUN_RUBRIC);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H.toUpperCase()), RUN_RUBRIC, 'hex comparison is case-insensitive');
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', 'd'.repeat(64)), [], 'the brief changed since the plan review');
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/other', H), [], 'matching hash but another branch');
+
+  // A card saved without a hash line (pre-2.4.0) is stale for any run that knows its brief hash.
+  fs.writeFileSync(file, planReviewMd('feat/x', RUN_RUBRIC, { hash: null }));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), RUN_RUBRIC, 'no expected hash → the hash line is not required');
+  // A hash echoed only inside the raw transcript (below a section heading) never counts as card metadata.
+  fs.writeFileSync(file, `${planReviewMd('feat/x', RUN_RUBRIC, { hash: null })}\n- **Brief SHA-256:** ${H}\n`);
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H), []);
+
+  for (const verdict of ['REVISE', 'PLAN_REVIEW_ERROR', 'REVIEWER_TAMPER', 'APPROVED', 'NOT APPROVE', '']) {
+    fs.writeFileSync(file, planReviewMd('feat/x', RUN_RUBRIC, { verdict, hash: H }));
+    assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H), [], `verdict "${verdict}" with a matching hash`);
+    assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x'), [], `verdict "${verdict}" without an expected hash`);
+  }
+  fs.writeFileSync(file, planReviewMd('feat/x', RUN_RUBRIC, { verdict: 'approve', hash: H }));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H), RUN_RUBRIC, 'APPROVE is matched case-insensitively');
+  // No Verdict line at all → fail closed.
+  fs.writeFileSync(file, planReviewMd('feat/x', RUN_RUBRIC, { hash: H }).replace('- **Verdict:** APPROVE\n', ''));
+  assert.deepEqual(loadMatchingAcceptanceRubric(root, 'feat/x', H), []);
+});
+
+test('v2.4.0 e2e: a REVISE plan review or a stale / missing Brief SHA-256 never injects a rubric (calm WARN, run continues)', () => {
+  const cases = [
+    ['revise', (s) => ({ verdict: 'REVISE', hash: sha256File(s.brief) }),
+      /^WARN {4}ignoring acceptance rubric: \.handoff\/plan-review\.md for feat\/rubric-bind is not VERDICT: APPROVE \(found: REVISE\)$/m],
+    ['stale', () => ({ hash: 'e'.repeat(64) }),
+      /^WARN {4}ignoring stale\/unmatched \.handoff\/plan-review\.md: its Brief SHA-256 does not match the brief being run/m],
+    ['missing', () => ({ hash: null }),
+      /^WARN {4}ignoring stale\/unmatched \.handoff\/plan-review\.md: its Brief SHA-256 is missing for the brief being run/m],
+  ];
+  for (const [label, opts, warnRe] of cases) {
+    const s = setup();
+    fs.mkdirSync(path.join(s.repo, '.handoff'), { recursive: true });
+    fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-review.md'), planReviewMd('feat/rubric-bind', RUN_RUBRIC, opts(s)));
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/rubric-bind', '--sandbox', 'none');
+    assert.equal(res.status, 0, `${label}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stdout, warnRe, label);
+    assert.doesNotMatch(res.stdout, /^RUBRIC/m, label);
+    assert.doesNotMatch(s.stdinOf('codex', 1), /Locked Acceptance Rubric|Criterion one/, label);
+    assert.equal('rubric_items' in s.runs()[0], false, label);
+  }
+});
+
+test('v2.4.0: clipHead keeps the head; a >6,000-char Round-1 Codex FAIL reaches the Round-2 Builder with blockers #1–#3 intact', () => {
+  assert.equal(clipHead('  short  '), 'short');
+  assert.equal(clipHead(null), '');
+  assert.equal(clipHead('a'.repeat(6000)).length, 6000, 'exactly max chars is left untouched');
+  const big = `HEAD-MARK ${'x'.repeat(7000)} TAIL-MARK`;
+  const cut = clipHead(big);
+  assert.ok(cut.length <= 6000, `length ${cut.length}`);
+  assert.ok(cut.startsWith('HEAD-MARK '));
+  assert.ok(cut.endsWith('\n…(truncated)'));
+  assert.ok(!cut.includes('TAIL-MARK'));
+  assert.ok(clipHead('b'.repeat(50), 40).length <= 40);
+
+  const review = `VERDICT: FAIL
+1. [S1] TOP-BLOCKER-ONE: broken caller contract
+2. [S1] TOP-BLOCKER-TWO: missing negative test
+3. [S0] TOP-BLOCKER-THREE: secret written to the log
+
+${'supporting detail line that pads the review\n'.repeat(200)}TAIL-NOISE-END`;
+  assert.ok(review.length > 6000, `fixture length ${review.length}`);
+  const s = setup({ codex: BODIES.codex([review, 'VERDICT: PASS']) });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/clip-head', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2);
+  const round2 = s.stdinOf('claude', 2);
+  assert.match(round2, /### Codex reviewer blockers\nVERDICT: FAIL\n1\. \[S1\] TOP-BLOCKER-ONE: broken caller contract\n2\. \[S1\] TOP-BLOCKER-TWO: missing negative test\n3\. \[S0\] TOP-BLOCKER-THREE: secret written to the log\n/);
+  assert.ok(round2.includes('\n…(truncated)'), 'the overflow is cut from the END');
+  assert.ok(!round2.includes('TAIL-NOISE-END'));
+});
+
+test('v2.4.0: Reviewer prompt lists staged changes (git diff --cached --stat), the Neighbor Seam check, and the S0/S1 severity rubric', () => {
+  const s = setup({
+    claude: `fs.writeFileSync('staged.txt', 'x\\n');
+spawnSync('git', ['add', 'staged.txt'], { stdio: 'ignore' });
+${BODIES.claudeEdit}`,
+  });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/staged-stat', '--sandbox', 'none');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const rp = s.stdinOf('codex', 1);
+  assert.match(rp, /## git diff --stat\nREADME\.md \|/);
+  assert.match(rp, /## git diff --cached --stat\nstaged\.txt \| 1 \+\n/, 'a file the Builder staged is visible to the Reviewer');
+  for (const text of [
+    'Inspect the actual change yourself: staged changes (`git diff --cached`), unstaged changes (`git diff`), AND untracked files.',
+    '1-hop Neighbor Seam & Invariant Check: do not stop at the changed lines — trace their callers, consumers, schemas, and config/data boundaries in neighboring files',
+    'temporal split / lookahead leakage',
+    'S0/S1 Severity Rubric: FAIL ONLY on [S0] stop-ship bugs (secret exposure, an unreviewed push, silent data loss, temporal leakage), [S1] real bugs (a crash, a broken seam or spec item, missing or weakened tests), or an unmet locked acceptance-rubric item (when a rubric is listed above).',
+    'Never FAIL on S2 polish or S3 sci-fi paranoia / style nitpicks.',
+    'If FAIL, list numbered concrete blockers only, each prefixed with `[S0]` or `[S1]`.',
+  ]) {
+    assert.ok(rp.includes(text), text);
+  }
+  assert.doesNotMatch(rp, /Mission cumulative base/);
+});
+
+test('v2.4.0 A5: handoffWriteBlocker + run refuse a tracked or un-ignored .handoff/runs.jsonl (ERROR logbook write failed, exit 1, nothing written)', () => {
+  assert.equal(handoffWriteBlocker(tmp(), ['.handoff/runs.jsonl']), null, 'outside a Git repo nothing can be tracked');
+
+  const s = setup();
+  assert.equal(handoffWriteBlocker(s.repo, ['.handoff/runs.jsonl', '.handoff/queue-last.md']), null, 'gitignored + untracked is safe');
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  const OLD = `${JSON.stringify({ branch: 'feat/old', verdict: 'PASS' })}\n`;
+  fs.writeFileSync(s.logFile, OLD);
+  s.g(['add', '-f', '.handoff/runs.jsonl']);
+  s.g(['commit', '-q', '-m', 'track the logbook by mistake']);
+  assert.equal(handoffWriteBlocker(s.repo, ['.handoff/runs.jsonl']), '.handoff/runs.jsonl is tracked by Git');
+  assert.equal(handoffWriteBlocker(s.repo, ['.handoff/queue-last.md', '.handoff/runs.jsonl']), '.handoff/runs.jsonl is tracked by Git');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/tracked-log', '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /^ERROR {2}logbook write failed: \.handoff\/runs\.jsonl is tracked by Git/m);
+  assert.equal(fs.readFileSync(s.logFile, 'utf8'), OLD, 'the tracked logbook is never appended to');
+  assert.equal(s.g(['status', '--porcelain', '--', '.handoff']), '');
+
+  const u = setup();
+  const gitignore = path.join(u.repo, '.gitignore');
+  fs.writeFileSync(gitignore, fs.readFileSync(gitignore, 'utf8').replace(/^\.handoff\/\n/m, ''));
+  u.g(['commit', '-q', '-am', 'un-ignore .handoff']);
+  assert.equal(handoffWriteBlocker(u.repo, ['.handoff/runs.jsonl']), '.handoff/runs.jsonl is not gitignored');
+  const r2 = u.cli('run', u.repo, '--brief', u.brief, '--branch', 'feat/unignored-log', '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(r2.status, 1, r2.stdout + r2.stderr);
+  assert.match(r2.stderr, /^ERROR {2}logbook write failed: \.handoff\/runs\.jsonl is not gitignored/m);
+  assert.equal(fs.existsSync(path.join(u.repo, '.handoff')), false, 'no un-ignored .handoff/ is ever created');
+});
+
+test('v2.4.0 A7: project000 logs survives JSON null / array / primitive lines (WARN + skipped, never a crash)', () => {
+  const s = setup();
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  const good = {
+    timestamp: '2026-12-12T00:00:00.000Z', branch: 'feat/ok', rounds: 1, max_rounds: 2, sandbox: 'none', verdict: 'NEEDS_HUMAN', duration_ms: 5, issue: 'ISSUE-OK',
+  };
+  fs.writeFileSync(s.logFile, `${['null', JSON.stringify(good), '[1,2]', '42', '"text"', 'true'].join('\n')}\n`);
+  for (const extra of [[], ['--failures'], ['--verbose'], ['--limit', '1']]) {
+    const res = s.cli('logs', s.repo, ...extra);
+    assert.equal(res.status, 0, `${extra}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stdout, /feat\/ok /, String(extra));
+    assert.match(res.stdout, /^1 of 1 /m, String(extra));
+    for (const line of [1, 3, 4, 5, 6]) {
+      assert.match(res.stderr, new RegExp(`^WARN {2}runs\\.jsonl line ${line}: malformed JSON \\(skipped\\)$`, 'm'), `${extra} line ${line}`);
+    }
+    assert.doesNotMatch(res.stderr, /line 2:/, 'the valid object line is kept');
+    assert.doesNotMatch(res.stderr, /TypeError|Cannot read/, String(extra));
+  }
 });

@@ -1,7 +1,7 @@
 # <Project Name> — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.3.3
+**OS Revision:** 2.4.0
 **Source of Truth:** This Git repository.
 **Final Approver:** Human Owner.
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).
@@ -28,7 +28,9 @@ If `project000 check` or `project000 doctor` prints an OS update notice, flag it
   1. **Single Run (`project000 run . --pr`):** One focused task or quick fix; the fixed command reads brief frontmatter (branch, title, test_cmd, ...) from `.handoff/builder.md`.
   2. **Independent Queue (`project000 queue . --pr --on-fail stash`):** 2–5 unrelated tasks while you work or sleep → separate PRs + Morning Coffee Digest.
   3. **Linked Mission (`project000 queue . --mission-branch feat/... --pr`):** 2–5 dependent steps (`A → B → C`) auto-rolling on 1 feature branch into 1 combined PR; stops cleanly on any fail.
-- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated, 1 pass only, max 3 blockers; the Architect auto-triages purely mechanical plumbing fixes inside approved scope (`ACCEPT / REJECT / DEFER`) and ALWAYS pauses for Owner GO on scope, architecture, security, UX, or cost changes before any code is written.
+- **Pre-Build Plan Review (`project000 plan-review`):** Risk-gated, 1 pass only, uncapped genuine `[S0]`/`[S1]` blockers (0 `S2`/`S3` nitpicks), with a `Brief SHA-256`-bound Fail-Closed Rubric (loads only on `VERDICT: APPROVE` + same branch + same brief); the Architect auto-triages purely mechanical plumbing fixes inside approved scope (`ACCEPT / REJECT / DEFER`) and ALWAYS pauses for Owner GO on scope, architecture, security, UX, or cost changes before any code is written.
+- **3-Line Neighbor Seam & Invariant Check:** Every risky brief and review names (1) callers/consumers 1 hop away, (2) the invariant / leakage boundary that must hold, and (3) the seam proof (the test or command that exercises it).
+- **`S0`–`S3` Severity Rubric & Audit Stopping Law:** `S0` stop-ship (secrets, unreviewed push, silent data loss, temporal leakage) · `S1` real bug / broken seam / weakened tests · `S2` polish · `S3` sci-fi paranoia. Per-PR Max 2 Attempts block on `S0`/`S1` only; Milestone Dual-Vendor Sweep → 1 consolidation PR → STOP & SHIP — never a 3rd consecutive hardening pass without shipping features.
 - Every run: Builder → sandboxed `check`/tests (with watchdog) → Codex Single-Pass Build Review (Max 2 Attempts) → PR with a **30-Second Learning Card** (on `VERDICT: PASS` only).
 - **Diagnostics, Sync & Setup:** Run `project000 logs --failures` for saved blockers, `project000 kaizen` for weekly model/mistake reflection, `project000 doctor` to verify tools, `project000 sync` after merges, and `project000 workbook --both` for Word `.docx` exports.
 

@@ -500,8 +500,16 @@ test('studio buildLaunchArgv: exact argv per gear, single-token free text, never
   assert.match(buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x' }).error, /missing \.handoff\/builder\.md/);
   fs.mkdirSync(path.join(dir, '.handoff'));
   fs.writeFileSync(path.join(dir, '.handoff', 'builder.md'), '# Brief\n');
-  const s = buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', title: '- fix it', allowDirty: true, pr: true });
-  assert.deepEqual(s.argv, ['run', dir, '--brief', path.join(dir, '.handoff', 'builder.md'), '--branch', 'feat/x', '--title=- fix it', '--allow-dirty', '--pr']);
+  const s = buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', title: '- fix it', allowDirty: true, pr: false });
+  assert.deepEqual(s.argv, ['run', dir, '--brief', path.join(dir, '.handoff', 'builder.md'), '--branch', 'feat/x', '--title=- fix it', '--allow-dirty']);
+  // Parity with `project000 run`: --allow-dirty is local-only, so allowDirty + pr is refused before anything is spawned.
+  const dirtyPr = buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', title: '- fix it', allowDirty: true, pr: true });
+  assert.equal(dirtyPr.error, 'allowDirty cannot be combined with pr (commit or stash pre-existing WIP first)');
+  assert.equal(dirtyPr.argv, undefined);
+  const cleanPr = buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', pr: true });
+  assert.deepEqual(cleanPr.argv, ['run', dir, '--brief', path.join(dir, '.handoff', 'builder.md'), '--branch', 'feat/x', '--pr']);
+  // Queue / mission gears never forward --allow-dirty, so the single-run refusal does not apply to them.
+  assert.deepEqual(buildLaunchArgv(dir, { mode: 'queue', allowDirty: true, pr: true }).argv, ['queue', dir, '--on-fail', 'stash', '--pr']);
   assert.match(buildLaunchArgv(dir, { mode: 'single', branch: 'feat/x', modelBuild: 'a b' }).error, /invalid modelBuild/);
   for (const k of ['title', 'testCmd', 'modelBuild', 'modelReview']) {
     for (const v of [null, 42, true, {}, []]) {

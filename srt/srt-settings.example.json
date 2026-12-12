@@ -13,7 +13,13 @@
       "~/.ssh",
       "~/.aws",
       "~/.config/gh",
-      "~/.gnupg"
+      "~/.gnupg",
+      "~/.npmrc",
+      "~/.git-credentials",
+      "~/.netrc",
+      "~/.pypirc",
+      "~/.docker/config.json",
+      "~/.kube/config"
     ],
     "allowRead": [],
     "allowWrite": [".", "/tmp", "/private/tmp"],

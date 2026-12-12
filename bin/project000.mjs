@@ -24,9 +24,9 @@ const TEMPLATE_MANIFEST = [
 ];
 function readCliVersion() {
   try {
-    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.3.3';
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.4.0';
   } catch (err) {
-    if (err.code === 'ENOENT') return '2.3.3';
+    if (err.code === 'ENOENT') return '2.4.0';
     throw err;
   }
 }
@@ -36,7 +36,7 @@ const LAYER1 = ['AGENTS.md', 'PROFILE.md', 'STATUS.md', 'TASKS.md', 'GEMINI.md',
 const LAYER2 = ['SECURITY.md', 'DECISIONS.md'];
 const LAYER1_MAX_LINES = 200;
 const GITIGNORE_REQUIRED = ['.env', '.env.*', '.handoff/'];
-const GIT_IGNORE_PROBES = ['.env', '.env.local', '.handoff/probe.md']; // synthetic paths, never created
+const GIT_IGNORE_PROBES = ['.env', '.env.local', 'nested/.env', 'nested/.env.local', '.handoff/probe.md']; // synthetic paths, never created
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
 const HELP = `project000 — Project 000 v${CLI_VERSION} CLI (OS v${OS_VERSION})
@@ -72,10 +72,13 @@ Commands:
                                   file paths in backticks) to FAIL.
   run     Switchboard v1: Builder (claude -p) → sandboxed check + --test-cmd → Reviewer (codex exec -s read-only),
           repeated up to --max-rounds. Never runs on main/master; never commits unless --pr and VERDICT: PASS.
+          SawStop Builder: with the srt sandbox the Builder runs tests in OS-sandboxed Bash (zero network unless the
+          brief sets allow_domains:; .env + credentials blocked); secret-shaped env vars are scrubbed from the Builder
+          and the check/test fence (brief pass_env: opts one in). --test-cmd is skipped when project000 check fails.
           [target-dir]            Repository root (default ".").
           --brief <file>          Approved Builder brief (default <target-dir>/.handoff/builder.md). Optional
                                   frontmatter (branch, title, test_cmd, max_rounds, model_build, model_review,
-                                  lock_tests, step_timeout) fills any flag not passed, so Gear 1 is always:
+                                  lock_tests, step_timeout, allow_domains, pass_env) fills any flag not passed, so Gear 1 is always:
                                   project000 run . --pr
           --branch <name>         Feature branch (or brief branch:; main/master/HEAD forbidden).
           --test-cmd <cmd>        Verification command run inside the sandbox (e.g. "npm test").
@@ -87,15 +90,16 @@ Commands:
           --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW).
           --title <text>          Commit/PR title (default "chore: <branch>").
           --pr                    On PASS only: commit, push, and open a GitHub PR via gh (.env/.handoff refused).
-          --allow-dirty           Allow starting with uncommitted changes.
+          --allow-dirty           Allow starting with uncommitted changes (local-only: refused together with --pr).
           --dry-run               Print the plan only: zero Git/file writes, zero claude/codex/gh calls.
           --no-sync               Skip auto-sync (by default a fresh branch on a clean tree first fetches origin
                                   and fast-forwards main/master so it starts from the latest origin/main).
           Every real run appends one JSON line to <target-dir>/.handoff/runs.jsonl.
   plan-review  Pre-build red team: Codex (codex exec -s read-only) audits the brief against the real repo BEFORE
           any code is written. Zero tracked edits, branches, or PRs; dirty trees allowed; tamper-guarded.
-          Prints a 15-Second Plan Check Card (VERDICT: APPROVE exit 0 / REVISE exit 1, max 3 blockers) and saves
-          it to gitignored .handoff/plan-review.md + .handoff/plan-reviews.jsonl (never runs.jsonl).
+          Prints a 15-Second Plan Check Card (VERDICT: APPROVE exit 0 / REVISE exit 1; every genuine [S0]/[S1]
+          blocker, zero S2/S3 nitpicks) and saves it with the Brief SHA-256 to gitignored .handoff/plan-review.md +
+          .handoff/plan-reviews.jsonl (never runs.jsonl). run loads its rubric only for APPROVE + same branch + same hash.
           --brief <file>          Brief to review (default <target-dir>/.handoff/builder.md).
           --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
           --json                  Print a single JSON object.
@@ -155,10 +159,11 @@ Commands:
   upgrade  Opt-in sync of Zone 1 OS Rule files (AGENTS.md, GEMINI.md, CLAUDE.md, PROFILE.md,
           .github/pull_request_template.md) from project-template/, preserving Project Name, Owner Name, and
           Final Approver. Zone 2 Project Brain + Zone 3 App Code are never touched; nothing is ever committed.
-          Refuses dirty Zone 1 files, symlinks, uninitialized dirs, and Project 000's own source repo.
+          Refuses dirty Zone 1 files, symlinks, uninitialized dirs, and Project 000's own source repo; never
+          downgrades a repo stamped by a newer CLI (unless --force); files are replaced atomically, AGENTS.md last.
           [target-dir]            Repository root (default ".").
           --dry-run               Preview UPDATE / CREATE / UP-TO-DATE per file: zero filesystem writes.
-          --force                 Overwrite Zone 1 files even if they have uncommitted changes.
+          --force                 Overwrite Zone 1 files even if they have uncommitted changes (also overrides the downgrade guard).
           --all                   Upgrade every project registered in Mission Studio (skips Project 000 itself).
           --json                  Print { dry_run, cli_version, results } as a single JSON object.
           --name <text>           Override the Project Name substituted into AGENTS.md.
@@ -517,9 +522,10 @@ function countLines(file) {
   return (text.match(/\n/g) ?? []).length; // same as `wc -l`
 }
 
-// Returns { missing, negated } for GITIGNORE_REQUIRED, honoring later `!` negation rules.
+// Returns { missing, negated } for GITIGNORE_REQUIRED, honoring later `!` negation rules. A leading `/` is NOT stripped:
+// a root-anchored `/.env` only ignores the top-level file, so it never satisfies the recursive `.env` / `.env.*` rules.
 function gitignoreGaps(text) {
-  const norm = (p) => p.replace(/^\/|^\*\*\//, '').replace(/\/$/, '');
+  const norm = (p) => p.replace(/^\*\*\//, '').replace(/\/$/, '');
   const ignored = new Map(GITIGNORE_REQUIRED.map((r) => [r, false]));
   const negated = new Set();
   for (const raw of text.split(/\r?\n/)) {
