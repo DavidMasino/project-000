@@ -3,6 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -629,4 +630,169 @@ test('studio launch: CSRF, strict validation, real Gear 1 dry run to done, 409 w
   assert.equal(st.json.project.hasBuilderBrief, true);
   assert.equal(st.json.job.jobId, job.jobId);
   assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { headers: MUT })).status, 404, 'nothing running to cancel');
+});
+
+// NODE_OPTIONS --require marker: any Node child that inherits it appends to `out` on startup.
+function nodeOptionsMarker(base) {
+  const out = path.join(base, 'preload-fired.txt');
+  const marker = path.join(base, 'preload-marker.cjs');
+  fs.writeFileSync(marker, `require('node:fs').appendFileSync(${JSON.stringify(out)}, String(process.pid) + '\\n');\n`);
+  const nodeOptions = `--require "${marker}"`;
+  const probe = spawnSync(NODE, ['-e', ''], { env: { ...process.env, NODE_OPTIONS: nodeOptions } });
+  assert.equal(probe.status, 0);
+  assert.equal(fs.existsSync(out), true, 'marker fires for a child that inherits NODE_OPTIONS');
+  fs.rmSync(out);
+  return { out, nodeOptions };
+}
+
+test('studio cycles: compact < 64 KB payload whose pretty file exceeds 64 KB saves atomically and reloads intact', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const title = `${'€'.repeat(38)}${'t'.repeat(122)}`; // 160 chars, 236 UTF-8 bytes
+  const cycles = {
+    cycleTitle: 'Big Cycle',
+    northStar: 'Fill every slot',
+    weeks: Array.from({ length: 6 }, (_, w) => ({
+      id: `w${w}`,
+      label: `Week ${w + 1}`,
+      items: Array.from({ length: 30 }, (_, i) => ({ id: `${w}-${i}-${'i'.repeat(50)}`.slice(0, 60), title, done: i % 2 === 0 })),
+    })),
+  };
+  const compact = Buffer.byteLength(JSON.stringify(cycles));
+  const pretty = Buffer.byteLength(`${JSON.stringify(cycles, null, 2)}\n`);
+  assert.ok(compact < 64 * 1024, `compact body ${compact} fits MAX_BODY`);
+  assert.ok(pretty > 64 * 1024, `pretty file ${pretty} exceeds 64 KB`);
+
+  const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(fs.statSync(file).size, pretty);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(path.join(repo, '.handoff')).filter((n) => n.endsWith('.tmp')), [], 'no temp files left behind');
+  const st = await call('GET', `/api/projects/${id}/state`);
+  assert.deepEqual(st.json.cycles, cycles, 'reloaded intact, not reset to default');
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('studio cycles: failed exclusive temp open (EEXIST) preserves the pre-existing temp file and cycles.json', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const handoff = path.join(repo, '.handoff');
+  fs.mkdirSync(handoff, { recursive: true });
+  const file = path.join(handoff, 'cycles.json');
+  const original = `${JSON.stringify({ cycleTitle: 'Keep', northStar: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] }, null, 2)}\n`;
+  fs.writeFileSync(file, original);
+  const fixed = Buffer.from('a1b2c3d4e5f6', 'hex');
+  const collide = path.join(handoff, `.cycles.${process.pid}.${fixed.toString('hex')}.tmp`);
+  fs.writeFileSync(collide, 'someone else owns this');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const realRandomBytes = crypto.randomBytes;
+  crypto.randomBytes = (n, ...rest) => (n === 6 && rest.length === 0 ? Buffer.from(fixed) : realRandomBytes(n, ...rest));
+  let res;
+  try {
+    const body = { cycleTitle: 'New', northStar: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] };
+    res = await call('PUT', `/api/projects/${projectId(repo)}/cycles`, { body, headers: MUT });
+  } finally {
+    crypto.randomBytes = realRandomBytes;
+  }
+  assert.notEqual(res.status, 200, 'save fails on temp-name collision');
+  assert.equal(fs.readFileSync(collide, 'utf8'), 'someone else owns this', 'pre-existing temp file is never deleted');
+  assert.equal(fs.readFileSync(file, 'utf8'), original, 'cycles.json untouched');
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('studio cycles: PUT refuses to overwrite a Git-tracked .handoff/cycles.json', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const original = '{"tracked":true}\n';
+  fs.writeFileSync(file, original);
+  g(['add', '-f', path.join('.handoff', 'cycles.json')]);
+  g(['commit', '-q', '-m', 'track cycles by mistake']);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const body = { cycleTitle: 'C', northStar: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] };
+  const res = await call('PUT', `/api/projects/${projectId(repo)}/cycles`, { body, headers: MUT });
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /tracked by Git/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original, 'tracked file untouched');
+  assert.equal(g(['status', '--porcelain']), '', 'Git working tree stays clean');
+});
+
+test('studio safety: DELETE project is 409 while a run is live and 200 once stopped; launch env drops NODE_OPTIONS', { skip: process.platform === 'win32' }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { out, nodeOptions } = nodeOptionsMarker(base);
+  env.NODE_OPTIONS = nodeOptions;
+  const readyFile = path.join(base, 'builder.ready');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '# Wait\nNever finishes.\n');
+  const configPath = path.join(base, 'cfg.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const id = projectId(repo);
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/studio-delete' }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  let builderPid = null;
+  try {
+    const ready = Date.now() + 15000;
+    while (Date.now() < ready && !fs.existsSync(readyFile)) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(fs.existsSync(readyFile), 'builder started');
+    builderPid = Number(fs.readFileSync(readyFile, 'utf8'));
+
+    const blocked = await call('DELETE', `/api/projects/${id}`, { headers: MUT });
+    assert.equal(blocked.status, 409);
+    assert.match(blocked.json.error, /run is in progress/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), { projects: [repo] }, 'registry kept');
+
+    assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { headers: MUT })).status, 200);
+    const gone = Date.now() + 8000;
+    let job = null;
+    do {
+      await new Promise((r) => setTimeout(r, 50));
+      job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+    } while (Date.now() < gone && job.status === 'running');
+    assert.notEqual(job.status, 'running');
+    assert.equal(fs.existsSync(out), false, 'NODE_OPTIONS never reached the spawned CLI');
+
+    const del = await call('DELETE', `/api/projects/${id}`, { headers: MUT });
+    assert.equal(del.status, 200);
+    assert.deepEqual(del.json, { ok: true, projects: [] });
+  } finally {
+    if (builderPid && isPidAlive(builderPid)) {
+      try { process.kill(builderPid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+    }
+  }
+});
+
+test('studio sync: NODE_OPTIONS in the server env is stripped before spawning the CLI', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { out, nodeOptions } = nodeOptionsMarker(base);
+  env.NODE_OPTIONS = nodeOptions;
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const r = await call('POST', `/api/projects/${projectId(repo)}/sync`, { headers: MUT });
+  assert.equal(r.status, 200);
+  assert.equal(typeof r.json.exitCode, 'number', 'CLI actually ran');
+  assert.equal(fs.existsSync(out), false, 'preload never fired in the sync child');
+});
+
+test('studio osVersion: prefers **OS Revision:** and falls back to legacy **OS Version:**', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const revised = path.join(base, 'revised');
+  const legacy = path.join(base, 'legacy');
+  const bare = path.join(base, 'bare');
+  for (const d of [revised, legacy, bare]) fs.mkdirSync(d);
+  fs.writeFileSync(path.join(revised, 'AGENTS.md'), '# Rules\n\n**OS Version:** v2.2\n**OS Revision:** 2.3.2\n');
+  fs.writeFileSync(path.join(legacy, 'AGENTS.md'), '# Rules\n\n**OS Version:** v2.2\n');
+  const { call } = await startStudio({ projects: [revised, legacy, bare], configPath: path.join(base, 'cfg.json'), env });
+  const byPath = Object.fromEntries((await call('GET', '/api/projects')).json.projects.map((p) => [p.path, p.osVersion]));
+  assert.deepEqual(byPath, { [revised]: 'v2.3.2', [legacy]: 'v2.2', [bare]: null });
 });

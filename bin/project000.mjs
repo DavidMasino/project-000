@@ -24,9 +24,9 @@ const TEMPLATE_MANIFEST = [
 ];
 function readCliVersion() {
   try {
-    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.3.2';
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.3.3';
   } catch (err) {
-    if (err.code === 'ENOENT') return '2.3.2';
+    if (err.code === 'ENOENT') return '2.3.3';
     throw err;
   }
 }

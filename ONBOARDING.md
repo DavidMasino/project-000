@@ -1,6 +1,6 @@
 # Project 000 — Day-1 Onboarding Guide
 
-**Version:** Project 000 `v2.3.2`
+**Version:** Project 000 `v2.3.3`
 
 **Tested on macOS (Apple Silicon).** The `project000` tool is plain Node.js, so it also works on Linux and Windows — the commands below are the macOS versions.
 
@@ -69,7 +69,7 @@ git --version
 
 **Optional AI Seats (for automated building & reviewing):**
 - **Claude Code CLI** (`Claude Opus 5.5 · xHigh`) — the **Builder** seat that writes code and runs tests during automated runs.
-- **Codex CLI** (`GPT-6.2 Astra · High`) — the **Reviewer** seat that double-checks the Builder's diff in one read-only pass (**Single-Pass Build Review · Max 2 Attempts**).
+- **Codex CLI** (`GPT-6.3 Astra · High`) — the **Reviewer** seat that double-checks the Builder's diff in one read-only pass (**Single-Pass Build Review · Max 2 Attempts**).
 
 > *You can start onboarding and planning with Antigravity + Node + Git alone, and add Claude Code / Codex later — or use them right away if you already have them.*
 
@@ -135,7 +135,7 @@ It checks each tool and prints one of 3 clear labels:
 | `node` (>= 22), `git` | **Required** (`FAIL` if missing) | Runs Project 000 and tracks your work safely |
 | `gh` (+ logged in) | Optional (`WARN` if missing) | Creates private GitHub repos and opens PRs |
 | `claude` (Claude Code CLI) | Optional (`WARN` if missing) | Builder seat (`Claude Opus 5.5 · xHigh`) for automated runs |
-| `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-6.2 Astra · High · Single-Pass Build Review · Max 2 Attempts`) |
+| `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-6.3 Astra · High · Single-Pass Build Review · Max 2 Attempts`) |
 | `srt` (sandbox runtime) | Optional (`WARN` if missing) | Runs checks and tests inside a safe OS sandbox |
 
 **What good output looks like:**
@@ -499,15 +499,15 @@ max_rounds: 2
 
 ## 7. Model Selection & Daily Crew Habits
 
-Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.5 · xHigh`) Builder · Codex (`GPT-6.2 Astra · High`) Reviewer** *(3 separate labs so no model reviews its own family — see `DECISIONS.md` `P000-v2-009`)*. You can pick any model inside each seat:
+Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.5 · xHigh`) Builder · Codex (`GPT-6.3 Astra · High`) Reviewer** *(3 separate labs so no model reviews its own family — see `DECISIONS.md` `P000-v2-009` and `P000-v2-010`)*. You can pick any model inside each seat:
 
 | Seat | How to choose the model |
 | :--- | :--- |
 | Architect (Antigravity) | The model picker inside Antigravity |
 | Builder (Claude Code) | `--model-build <model>` or env `PROJECT000_MODEL_BUILD` *(escalate to Fable 5.2 only for heavy multi-file core engines)* |
-| Reviewer (Codex) | `--model-review <model>` or env `PROJECT000_MODEL_REVIEW` *(recommended default: `gpt-6.2-astra`)* |
+| Reviewer (Codex) | `--model-review <model>` or env `PROJECT000_MODEL_REVIEW` *(built-in default: `gpt-6.3-astra`; pass `auto` to use your Codex config default instead — `P000-v2-010`)* |
 
-To make your Reviewer model stick across Terminal restarts, add `export PROJECT000_MODEL_REVIEW="gpt-6.2-astra"` to `~/.zshrc` and run `source ~/.zshrc`. Every run logs the real resolved models used in `.handoff/runs.jsonl`.
+To pin a different Reviewer model across Terminal restarts, add `export PROJECT000_MODEL_REVIEW="gpt-6.3-astra"` (or `"auto"`) to `~/.zshrc` and run `source ~/.zshrc`. Every run logs the real resolved models used in `.handoff/runs.jsonl`.
 
 **Daily habits that keep the crew sharp:**
 

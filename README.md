@@ -12,20 +12,20 @@
 <p align="center">
   <img src="https://img.shields.io/badge/ARCHITECT-GEMINI%204%20NEON%20(HIGH)-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Gemini 4 Neon (High)" />
   <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20OPUS%205.5%20(XHIGH)-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Opus 5.5 (xHigh)" />
-  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20GPT--6.2%20ASTRA%20(HIGH)-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex GPT-6.2 Astra (High)" />
+  <img src="https://img.shields.io/badge/REVIEWER-CODEX%20GPT--6.3%20ASTRA%20(HIGH)-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex GPT-6.3 Astra (High)" />
   <img src="https://img.shields.io/badge/GATE-HUMAN%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: Human Final GO" />
 </p>
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/VERSION-v2.3.2-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.2" />
+  <img src="https://img.shields.io/badge/VERSION-v2.3.3-FACC15?style=flat-square&labelColor=0F172A" alt="Version v2.3.3" />
   <img src="https://img.shields.io/badge/RUNTIME-NODE%20%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
 </p>
 
 <p align="center">
-  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3.2)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
+  <strong>Read the full 13-Part Master Book:</strong> <a href="WORKBOOK.md">Project 000 — The Zero Layer (v2.3.3)</a> · <em>Export Light &amp; Dark Word (<code>.docx</code>) editions locally with <code>project000 workbook . --both</code></em>
 </p>
 
 ---
@@ -37,7 +37,7 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 1. **No context bloat or dead links:** Always-on Layer 1 files are hard-capped at **200 lines** and checked for dead file paths (`project000 check --strict`, Context-Rot Detector `arXiv:2606.09090`). Deep docs (`WORKBOOK.md`, `DECISIONS.md`, `SECURITY.md`, skills) load only on demand.
 2. **No 19-round AI slop spirals:** `project000 run` enforces **Single-Pass Build Review · Max 2 Attempts** by default (`--max-rounds`, default `2`, hard cap `3`) in code — a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Build Review**) that stops cleanly for human decision (`NEEDS_HUMAN`) instead of looping forever.
 3. **No blind "zombie merges":** Every passing PR auto-embeds a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) so you can audit and merge safely — even from your phone.
-4. **Cross-lab specialist seats & zero chat amnesia:** Our empirically tested production lineup uses **3 separate labs** (eliminating same-family self-preference bias, `arXiv:2604.06996` / `arXiv:2506.02592`): **Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-6.2 Astra (High) Reviewer** (`gpt-6.2-astra` caught **5/5** real bugs vs. **0/5** on our head-to-head A/B benchmark, and **86%** non-overlapping catches alongside Fable 5.2 in a blind dual-vendor repo audit — see `DECISIONS.md` `P000-v2-009`). Every run logs resolved models, rounds, verdicts, and blockers to `.handoff/runs.jsonl`, readable via `project000 logs --failures` and `project000 kaizen`.
+4. **Cross-lab specialist seats & zero chat amnesia:** Our empirically tested production lineup uses **3 separate labs** (eliminating same-family self-preference bias, `arXiv:2604.06996` / `arXiv:2506.02592`): **Antigravity · Gemini 4 Neon (High) Architect · Claude Code · Claude Opus 5.5 (xHigh) Builder · Codex · GPT-6.3 Astra (High) Reviewer** (`gpt-6.2-astra` caught **5/5** real bugs vs. **0/5** on our head-to-head A/B benchmark and **86%** non-overlapping catches alongside Fable 5.2 — `P000-v2-009`; then `gpt-6.3-astra` surfaced **37 findings** vs. 14 (6.2 Astra) and 10 (Fable 5.2) in a blind 3-model benchmark on the same commit, so it is now the default with an explicit `auto` opt-out — `P000-v2-010`). Every run logs resolved models, rounds, verdicts, and blockers to `.handoff/runs.jsonl`, readable via `project000 logs --failures` and `project000 kaizen`.
 5. **Human-ready Word Workbooks from Git:** Keep [WORKBOOK.md](WORKBOOK.md) as the single source of truth in Git and compile executive **Light & Dark `.docx` Word files** anytime with zero dependencies (`project000 workbook --both`).
 6. **Mission Studio (local preview) & proactive OS nudges:** `project000 studio` opens a local visual cockpit preview on `127.0.0.1` *(currently in final UX polish)*, `project000 whats-new` shows OS releases your repo is behind on, `project000 doctor` warns early on expiring Claude auth, and `project000 sync` prints calm `INFO` nudges when docs drift >15 commits or a Milestone Dual-Vendor Audit is due.
 7. **Zero-GitHub / Local-Only Mode:** Omit `--pr` / `--github` (and add `--no-sync` on `run`/`queue` if working offline in a repo that already has a GitHub `origin`) and everything — `init`, `run`, `queue`, review, `kaizen`, logs — runs 100% locally with zero GitHub access.
@@ -59,7 +59,7 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop gets trapped 
 - **Boss (David):** vision, priorities, and the final GO on every write, Git action, spend, or deploy.
 - **Architect (Antigravity · Gemini 4 Neon · High):** bounded plans and complete, zero-placeholder briefs.
 - **Builder (Claude Code · Claude Opus 5.5 · xHigh):** implements the approved brief and returns real diffs and test receipts.
-- **Reviewer (Codex · GPT-6.2 Astra · High):** **Single-Pass Build Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
+- **Reviewer (Codex · GPT-6.3 Astra · High):** **Single-Pass Build Review · Max 2 Attempts** → crisp `PASS` / `FAIL`, never edits files.
 - **Adaptive Builder Rule:** for small, obvious, low-risk steps — and only with the owner's explicit GO — the Architect may build directly; the result is labeled `Self-verified (no independent review)` or routed to Codex for confirmation.
 - **Zero-Amnesia Capture Law:** any idea, fix, rule, or roadmap item locked in chat gets a 1-click GO to land in `TASKS.md` or `DECISIONS.md` — nothing agreed lives only in chat.
 - **Release Sync Law:** no milestone ships until code/version stamps, docs/Workbook, and public visuals move together.
@@ -96,7 +96,7 @@ npm link
 
 ---
 
-## Quickstart (`project000` v2.3.2 CLI — all 14 commands)
+## Quickstart (`project000` v2.3.3 CLI — all 14 commands)
 
 > **Zero-GitHub / Local-Only Mode:** Drop `--github` and `--pr` from any command below (and pass `--no-sync` to `run` / `queue` when offline in an already-connected GitHub repo) to run 100% locally with zero network or GitHub access.
 >
@@ -175,7 +175,7 @@ project000 kaizen ../my-app
 
 | Path | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.2`, explicit gates, and operating laws (incl. Adaptive Builder, Zero-Amnesia Capture & Release Sync Laws) |
+| `AGENTS.md` | **Layer 1** *(Always-On)* | Shared crew roles, `OS Version: v2.2` + `OS Revision: 2.3.3`, explicit gates, and operating laws (incl. Adaptive Builder, Zero-Amnesia Capture & Release Sync Laws) |
 | `GEMINI.md` / `CLAUDE.md` | **Layer 1** *(Always-On)* | Thin native adapters for Architect and Builder seats |
 | `PROFILE.md` | **Layer 1** *(Always-On)* | Partner communication tone and founder focus/cash guardrails |
 | `STATUS.md` / `TASKS.md` | **Layer 1** *(Always-On)* | 2-sentence status, scope fence, and single active task card |
@@ -211,6 +211,7 @@ project000 kaizen ../my-app
 - **`v2.3` Mission Studio (`project000 studio`) & Release Sync** — Google AI Studio–style Dark/Day cockpit on `127.0.0.1` (Developer View toggle, collapsible panels), Gear 1/2/3 launcher with live 5-step progress rail, Cycles & Weeks with Pull/Roll + Weekly Review, `whats-new` OS update alerts, unified Single-Pass Review · Max 2 Attempts vocabulary, and the Release Sync Law. *(Complete)*
 - **`v2.3.1` CLI Foundation Hardening** — Pre-Build Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails, fixed-command `project000 run . --pr` frontmatter, opt-in `project000 upgrade` with `<!-- PROJECT-SPECIFIC -->` preservation, concise `whats-new`, forensic `tamper_before_hash` / `tamper_after_hash`, Adaptive Builder rule, and Zero-Amnesia Capture Law. *(Complete)*
 - **`v2.3.2` Stranger-Proof Onboarding & CLI Polish** — `project000 register` repo registry, `sync` OS upgrade nudge, Unified 2-Bullet Flight Card + local-CLI-after-GO rule, plain-English [ONBOARDING.md](ONBOARDING.md) (Antigravity first, `~/code/` home, Path A/B safety), 1-line `.gitignore` `FIX` hints, and the macOS `/tmp` registry guard fix. *(Complete)*
+- **`v2.3.3` Hardened OS, `GPT-6.3 Astra` Default & Studio Safety** — `gpt-6.3-astra` default Plan & Build Reviewer (explicit `auto` opt-out, `P000-v2-010`), sanitized child env across watchdogs/sandboxes/Studio, `plan-review` process-group watchdog, immutable queue brief SHA-256 checks, workbook inode/realpath fixes, Studio 64 KB cycles reload-wipe / tracked-file / running-job delete fixes, Tier 2 `--model-build fable` & Tier 3 Milestone Audit nudges, and Tony Bui's Evidence-Bearing Renewal Rule in `kaizen`. *(Complete)*
 - **`v2.4+` Next** — Mission Studio Weekly Pattern Reflection (learning from logged crew mistakes), Swappable Seats & Local Open-Weight Models (Ollama / LM Studio), Weekly Builder Pain-Point Radar, Open-Core Mobile Bridge. *(Planned)*
 
 ---

@@ -1,8 +1,8 @@
 # Project 000 — Active Task
 
-## T06.6 · Live CLI Stranger-Onboarding & Stress Test (Path B on Hardened `v2.3.2`)
-- **Status:** Active — queued right after Brick B2 (PR #44) + Blind Dual-Vendor Super-Review (`Astra` vs. `Fable 5.2`)
-- **Owner:** Antigravity Gemini (Architect) · David (Final GO) · Claude Code (Builder) · Codex `gpt-6.2-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
+## T06.6 · Live CLI Stranger-Onboarding & Stress Test (Path B on Hardened `v2.3.3`)
+- **Status:** Active — starts right after the `v2.3.3` Full Release Sync merges
+- **Owner:** Antigravity Gemini (Architect) · David (Final GO) · Claude Code (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
 - **Goal:** Live Path B Day-1 test following `ONBOARDING.md` (`doctor` → tidy `~/code/` → read-only audit → `.gitignore` first → `init` → `register` → `plan-review` → `run`/`queue` → `kaizen` → `sync` → `upgrade` → `workbook`) on a safe copy of an external repo, ending with `project000 check . --strict` → PASS.
 
 ## Next Up (Foundation-First Queue)
@@ -23,6 +23,8 @@
 - **Mission Studio Pro / Cloud (`v2.5+`, see `P000-v2-007` — Mobile Bridge PWA, Pro Intelligence Tab, Team Seats):** *Revisit when `T06.8` public launch proves external founder demand (≥50 GitHub stars or ≥10 active external users).*
 
 ## Done
+- **`v2.3.3` Studio Hardening & Full Release Sync:** `lib/studio.mjs` 5 catches (64 KB cycles reload wipe, tracked-file guard, running-job DELETE 409, Host/env/SIGTERM, OS revision), `P000-v2-010`, version stamps, docs & PNGs synced to `v2.3.3` / `GPT-6.3 Astra (High)`.
+- **PR #46 · GPT-6.3 Astra CLI Hardening, Default Reviewer & Tier 2/3 Nudges:** Closed verified CLI catches from the blind `GPT-6.3 Astra` audit, `gpt-6.3-astra` default Reviewer (`auto` opt-out), Tier 2 `--model-build fable` & Tier 3 Milestone Audit nudges, Tony Bui renewal rule in `kaizen`.
 - **PR #45 · Dual-Vendor Super-Review Hardening & Day-1 Stranger Polish:** Closed all 21/21 verified catches from Project 000's blind `Astra` vs. `Fable 5.2` sweep (10 P1 security/Git/Studio fixes, 6 Stranger Friction fixes incl. `<Owner Name>` template + `GPT-6.2 Astra` PNG refresh + `--version`, 5 blind spots + Claude auth-expiry & Milestone Audit nudges).
 - **PR #40–#44 · Hardened Switchboard, Telemetry, Kaizen & Cross-Lab Calibration (`v2.3.2` Hardening):** Process-group `SIGKILL` watchdog across Builder/Local Fence/Reviewer + `WATCHDOG_CLEANUP_FAILED` hard stop + `srt` env isolation, `lock_tests: true`, Zone-1/hidden-comment security alerts, real resolved model logging, Layer 1 Context-Rot Detector (`arXiv:2606.09090`), Fail-Closed Acceptance Rubric (`arXiv:2607.17937`), `project000 kaizen` Weekly Reflection CLI (`arXiv:2510.19897`), Milestone Docs Sync nudge, `NEEDS_HUMAN`, `Build Review` / Live Heartbeat / Rooms-Tools-Dominoes rules, `P000-v2-008` + `P000-v2-009` (`gpt-6.2-astra` default Reviewer).
 - **PR #36–#39 · Day-1 Onboarding & Zone-1 Shield:** 2-Part `ONBOARDING.md`, Zone-1 unwrapped-section fail-closed guard (`lib/upgrade.mjs`), `P000-v2-007` Open-Core vs. Pro, `P000-v2-008` 80/20 Human Last-Mile Principle.
