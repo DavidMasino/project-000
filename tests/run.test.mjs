@@ -122,7 +122,7 @@ function setup({ claude = BODIES.claudeEdit, codex = BODIES.codex(['VERDICT: PAS
 
 // SawStop Builder argv: the fixed flags, then an ephemeral `p000-claude-*/settings.json` path, then optional extras (--model).
 const CLAUDE_BASE_ARGS = [
-  '-p', '--no-session-persistence', '--permission-mode', 'acceptEdits',
+  '-p', '--verbose', '--output-format', 'stream-json', '--no-session-persistence', '--permission-mode', 'acceptEdits',
   '--permission-prompts', 'none', '--setting-sources', '',
   '--disallowedTools', 'WebFetch,WebSearch',
   '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
@@ -1592,7 +1592,8 @@ test('hardening: parseBriefFrontmatter lock_tests (true/false/invalid) + step_ti
   const dry = (...extra) => s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hard', '--sandbox', 'none', '--dry-run', ...extra);
   const def = dry();
   assert.equal(def.status, 0, def.stderr);
-  assert.match(def.stdout, /^ {2}step timeout 1200s$/m);
+  assert.match(def.stdout, /^ {2}step timeout 3600s$/m);
+  assert.match(def.stdout, /^ {2}idle timeout 600s$/m);
   assert.match(def.stdout, /^ {2}lock tests {3}disabled$/m);
   const flags = dry('--step-timeout', '90', '--lock-tests');
   assert.match(flags.stdout, /^ {2}step timeout 90s$/m);

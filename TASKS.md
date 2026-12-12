@@ -21,6 +21,8 @@
 - **Parallel Gear 2 via Git worktrees (max 2 lanes + scope-overlap guard, `arXiv:2604.03551`):** *Revisit when sequential overnight `project000 queue` durations exceed 30 minutes across 4+ independent briefs.*
 - **1-tap `Merge & Sync`, `REVIEW.md` auto-load & local MCP diary bridge:** *Revisit when `T06.7` Mission Studio UX polish is merged and daily cockpit use reveals top friction.*
 - **Mission Studio Pro / Cloud (`v2.5+`, see `P000-v2-007` — Mobile Bridge PWA, Pro Intelligence Tab, Team Seats):** *Revisit when `T06.8` public launch proves external founder demand (≥50 GitHub stars or ≥10 active external users).*
+- **Security Audit & Reviewer Role Research Pass:** *Revisit right after `v2.4.0` PR-B — arXiv + lab docs + blind cross-lab A/B of `6.3 Astra` cyber refusals vs. `6.2 Astra` / `Fable 5.2` / `Gemini 4 Neon` for `project000 audit` so no vendor grades its own homework.*
+- **Tony Bui Fire-Event Hit Clock (`lib/kaizen.mjs`):** *Revisit right after `v2.4.0` PR-B — drive the 30-day rule renewal clock off real fire events in `.handoff/runs.jsonl` & `.handoff/plan-reviews.jsonl` (did the rule actually change a verdict?) instead of last Git touch.*
 
 ## Done
 - **`v2.3.3` Studio Hardening & Full Release Sync:** `lib/studio.mjs` 5 catches (64 KB cycles reload wipe, tracked-file guard, running-job DELETE 409, Host/env/SIGTERM, OS revision), `P000-v2-010`, version stamps, docs & PNGs synced to `v2.3.3` / `GPT-6.3 Astra (High)`.

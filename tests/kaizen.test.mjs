@@ -324,7 +324,7 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   assert.deepEqual(report.gear_counts, { gear1: 2, queue: 1 });
   assert.deepEqual(report.review_counts, { reviewed: 2, skipped_before_review: 1 });
   assert.deepEqual(report.funnel, {
-    started: 3, stopped_before_review: 1, reached_reviewer: 2, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 0, caught_by_reviewer: 1,
+    started: 3, stopped_before_review: 1, reached_reviewer: 2, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 0, refused_by_reviewer: 0, caught_by_reviewer: 1,
   });
   assert.doesNotMatch(formatKaizenReport(report), /then a git\/PR\/guard step failed/, 'post-review line hidden when 0');
   assert.deepEqual(report.planner, { total_reviews: 2, approved: 1, revised: 1, errors: 0, traps_caught: 3, malformed_lines: 0 });
@@ -367,7 +367,7 @@ test('kaizen: post-PASS PR_ERROR / guard failures never inflate CAUGHT; REVIEWER
   ]);
   const report = analyzeKaizen(repo, { nowMs });
   assert.deepEqual(report.funnel, {
-    started: 5, stopped_before_review: 1, reached_reviewer: 4, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 2, caught_by_reviewer: 1,
+    started: 5, stopped_before_review: 1, reached_reviewer: 4, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 2, refused_by_reviewer: 0, caught_by_reviewer: 1,
   });
   assert.equal(report.pairings[0].hard_stops, 1, 'CAUGHT counts only the genuine reviewer FAIL');
   assert.equal(report.pairings[0].pass, 1);
