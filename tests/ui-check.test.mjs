@@ -1,0 +1,1017 @@
+// `project000 ui-check` tests. Everything except the opt-in live block is socket-free (runs inside srt): mocked CDP, injected fetch/spawn,
+// in-memory sockets for the real Studio server. Live headless-Chrome E2E runs only with PROJECT000_LIVE_CHROME=1.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import zlib from 'node:zlib';
+import { spawn, spawnSync } from 'node:child_process';
+import { Duplex } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import {
+  assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+} from '../lib/ui-check.mjs';
+
+const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
+const CLI = path.join(ROOT, 'bin', 'project000.mjs');
+const NODE = process.execPath;
+
+const tmpDirs = [];
+const cleanups = [];
+after(async () => {
+  for (const fn of cleanups) await fn();
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+function tmp() {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'p000-uic-')));
+  tmpDirs.push(d);
+  return d;
+}
+const gone = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return e.code === 'ESRCH';
+  }
+};
+
+// ───────── PNG builders ─────────
+const crcOf = (b) => zlib.crc32(b);
+function chunk(type, data = Buffer.alloc(0), { badCrc = false } = {}) {
+  const t = Buffer.from(type, 'latin1');
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE((crcOf(Buffer.concat([t, data])) ^ (badCrc ? 1 : 0)) >>> 0);
+  return Buffer.concat([len, t, data, crc]);
+}
+function ihdr(w, h, depth = 8, colorType = 2) {
+  const b = Buffer.alloc(13);
+  b.writeUInt32BE(w, 0);
+  b.writeUInt32BE(h, 4);
+  b[8] = depth;
+  b[9] = colorType;
+  return chunk('IHDR', b);
+}
+const CH = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+function idatFor(w, h, depth = 8, colorType = 2, filterByte = 0) {
+  const stride = Math.ceil((w * CH[colorType] * depth) / 8);
+  const raw = Buffer.alloc((1 + stride) * h);
+  for (let r = 0; r < h; r++) raw[r * (1 + stride)] = filterByte;
+  return raw;
+}
+const SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const assemble = (chunks) => Buffer.concat([SIG, ...chunks]);
+function goodPng(w = 4, h = 4, { depth = 8, colorType = 2 } = {}) {
+  return assemble([ihdr(w, h, depth, colorType), chunk('IDAT', zlib.deflateSync(idatFor(w, h, depth, colorType))), chunk('IEND')]);
+}
+// Small grayscale-1bit PNG: cheap stand-in for 2x retina screenshots.
+const bigPngCache = new Map();
+const shotPng = (w, h) => {
+  const k = `${w}x${h}`;
+  if (!bigPngCache.has(k)) bigPngCache.set(k, goodPng(w, h, { depth: 1, colorType: 0 }));
+  return bigPngCache.get(k);
+};
+
+// ───────── 1. Loopback & redirect containment ─────────
+test('assertLoopbackUrl / assertLoopbackWsUrl / isAllowedBrowserUrl: loopback only', () => {
+  for (const u of ['http://127.0.0.1:3000/', 'http://localhost:8080/x', 'http://[::1]:5173/']) assert.ok(assertLoopbackUrl(u));
+  assert.equal(assertLoopbackUrl('http://127.0.0.1:3000'), 'http://127.0.0.1:3000/');
+  for (const bad of ['https://127.0.0.1/', 'http://example.com/', 'http://user:pw@127.0.0.1/', 'file:///etc/passwd', 'javascript:alert(1)', 'http://127.0.0.1/\nx', '', null, 42, 'not a url', 'http://127.0.0.1.evil.com/']) {
+    assert.throws(() => assertLoopbackUrl(bad), undefined, String(bad));
+  }
+  assert.ok(assertLoopbackWsUrl('ws://127.0.0.1:9222/devtools/browser/abc'));
+  assert.ok(assertLoopbackWsUrl('ws://[::1]:9222/x'));
+  for (const bad of ['wss://127.0.0.1/', 'ws://evil.com/x', 'http://127.0.0.1/', 'ws://u:p@127.0.0.1/', 'ws://127.0.0.1/\n']) assert.throws(() => assertLoopbackWsUrl(bad), undefined, bad);
+  for (const ok of ['about:blank', 'data:text/html,hi', 'blob:http://127.0.0.1:3000/uuid', 'http://localhost:1/a', 'http://[::1]:1/', 'ws://127.0.0.1:1/s']) assert.equal(isAllowedBrowserUrl(ok), true, ok);
+  for (const bad of ['https://example.com/', 'http://example.com/', 'file:///x', 'javascript:1', 'ws://example.com/', 'wss://127.0.0.1/', 'blob:https://evil.com/u', 'http://127.0.0.1@evil.com/', 'chrome://version', '', undefined]) {
+    assert.equal(isAllowedBrowserUrl(bad), false, String(bad));
+  }
+});
+
+const refused = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect'), { code: 'ECONNREFUSED' }) });
+const fakeRes = (status, headers = {}) => ({ status, headers: new Headers(headers), body: null });
+
+test('startCustomUiServer: refuses pre-existing listener BEFORE spawning anything', async () => {
+  let spawned = 0;
+  await assert.rejects(
+    startCustomUiServer('echo hi', 'http://127.0.0.1:4999/', { fetchImpl: async () => fakeRes(200), spawnImpl: () => { spawned++; } }),
+    /already listening before launch/,
+  );
+  assert.equal(spawned, 0);
+  await assert.rejects(
+    startCustomUiServer('echo hi', 'http://127.0.0.1:4999/', { fetchImpl: async () => { throw new Error('weird'); }, spawnImpl: () => { spawned++; } }),
+    /cannot confirm/,
+  );
+  assert.equal(spawned, 0);
+  await assert.rejects(startCustomUiServer('echo hi', 'https://evil.com/', { fetchImpl: async () => { throw refused(); } }), /loopback|http/);
+});
+
+test('startCustomUiServer: mixed ECONNREFUSED + other aggregate errors never authorize a spawn', async () => {
+  let spawned = 0;
+  const agg = (...codes) => Object.assign(new TypeError('fetch failed'), {
+    cause: Object.assign(new AggregateError(codes.map((code) => Object.assign(new Error(code), { code }))), { code: 'ECONNREFUSED' }),
+  });
+  await assert.rejects(startCustomUiServer('echo hi', 'http://localhost:4996/', { fetchImpl: async () => { throw agg('ECONNREFUSED', 'ETIMEDOUT'); }, spawnImpl: () => { spawned++; } }), /cannot confirm/);
+  assert.equal(spawned, 0);
+  let n = 0;
+  const srv = await startCustomUiServer('sleep 60', 'http://localhost:4996/', { fetchImpl: async () => { if (n++ === 0) throw agg('ECONNREFUSED', 'ECONNREFUSED'); return fakeRes(200); } });
+  assert.deepEqual(await srv.close(), { ok: true });
+});
+
+test('startCustomUiServer: non-loopback 3xx readiness redirect fails AND reaps the process group', async () => {
+  let child;
+  let calls = 0;
+  await assert.rejects(
+    startCustomUiServer('sleep 60', 'http://127.0.0.1:4998/', {
+      fetchImpl: async () => { if (calls++ === 0) throw refused(); return fakeRes(302, { location: 'https://evil.com/' }); },
+      spawnImpl: (...a) => (child = spawn(...a)),
+    }),
+    /non-loopback/,
+  );
+  assert.ok(child.pid);
+  assert.ok(gone(-child.pid) || (() => { try { process.kill(-child.pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } })(), 'process group reaped');
+});
+
+test('startCustomUiServer: ready server tracked; mid-run exit reported; close confirms group exit', async () => {
+  let n = 0;
+  let exited = null;
+  const srv = await startCustomUiServer('sleep 60', 'http://localhost:4997/', {
+    fetchImpl: async () => { if (n++ === 0) throw refused(); return fakeRes(200); },
+    onUnexpectedExit: (i) => { exited = i; },
+  });
+  assert.equal(srv.isAlive(), true);
+  process.kill(-srv.child.pid, 'SIGKILL');
+  await new Promise((r) => srv.child.once('exit', r));
+  assert.equal(srv.isAlive(), false);
+  assert.ok(exited, 'unexpected exit callback fired');
+  assert.deepEqual(await srv.close(), { ok: true });
+  // exits before ready → rejected
+  let m = 0;
+  await assert.rejects(
+    startCustomUiServer('exit 3', 'http://127.0.0.1:4996/', { fetchImpl: async () => { if (m++ === 0) throw refused(); throw refused(); }, readyTimeoutMs: 3000 }),
+    /exited before/,
+  );
+});
+
+// ───────── 2. Chrome args ─────────
+test('buildChromeArgs: exact containment argv; findChrome honors PROJECT000_CHROME_BIN', () => {
+  const dir = '/tmp/udd';
+  const a = buildChromeArgs(dir);
+  assert.deepEqual(a, [
+    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+    '--disable-background-networking', '--disable-gpu', '--hide-scrollbars', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1', 'about:blank',
+  ]);
+  const d = tmp();
+  const fake = path.join(d, 'chrome');
+  fs.writeFileSync(fake, '#!/bin/sh\n', { mode: 0o755 });
+  assert.equal(findChrome({ PROJECT000_CHROME_BIN: fake, PATH: '' }), fake);
+  const noexec = path.join(d, 'noexec');
+  fs.writeFileSync(noexec, 'x', { mode: 0o644 });
+  assert.equal(findChrome({ PROJECT000_CHROME_BIN: noexec, PATH: '' }), null);
+  // an explicit override is authoritative: an invalid one never falls through to a host Chrome
+  assert.equal(findChrome({ PROJECT000_CHROME_BIN: '/nonexistent/chrome', CHROME_BIN: fake, PATH: d }), null);
+  assert.equal(findChrome({ CHROME_BIN: '/nonexistent/chrome', PATH: d }), null);
+  assert.equal(findChrome({ CHROME_BIN: fake, PATH: '' }), fake);
+});
+
+// ───────── 3. PNG validator ─────────
+test('validatePngBuffer: accepts a real PNG and checks exact dimensions', () => {
+  const png = goodPng(8, 6);
+  assert.deepEqual(validatePngBuffer(png), { width: 8, height: 6, bytes: png.length });
+  assert.equal(validatePngBuffer(png, { expectedWidth: 8, expectedHeight: 6 }).width, 8);
+  assert.throws(() => validatePngBuffer(png, { expectedWidth: 16, expectedHeight: 12 }), /width 8 != expected 16/);
+  assert.equal(validatePngBuffer(goodPng(5, 3, { depth: 1, colorType: 0 })).height, 3);
+  assert.equal(validatePngBuffer(goodPng(5, 3, { depth: 16, colorType: 6 })).width, 5);
+});
+
+test('validatePngBuffer: rejects structural and decodability corruption', () => {
+  const bad = (buf, re, opts) => assert.throws(() => validatePngBuffer(buf, opts), re);
+  bad('nope', /not a Buffer/);
+  bad(Buffer.from('plain text file here'), /signature/);
+  bad(assemble([ihdr(4, 4)]), /missing IDAT|truncated|IEND/); // truncated: valid IHDR only
+  bad(assemble([ihdr(4, 4), chunk('IDAT', zlib.deflateSync(idatFor(4, 4)), { badCrc: true }), chunk('IEND')]), /bad CRC32/);
+  bad(assemble([ihdr(4, 4), chunk('IDAT', zlib.deflateSync(idatFor(4, 3))), chunk('IEND')]), /inflated length/); // wrong IDAT length
+  bad(assemble([ihdr(4, 4), chunk('IDAT', Buffer.from('not zlib at all')), chunk('IEND')]), /does not inflate/);
+  bad(assemble([ihdr(4, 4), chunk('IDAT', zlib.deflateSync(idatFor(4, 4, 8, 2, 9))), chunk('IEND')]), /filter byte/);
+  bad(assemble([ihdr(4, 4, 8, 3), chunk('IDAT', zlib.deflateSync(idatFor(4, 4, 8, 3))), chunk('IEND')]), /requires PLTE/);
+  bad(assemble([ihdr(4, 4, 7, 2), chunk('IDAT', zlib.deflateSync(idatFor(4, 4))), chunk('IEND')]), /colorType\/bitDepth/);
+  bad(goodPng(4, 4), /height 4 != expected 8/, { expectedWidth: 4, expectedHeight: 8 });
+  bad(assemble([ihdr(4, 4), chunk('tEXt', Buffer.from('Comment\0Made with AI')), chunk('IDAT', zlib.deflateSync(idatFor(4, 4))), chunk('IEND')]), /AI-generator/);
+  bad(assemble([ihdr(4, 4), chunk('iTXt', Buffer.from('Software\0\0\0\0\0Midjourney v6')), chunk('IDAT', zlib.deflateSync(idatFor(4, 4))), chunk('IEND')]), /AI-generator/);
+  const withText = (c) => assemble([ihdr(4, 4), c, chunk('IDAT', zlib.deflateSync(idatFor(4, 4))), chunk('IEND')]);
+  const zt = (kw, text) => withText(chunk('zTXt', Buffer.concat([Buffer.from(`${kw}\0\0`), zlib.deflateSync(Buffer.from(text))])));
+  const it = (kw, text, compressed) => withText(chunk('iTXt', Buffer.concat([Buffer.from(`${kw}\0`), Buffer.from([compressed ? 1 : 0, 0]), Buffer.from('\0\0'), compressed ? zlib.deflateSync(Buffer.from(text)) : Buffer.from(text)])));
+  bad(zt('Comment', 'Made with AI'), /AI-generator/);
+  bad(zt('Midjourney', 'harmless'), /AI-generator/); // keyword alone is enough
+  bad(it('Comment', 'Made with AI', true), /AI-generator/); // compressed iTXt
+  bad(it('Midjourney', 'x', false), /AI-generator/);
+  bad(withText(chunk('zTXt', Buffer.from('Comment\0\0not-zlib'))), /undecodable/);
+  bad(withText(chunk('iTXt', Buffer.concat([Buffer.from('Comment\0'), Buffer.from([1, 0]), Buffer.from('\0\0garbage')]))), /undecodable/);
+  assert.ok(validatePngBuffer(zt('Comment', 'a perfectly fine screenshot')).width);
+  assert.ok(validatePngBuffer(it('Comment', 'fine', true)).width);
+  bad(Buffer.concat([goodPng(4, 4), Buffer.from([0])]), /after IEND/);
+  bad(assemble([ihdr(4, 4), chunk('IDAT', zlib.deflateSync(idatFor(4, 4)))]), /missing IEND/);
+});
+
+test('validatePngBuffer: duplicate IHDR, unknown critical chunk, non-consecutive IDAT are rejected', () => {
+  const z = zlib.deflateSync(idatFor(4, 4));
+  const half = Math.floor(z.length / 2);
+  assert.throws(() => validatePngBuffer(assemble([ihdr(4, 4), ihdr(4, 4), chunk('IDAT', z), chunk('IEND')])), /duplicate IHDR/);
+  assert.throws(() => validatePngBuffer(assemble([ihdr(4, 4), chunk('ABCD', Buffer.from('x')), chunk('IDAT', z), chunk('IEND')])), /unknown critical chunk ABCD/);
+  assert.throws(() => validatePngBuffer(assemble([ihdr(4, 4), chunk('IDAT', z.subarray(0, half)), chunk('tIME', Buffer.alloc(7)), chunk('IDAT', z.subarray(half)), chunk('IEND')])), /non-consecutive IDAT/);
+  // split-but-consecutive IDAT and unknown ANCILLARY chunks are fine
+  assert.ok(validatePngBuffer(assemble([ihdr(4, 4), chunk('abCD', Buffer.from('x')), chunk('IDAT', z.subarray(0, half)), chunk('IDAT', z.subarray(half)), chunk('IEND')])));
+  assert.throws(() => validatePngBuffer(assemble([chunk('IDAT', z), chunk('IEND')])), /IHDR must be the first/);
+});
+
+// ───────── 3b. Fail-closed screenshot writer ─────────
+function gitEnv(base) {
+  const cfg = path.join(base, 'gitconfig');
+  fs.writeFileSync(cfg, '[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n');
+  return { ...process.env, GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
+}
+function git(cwd, env, args) {
+  const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout;
+}
+
+test('writeScreenshotSafely: refuses unsafe destinations, never overwrites tracked PNGs, writes atomically to ignored dirs', () => {
+  const base = tmp();
+  const env = gitEnv(base);
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(path.join(repo, 'tracked'), { recursive: true });
+  git(repo, env, ['init', '-q', '-b', 'main']);
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.handoff/\n');
+  const original = goodPng(3, 3);
+  fs.writeFileSync(path.join(repo, 'tracked', 'shot.png'), original);
+  git(repo, env, ['add', '-A']);
+  git(repo, env, ['commit', '-q', '-m', 'init']);
+  const png = goodPng(4, 4);
+  const w = (dir, name = 'shot.png', opts = {}) => writeScreenshotSafely(dir, name, png, opts);
+
+  assert.throws(() => w(path.join(repo, '.handoff'), '../escape.png'), /invalid screenshot filename/);
+  assert.throws(() => w(path.join(repo, '.handoff'), 'x.txt'), /invalid screenshot filename/);
+  assert.throws(() => writeScreenshotSafely(path.join(repo, '.handoff'), 'a.png', Buffer.from('junk')), /not a Buffer|signature/);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff')), false, 'PNG validation happens before any filesystem operation');
+
+  // symlink ancestor bouncing back into the tracked dir
+  fs.symlinkSync(path.join(repo, 'tracked'), path.join(base, 'bounce'));
+  assert.throws(() => w(path.join(base, 'bounce')), /symlink/);
+  assert.throws(() => w(path.join(base, 'bounce', 'sub')), /symlink/);
+  assert.deepEqual(fs.readFileSync(path.join(repo, 'tracked', 'shot.png')), original);
+
+  assert.throws(() => w(path.join(repo, 'tracked')), /Git-tracked/);
+  assert.deepEqual(fs.readFileSync(path.join(repo, 'tracked', 'shot.png')), original);
+  assert.throws(() => w(path.join(repo, 'pub')), /not gitignored/);
+  assert.throws(() => w(path.join(repo, '.handoff'), 'shot.png', { gitRunner: () => ({ error: new Error('boom') }) }), /cannot verify/);
+  assert.throws(() => w(path.join(repo, '.handoff'), 'shot.png', { gitRunner: () => ({ status: 128, stdout: '', stderr: 'fatal: weird failure' }) }), /cannot verify/);
+  assert.throws(() => w(path.join(repo, '.handoff'), 'shot.png', { gitRunner: (args) => (args[0] === 'ls-files' ? { status: 2, stdout: '', stderr: 'boom' } : spawnSync('git', args, { cwd: repo, encoding: 'utf8' })) }), /cannot verify/);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'shot.png')), false);
+
+  const out = path.join(repo, '.handoff', 'ui-check');
+  const dest = w(out, 'shot.png', { expectedWidth: 4, expectedHeight: 4 });
+  assert.equal(dest, path.join(out, 'shot.png'));
+  assert.deepEqual(fs.readFileSync(dest), png);
+  assert.deepEqual(fs.readdirSync(out), ['shot.png'], 'no temp leftovers');
+  assert.equal(fs.statSync(dest).mode & 0o777, 0o600);
+  // destination that is a symlink is refused
+  fs.rmSync(dest);
+  fs.symlinkSync(path.join(repo, 'tracked', 'shot.png'), dest);
+  assert.throws(() => w(out), /non-regular/);
+  assert.deepEqual(fs.readFileSync(path.join(repo, 'tracked', 'shot.png')), original);
+});
+
+test('writeScreenshotSafely: outside Git succeeds; broken .git ancestor and hostile GIT_DIR env fail closed', () => {
+  const base = tmp();
+  const out = path.join(base, 'plain', 'shots');
+  assert.ok(writeScreenshotSafely(out, 'a.png', goodPng(2, 2)));
+  const broken = path.join(base, 'broken');
+  fs.mkdirSync(path.join(broken, '.git'), { recursive: true }); // empty .git: not a valid repository
+  assert.throws(() => writeScreenshotSafely(path.join(broken, 'out'), 'a.png', goodPng(2, 2)), /cannot verify Git state/);
+  assert.equal(fs.existsSync(path.join(broken, 'out', 'a.png')), false);
+  const saved = process.env.GIT_DIR;
+  process.env.GIT_DIR = path.join(base, 'nowhere');
+  try {
+    assert.ok(writeScreenshotSafely(path.join(base, 'plain', 'shots2'), 'b.png', goodPng(2, 2)), 'inherited GIT_DIR cannot lie about repo membership');
+  } finally {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  }
+});
+
+// ───────── 4. Studio fixture (socket-free) ─────────
+function memSocketPair() {
+  const mk = () =>
+    new Duplex({
+      read() {},
+      write(chunk, _e, cb) { peer(this).push(chunk); cb(); },
+      final(cb) { peer(this).push(null); cb(); },
+    });
+  const a = mk();
+  const b = mk();
+  const peer = (s) => (s === a ? b : a);
+  for (const s of [a, b]) {
+    Object.assign(s, { remoteAddress: '127.0.0.1', remotePort: 0, encrypted: false });
+    for (const fn of ['setTimeout', 'setNoDelay', 'setKeepAlive', 'ref', 'unref']) s[fn] = () => s;
+  }
+  return [a, b];
+}
+function memGet(server, p) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port: 4310, method: 'GET', path: p, createConnection: () => { const [c, s] = memSocketPair(); server.emit('connection', s); return c; } },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('createStudioFixture: real candidate Studio over in-memory sockets; stubs intercept git/gh; zero host credentials', async () => {
+  const env = { ...process.env, GITHUB_TOKEN: 'sentinel-token', GH_TOKEN: 'sentinel-gh', P000_SENTINEL_SECRET: 'sentinel', ANTHROPIC_API_KEY: 'sentinel-key' };
+  const fx = await createStudioFixture(ROOT, env, { bind: false });
+  cleanups.push(() => fx.close());
+  assert.equal(fx.url, null);
+  assert.equal(fx.candidateStudio, true);
+  assert.equal(fx.fixtureName, 'Fixture Cockpit');
+  assert.ok(fx.studioSource.startsWith(ROOT + path.sep) && fx.studioSource.endsWith(path.join('lib', 'studio.mjs')));
+  assert.ok(fx.fixtureEnv.PATH.startsWith(fx.stubBinDir + path.delimiter), 'stub bin dir is FIRST on PATH');
+  for (const k of ['GIT', 'GH', 'CLAUDE', 'CODEX', 'SRT']) assert.ok(fx.fixtureEnv[`PROJECT000_${k}_BIN`].startsWith(fx.stubBinDir));
+  for (const k of ['GITHUB_TOKEN', 'GH_TOKEN', 'P000_SENTINEL_SECRET', 'ANTHROPIC_API_KEY']) assert.equal(fx.fixtureEnv[k], undefined, `${k} scrubbed`);
+  for (const b of ['git', 'gh', 'claude', 'codex', 'srt']) assert.ok(fs.statSync(path.join(fx.stubBinDir, b)).mode & 0o100, `${b} stub is executable`);
+
+  const list = await memGet(fx.server, '/api/projects');
+  assert.equal(list.status, 200);
+  const proj = (list.json.projects ?? list.json)[0];
+  assert.equal(proj.name, 'Fixture Cockpit');
+  const state = await memGet(fx.server, `/api/projects/${proj.id}/state`);
+  assert.equal(state.status, 200);
+  assert.equal(state.json.project.name, 'Fixture Cockpit');
+  assert.equal(state.json.project.branch, 'main', 'branch came from the stub git (literal `git` on PATH intercepted)');
+  assert.equal(state.json.project.headSha, 'abc1234');
+  assert.equal(state.json.runs.length, 2);
+  assert.equal(state.json.queue.pending.length, 1);
+  assert.ok(Array.isArray(state.json.doctor.checks));
+
+  const log = fs.readFileSync(fx.stubLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.ok(log.some((e) => e.bin === 'git'), 'literal git calls hit the stub');
+  assert.ok(log.some((e) => e.bin === 'gh'), 'gh probe hit the stub');
+  assert.deepEqual(log.filter((e) => e.sawSecrets.length), [], 'no credential-shaped env ever reached a stub');
+});
+
+test('createStudioFixture: candidate identity fails closed; non-checkout falls back to installed Studio', async () => {
+  const base = tmp();
+  const missing = path.join(base, 'missing');
+  fs.mkdirSync(missing);
+  fs.writeFileSync(path.join(missing, 'package.json'), JSON.stringify({ name: 'project-000' }));
+  await assert.rejects(createStudioFixture(missing, process.env, { bind: false }), /no regular lib\/studio\.mjs/);
+
+  const linked = path.join(base, 'linked');
+  fs.mkdirSync(path.join(linked, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(linked, 'package.json'), JSON.stringify({ name: 'project-000' }));
+  fs.symlinkSync(path.join(ROOT, 'lib', 'studio.mjs'), path.join(linked, 'lib', 'studio.mjs'));
+  await assert.rejects(createStudioFixture(linked, process.env, { bind: false }), /no regular lib\/studio\.mjs/);
+
+  const plain = path.join(base, 'plain');
+  fs.mkdirSync(plain);
+  const fx = await createStudioFixture(plain, process.env, { bind: false });
+  cleanups.push(() => fx.close());
+  assert.equal(fx.candidateStudio, false);
+  assert.equal(fx.studioSource, path.join(ROOT, 'lib', 'studio.mjs'));
+  await fx.close();
+});
+
+// ───────── 5. Process-group teardown ─────────
+test('terminateProcessGroup: reaps the shell AND its descendant worker (confirmed ESRCH)', { skip: process.platform === 'win32' }, async () => {
+  const child = spawn('sh', ['-c', 'sleep 120 & echo $!; wait'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const workerPid = await new Promise((resolve) => child.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
+  assert.ok(workerPid > 0 && !gone(workerPid));
+  const r = await terminateProcessGroup(child);
+  assert.deepEqual(r, { ok: true });
+  assert.ok(gone(child.pid), 'shell is dead');
+  assert.ok(gone(workerPid), 'descendant worker is dead');
+});
+
+test('terminateProcessGroup: escalates to SIGKILL when SIGTERM is ignored', { skip: process.platform === 'win32' }, async () => {
+  const child = spawn('sh', ['-c', "trap '' TERM; sleep 120 & echo $!; wait"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const workerPid = await new Promise((resolve) => child.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
+  const r = await terminateProcessGroup(child, { graceMs: 150 });
+  assert.equal(r.ok, true);
+  assert.ok(gone(workerPid));
+});
+
+// ───────── 6. Mocked browser-wide CDP engine ─────────
+function makeMock(opts = {}) {
+  const calls = [];
+  const handlers = new Map();
+  const page = { theme: 'light', rail: 'open', insp: 'open', tab: 'board', menuOpen: false };
+  let vp = { width: 1440, height: 900 };
+  const closed = { cdp: false, chrome: false, target: false };
+  const launched = { chrome: 0 };
+  const emit = (m, p, sid) => { for (const fn of handlers.get(m) ?? []) fn(p, sid); };
+  const tick = () => new Promise((r) => setImmediate(r));
+  const narrow = () => vp.width <= 760;
+  const canvasWidth = () => {
+    if (opts.canvasWidth !== undefined) return opts.canvasWidth;
+    if (opts.collapseOnInspClose && page.insp === 'closed') return 0;
+    if (opts.collapseOnDarkRailClose && page.theme === 'dark' && page.rail === 'closed') return 0;
+    return narrow() ? vp.width : vp.width - (page.rail === 'open' ? 240 : 0) - (page.insp === 'open' ? 300 : 0);
+  };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Workbooks', wbs: 1 }, setup: { h2: 'Setup & Updates', rows: 3 } };
+  const stateVal = () => ({
+    href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, activeTab: page.tab, menuOpen: page.menuOpen,
+    title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
+    cards: 0, weeks: 0, rows: 0, wbs: 0, ...TABS[page.tab],
+  });
+  const measureVal = () => ({
+    selector: opts.mode === 'custom' ? 'main' : '.canvas', width: canvasWidth(), height: 900, visible: canvasWidth() > 0,
+    scrollWidth: opts.overflow ? vp.width + 40 : vp.width, innerWidth: vp.width, clipped: opts.clipped ? ['#go "Run"'] : [],
+  });
+  const click = (sel) => {
+    if (sel === '#toggle-rail' && !opts.deadRail) page.rail = page.rail === 'open' ? 'closed' : 'open';
+    else if (sel === '#toggle-insp') page.insp = page.insp === 'open' ? 'closed' : 'open';
+    else if (sel === '#themebtn' && !opts.deadTheme) page.theme = page.theme === 'light' ? 'dark' : 'light';
+    else if (sel === '#menu' && !opts.deadMenu) page.menuOpen = !page.menuOpen;
+    else if (sel.startsWith('.tab[')) {
+      const tabName = sel.match(/data-tab="(\w+)"/)[1];
+      if (!(opts.deadTabs ?? []).includes(tabName)) page.tab = tabName;
+    }
+    return !(opts.missing ?? []).includes(sel);
+  };
+  const cdp = {
+    calls, handlers,
+    on(m, fn) { if (!handlers.has(m)) handlers.set(m, []); handlers.get(m).push(fn); },
+    close() { closed.cdp = true; },
+    async send(method, params = {}, sid) {
+      calls.push({ method, params, sid });
+      if ((opts.rejectMethods ?? []).includes(method)) throw new Error(`${method}: injected failure`);
+      if (opts.rejectCall && opts.rejectCall(method, params, sid)) throw new Error(`${method}: injected failure`);
+      switch (method) {
+        case 'Target.createTarget': return { targetId: 'T1' };
+        case 'Target.attachToTarget': return { sessionId: 'S1' };
+        case 'Emulation.setDeviceMetricsOverride': vp = { width: params.width, height: params.height }; return {};
+        case 'Page.navigate': {
+          if (opts.onNavigate) await opts.onNavigate({ emit, tick, cdp });
+          return opts.navError ? { frameId: 'F1', errorText: opts.navError } : { frameId: 'F1' };
+        }
+        case 'Runtime.evaluate': {
+          const e = params.expression;
+          if (e.includes('p000:state')) return { result: { value: stateVal() } };
+          if (e.includes('p000:measure')) return { result: { value: measureVal() } };
+          const m = e.match(/p000:click:([^*]*)\*\//);
+          if (m) return { result: { value: click(decodeURIComponent(m[1])) } };
+          return { result: { value: null } };
+        }
+        case 'Page.captureScreenshot': return { data: shotPng(vp.width * 2, vp.height * 2).toString('base64') };
+        default: return {};
+      }
+    },
+  };
+  const fakeGit = () => ({ status: 128, stdout: '', stderr: 'fatal: not a git repository' });
+  const deps = {
+    findChrome: () => (opts.noChrome ? null : '/fake/chrome'),
+    launchChrome: async () => {
+      launched.chrome++;
+      return { wsUrl: 'ws://127.0.0.1:9/devtools/browser/x', terminate: async () => { closed.chrome = true; return opts.chromeStuck ? { ok: false, error: 'stuck' } : { ok: true }; } };
+    },
+    connectCdp: async () => cdp,
+    startTarget: async ({ onUnexpectedExit }) => {
+      mockTargetExit = onUnexpectedExit;
+      if (opts.startDelayMs) await new Promise((r) => setTimeout(r, opts.startDelayMs));
+      return {
+        url: 'http://127.0.0.1:9/', studioSource: '/x/lib/studio.mjs', candidateStudio: true, serverOwned: true,
+        isAlive: () => (opts.serverAlive ? opts.serverAlive() : true),
+        close: async () => { closed.target = true; return { ok: true }; },
+      };
+    },
+    sleep: async () => {},
+    gitRunner: fakeGit,
+  };
+  let mockTargetExit;
+  return { cdp, calls, deps, closed, launched, emit, page, exit: (i) => mockTargetExit(i) };
+}
+async function runMock(opts = {}, vopts = {}) {
+  const m = makeMock(opts);
+  const dir = tmp();
+  const result = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'out'), waitScale: 0.001, ...(opts.mode === 'custom' ? { uiUrl: 'http://127.0.0.1:9/' } : {}), ...vopts }, m.deps);
+  return { m, result, dir };
+}
+const failed = (r, re) => r.failures.some((f) => re.test(f));
+
+test('verifyUi (mock CDP): clean Studio pass — containment armed, controls flip, 4 valid 2x PNGs, full cleanup', async () => {
+  const { m, result } = await runMock();
+  assert.deepEqual(result.failures, []);
+  assert.equal(result.ok, true);
+  assert.equal(result.completed, true);
+  assert.equal(result.mode, 'studio');
+  assert.equal(result.candidate_studio, true);
+  assert.equal(result.cleanup_ok, true);
+  assert.deepEqual(m.closed, { cdp: true, chrome: true, target: true });
+  assert.equal(result.screenshots.length, 4);
+  for (const s of result.screenshots) {
+    const info = validatePngBuffer(fs.readFileSync(s.path), { label: s.name });
+    assert.ok((info.width === 2880 || info.width === 1360) && info.height === 1800, s.name);
+  }
+  assert.deepEqual(result.screenshots.map((s) => s.name).sort(), ['studio-desktop-dark.png', 'studio-desktop-light.png', 'studio-narrow-dark.png', 'studio-narrow-light.png']);
+  const names = result.checks.map((c) => c.name).join('\n');
+  for (const tab of ['board', 'cycles', 'queue', 'workbooks', 'setup']) assert.match(names, new RegExp(`tab ${tab} shows loaded content`));
+  assert.match(names, /left rail open → closed/);
+  assert.match(names, /inspector closed → open/);
+  assert.match(names, /#menu opens rail/);
+  assert.match(names, /theme light → dark/);
+  // containment wiring
+  const sc = m.calls.filter((c) => c.sid === 'S1');
+  const methods = sc.map((c) => c.method);
+  for (const x of ['Page.enable', 'Runtime.enable', 'Network.enable', 'Fetch.enable', 'Target.setAutoAttach']) assert.ok(methods.includes(x), x);
+  const fe = sc.find((c) => c.method === 'Fetch.enable');
+  assert.deepEqual(fe.params.patterns, [{ urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' }]);
+  assert.deepEqual(sc.find((c) => c.method === 'Target.setAutoAttach').params, { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const metrics = m.calls.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').map((c) => c.params);
+  assert.ok(metrics.some((p) => p.width === 1440 && p.height === 900 && p.deviceScaleFactor === 2 && p.mobile === false));
+  assert.ok(metrics.some((p) => p.width === 680 && p.height === 900 && p.deviceScaleFactor === 2));
+});
+
+test('verifyUi (mock CDP): clean custom-page pass (no Studio controls) and --no-screenshots', async () => {
+  const a = await runMock({ mode: 'custom' });
+  assert.deepEqual(a.result.failures, []);
+  assert.equal(a.result.ok, true);
+  assert.equal(a.result.mode, 'custom');
+  assert.equal(a.result.screenshots.length, 4);
+  const b = await runMock({ mode: 'custom' }, { noScreenshots: true });
+  assert.equal(b.result.ok, true);
+  assert.equal(b.result.screenshots.length, 0);
+  assert.equal(b.m.calls.some((c) => c.method === 'Page.captureScreenshot'), false);
+});
+
+test('verifyUi (mock CDP): auto-attached targets are contained (iframe gets Fetch; worker gets Network+Runtime then resumes)', async () => {
+  const { m, result } = await runMock({
+    onNavigate: async ({ emit, tick }) => {
+      emit('Target.attachedToTarget', { sessionId: 'W1', targetInfo: { type: 'worker' }, waitingForDebugger: true }, 'S1');
+      emit('Target.attachedToTarget', { sessionId: 'I1', targetInfo: { type: 'iframe' }, waitingForDebugger: true }, 'S1');
+      await tick();
+      await tick();
+      emit('Fetch.requestPaused', { requestId: 'wreq', request: { url: 'https://evil.example/beacon' } }, 'W1');
+      await tick();
+    },
+  });
+  const on = (sid) => m.calls.filter((c) => c.sid === sid).map((c) => c.method);
+  assert.deepEqual(on('W1').filter((x) => x !== 'Fetch.failRequest'), ['Network.enable', 'Runtime.enable', 'Target.setAutoAttach', 'Runtime.runIfWaitingForDebugger']);
+  assert.ok(!on('W1').includes('Fetch.enable'), 'workers expose no Fetch domain; page Fetch covers them');
+  assert.ok(on('I1').includes('Fetch.enable') && on('I1').at(-1) === 'Runtime.runIfWaitingForDebugger');
+  assert.ok(m.calls.some((c) => c.method === 'Fetch.failRequest' && c.sid === 'W1' && c.params.requestId === 'wreq' && c.params.errorReason === 'BlockedByClient'));
+  assert.equal(result.ok, false);
+  assert.ok(failed(result, /blocked non-loopback request to https:\/\/evil\.example\/beacon/));
+});
+
+test('verifyUi (mock CDP): fails cleanly on each defect class', async () => {
+  const cases = [
+    ['loading placeholder stuck', { loadingStuck: true }, /studio loaded fixture data/],
+    ['disconnected click handler', { deadRail: true }, /left rail open → closed/],
+    ['disconnected theme toggle', { deadTheme: true }, /theme light → dark/],
+    ['collapsed canvas', { canvasWidth: 0 }, /width >= 320/],
+    ['collapse when inspector closes', { collapseOnInspClose: true }, /inspector closed/],
+    ['horizontal overflow', { overflow: true }, /no horizontal overflow/],
+    ['clipped button', { clipped: true }, /no clipped buttons/],
+    ['navigation error', { navError: 'net::ERR_CONNECTION_REFUSED' }, /navigation: net::ERR_CONNECTION_REFUSED/],
+    ['missing control', { missing: ['#toggle-insp'] }, /#toggle-insp exists/],
+    ['disallowed request on main page', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'r1', request: { url: 'https://evil.example/x.js' } }, 'S1'); await tick(); } }, /blocked non-loopback request/],
+    ['disallowed 302 redirect (Response stage)', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'r2', request: { url: 'http://127.0.0.1:9/go' }, responseStatusCode: 302, responseHeaders: [{ name: 'LOCATION', value: 'https://evil.example/' }] }, 'S1'); await tick(); } }, /blocked redirect/],
+    ['uncaught exception', { onNavigate: async ({ emit }) => emit('Runtime.exceptionThrown', { exceptionDetails: { text: 'Uncaught', exception: { description: 'ReferenceError: x is not defined' } } }, 'S1') }, /ReferenceError/],
+    ['console.error', { onNavigate: async ({ emit }) => emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'boom' }] }, 'S1') }, /console\.error: boom/],
+    ['local HTTP 500', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'r3', request: { url: 'http://127.0.0.1:9/api' }, responseStatusCode: 500 }, 'S1'); await tick(); } }, /HTTP 500/],
+    ['main-frame HTTP 404', { onNavigate: async ({ emit }) => emit('Network.responseReceived', { type: 'Document', frameId: 'F1', response: { status: 404, url: 'http://127.0.0.1:9/' } }, 'S1') }, /main-frame HTTP 404/],
+    ['disconnected Mission Board tab handler', { deadTabs: ['board'] }, /tab board becomes active/],
+    ['favicon HTTP 500', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'fv', request: { url: 'http://127.0.0.1:9/favicon.ico' }, responseStatusCode: 500 }, 'S1'); await tick(); } }, /HTTP 500 on http:\/\/127\.0\.0\.1:9\/favicon\.ico/],
+    ['favicon network error', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'fe', request: { url: 'http://127.0.0.1:9/favicon.ico' }, responseErrorReason: 'ConnectionReset' }, 'S1'); await tick(); } }, /network response error \(ConnectionReset\)/],
+    ['rejected Fetch.continueRequest', { rejectMethods: ['Fetch.continueRequest'], onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'cr', request: { url: 'http://127.0.0.1:9/x' } }, 'S1'); await tick(); } }, /containment command failed \(Fetch\.continueRequest/],
+    ['rejected Runtime.runIfWaitingForDebugger', { rejectMethods: ['Runtime.runIfWaitingForDebugger'], onNavigate: async ({ emit, tick }) => { emit('Target.attachedToTarget', { sessionId: 'W9', targetInfo: { type: 'worker' }, waitingForDebugger: true }, 'S1'); await tick(); await tick(); } }, /could not resume auto-attached worker/],
+    ['missing Chrome', { noChrome: true }, /Chrome not found/],
+  ];
+  for (const [label, opts, re] of cases) {
+    const { result } = await runMock(opts);
+    assert.equal(result.ok, false, label);
+    assert.ok(failed(result, re), `${label}: ${JSON.stringify(result.failures)}`);
+  }
+});
+
+test('verifyUi (mock CDP): response-stage network error is a failure and the request is continued, not hung', async () => {
+  const { m, result } = await runMock({
+    onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'e1', request: { url: 'http://127.0.0.1:9/a' }, responseErrorReason: 'ConnectionReset' }, 'S1'); await tick(); },
+  });
+  assert.ok(failed(result, /network response error \(ConnectionReset\) on http:\/\/127\.0\.0\.1:9\/a/));
+  assert.ok(m.calls.some((c) => c.method === 'Fetch.continueResponse' && c.params.requestId === 'e1'));
+  assert.equal(result.ok, false);
+});
+
+test('verifyUi (mock CDP): allowed loopback redirect is continued; healthy favicon passes', async () => {
+  const { m, result } = await runMock({
+    onNavigate: async ({ emit, tick }) => {
+      emit('Fetch.requestPaused', { requestId: 'f1', request: { url: 'http://127.0.0.1:9/favicon.ico' }, responseStatusCode: 200 }, 'S1');
+      emit('Fetch.requestPaused', { requestId: 'f2', request: { url: 'http://127.0.0.1:9/a' }, responseStatusCode: 302, responseHeaders: [{ name: 'location', value: '/b' }] }, 'S1');
+      emit('Fetch.requestPaused', { requestId: 'f3', request: { url: 'http://127.0.0.1:9/b' } }, 'S1');
+      await tick();
+    },
+  });
+  assert.deepEqual(result.failures, []);
+  for (const id of ['f1', 'f2']) assert.ok(m.calls.some((c) => c.method === 'Fetch.continueResponse' && c.params.requestId === id));
+  assert.ok(m.calls.some((c) => c.method === 'Fetch.continueRequest' && c.params.requestId === 'f3'));
+});
+
+test('verifyUi (mock CDP): main-frame HTTP error stops immediately (no geometry/controls run)', async () => {
+  const { m, result } = await runMock({ onNavigate: async ({ emit }) => emit('Network.responseReceived', { type: 'Document', frameId: 'F1', response: { status: 500, url: 'http://127.0.0.1:9/' } }, 'S1') });
+  assert.equal(result.ok, false);
+  assert.ok(failed(result, /main-frame HTTP 500/));
+  assert.equal(result.checks.length, 0);
+  assert.equal(m.calls.some((c) => c.method === 'Page.captureScreenshot'), false);
+});
+
+test('verifyUi (mock CDP): timeout during startup cleans up late-arriving resources and never launches Chrome', async () => {
+  const m = makeMock({ startDelayMs: 150 });
+  const dir = tmp();
+  const r = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'o'), timeoutMs: 30, waitScale: 0.001 }, m.deps);
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /timed out/));
+  assert.equal(m.closed.target, true, 'late-started target was closed');
+  assert.equal(m.launched.chrome, 0, 'Chrome never launched after cancellation');
+  assert.equal(r.cleanup_ok, true);
+  // an unconfirmed startup termination propagates as a cleanup failure
+  const m2 = makeMock();
+  m2.deps.startTarget = async () => { throw Object.assign(new Error('boom'), { cleanupResult: { ok: false, error: 'group alive' } }); };
+  const r2 = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'o'), waitScale: 0.001 }, m2.deps);
+  assert.equal(r2.cleanup_ok, false);
+  assert.ok(failed(r2, /cleanup failed: startup process group \(group alive\)/));
+});
+
+test('PAGE_MEASURE_JS: vertically clipped buttons (and horizontally clipped) are detected', () => {
+  const rect = (l, t, w, h) => ({ left: l, top: t, width: w, height: h, right: l + w, bottom: t + h });
+  const mk = (tag, r, style = {}, parent = null) => ({
+    tagName: tag, id: '', className: '', textContent: 'Go', getBoundingClientRect: () => r, getAttribute: () => null, parentElement: parent,
+    _style: { visibility: 'visible', display: 'block', overflowX: 'visible', overflowY: 'visible', ...style },
+  });
+  const run = (buttonRect, parentStyle) => {
+    const html = Object.assign(mk('html', rect(0, 0, 1000, 800)), { scrollWidth: 1000 });
+    const body = mk('body', rect(0, 0, 1000, 800), {}, html);
+    const clip = mk('div', rect(0, 0, 500, 20), parentStyle, body);
+    const btn = mk('button', buttonRect, {}, clip);
+    const main = mk('main', rect(0, 0, 1000, 800), {}, body);
+    const doc = { documentElement: html, body, querySelector: () => main, querySelectorAll: () => [btn] };
+    return new Function('document', 'window', 'getComputedStyle', `return ${PAGE_MEASURE_JS}`)(doc, { innerWidth: 1000 }, (el) => el._style);
+  };
+  assert.equal(run(rect(10, 0, 80, 40), { overflowY: 'hidden' }).clipped.length, 1, '40px button in a 20px overflow-y:hidden parent');
+  assert.equal(run(rect(10, 0, 80, 18), { overflowY: 'hidden' }).clipped.length, 0, 'fully inside the clipping parent');
+  assert.equal(run(rect(10, 0, 80, 40), { overflowY: 'visible' }).clipped.length, 0, 'non-clipping ancestor');
+  assert.equal(run(rect(480, 0, 80, 18), { overflowX: 'hidden' }).clipped.length, 1, 'horizontal clip still detected');
+});
+
+test('PAGE_MEASURE_JS: invisible canvas (opacity 0) and zero-sized overflow-hidden clipping ancestor are caught', () => {
+  const rect = (l, t, w, h) => ({ left: l, top: t, width: w, height: h, right: l + w, bottom: t + h });
+  const mk = (tag, r, style = {}, parent = null) => ({
+    tagName: tag, id: '', className: '', textContent: 'Go', getBoundingClientRect: () => r, getAttribute: () => null, parentElement: parent,
+    _style: { visibility: 'visible', display: 'block', opacity: '1', overflowX: 'visible', overflowY: 'visible', ...style },
+  });
+  const html = Object.assign(mk('html', rect(0, 0, 1000, 800)), { scrollWidth: 1000 });
+  const body = mk('body', rect(0, 0, 1000, 800), {}, html);
+  const zeroClip = mk('div', rect(0, 0, 500, 0), { overflowY: 'hidden' }, body);
+  const btn = mk('button', rect(10, 0, 80, 24), {}, zeroClip);
+  const main = mk('main', rect(0, 0, 1000, 800), { opacity: '0' }, body);
+  const doc = { documentElement: html, body, querySelector: () => main, querySelectorAll: () => [btn] };
+  const res = new Function('document', 'window', 'getComputedStyle', `return ${PAGE_MEASURE_JS}`)(doc, { innerWidth: 1000 }, (el) => el._style);
+  assert.equal(res.visible, false, 'opacity: 0 canvas must not count as visible');
+  assert.equal(res.clipped.length, 1, 'button inside zero-height overflow-hidden ancestor must be flagged');
+  // Root documentElement opacity: 0 must also mark the page invisible.
+  const htmlZero = Object.assign(mk('html', rect(0, 0, 1000, 800), { opacity: '0' }), { scrollWidth: 1000 });
+  const body2 = mk('body', rect(0, 0, 1000, 800), {}, htmlZero);
+  const main2 = mk('main', rect(0, 0, 1000, 800), { opacity: '1' }, body2);
+  const doc2 = { documentElement: htmlZero, body: body2, querySelector: () => main2, querySelectorAll: () => [] };
+  const res2 = new Function('document', 'window', 'getComputedStyle', `return ${PAGE_MEASURE_JS}`)(doc2, { innerWidth: 1000 }, (el) => el._style);
+  assert.equal(res2.visible, false, 'html { opacity: 0 } must not count as visible');
+});
+
+test('verifyUi (mock CDP): failed child-target containment keeps target paused and aborts verification', async () => {
+  const { m, result } = await runMock({
+    rejectCall: (method, _p, sid) => method === 'Fetch.enable' && sid === 'IFRAME-1',
+    onNavigate: async ({ emit, tick }) => {
+      emit('Target.attachedToTarget', { sessionId: 'IFRAME-1', targetInfo: { type: 'iframe' } }, 'S1');
+      await tick();
+      await tick();
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.ok(failed(result, /could not contain auto-attached iframe/), JSON.stringify(result.failures));
+  assert.equal(m.calls.some((c) => c.method === 'Runtime.runIfWaitingForDebugger' && c.sid === 'IFRAME-1'), false, 'failed iframe must stay paused');
+});
+
+test('verifyUi (mock CDP): dark-mode control regression (collapsed canvas on dark rail close) is caught', async () => {
+  const { result } = await runMock({ collapseOnDarkRailClose: true });
+  assert.equal(result.ok, false);
+  assert.ok(failed(result, /desktop\/dark: left rail closed.*width >= 320/), JSON.stringify(result.failures));
+});
+
+test('startCustomUiServer: cancellation during preflight aborts immediately and never spawns server', async () => {
+  const ac = new AbortController();
+  let spawns = 0;
+  const fetchImpl = (_url, { signal }) => new Promise((_res, rej) => {
+    signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+    setTimeout(() => ac.abort(new Error('stop')), 15);
+  });
+  await assert.rejects(
+    startCustomUiServer('echo hi', 'http://127.0.0.1:49998/', {
+      fetchImpl,
+      spawnImpl: () => { spawns++; throw new Error('must not spawn'); },
+      signal: ac.signal,
+    }),
+    /cancelled/,
+  );
+  assert.equal(spawns, 0, 'spawnImpl must never be invoked after preflight cancellation');
+});
+
+test('verifyUi (mock CDP): overall timeout cancels slow connectCdp promptly and blocks subsequent CDP commands', async () => {
+  const m = makeMock();
+  let lateClosed = false;
+  m.deps.connectCdp = async (_url, { signal }) => {
+    assert.ok(signal instanceof AbortSignal, 'connectCdp must receive AbortSignal');
+    await new Promise((r) => setTimeout(r, 200));
+    return { ...m.cdp, close: () => { lateClosed = true; m.cdp.close(); } };
+  };
+  const dir = tmp();
+  const t0 = Date.now();
+  const r = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'o'), timeoutMs: 25, waitScale: 0.001 }, m.deps);
+  const elapsed = Date.now() - t0;
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /timed out/), JSON.stringify(r.failures));
+  assert.ok(elapsed < 150, `expected prompt timeout return (<150ms), got ${elapsed}ms`);
+  await new Promise((r2) => setTimeout(r2, 220));
+  assert.equal(m.calls.length, 0, 'no CDP commands may run after timeout');
+  assert.equal(lateClosed, true, 'late-settling CDP client must be closed');
+});
+
+test('terminateProcessGroup: unexpected probe error (not ESRCH) fails closed instead of reporting ok', async () => {
+  if (process.platform === 'win32') return;
+  const killImpl = (_target, sig) => {
+    if (sig === 0) throw Object.assign(new Error('invalid argument'), { code: 'EINVAL' });
+  };
+  const r = await terminateProcessGroup({ pid: 99999 }, { graceMs: 0, killWaitMs: 0, killImpl });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /EINVAL/);
+});
+
+test('verifyUi (mock CDP): custom server crash mid-run and stuck Chrome cleanup fail the gate', async () => {
+  let alive = true;
+  const crash = await runMock({ mode: 'custom', serverAlive: () => alive, onNavigate: async () => { alive = false; } });
+  assert.equal(crash.result.ok, false);
+  assert.ok(failed(crash.result, /no longer running/));
+
+  const m = makeMock({ mode: 'custom', onNavigate: async () => m.exit({ code: null, signal: 'SIGSEGV' }) });
+  const dir = tmp();
+  const r = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'o'), uiUrl: 'http://127.0.0.1:9/', waitScale: 0.001 }, m.deps);
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /exited unexpectedly/));
+  assert.ok(m.closed.chrome && m.closed.cdp && m.closed.target, 'everything still torn down after the crash');
+
+  const stuck = await runMock({ chromeStuck: true });
+  assert.equal(stuck.result.cleanup_ok, false, 'unconfirmed Chrome exit fails closed');
+});
+
+test('verifyUi (mock CDP): AbortSignal and overall timeout interrupt a hung page and still clean up', async () => {
+  const ac = new AbortController();
+  const m = makeMock({ onNavigate: async () => { ac.abort(new Error('SIGINT')); await new Promise(() => {}); } });
+  const dir = tmp();
+  const r = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'o'), signal: ac.signal, waitScale: 0.001 }, m.deps);
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /aborted/));
+  assert.ok(m.closed.chrome && m.closed.target);
+  const m2 = makeMock({ onNavigate: () => new Promise(() => {}) });
+  const r2 = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'o'), timeoutMs: 50, waitScale: 0.001 }, m2.deps);
+  assert.ok(failed(r2, /timed out/));
+  assert.ok(m2.closed.chrome);
+});
+
+test('setupContainment: Request and Response stages validated per session; non-loopback ws blocked', async () => {
+  const sent = [];
+  const handlers = new Map();
+  const cdp = { on: (m, fn) => handlers.set(m, fn), send: async (m, p, s) => { sent.push({ m, p, s }); return {}; } };
+  const v = [];
+  const e = [];
+  await setupContainment(cdp, 'P', { onViolation: (x) => v.push(x), onHttpError: (x) => e.push(x) });
+  const paused = handlers.get('Fetch.requestPaused');
+  paused({ requestId: '1', request: { url: 'ws://evil.example/s' } }, 'P');
+  paused({ requestId: '2', request: { url: 'ws://127.0.0.1:1/s' } }, 'P');
+  paused({ requestId: '3', request: { url: 'http://127.0.0.1:1/' }, responseStatusCode: 301, responseHeaders: [{ name: 'Location', value: 'http://[::1]:2/' }] }, 'P');
+  paused({ requestId: '4', request: { url: 'http://127.0.0.1:1/' }, responseStatusCode: 307, responseHeaders: [{ name: 'location', value: 'file:///etc/passwd' }] }, 'P');
+  paused({ requestId: '5', request: { url: 'http://127.0.0.1:1/' }, responseStatusCode: 302, responseHeaders: [{ name: 'Location', value: 'http://evil.example@127.0.0.1.evil.com/' }] }, 'P');
+  assert.equal(v.length, 3);
+  assert.deepEqual(sent.filter((x) => x.m.startsWith('Fetch.') && x.m !== 'Fetch.enable').map((x) => `${x.p.requestId}:${x.m}`), ['1:Fetch.failRequest', '2:Fetch.continueRequest', '3:Fetch.continueResponse', '4:Fetch.failRequest', '5:Fetch.failRequest']);
+  assert.deepEqual(e, []);
+});
+
+test('setupContainment: rejected interception commands are reported and drain() waits for them', async () => {
+  const handlers = new Map();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const cdp = { on: (m, fn) => handlers.set(m, fn), send: async (m) => { if (m === 'Fetch.continueRequest') { await gate; throw new Error('Invalid InterceptionId'); } return {}; } };
+  const errs = [];
+  const c = await setupContainment(cdp, 'P', { onError: (x) => errs.push(x) });
+  handlers.get('Fetch.requestPaused')({ requestId: '9', request: { url: 'http://127.0.0.1:1/' } }, 'P');
+  let drained = false;
+  const d = c.drain().then(() => { drained = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(drained, false, 'drain waits for the in-flight command');
+  release();
+  await d;
+  assert.equal(errs.length, 1);
+  assert.match(errs[0], /Fetch\.continueRequest.*Invalid InterceptionId/);
+});
+
+test('createCdpClient: loopback-only endpoint, sessions, events, request/response correlation', async () => {
+  await assert.rejects(createCdpClient('ws://evil.example:1/x'), /loopback/);
+  await assert.rejects(createCdpClient('wss://127.0.0.1:1/x'), /ws:/);
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.l = {};
+      FakeWS.last = this;
+      queueMicrotask(() => this.l.open?.[0]({}));
+    }
+    addEventListener(t, fn) { (this.l[t] ??= []).push(fn); }
+    send(s) {
+      const m = JSON.parse(s);
+      this.sent = m;
+      queueMicrotask(() => {
+        this.l.message[0]({ data: JSON.stringify({ method: 'Page.loadEventFired', params: { ts: 1 }, sessionId: m.sessionId }) });
+        this.l.message[0]({ data: JSON.stringify(m.method === 'Bad.call' ? { id: m.id, error: { message: 'nope' } } : { id: m.id, result: { ok: true } }) });
+      });
+    }
+    close() { this.l.close?.[0]({}); }
+  }
+  const c = await createCdpClient('ws://127.0.0.1:1/devtools/browser/x', { WebSocketImpl: FakeWS });
+  const evs = [];
+  c.on('Page.loadEventFired', (p, sid) => evs.push([p, sid]));
+  assert.deepEqual(await c.send('Page.enable', {}, 'S9'), { ok: true });
+  assert.equal(FakeWS.last.sent.sessionId, 'S9');
+  await assert.rejects(c.send('Bad.call'), /Bad\.call: nope/);
+  assert.deepEqual(evs[0], [{ ts: 1 }, 'S9']);
+  c.close();
+  await assert.rejects(c.send('X'), /closed/);
+});
+
+// ───────── 7. CLI help boundary ─────────
+function cli(args) {
+  return spawnSync(NODE, [CLI, ...args], { encoding: 'utf8', env: { ...process.env, PROJECT000_CHROME_BIN: '/nonexistent' }, timeout: 30000 });
+}
+
+test('CLI: option values never trigger global help; real --help still does', () => {
+  const help = cli(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /project000 ui-check/);
+  const sub = cli(['ui-check', '--help']);
+  assert.equal(sub.status, 0);
+  assert.match(sub.stdout, /Usage:/);
+  const short = cli(['ui-check', '-h']);
+  assert.equal(short.status, 0);
+
+  const val = cli(['ui-check', '--ui-cmd', '--help']);
+  assert.notEqual(val.status, 0);
+  assert.doesNotMatch(val.stdout, /Usage:/);
+  const dashdash = cli(['ui-check', '--', '--help']);
+  assert.notEqual(dashdash.status, 0);
+  assert.doesNotMatch(dashdash.stdout, /Usage:/);
+  const quoted = cli(['ui-check', '--ui-cmd', 'my-srv --help']);
+  assert.equal(quoted.status, 1);
+  assert.doesNotMatch(quoted.stdout, /Usage:/);
+  assert.match(quoted.stderr, /--ui-cmd requires --ui-url/);
+  const badT = cli(['ui-check', '--timeout', '1']);
+  assert.equal(badT.status, 1);
+  assert.match(badT.stderr, /--timeout/);
+  const nonLoop = cli(['ui-check', '--ui-url', 'https://example.com/']);
+  assert.equal(nonLoop.status, 1);
+  assert.match(nonLoop.stderr, /loopback|http/);
+  const emptyUrl = cli(['ui-check', '--ui-url', '']);
+  assert.equal(emptyUrl.status, 1);
+  assert.match(emptyUrl.stderr, /--ui-url/);
+  const emptyCmd = cli(['ui-check', '--ui-url', 'http://127.0.0.1:4310/', '--ui-cmd', '']);
+  assert.equal(emptyCmd.status, 1);
+  assert.match(emptyCmd.stderr, /--ui-cmd/);
+});
+
+test('verifyUi: empty uiUrl/uiCmd fail closed and existing-server probe honors cancellation signal', async () => {
+  const dir = tmp();
+  const m = makeMock();
+  const badUrl = await verifyUi({ targetDir: dir, uiUrl: '', noScreenshots: true }, { findChrome: () => '/fake/chrome', fetchImpl: () => { throw new Error('must not fetch'); } });
+  assert.equal(badUrl.ok, false);
+  assert.equal(badUrl.mode, 'custom');
+  const badCmd = await verifyUi({ targetDir: dir, uiUrl: 'http://127.0.0.1:9/', uiCmd: '', noScreenshots: true }, { findChrome: () => '/fake/chrome', fetchImpl: () => { throw new Error('must not fetch'); } });
+  assert.equal(badCmd.ok, false);
+  assert.equal(badCmd.mode, 'custom');
+  assert.ok(failed(badCmd, /--ui-cmd/), JSON.stringify(badCmd.failures));
+
+  let probeSignal = null;
+  const t0 = Date.now();
+  const r = await verifyUi({ targetDir: dir, uiUrl: 'http://127.0.0.1:9/', noScreenshots: true, timeoutMs: 25 }, {
+    findChrome: () => '/fake/chrome',
+    fetchImpl: (_url, { signal }) => {
+      probeSignal = signal;
+      return new Promise((_res, rej) => {
+        signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+        setTimeout(() => rej(new Error('late')), 300);
+      });
+    },
+    launchChrome: m.deps.launchChrome,
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(r.ok, false);
+  assert.ok(probeSignal?.aborted, 'existing-server probe signal must abort on timeout');
+  assert.ok(elapsed < 150, `expected prompt cancellation (<150ms), got ${elapsed}ms`);
+});
+
+test('CLI: ui-check without Chrome fails cleanly with --json (exit 1, completed false)', () => {
+  const r = cli(['ui-check', ROOT, '--json', '--no-screenshots']);
+  assert.equal(r.status, 1);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.ok, false);
+  assert.equal(out.completed, false);
+  assert.ok(out.failures.some((f) => /Chrome not found/.test(f)), JSON.stringify(out.failures));
+  assert.equal(out.url, null, 'no Studio/target was started');
+  assert.equal(out.chrome, null);
+});
+
+// ───────── 8. Opt-in live headless Chrome E2E ─────────
+const LIVE = process.env.PROJECT000_LIVE_CHROME === '1';
+const SERVER_JS = `
+const http = require('node:http'); const fs = require('node:fs'); const path = require('node:path');
+const [dir, port] = [process.argv[2], Number(process.argv[3])];
+http.createServer((q, s) => {
+  if (q.url === '/favicon.ico') { s.writeHead(200, { 'Content-Type': 'image/png' }); return s.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')); }
+  if (q.url === '/redirect') { s.writeHead(302, { Location: 'https://example.com/' }); return s.end(); }
+  const f = path.join(dir, q.url === '/' ? 'index.html' : q.url.slice(1));
+  fs.readFile(f, (e, b) => { if (e) { s.writeHead(404); return s.end('no'); } s.writeHead(200, { 'Content-Type': 'text/html' }); s.end(b); });
+}).listen(port, '127.0.0.1');
+`;
+function livePage(name, html) {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'index.html'), html);
+  fs.writeFileSync(path.join(dir, 'server.cjs'), SERVER_JS);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  return { dir, port, url: `http://127.0.0.1:${port}/`, cmd: `${JSON.stringify(NODE)} server.cjs . ${port}`, name };
+}
+const CLEAN = '<!doctype html><title>ok</title><style>body{margin:0}.canvas{padding:16px}</style><main class="canvas"><h1>Hello</h1><button>Go</button></main>';
+
+test('LIVE: clean custom page passes with 4 valid 2x PNGs', { skip: !LIVE }, async () => {
+  const p = livePage('clean', CLEAN);
+  const out = tmp();
+  const r = await verifyUi({ targetDir: p.dir, uiUrl: p.url, uiCmd: p.cmd, outDir: out, timeoutMs: 90000 });
+  assert.deepEqual(r.failures, []);
+  assert.equal(r.ok, true);
+  assert.equal(r.cleanup_ok, true);
+  assert.equal(r.screenshots.length, 4);
+  for (const s of r.screenshots) validatePngBuffer(fs.readFileSync(s.path), { label: s.name });
+});
+
+test('LIVE: broken custom page (collapsed canvas + console.error) fails on both', { skip: !LIVE }, async () => {
+  const p = livePage('broken', '<!doctype html><style>.canvas{width:0}</style><main class="canvas"><button>x</button></main><script>console.error("boom")</script>');
+  const r = await verifyUi({ targetDir: p.dir, uiUrl: p.url, uiCmd: p.cmd, outDir: tmp(), noScreenshots: true, timeoutMs: 90000 });
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /console\.error: boom/));
+  assert.ok(failed(r, /width >= 320/));
+});
+
+test('LIVE: external redirect is blocked by the browser-stage interceptor (readiness probe passes first)', { skip: !LIVE }, async () => {
+  const p = livePage('redir', '<!doctype html><title>r</title><main class="canvas"><h1>x</h1></main><script>fetch("/redirect").catch(() => {})</script>');
+  const r = await verifyUi({ targetDir: p.dir, uiUrl: p.url, uiCmd: p.cmd, outDir: tmp(), noScreenshots: true, timeoutMs: 90000 });
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /containment: blocked redirect from http:\/\/127\.0\.0\.1:\d+\/redirect to https:\/\/example\.com\//), JSON.stringify(r.failures));
+  assert.equal(r.cleanup_ok, true);
+});
+
+test('LIVE: vertically clipped button is caught in a real browser', { skip: !LIVE }, async () => {
+  const p = livePage('vclip', '<!doctype html><title>v</title><main class="canvas"><div style="height:20px;overflow:hidden"><button style="height:40px">Go</button></div></main>');
+  const r = await verifyUi({ targetDir: p.dir, uiUrl: p.url, uiCmd: p.cmd, outDir: tmp(), noScreenshots: true, timeoutMs: 90000 });
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /no clipped buttons/), JSON.stringify(r.failures));
+});
+
+test('LIVE: real candidate Project 000 Studio is verified against the fixture', { skip: !LIVE }, async () => {
+  const r = await verifyUi({ targetDir: ROOT, outDir: tmp(), timeoutMs: 120000 });
+  assert.equal(r.mode, 'studio');
+  assert.equal(r.candidate_studio, true);
+  assert.equal(r.cleanup_ok, true);
+  assert.ok(r.checks.some((c) => c.name === 'studio loaded fixture data' && c.ok));
+  const passed = (re) => r.checks.some((c) => re.test(c.name) && c.ok);
+  assert.ok(passed(/left rail (open → closed|closed → open)/), 'rail control transition verified');
+  assert.ok(passed(/inspector (open → closed|closed → open)/), 'inspector control transition verified');
+  assert.ok(passed(/theme light → dark/), 'theme toggle verified');
+  for (const tab of ['cycles', 'queue', 'workbooks', 'setup', 'board']) assert.ok(passed(new RegExp(`tab ${tab} becomes active`)), `tab ${tab}`);
+  // Pre-PR-B2 Studio collapses the canvas when a sidebar toggles; the gate must catch it (flip this once PR-B2 lands).
+  assert.equal(r.ok, false);
+  assert.ok(failed(r, /width >= 320/), JSON.stringify(r.failures));
+});
