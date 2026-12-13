@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { createStudioServer, projectId, weeklyReview, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows } from '../lib/studio.mjs';
+import { createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows } from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
@@ -326,6 +326,11 @@ const fetchVia = (call) => async (url, opts = {}) => {
 const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
 const MUT = { 'X-Project000-Studio': '1' };
+// The founder's local calendar date (what a new cycle's startedAt uses), as YYYY-MM-DD.
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 test('studio UI: Day/Dark + Developer View toggles, zero external scripts, safe DOM only', () => {
   const html = renderStudioHtml();
@@ -562,14 +567,26 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   assert.ok(st.json.project.osUpdate.pendingReleases.length >= 1);
   assert.equal(st.json.job, null);
   assert.deepEqual(st.json.cycles, {
-    cycleTitle: 'Active Cycle',
-    northStar: 'Alpha is humming. Next we ship beta.',
-    weeks: [
-      { id: 'w1', label: 'Week 1', items: [{ id: 't-1', title: 'Next Up · Build the beta bridge', done: false }] },
-      { id: 'w2', label: 'Week 2', items: [] },
-      { id: 'w3', label: 'Week 3', items: [] },
-    ],
-  });
+    schemaVersion: 2,
+    activeCycleId: 'c-1',
+    cycles: [{
+      id: 'c-1',
+      cycleTitle: 'Cycle 1',
+      northStar: 'Alpha is humming. Next we ship beta.',
+      status: 'active',
+      startedAt: localToday(),
+      endedAt: null,
+      reflection: '',
+      weeks: [
+        { id: 'w1', label: 'Week 1', items: [{ id: 't-1', title: 'Next Up · Build the beta bridge', done: false }] },
+        { id: 'w2', label: 'Week 2', items: [] },
+        { id: 'w3', label: 'Week 3', items: [] },
+        { id: 'w4', label: 'Week 4', items: [] },
+      ],
+    }],
+  }, 'a new repo gets ONE active 4-week cycle');
+  assert.deepEqual([st.json.reviews.weekly.length, st.json.reviews.monthly.length], [8, 6], 'reviews are exposed next to weeklyReview');
+  assert.deepEqual(st.json.reviews.weekly.map((b) => b.offset), [0, 1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual(st.json.weeklyReview, weeklyReview(st.json.runs), 'weekly review computed from real receipts');
   assert.equal(st.json.weeklyReview.windowDays, 7);
   assert.equal(fs.existsSync(file), false, 'default cycles never written to disk');
@@ -600,7 +617,8 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.ok, true);
-  assert.equal(ok.json.cycles.cycleTitle, 'Launch Cycle');
+  assert.equal(ok.json.cycles.cycles[0].cycleTitle, 'Launch Cycle', 'a legacy v1 body is saved as normalized v2');
+  assert.equal(ok.json.cycles.schemaVersion, 2);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(g(['status', '--porcelain']), '', 'Git working tree stays clean');
   const again = await call('GET', `/api/projects/${id}/state`);
@@ -616,7 +634,7 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep\n');
   assert.equal(fs.lstatSync(file).isSymbolicLink(), true, 'the symlink itself is left in place');
   const linked = (await call('GET', `/api/projects/${id}/state`)).json;
-  assert.equal(linked.cycles.cycleTitle, 'Active Cycle', 'symlink never followed on read');
+  assert.equal(linked.cycles.cycles[0].cycleTitle, 'Cycle 1', 'symlink never followed on read');
   assert.equal(linked.cyclesStatus, 'unreadable');
 });
 
@@ -833,7 +851,10 @@ test('studio cycles: compact < 64 KB payload whose pretty file exceeds 64 KB sav
     })),
   };
   const compact = Buffer.byteLength(JSON.stringify(cycles));
-  const pretty = Buffer.byteLength(`${JSON.stringify(cycles, null, 2)}\n`);
+  // The legacy body is stored as the normalized v2 document, so that is what lands on disk (pretty-printed).
+  const stored = validateCycles(cycles);
+  assert.deepEqual(stored.cycles[0].weeks, cycles.weeks);
+  const pretty = Buffer.byteLength(`${JSON.stringify(stored, null, 2)}\n`);
   assert.ok(compact < 64 * 1024, `compact body ${compact} fits MAX_BODY`);
   assert.ok(pretty > 64 * 1024, `pretty file ${pretty} exceeds 64 KB`);
 
@@ -843,7 +864,7 @@ test('studio cycles: compact < 64 KB payload whose pretty file exceeds 64 KB sav
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(fs.readdirSync(path.join(repo, '.handoff')).filter((n) => n.endsWith('.tmp')), [], 'no temp files left behind');
   const st = await call('GET', `/api/projects/${id}/state`);
-  assert.deepEqual(st.json.cycles, cycles, 'reloaded intact, not reset to default');
+  assert.deepEqual(st.json.cycles, stored, 'reloaded intact, not reset to default');
   assert.equal(g(['status', '--porcelain']), '');
 });
 
@@ -1067,7 +1088,7 @@ test('studio cycles concurrency: missing / ok / unreadable versions; an unreadab
   const b1 = await put({ ...mk('Tab B'), expectedVersion: 'missing' });
   assert.equal(b1.status, 409);
   assert.equal(b1.json.error, 'Cycles were updated in another tab — reloaded the latest version');
-  assert.deepEqual([b1.json.cycles.cycleTitle, b1.json.cyclesVersion, b1.json.cyclesStatus], ['Tab A', v1, 'ok']);
+  assert.deepEqual([b1.json.cycles.cycles[0].cycleTitle, b1.json.cyclesVersion, b1.json.cyclesStatus], ['Tab A', v1, 'ok']);
   assert.equal(sha256(fs.readFileSync(file)), v1, 'the conflicting save wrote nothing');
   // B retries on top of the fresh version and wins; If-Match works the same way (quotes stripped).
   const b2 = await put({ ...mk('Tab B'), expectedVersion: v1 });
@@ -1077,7 +1098,7 @@ test('studio cycles concurrency: missing / ok / unreadable versions; an unreadab
   assert.equal((await put(mk('Stale header'), { 'If-Match': `"${v1}"` })).status, 409);
   const viaHeader = await put(mk('Fresh header'), { 'If-Match': `"${v2}"` });
   assert.equal(viaHeader.status, 200);
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycleTitle, 'Fresh header');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycles[0].cycleTitle, 'Fresh header');
   for (const bad of [42, '', null, 'x'.repeat(200)]) assert.equal((await put({ ...mk('Bad'), expectedVersion: bad })).status, 400, `expectedVersion ${JSON.stringify(bad)}`);
   assert.equal((await put(mk('No version sent'))).status, 200, 'a client that sends no version still saves over a READABLE file');
 
@@ -1088,7 +1109,7 @@ test('studio cycles concurrency: missing / ok / unreadable versions; an unreadab
     const s = await state();
     assert.deepEqual([s.cyclesStatus, s.cyclesVersion], ['unreadable', null], label);
     assert.match(s.cyclesError, /could not be loaded safely — inspect or fix it before saving/, label);
-    assert.equal(s.cycles.cycleTitle, 'Active Cycle', `${label}: the UI still gets a default to show`);
+    assert.equal(s.cycles.cycles[0].cycleTitle, 'Cycle 1', `${label}: the UI still gets a default to show`);
     for (const body of [mk('Overwrite'), { ...mk('Overwrite'), expectedVersion: 'missing' }, { ...mk('Overwrite'), expectedVersion: v2 }]) {
       const r = await put(body);
       assert.equal(r.status, 409, label);
@@ -1551,6 +1572,13 @@ const boxOf = (ui, nodes) => {
   return box;
 };
 
+// Wraps a flat v1 cycle as the canonical v2 document the server returns.
+function v2Doc(c, extra = {}) {
+  return { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', status: 'active', startedAt: null, endedAt: null, reflection: '', ...c, ...extra }] };
+}
+// Week 1 of the first cycle, for either document shape (a 409 reply in a test may still carry a v1 copy).
+const week0 = (c) => (c.cycles ? c.cycles[0] : c).weeks[0];
+
 function stubState(id, over = {}) {
   return {
     project: {
@@ -1560,7 +1588,7 @@ function stubState(id, over = {}) {
     },
     coffeeBrief: 'Brief.', activeTask: 'Task', runs: [], queue: { pending: [], doneCount: 0, failedCount: 0, lastDigest: null },
     doctor: { ok: true, checks: [], env: { model_build: null, model_review: null } },
-    cycles: { cycleTitle: 'Cycle', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }] },
+    cycles: v2Doc({ cycleTitle: 'Cycle', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }] }),
     cyclesVersion: 'v1', cyclesStatus: 'ok', cyclesError: null,
     weeklyReview: { windowDays: 7, scope: 'last_7_days', totalRuns: 0, passCount: 0, failCount: 0, attempt1PassRate: null, recentWins: [] },
     kaizen: null, planReview: null, job: null,
@@ -2013,8 +2041,8 @@ test('studio UI (real script): cycle saves are serialized per project, carry the
   }, { storage: { 'p000-project': 'p1' } });
   const { app } = ui;
   app.goTab('cycles');
-  const addItem = (title) => app.mutate((c) => { c.weeks[0].items.push({ id: title, title, done: false }); });
-  const titles = (c) => Array.from(c.weeks[0].items, (i) => i.title);
+  const addItem = (title) => app.mutate((c) => { week0(c).items.push({ id: title, title, done: false }); });
+  const titles = (c) => Array.from(week0(c).items, (i) => i.title);
 
   // Three rapid edits: ONE request in flight; when it lands, only the newest edit is sent, with the new version.
   addItem('A');
@@ -2093,8 +2121,8 @@ test('studio UI (real script): a refresh during an outstanding cycle save never 
   stateReplies[0].resolve(jsonRes(200, stubState('p1')));
   const ui = await boot;
   const { app } = ui;
-  const addItem = (title) => app.mutate((c) => { c.weeks[0].items.push({ id: title, title, done: false }); });
-  const titles = (c) => Array.from(c.weeks[0].items, (i) => i.title);
+  const addItem = (title) => app.mutate((c) => { week0(c).items.push({ id: title, title, done: false }); });
+  const titles = (c) => Array.from(week0(c).items, (i) => i.title);
   const ok = (i, version) => pending[i].resolve(jsonRes(200, { ok: true, cycles: puts[i], cyclesVersion: version, cyclesStatus: 'ok' }));
 
   // The Reviewer's case: edit-1 is in flight, a Refresh answers with the OLD server copy, then the user makes edit-2.
@@ -2146,7 +2174,7 @@ test('studio UI (real script): a refresh during an outstanding cycle save never 
   await ui.settle();
   const theirs = () => { // a fresh object per reply: the app mutates the state it is given
     const s = stubState('p1', { cyclesVersion: 'v9' });
-    s.cycles.weeks[0].items = [{ id: 'z', title: 'From other tab', done: false }];
+    week0(s.cycles).items = [{ id: 'z', title: 'From other tab', done: false }];
     return s;
   };
   stateReplies[4].resolve(jsonRes(200, theirs()));
@@ -2935,7 +2963,8 @@ test('studio v2.5 UI: Coffee Brief clamp + toggle, backtick-free Cycles copy wit
   const base = tmp();
   const { repo } = makeProject(base, studioEnv(base));
   fs.writeFileSync(path.join(repo, 'STATUS.md'), `# Alpha\n\n## 2-Sentence Coffee Brief\n${'Lanes `[S0]`/`[S1]` keep **going** forward. '.repeat(12)}\n`);
-  const { cycles } = readCyclesWithVersion(repo);
+  const { cycles: doc } = readCyclesWithVersion(repo);
+  const cycles = doc.cycles[0];
   assert.ok(cycles.northStar.length <= 300);
   assert.doesNotMatch(cycles.northStar, /`|\*\*/);
   assert.match(cycles.northStar, /forward\.$/);
@@ -2990,5 +3019,495 @@ test('studio v2.5 UI: Kaizen repeated mistakes expand to their runs (raw cause D
   assert.equal(canvas.find((n) => n.classList.contains('legacy-pairings')) ?? null, null);
   assert.ok(canvas.find((n) => n.classList.contains('legacy-only')));
   assert.match(canvas.textContent, /No prior dual-vendor sweep logged yet — 3 \/ 15 commits on HEAD; triggers every 15 commits on HEAD/);
+  assert.deepEqual(ui.errors, []);
+});
+
+// ───────── v2.5 Multi-Cycle Manager (4-week cycles) + Weekly | Monthly reviews ─────────
+
+const v1File = (weeks) => ({
+  cycleTitle: `Legacy ${weeks}-week`,
+  northStar: 'Keep every outcome',
+  weeks: Array.from({ length: weeks }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: [{ id: `i${w}`, title: `Outcome ${w + 1}`, done: w % 2 === 0 }] })),
+});
+const v2History = () => ({
+  schemaVersion: 2,
+  activeCycleId: 'c-2',
+  cycles: [
+    { id: 'c-1', cycleTitle: 'Cycle 1', northStar: 'Old star', status: 'archived', startedAt: '2026-10-18', endedAt: '2026-11-14', reflection: 'Old lessons learned', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'Archived win', done: true }] }] },
+    { id: 'c-2', cycleTitle: 'Cycle 2', northStar: 'Now star', status: 'active', startedAt: '2026-11-15', endedAt: null, reflection: 'Current notes', weeks: [{ id: 'w1', label: 'Week 1', items: [] }, { id: 'w2', label: 'Week 2', items: [] }] },
+    { id: 'c-3', cycleTitle: 'Side cycle', northStar: '', status: 'archived', startedAt: null, endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+  ],
+});
+
+test('v2.5 cycles: legacy 1-, 3-, and 6-week v1 files load as ok without touching disk bytes or their sha256 version, and keep every outcome after editing', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  for (const n of [1, 3, 6]) {
+    const legacy = v1File(n);
+    const raw = `${JSON.stringify(legacy, null, 2)}\n`;
+    fs.writeFileSync(file, raw);
+    const mtime = fs.statSync(file).mtimeMs;
+    const direct = readCyclesWithVersion(repo);
+    assert.deepEqual([direct.status, direct.version], ['ok', sha256(Buffer.from(raw))], `${n} weeks`);
+    assert.equal(isLegacyV1Cycles(legacy), true);
+    const st = (await call('GET', `/api/projects/${id}/state`)).json;
+    assert.deepEqual([st.cyclesStatus, st.cyclesVersion], ['ok', sha256(Buffer.from(raw))]);
+    assert.equal(fs.readFileSync(file, 'utf8'), raw, `${n} weeks: reading never rewrites the file`);
+    assert.equal(fs.statSync(file).mtimeMs, mtime);
+    assert.deepEqual(st.cycles, { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', cycleTitle: legacy.cycleTitle, northStar: legacy.northStar, status: 'active', startedAt: null, endedAt: null, reflection: '', weeks: legacy.weeks }] });
+    // Edit as the new UI does (v2 document + version): every existing outcome survives, even with 6 weeks.
+    const edited = structuredClone(st.cycles);
+    edited.cycles[0].weeks[0].items.push({ id: 'new', title: 'New outcome', done: false });
+    edited.cycles[0].reflection = 'Migrated cleanly';
+    const put = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...edited, expectedVersion: st.cyclesVersion }, headers: MUT });
+    assert.equal(put.status, 200, JSON.stringify(put.json));
+    const again = (await call('GET', `/api/projects/${id}/state`)).json.cycles;
+    assert.equal(again.cycles[0].weeks.length, n);
+    const want = [legacy.weeks[0].items[0].title, 'New outcome', ...legacy.weeks.slice(1).flatMap((w) => w.items.map((i) => i.title))];
+    assert.deepEqual(again.cycles[0].weeks.flatMap((w) => w.items.map((i) => i.title)), want, 'every legacy outcome kept, plus the new one');
+    assert.equal(again.cycles[0].reflection, 'Migrated cleanly');
+  }
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('v2.5 cycles [S0]: a legacy v1 PUT (with AND without expectedVersion) edits only the active cycle and never erases archived cycles or reflections', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const history = v2History();
+  fs.writeFileSync(file, `${JSON.stringify(history, null, 2)}\n`);
+  const legacyBody = (title) => ({ cycleTitle: title, northStar: 'Legacy star', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'l', title: 'From an old client', done: false }] }] });
+  const expectAfter = (title) => {
+    const want = v2History();
+    want.cycles[1] = { ...want.cycles[1], cycleTitle: title, northStar: 'Legacy star', weeks: legacyBody(title).weeks };
+    return want;
+  };
+
+  const noVersion = await call('PUT', `/api/projects/${id}/cycles`, { body: legacyBody('Old client, no version'), headers: MUT });
+  assert.equal(noVersion.status, 200, JSON.stringify(noVersion.json));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), expectAfter('Old client, no version'), 'archived cycles, ids, dates and reflections all kept');
+  assert.deepEqual(noVersion.json.cycles, expectAfter('Old client, no version'));
+
+  const v = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const withVersion = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...legacyBody('Old client, versioned'), expectedVersion: v }, headers: MUT });
+  assert.equal(withVersion.status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), expectAfter('Old client, versioned'));
+  // A stale legacy save is still a 409 and writes nothing.
+  const before = fs.readFileSync(file, 'utf8');
+  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: { ...legacyBody('Stale'), expectedVersion: v }, headers: MUT })).status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  // The active cycle pointer is what a legacy body edits — never an archived one.
+  const disk = JSON.parse(before);
+  assert.equal(disk.cycles[0].cycleTitle, 'Cycle 1');
+  assert.equal(disk.cycles[0].reflection, 'Old lessons learned');
+  assert.equal(disk.cycles[1].reflection, 'Current notes');
+  assert.equal(disk.cycles[1].startedAt, '2026-11-15');
+  // The active cycle was archived (no new cycle started): a legacy body must be refused, never overwrite its history —
+  // both with and without expectedVersion.
+  const archivedAll = v2History();
+  archivedAll.cycles[1] = { ...archivedAll.cycles[1], status: 'archived', endedAt: '2026-12-13', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'kept', title: 'Shipped and done', done: true }] }] };
+  assert.ok(validateCycles(archivedAll));
+  const archivedRaw = `${JSON.stringify(archivedAll, null, 2)}\n`;
+  fs.writeFileSync(file, archivedRaw);
+  const refusedNoVersion = await call('PUT', `/api/projects/${id}/cycles`, { body: legacyBody('Old client over archive'), headers: MUT });
+  assert.equal(refusedNoVersion.status, 409, JSON.stringify(refusedNoVersion.json));
+  assert.deepEqual(refusedNoVersion.json.cycles, archivedAll);
+  assert.equal(fs.readFileSync(file, 'utf8'), archivedRaw, 'archived outcomes untouched (no expectedVersion)');
+  const av = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const refusedVersioned = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...legacyBody('Old client over archive'), expectedVersion: av }, headers: MUT });
+  assert.equal(refusedVersioned.status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), archivedRaw, 'archived outcomes untouched (with expectedVersion)');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycles[1].weeks[0].items[0].title, 'Shipped and done');
+});
+
+test('v2.5 cycles [S1]: a valid multi-cycle PUT over 64 KB saves and reloads intact; over 200 KB is 413; other routes keep the 64 KB cap', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const title = 't'.repeat(100);
+  const doc = {
+    schemaVersion: 2,
+    activeCycleId: 'c-6',
+    cycles: Array.from({ length: 6 }, (_, c) => ({
+      id: `c-${c + 1}`, cycleTitle: `Cycle ${c + 1}`, northStar: 'Big history', status: c === 5 ? 'active' : 'archived',
+      startedAt: '2026-01-01', endedAt: c === 5 ? null : '2026-01-28', reflection: 'r'.repeat(400),
+      weeks: Array.from({ length: 4 }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: Array.from({ length: 30 }, (_, i) => ({ id: `${c}-${w}-${i}`, title, done: i % 2 === 0 })) })),
+    })),
+  };
+  const compact = Buffer.byteLength(JSON.stringify(doc));
+  const pretty = Buffer.byteLength(`${JSON.stringify(doc, null, 2)}\n`);
+  assert.ok(compact > 80 * 1024 && compact < 200 * 1024, `compact body ${compact} is between 80 KB and MAX_CYCLES_BODY`);
+  assert.ok(pretty <= 256 * 1024, `pretty file ${pretty} fits MAX_CYCLES_FILE`);
+  const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: doc, headers: MUT });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(fs.statSync(file).size, pretty);
+  assert.deepEqual((await call('GET', `/api/projects/${id}/state`)).json.cycles, doc, 'reloaded intact');
+
+  // Compact-fallback regression: a schema-valid 18-cycle document whose compact JSON fits MAX_CYCLES_BODY (< 200 KB)
+  // but whose pretty-printed form exceeds MAX_CYCLES_FILE (> 256 KB) falls back to compact serialization on disk.
+  const dense = {
+    schemaVersion: 2,
+    activeCycleId: 'c-18',
+    cycles: Array.from({ length: 18 }, (_, c) => ({
+      id: `c-${c + 1}`, cycleTitle: `Cycle ${c + 1}`, northStar: 'Dense multi-cycle history', status: c === 17 ? 'active' : 'archived',
+      startedAt: '2026-01-01', endedAt: c === 17 ? null : '2026-01-28', reflection: 'r'.repeat(60),
+      weeks: Array.from({ length: 4 }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: Array.from({ length: 28 }, (_, i) => ({ id: `i${i}`, title: 'k'.repeat(24), done: i % 2 === 0 })) })),
+    })),
+  };
+  const denseCompact = Buffer.byteLength(`${JSON.stringify(dense)}\n`);
+  const densePretty = Buffer.byteLength(`${JSON.stringify(dense, null, 2)}\n`);
+  assert.ok(denseCompact < 200 * 1024, `compact dense body ${denseCompact} fits MAX_CYCLES_BODY`);
+  assert.ok(densePretty > 256 * 1024, `pretty dense body ${densePretty} exceeds MAX_CYCLES_FILE`);
+  const denseRes = await call('PUT', `/api/projects/${id}/cycles`, { body: dense, headers: MUT });
+  assert.equal(denseRes.status, 200, JSON.stringify(denseRes.json));
+  assert.equal(fs.statSync(file).size, denseCompact, 'saved compact within the 256 KB disk cap');
+  assert.ok(fs.statSync(file).size <= 256 * 1024);
+  assert.deepEqual((await call('GET', `/api/projects/${id}/state`)).json.cycles, dense, 'dense 18-cycle history reloads intact');
+  const savedBytes = fs.readFileSync(file);
+
+  const tooBig = await call('PUT', `/api/projects/${id}/cycles`, { body: JSON.stringify({ ...doc, pad: 'y'.repeat(210 * 1024) }), headers: MUT });
+  assert.equal(tooBig.status, 413);
+  assert.match(tooBig.json.error, /exceeds 204800 bytes/);
+  assert.deepEqual(fs.readFileSync(file), savedBytes, 'a 413 writes nothing');
+  // Every other route keeps MAX_BODY = 64 KB.
+  const other = await call('POST', '/api/projects', { body: JSON.stringify({ path: 'x'.repeat(70 * 1024) }), headers: MUT });
+  assert.equal(other.status, 413);
+  assert.match(other.json.error, /exceeds 65536 bytes/);
+  assert.equal((await call('POST', `/api/projects/${id}/sync`, { body: JSON.stringify({ pad: 'x'.repeat(70 * 1024) }), headers: MUT })).status, 413);
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('v2.5 cycles: new repo default is one active 4-week cycle with a backtick-free North Star and Week 1 task', () => {
+  const base = tmp();
+  const { repo } = makeProject(base, studioEnv(base));
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), '# Tasks\n\n## Ship `lib/studio.mjs` **cycles**\n- todo\n');
+  fs.writeFileSync(path.join(repo, 'STATUS.md'), '# A\n\n## 2-Sentence Coffee Brief\nWe ship `v2.5` with **calm** cycles.\n');
+  const { cycles, status, version } = readCyclesWithVersion(repo);
+  assert.deepEqual([status, version], ['missing', 'missing']);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'cycles.json')), false, 'never written on read');
+  const c = cycles.cycles[0];
+  assert.deepEqual([cycles.schemaVersion, cycles.activeCycleId, c.id, c.cycleTitle, c.status, c.endedAt, c.reflection], [2, 'c-1', 'c-1', 'Cycle 1', 'active', null, '']);
+  assert.equal(c.startedAt, localToday());
+  assert.deepEqual(c.weeks.map((w) => [w.id, w.label]), [['w1', 'Week 1'], ['w2', 'Week 2'], ['w3', 'Week 3'], ['w4', 'Week 4']]);
+  assert.deepEqual(c.weeks[0].items, [{ id: 't-1', title: 'Ship lib/studio.mjs cycles', done: false }]);
+  assert.equal(c.northStar, 'We ship v2.5 with calm cycles.');
+  assert.deepEqual(validateCycles(cycles), cycles, 'the default is itself a valid v2 document');
+});
+
+test('v2.5 cycles: validation rejects invalid v2 documents (and the server answers 400)', async () => {
+  const good = v2History();
+  assert.deepEqual(validateCycles(good), good);
+  assert.equal(validateCycles({ ...good, cycles: [{ ...good.cycles[0], reflection: undefined }], activeCycleId: 'c-1' }).cycles[0].reflection, '', 'reflection defaults to empty');
+  const cyc = (over) => ({ ...good, cycles: [{ ...good.cycles[1], ...over }], activeCycleId: 'c-2' });
+  const bad = {
+    'cycles: []': { ...good, cycles: [] },
+    'cycles > 24': { ...good, cycles: Array.from({ length: 25 }, (_, i) => ({ ...good.cycles[1], id: `c-${i}` })), activeCycleId: 'c-1' },
+    'duplicate ids': { ...good, cycles: [good.cycles[1], good.cycles[1]] },
+    'dangling activeCycleId': { ...good, activeCycleId: 'c-99' },
+    'missing activeCycleId': { ...good, activeCycleId: undefined },
+    'invalid status': cyc({ status: 'paused' }),
+    'northStar > 300': cyc({ northStar: 'x'.repeat(301) }),
+    'reflection > 500': cyc({ reflection: 'x'.repeat(501) }),
+    'weeks: []': cyc({ weeks: [] }),
+    'weeks > 6': cyc({ weeks: Array.from({ length: 7 }, (_, i) => ({ id: `w${i}`, label: `W${i}`, items: [] })) }),
+    'bad startedAt': cyc({ startedAt: '2026-13-40' }),
+    'bad endedAt': cyc({ endedAt: 'yesterday' }),
+    'missing startedAt': (() => { const d = cyc({}); delete d.cycles[0].startedAt; return d; })(),
+    'missing endedAt': (() => { const d = cyc({}); delete d.cycles[0].endedAt; return d; })(),
+    'empty cycle id': cyc({ id: ' ' }),
+    'wrong schemaVersion': { ...good, schemaVersion: 3 },
+    'cycleTitle too long': cyc({ cycleTitle: 'x'.repeat(121) }),
+  };
+  for (const [label, b] of Object.entries(bad)) assert.equal(validateCycles(b), null, label);
+  assert.equal(isLegacyV1Cycles(good), false);
+  assert.equal(isLegacyV1Cycles({ cycleTitle: 'C', northStar: '', weeks: [] }), true);
+
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  for (const [label, b] of Object.entries(bad)) assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: b, headers: MUT })).status, 400, label);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'cycles.json')), false, 'nothing persisted by rejected requests');
+});
+
+// 60 receipts, one per day (newest first), 1 h before each day mark: k = 0..59.
+const NOW_FIXED = Date.parse('2026-12-13T12:00:00Z');
+const dailyRuns = (now, n = 60) => Array.from({ length: n }, (_, k) => ({
+  timestamp: new Date(now - k * 86400000 - 3600000).toISOString(),
+  branch: `feat/b${k % 3}`,
+  verdict: k % 2 === 0 ? 'PASS' : 'NEEDS_HUMAN',
+  rounds: k % 4 === 0 ? 1 : 2,
+  ...(k % 2 === 0 ? { learning: { what: `Win ${Math.floor(k / 4)}` } } : {}),
+}));
+
+test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping buckets from the FULL (> 50) receipt history, distinct branches, deduped wins, honest all-time labels', () => {
+  const runs = dailyRuns(NOW_FIXED);
+  assert.ok(runs.length > 50);
+  const { weekly, monthly } = buildReviews(runs, NOW_FIXED);
+  assert.equal(weekly.length, 8);
+  assert.equal(monthly.length, 6);
+  assert.deepEqual(weekly.map((b) => b.totalRuns), [7, 7, 7, 7, 7, 7, 7, 7], 'each 7-day bucket holds exactly its 7 daily runs');
+  assert.deepEqual(monthly.map((b) => b.totalRuns), [28, 28, 4, 0, 0, 0], 'runs 56–59 land in the third 28-day bucket — the full history is read');
+  assert.deepEqual(weekly.map((b) => b.label), ['Last 7 days', 'Nov 30 – Dec 6', 'Nov 23 – Nov 29', 'Nov 16 – Nov 22', 'Nov 9 – Nov 15', 'Nov 2 – Nov 8', 'Oct 26 – Nov 1', 'Oct 19 – Oct 25']);
+  assert.deepEqual(monthly.map((b) => b.label), ['Last 4 Weeks (28d)', 'Oct 19 – Nov 15', 'Sep 21 – Oct 18', 'Aug 24 – Sep 20', 'Jul 27 – Aug 23', 'Jun 29 – Jul 26']);
+  assert.equal(weekly[0].rangeLabel, 'Dec 7 – Dec 13');
+  assert.equal(monthly[0].rangeLabel, 'Nov 16 – Dec 13');
+  assert.deepEqual(weekly[0], {
+    offset: 0, label: 'Last 7 days', rangeLabel: 'Dec 7 – Dec 13', windowDays: 7, scope: 'window', totalRuns: 7,
+    passCount: 4, uniqueBranchesShipped: 3, failCount: 3, attempt1PassRate: 29, recentWins: ['Win 0', 'Win 1'],
+  });
+  assert.deepEqual(monthly[0].recentWins, ['Win 0', 'Win 1', 'Win 2', 'Win 3', 'Win 4'], 'deduped, capped at 5, receipt order');
+  assert.equal(monthly[0].uniqueBranchesShipped, 3);
+  assert.ok(weekly.every((b) => b.scope === 'window') && monthly.every((b) => b.scope === 'window'));
+  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesShipped: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+
+  // Half-open (start, end]: a run exactly on a boundary is counted once, in the OLDER bucket; skew only on the newest.
+  const at = (ms, verdict = 'PASS') => ({ timestamp: new Date(ms).toISOString(), verdict, rounds: 1, branch: 'feat/edge' });
+  const edge = buildReviews([at(NOW_FIXED + 30000), at(NOW_FIXED + 120000), at(NOW_FIXED - 7 * 86400000), at(NOW_FIXED - 28 * 86400000)], NOW_FIXED);
+  assert.deepEqual(edge.weekly.slice(0, 5).map((b) => b.totalRuns), [1, 1, 0, 0, 1], 'now+30s → newest; now+2min → nowhere; exact 7d mark → week 2 only');
+  assert.equal(edge.weekly.reduce((n, b) => n + b.totalRuns, 0), 3);
+  assert.deepEqual(edge.monthly.slice(0, 2).map((b) => b.totalRuns), [2, 1], 'the exact 28d mark belongs to the older month only');
+
+  // Honest fallback: an empty newest window shows all receipts labelled as such; older windows stay strictly scoped.
+  const later = buildReviews(runs, NOW_FIXED + 400 * 86400000);
+  assert.deepEqual([later.weekly[0].scope, later.weekly[0].label, later.weekly[0].totalRuns], ['all_time', 'All time (no runs in last 7d)', 60]);
+  assert.deepEqual([later.monthly[0].scope, later.monthly[0].label, later.monthly[0].totalRuns], ['all_time', 'All time (no runs in last 28d)', 60]);
+  assert.ok(later.weekly.slice(1).every((b) => b.scope === 'window' && b.totalRuns === 0));
+  const empty = buildReviews([], NOW_FIXED);
+  assert.deepEqual([empty.weekly[0].scope, empty.weekly[0].totalRuns, empty.weekly[0].attempt1PassRate, empty.monthly[0].label], ['window', 0, null, 'Last 4 Weeks (28d)']);
+
+  // weeklyReview keeps its exact shape and now dedupes wins too.
+  const dup = [at(NOW_FIXED - 1000), at(NOW_FIXED - 2000), at(NOW_FIXED - 3000)].map((r, i) => ({ ...r, learning: { what: i < 2 ? 'Same win' : 'Other win' } }));
+  assert.deepEqual(weeklyReview(dup, NOW_FIXED), { windowDays: 7, scope: 'last_7_days', totalRuns: 3, passCount: 3, failCount: 0, attempt1PassRate: 100, recentWins: ['Same win', 'Other win'] });
+});
+
+test('v2.5 state: reviews come from the full receipt log, not the 50 runs sent for the cards', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const runs = dailyRuns(Date.now(), 60).reverse(); // runs.jsonl is oldest first
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.equal(st.runs.length, 50, 'cards still get the MAX_RUNS slice');
+  assert.equal(st.reviews.monthly.reduce((n, b) => n + b.totalRuns, 0), 60, 'all 60 receipts are counted, each exactly once');
+  assert.equal(st.reviews.weekly.reduce((n, b) => n + b.totalRuns, 0), 56);
+  assert.equal(st.weeklyReview.windowDays, 7);
+});
+
+test('v2.5 UI (real script): multi-cycle manager — title edit, + New Cycle (4 weeks, archives prior), Prev/select/Next, archive + Make Active, reflection, outcome controls, + Add Week capped at 4', async () => {
+  const puts = [];
+  let saved = v2Doc({ cycleTitle: 'Legacy 3', northStar: 'Carry **this** star', weeks: [
+    { id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }, { id: 'w3', label: 'Week 3', items: [] }] });
+  let ver = 1;
+  const reviews = buildReviews(dailyRuns(NOW_FIXED), NOW_FIXED);
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { cycles: structuredClone(saved), cyclesVersion: `v${ver}`, reviews })),
+    // p2 shares cycle ids with p1 (c-1, c-2) but its active cycle is c-2: a missing reset would keep showing c-1.
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2', { cycles: {
+      schemaVersion: 2, activeCycleId: 'c-2', cycles: [
+        { id: 'c-1', cycleTitle: 'P2 old cycle', northStar: 'P2 star', status: 'archived', startedAt: '2026-11-01', endedAt: '2026-11-28', reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+        { id: 'c-2', cycleTitle: 'P2 current cycle', northStar: 'P2 star', status: 'active', startedAt: '2026-11-29', endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+      ] } })),
+  });
+  const ui = await bootUi(async (url, opts = {}) => {
+    if (opts.method === 'PUT' && url === '/api/projects/p1/cycles') {
+      const body = JSON.parse(opts.body);
+      puts.push(body);
+      assert.equal(body.expectedVersion, `v${ver}`, 'every save carries the last confirmed version');
+      const { expectedVersion, ...doc } = body;
+      saved = doc;
+      ver++;
+      return jsonRes(200, { ok: true, cycles: structuredClone(doc), cyclesVersion: `v${ver}`, cyclesStatus: 'ok' });
+    }
+    return fx.impl(url, opts);
+  }, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  app.goTab('cycles');
+  const byLabel = (l) => canvas.find((n) => n.getAttribute('aria-label') === l);
+  const btn = (t) => canvas.byText('button', t);
+  const last = () => puts.at(-1);
+  const weeksShown = () => canvas.findAll((n) => n.classList.contains('week')).length;
+  assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, 'Cycles & Weeks');
+  assert.equal(weeksShown(), 3);
+  assert.equal(byLabel('Cycle title').value, 'Legacy 3');
+  assert.equal(byLabel('Previous cycle').disabled, true);
+  assert.equal(byLabel('Next cycle').disabled, true);
+
+  // Title edit (an empty title is refused with a toast, nothing saved).
+  byLabel('Cycle title').value = '   ';
+  byLabel('Cycle title').dispatch('change');
+  assert.equal(puts.length, 0);
+  assert.match(ui.toastEl.textContent, /A cycle needs a title/);
+  byLabel('Cycle title').value = '  Renamed cycle ';
+  byLabel('Cycle title').dispatch('change');
+  await ui.settle();
+  assert.equal(last().cycles[0].cycleTitle, 'Renamed cycle');
+
+  // + Add Week tops a migrated 3-week cycle up to 4 — and then disappears (never a 5th week from the UI).
+  btn('+ Add Week').click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks.map((w) => [w.id, w.label]), [['w1', 'Week 1'], ['w2', 'Week 2'], ['w3', 'Week 3'], ['w4', 'Week 4']]);
+  assert.equal(weeksShown(), 4);
+  assert.equal(btn('+ Add Week') ?? null, null, 'capped at 4 weeks');
+
+  // Outcome controls on the viewed cycle: add, check, roll, pull, delete.
+  const input = canvas.find((n) => n.id === 'add-w1');
+  input.value = 'Fresh outcome';
+  input.parent.dispatch('submit');
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[0].items.map((i) => i.title), ['One', 'Fresh outcome']);
+  byLabel('Done: Fresh outcome').dispatch('change');
+  await ui.settle();
+  assert.equal(last().cycles[0].weeks[0].items[1].done, true);
+  canvas.findAll((n) => n.tagName === 'BUTTON' && n.getAttribute('title') === 'Roll to Week 2')[1].click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[1].items.map((i) => i.title), ['Fresh outcome']);
+  canvas.find((n) => n.tagName === 'BUTTON' && n.getAttribute('title') === 'Pull forward to Week 1').click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[0].items.map((i) => i.title), ['One', 'Fresh outcome']);
+  byLabel('Delete Fresh outcome').click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[0].items.map((i) => i.title), ['One']);
+
+  // Reflection note persists on the viewed cycle across a refresh.
+  byLabel('Cycle reflection').value = '  Shipped well; tighten briefs next. ';
+  byLabel('Cycle reflection').dispatch('change');
+  await ui.settle();
+  assert.equal(last().cycles[0].reflection, 'Shipped well; tighten briefs next.');
+  assert.equal(byLabel('Cycle reflection').getAttribute('maxlength'), '500');
+  await app.refresh();
+  assert.equal(byLabel('Cycle reflection').value, 'Shipped well; tighten briefs next.');
+
+  // + New Cycle: a fresh 4-week active cycle, the prior one archived today, North Star carried over (plain).
+  btn('+ New Cycle').click();
+  await ui.settle();
+  const today = localToday();
+  assert.equal(last().cycles.length, 2);
+  assert.deepEqual([last().cycles[0].status, last().cycles[0].endedAt, last().cycles[0].reflection], ['archived', today, 'Shipped well; tighten briefs next.']);
+  const fresh = last().cycles[1];
+  assert.deepEqual([fresh.id, fresh.cycleTitle, fresh.status, fresh.startedAt, fresh.endedAt, fresh.reflection, fresh.northStar], ['c-2', 'Cycle 2', 'active', today, null, '', 'Carry this star']);
+  assert.deepEqual(fresh.weeks, [1, 2, 3, 4].map((n) => ({ id: `w${n}`, label: `Week ${n}`, items: [] })));
+  assert.deepEqual([last().activeCycleId, app.S.viewCycleId], ['c-2', 'c-2']);
+  assert.equal(validateCycles(last()) !== null, true, 'the UI only ever sends a valid v2 document');
+  assert.equal(byLabel('Cycle title').value, 'Cycle 2');
+  assert.equal(weeksShown(), 4);
+  const options = byLabel('Select cycle').findAll((n) => n.tagName === 'OPTION').map((o) => o.textContent);
+  assert.deepEqual(options, ['Renamed cycle (Archived)', `Cycle 2 · ${today}`]);
+
+  // Navigation: < Prev, Next >, and the <select>.
+  byLabel('Previous cycle').click();
+  assert.equal(app.S.viewCycleId, 'c-1');
+  assert.equal(byLabel('Cycle title').value, 'Renamed cycle');
+  assert.ok(canvas.find((n) => n.classList.contains('badge') && n.textContent === 'Archived'));
+  assert.equal(canvas.find((n) => n.classList.contains('badge') && n.textContent === 'This Week') ?? null, null, 'an archived cycle has no "This Week"');
+  assert.equal(byLabel('Previous cycle').disabled, true);
+  byLabel('Next cycle').click();
+  assert.equal(app.S.viewCycleId, 'c-2');
+  byLabel('Select cycle').value = 'c-1';
+  byLabel('Select cycle').dispatch('change');
+  assert.equal(app.S.viewCycleId, 'c-1');
+  assert.equal(puts.length, 9, 'browsing cycles never saves');
+
+  // Make Active on the archived cycle: it becomes the one active cycle, the other is archived.
+  btn('Make Active').click();
+  await ui.settle();
+  assert.deepEqual([last().activeCycleId, last().cycles[0].status, last().cycles[0].endedAt, last().cycles[1].status, last().cycles[1].endedAt], ['c-1', 'active', null, 'archived', today]);
+  // Archive Cycle: archived today, activeCycleId still points at a real cycle.
+  btn('Archive Cycle').click();
+  await ui.settle();
+  assert.deepEqual([last().cycles[0].status, last().cycles[0].endedAt], ['archived', today]);
+  assert.ok(last().cycles.some((c) => c.id === last().activeCycleId));
+  assert.ok(validateCycles(last()));
+
+  // Hard cap: 24 cycles → a clear toast and no save.
+  const before = puts.length;
+  app.S.state.cycles = { schemaVersion: 2, activeCycleId: 'c-1', cycles: Array.from({ length: 24 }, (_, i) => ({ ...fresh, id: `c-${i + 1}`, status: i ? 'archived' : 'active' })) };
+  app.renderCanvas();
+  assert.equal(btn('+ New Cycle').getAttribute('aria-disabled'), 'true');
+  btn('+ New Cycle').click();
+  await ui.settle();
+  assert.equal(puts.length, before);
+  assert.match(ui.toastEl.textContent, /Cycle limit reached/);
+
+  // Project switch resets the viewed cycle to the destination project's own active cycle (ids overlap across projects).
+  app.S.viewCycleId = 'c-1';
+  await app.selectProject('p2');
+  app.goTab('cycles');
+  assert.equal(app.S.viewCycleId, 'c-2', 'p2 shows its own active cycle, not the c-1 viewed in p1');
+  assert.equal(byLabel('Cycle title').value, 'P2 current cycle');
+  assert.equal(byLabel('Select cycle').value, 'c-2');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next > navigation across refreshes and project switches', async () => {
+  const reviews = buildReviews(dailyRuns(NOW_FIXED), NOW_FIXED);
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { reviews, cycles: v2Doc({ cycleTitle: 'C', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'A', done: true }, { id: 'b', title: 'B', done: false }] }] }) })),
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2', { reviews })),
+  });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  app.goTab('cycles');
+  const byLabel = (l) => canvas.find((n) => n.getAttribute('aria-label') === l);
+  const mode = (m) => canvas.find((n) => n.dataset['review-mode'] === m);
+  const heading = () => canvas.findAll((n) => n.tagName === 'STRONG').map((n) => n.textContent).find((t) => /Review$/.test(t));
+  const metricKeys = () => canvas.findAll((n) => n.classList.contains('metric')).map((m) => m.children[0].textContent);
+
+  assert.equal(heading(), 'Weekly Review');
+  assert.match(canvas.textContent, /Auto-Built from Receipts/);
+  assert.equal(mode('weekly').getAttribute('aria-pressed'), 'true');
+  assert.match(canvas.textContent, /Last 7 days · 7 runs/);
+  assert.equal(byLabel('Newer period').disabled, true, 'Next > is disabled on the newest period');
+  assert.deepEqual(metricKeys(), ['Merged / Passed', 'Attempt-1 Pass Rate', 'Needs Attention']);
+  assert.match(canvas.textContent, /3 branches shipped/);
+  assert.match(canvas.textContent, /Win 0/);
+
+  byLabel('Older period').click();
+  assert.equal(app.S.reviewOffset, 1);
+  assert.match(canvas.textContent, /Nov 30 – Dec 6 · 7 runs/);
+  assert.equal(byLabel('Newer period').disabled, false);
+  for (let i = 0; i < 6; i++) byLabel('Older period').click();
+  assert.equal(app.S.reviewOffset, 7);
+  assert.equal(byLabel('Older period').disabled, true, '< Prev is disabled on the oldest bucket');
+  assert.match(canvas.textContent, /Oct 19 – Oct 25 · 7 runs/);
+
+  mode('monthly').click();
+  assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['monthly', 0], 'switching mode returns to the newest period');
+  assert.equal(heading(), 'Monthly Review');
+  assert.match(canvas.textContent, /Last 4 Weeks \(28d\) · 28 runs/);
+  assert.deepEqual(metricKeys(), ['Merged / Passed', 'Attempt-1 Pass Rate', 'Needs Attention', 'Cycle Outcomes']);
+  const outcomes = canvas.findAll((n) => n.classList.contains('metric')).at(-1);
+  assert.equal(outcomes.children[1].textContent, '1 / 2');
+  byLabel('Older period').click();
+  byLabel('Older period').click();
+  assert.match(canvas.textContent, /Sep 21 – Oct 18 · 4 runs/);
+
+  // A refresh keeps the selected mode + period.
+  await app.refresh();
+  assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['monthly', 2]);
+  assert.match(canvas.textContent, /Sep 21 – Oct 18 · 4 runs/);
+  byLabel('Newer period').click();
+  assert.equal(app.S.reviewOffset, 1);
+
+  // A project switch resets to Weekly, newest period.
+  await app.selectProject('p2');
+  assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['weekly', 0]);
+  assert.equal(heading(), 'Weekly Review');
+  mode('weekly').click();
+  assert.equal(app.S.reviewOffset, 0);
   assert.deepEqual(ui.errors, []);
 });
