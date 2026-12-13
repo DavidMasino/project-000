@@ -20,6 +20,7 @@ Use this skill when David finishes a real engineering milestone, uncovers an int
 
 ## 3. Craft Standard (Zero AI Slop)
 - Write in David's real voice: direct, grounded, sharp, human — zero cringe hype words ("revolutionary", "game-changing", "delve").
+- **Human-Voice / Zero-Em-Dash Rule:** Avoid em-dashes (`—`) in public X posts and X Articles. Prefer short sentences, periods, commas, colons, or parentheses so drafts sound like David's natural founder voice rather than AI prose.
 - **Zero `Made with AI` visuals:** Never use AI image generators for X diagrams or cards (X tags them `Made with AI`). Use ONLY real cropped screenshots (cropping out private sidebar paths) or code-rendered HTML/SVG/Remotion visuals.
 - **Always Name Exact Models in Brackets:** Whenever naming seats in public X posts or articles, always include the exact verified model in brackets so builders know the real stack (e.g., `Antigravity (Gemini 4 Neon · High)`, `Claude Code (Opus 5.5 · xHigh)`, `Codex (GPT-6.3 Astra · High)`).
 - **2x Retina Code-Rendered Cards & Creative Editorial Covers:** Never reuse blurry, JPEG-compressed chat screenshots on X. For data cards and diagrams, render crisp 2x lossless PNGs (HTML/SVG → PNG); for **X Article hero covers**, go bold and creative (Dan Koe / Dean Cohen–style high-craft editorial artwork, bold visual metaphors, clean typography — zero AI-slop watermarks) so the cover immediately stops the scroll.

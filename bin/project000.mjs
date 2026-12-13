@@ -24,9 +24,9 @@ const TEMPLATE_MANIFEST = [
 ];
 function readCliVersion() {
   try {
-    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.4.0';
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.4.1';
   } catch (err) {
-    if (err.code === 'ENOENT') return '2.4.0';
+    if (err.code === 'ENOENT') return '2.4.1';
     throw err;
   }
 }
@@ -89,7 +89,8 @@ Commands:
                                   writes reset it — raise for silent compute-bound tests; brief key idle_timeout).
           --lock-tests            Fail closed if Builder or --test-cmd modifies any test file or moves HEAD.
           --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd).
-          --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD).
+          --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD; default opus,
+                                  auto falls back to the Claude CLI config default).
           --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW).
           --title <text>          Commit/PR title (default "chore: <branch>").
           --pr                    On PASS only: commit, push, and open a GitHub PR via gh (.env/.handoff refused).
@@ -119,7 +120,8 @@ Commands:
           --on-fail stop|stash    NEEDS_HUMAN: stop the queue (default), or stash WIP, move brief to failed/, continue.
                                   Hard-stop verdicts (BUILDER_ERROR, REVIEWER_TAMPER, ...) always stop.
           --sandbox <mode>        auto | srt | none (default auto).
-          --model-build <model>   Overrides brief model_build / env PROJECT000_MODEL_BUILD.
+          --model-build <model>   Overrides brief model_build / env PROJECT000_MODEL_BUILD (default opus; auto falls
+                                  back to the Claude CLI config default).
           --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
           --no-sync               Skip fetch + fast-forward of main/master before each brief.
           --mission-branch <feat/...>

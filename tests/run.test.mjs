@@ -15,6 +15,7 @@ import {
   parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure,
   parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries, parseReportedModel, loadMatchingAcceptanceRubric,
   checkDocsSyncDrift, checkMilestoneAuditDue, detectHeavyEngineBrief, resolveReviewModel, DEFAULT_MODEL_REVIEW,
+  resolveBuildModel, showBuildModel, heavyBriefNudge, DEFAULT_MODEL_BUILD,
   buildClaudeSettings, clipHead, handoffWriteBlocker,
 } from '../lib/runner.mjs';
 
@@ -128,7 +129,7 @@ const CLAUDE_BASE_ARGS = [
   '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   '--settings',
 ];
-function assertClaudeArgs(args, extra = []) {
+function assertClaudeArgs(args, extra = ['--model', 'opus']) {
   assert.deepEqual(args.slice(0, CLAUDE_BASE_ARGS.length), CLAUDE_BASE_ARGS);
   assert.match(args[CLAUDE_BASE_ARGS.length], /p000-claude-[^/\\]+[/\\]settings\.json$/);
   assert.deepEqual(args.slice(CLAUDE_BASE_ARGS.length + 1), extra);
@@ -742,6 +743,7 @@ test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidan
   assert.ok(rp.includes('Inspect the actual change yourself: staged changes (`git diff --cached`), unstaged changes (`git diff`), AND untracked files.\n1-hop Neighbor Seam & Invariant Check:'), rp);
   assert.match(rp, /\nSwitchboard already ran and passed the local checks above before calling you\. Do NOT fail a run solely because this read-only sandbox blocks temp-directory or socket tests — audit the diff, security, spec, and test quality instead\./);
   assert.ok(rp.includes('Inspect test-file changes separately and FAIL if the Builder weakened, skipped, or deleted assertions (including .skip/@Disabled annotations, early-return guards, or test-runner config excludes) just to make tests pass.'), rp);
+  assert.ok(rp.includes('No Tautological Tests [S1]: FAIL if newly added or edited tests are tautological (mirroring implementation logic, duplicating formulas, or asserting mocked stubs) instead of proving real contracts, invariants, or failure modes.'), rp);
 
   const bp = s.stdinOf('claude', 1);
   assert.ok(bp.includes('Switchboard automatically runs `project000 check` and the test suite right after you finish'), bp);
@@ -954,7 +956,7 @@ test('sync OS upgrade nudge: legacy v2.2 repo gets a read-only INFO hint; up-to-
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
   assert.match(
     legacy.stdout,
-    /^INFO {3}OS update available: v2\.2 → v2\.4\.0 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
+    /^INFO {3}OS update available: v2\.2 → v2\.4\.1 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
   );
   assert.deepEqual(osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), before, 'zero OS file mutations');
   assert.equal(s.g(['status', '--porcelain']), '');
@@ -1099,10 +1101,10 @@ test('anti-amnesia: PROJECT000_MODEL_BUILD/REVIEW env defaults apply; CLI flags 
   const c = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none', '--allow-dirty');
   assert.equal(c.status, 0, c.stdout + c.stderr);
   assertClaudeArgs(s.argsOf('claude', 3));
-  // D1-07: no flag/brief/env → the Reviewer defaults to gpt-6.3-astra (the Builder still has no default model).
+  // D1-07: no flag/brief/env → the Reviewer defaults to gpt-6.3-astra and (v2.4.1) the Builder defaults to opus.
   assert.equal(DEFAULT_MODEL_REVIEW, 'gpt-6.3-astra');
   assert.deepEqual(s.argsOf('codex', 3).slice(-3), ['-m', 'gpt-6.3-astra', '-']);
-  assert.deepEqual([s.runs()[2].model_build, s.runs()[2].model_review], [null, 'gpt-6.3-astra']);
+  assert.deepEqual([s.runs()[2].model_build, s.runs()[2].model_review], ['opus', 'gpt-6.3-astra']);
 
   // Explicit `auto` (case-insensitive; flag or env) opts out: no -m, Codex falls back to ~/.codex/config.toml.
   const d = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none', '--allow-dirty', '--model-review', 'AUTO');
@@ -1114,6 +1116,41 @@ test('anti-amnesia: PROJECT000_MODEL_BUILD/REVIEW env defaults apply; CLI flags 
   assert.equal(e.status, 0, e.stdout + e.stderr);
   assert.ok(!s.argsOf('codex', 5).includes('-m'));
   assert.equal(s.runs()[4].model_review, null);
+
+  // Builder `auto` via env opts out too: no --model at all, and no banner → model_build null in the logbook.
+  s.env.PROJECT000_MODEL_BUILD = 'Auto';
+  const f = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/env', '--sandbox', 'none', '--allow-dirty');
+  assert.equal(f.status, 0, f.stdout + f.stderr);
+  assertClaudeArgs(s.argsOf('claude', 6), []);
+  assert.equal(s.runs()[5].model_build, null);
+});
+
+test('resolveBuildModel: flag > brief > env > opus default; `auto` at the winning level → null (source auto)', () => {
+  assert.equal(DEFAULT_MODEL_BUILD, 'opus');
+  assert.deepEqual(resolveBuildModel(undefined, null, undefined), { model: 'opus', source: 'default' });
+  assert.deepEqual(resolveBuildModel('  ', null, '   '), { model: 'opus', source: 'default' }, 'whitespace never counts as a choice');
+  assert.deepEqual(resolveBuildModel(' flag-m ', 'brief-m', 'env-m'), { model: 'flag-m', source: 'flag' });
+  assert.deepEqual(resolveBuildModel(undefined, 'brief-m', 'env-m'), { model: 'brief-m', source: 'brief' });
+  assert.deepEqual(resolveBuildModel(undefined, null, ' env-m '), { model: 'env-m', source: 'env' });
+  assert.deepEqual(resolveBuildModel('AUTO', 'brief-m', 'env-m'), { model: null, source: 'auto' });
+  assert.deepEqual(resolveBuildModel(undefined, 'Auto', 'env-m'), { model: null, source: 'auto' });
+  assert.deepEqual(resolveBuildModel(undefined, null, 'auto'), { model: null, source: 'auto' });
+  assert.deepEqual(resolveBuildModel('fable', 'auto', 'auto'), { model: 'fable', source: 'flag' }, 'a real flag beats a lower-level auto');
+  assert.deepEqual(resolveBuildModel('auto', 'fable', 'env-m', 'brief'), { model: null, source: 'auto' }, 'queue-forwarded auto wins over brief/env');
+  assert.deepEqual(resolveBuildModel('opus', null, undefined, 'default'), { model: 'opus', source: 'default' }, 'queue-forwarded source label');
+
+  assert.equal(showBuildModel('opus', 'default'), 'opus (default)');
+  assert.equal(showBuildModel('fable', 'brief'), 'fable (brief)');
+  assert.equal(showBuildModel(null, 'auto'), 'auto (claude config default)');
+  assert.equal(showBuildModel(null, 'default'), '(default)');
+
+  const heavy = 'Edit lib/a.mjs, lib/b.mjs, lib/c.mjs and lib/d.mjs.';
+  assert.match(heavyBriefNudge(heavy, 'opus', 'default'), /Tier 2 nudge: brief references 4 core code files/, 'fires on the default Builder');
+  assert.match(heavyBriefNudge(heavy, null, undefined), /Tier 2 nudge/, 'legacy no-source call still fires');
+  for (const [m, src] of [['fable', 'flag'], ['fable', 'brief'], ['env-m', 'env'], [null, 'auto'], ['opus', 'flag']]) {
+    assert.equal(heavyBriefNudge(heavy, m, src), null, `silent for explicit ${src}`);
+  }
+  assert.equal(heavyBriefNudge('Edit lib/a.mjs only.', 'opus', 'default'), null, 'light brief never nudges');
 });
 
 test('resolveReviewModel: flag > brief > env > gpt-6.3-astra default; `auto` at the winning level → null (source auto)', () => {
@@ -1465,11 +1502,33 @@ test('run --dry-run shows the model source: (flag) / (env) / (default)', () => {
   assert.match(a.stdout, /^ {2}model rev {3}env-review \(env\)$/m);
   delete s.env.PROJECT000_MODEL_REVIEW;
   const b = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/src', '--sandbox', 'none', '--dry-run');
-  assert.match(b.stdout, /^ {2}model build \(default\)$/m);
+  assert.match(b.stdout, /^ {2}model build opus \(default\)$/m);
   assert.match(b.stdout, /^ {2}model rev {3}gpt-6\.3-astra \(default\)$/m);
   const c = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/src', '--sandbox', 'none', '--model-review', 'Auto', '--dry-run');
   assert.match(c.stdout, /^ {2}model rev {3}auto \(codex config default\)$/m);
   assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+test('run --model-build AUTO: dry-run shows the claude config default, claude argv omits --model, banner (or null) is logged', () => {
+  const s = setup();
+  delete s.env.PROJECT000_MODEL_BUILD;
+  const dry = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/auto', '--sandbox', 'none', '--model-build', 'AUTO', '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /^ {2}model build auto \(claude config default\)$/m);
+  assert.equal(s.count('claude'), 0);
+
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/auto', '--sandbox', 'none', '--model-build', 'AUTO');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assertClaudeArgs(s.argsOf('claude', 1), []);
+  assert.ok(!s.argsOf('claude', 1).includes('--model'));
+  assert.equal(s.runs()[0].model_build, null, 'no banner → nothing invented');
+
+  const banner = setup({ claude: `process.stderr.write('model: claude-opus-5-5\\n');\n${BODIES.claudeEdit}` });
+  delete banner.env.PROJECT000_MODEL_BUILD;
+  const b = banner.cli('run', banner.repo, '--brief', banner.brief, '--branch', 'feat/auto', '--sandbox', 'none', '--model-build', 'auto');
+  assert.equal(b.status, 0, b.stdout + b.stderr);
+  assertClaudeArgs(banner.argsOf('claude', 1), []);
+  assert.equal(banner.runs()[0].model_build, 'claude-opus-5-5', 'the reported slug is still logged under auto');
 });
 
 test('stripBriefFrontmatter: strips a closed leading --- block (LF/CRLF/EOF), leaves everything else unchanged', () => {
@@ -2618,6 +2677,8 @@ test('Tier 2 nudge: detectHeavyEngineBrief counts distinct core code files (test
   const chosen = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/heavy', '--sandbox', 'none', '--model-build', 'fable', '--dry-run');
   assert.equal(chosen.status, 0, chosen.stderr);
   assert.doesNotMatch(chosen.stdout, /Tier 2 nudge/, 'silent once a Builder model is chosen');
+  const auto = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/heavy', '--sandbox', 'none', '--model-build', 'auto', '--dry-run');
+  assert.doesNotMatch(auto.stdout, /Tier 2 nudge/, 'an explicit auto opt-out is a choice too');
   assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
 
   // Normal run: printed once in pre-flight (before Round 1) and never blocks the run.

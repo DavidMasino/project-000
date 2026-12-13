@@ -240,7 +240,7 @@ test('--dry-run prints the batch plan with model sources (flag > brief > env > d
   assert.match(a.stdout, /build brief-build \(brief\) · review env-review \(env\)/);
   assert.match(a.stdout, /test cmd {3}node alpha\.js · max rounds 1/);
   assert.match(a.stdout, /^ {2}2\. 02-beta\.md → feat\/queue-02-beta$/m);
-  assert.match(a.stdout, /build \(default\) · review env-review \(env\)/);
+  assert.match(a.stdout, /build opus \(default\) · review env-review \(env\)/);
   assert.match(a.stdout, /test cmd {3}npm test · max rounds 2/);
   assert.doesNotMatch(a.stdout, /03-gamma/);
 
@@ -255,10 +255,10 @@ test('--dry-run prints the batch plan with model sources (flag > brief > env > d
   delete s.env.PROJECT000_MODEL_REVIEW;
   const c = s.cli('queue', s.repo, '--sandbox', 'none', '--dry-run');
   assert.equal(c.status, 0, c.stderr);
-  assert.match(c.stdout, /build \(default\) · review gpt-6\.3-astra \(default\)/);
+  assert.match(c.stdout, /build opus \(default\) · review gpt-6\.3-astra \(default\)/);
   const d = s.cli('queue', s.repo, '--sandbox', 'none', '--model-review', 'Auto', '--dry-run');
   assert.equal(d.status, 0, d.stderr);
-  assert.match(d.stdout, /build \(default\) · review auto \(codex config default\)/);
+  assert.match(d.stdout, /build opus \(default\) · review auto \(codex config default\)/);
 
   assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
   assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
@@ -756,13 +756,52 @@ test('S-10: a CLI-reported resolved slug overrides the requested alias in runs.j
   // The requested alias/default is still what each CLI is asked for…
   assert.deepEqual(s.argsOf('codex', 1).slice(-3), ['-m', 'gpt-6.3-astra', '-']);
   assert.deepEqual(s.argsOf('codex', 2).slice(-3), ['-m', 'gpt-6.3-astra', '-']);
-  assert.ok(!s.argsOf('claude', 1).includes('--model'));
+  assert.deepEqual(s.argsOf('claude', 1).slice(-2), ['--model', 'opus'], 'default Builder is requested explicitly');
   assert.deepEqual(s.argsOf('claude', 2).slice(-2), ['--model', 'fable']);
   // …but telemetry records the resolved slug that actually ran.
   assert.deepEqual(s.runs().map((e) => [e.brief, e.verdict, e.model_build, e.model_review]), [
     ['a.md', 'PASS', 'claude-fable-5-2-20261201', 'gpt-6.3-astra-20261211'],
     ['b.md', 'PASS', 'claude-fable-5-2-20261201', 'gpt-6.3-astra-20261211'],
   ]);
+});
+
+test('queue --model-build AUTO beats brief model_build + env: dry-run shows auto, forwarded auto omits --model, and srt sandbox settings stay intact', () => {
+  const s = setup({
+    remote: true,
+    claude: `const si = args.indexOf('--settings');
+if (si >= 0 && args[si + 1]) fs.writeFileSync(path.join(STATE, 'claude-settings-' + n + '.json'), fs.readFileSync(args[si + 1], 'utf8'));
+${BODIES.claudeNewFile}`,
+  });
+  s.writeBriefs({ 'a.md': '---\nmodel_build: fable\n---\n# A\n\n## Objective\nCreate one new file.\n' });
+  s.env.PROJECT000_MODEL_BUILD = 'env-model';
+  const dry = s.cli('queue', s.repo, '--sandbox', 'srt', '--model-build', 'AUTO', '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /build auto \(claude config default\) · review gpt-6\.3-astra \(default\)/);
+  assert.equal(s.count('claude'), 0);
+
+  const res = s.cli('queue', s.repo, '--sandbox', 'srt', '--model-build', 'AUTO');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const argv = s.argsOf('claude', 1);
+  // If run re-read the brief or env instead of honoring the forwarded auto, this would be fable or env-model (or opus).
+  assert.ok(!argv.includes('--model'), argv.join(' '));
+  assert.ok(!argv.includes('fable') && !argv.includes('env-model') && !argv.includes('opus'), argv.join(' '));
+  const at = argv.indexOf('--settings');
+  assert.ok(at >= 0 && /p000-claude-[^/\\]+[/\\]settings\.json$/.test(argv[at + 1]), 'the ephemeral Builder sandbox settings file is still passed');
+  const settings = JSON.parse(fs.readFileSync(path.join(s.state, 'claude-settings-1.json'), 'utf8'));
+  assert.equal(settings.sandbox?.enabled, true);
+  assert.equal(settings.sandbox?.failIfUnavailable, true);
+  assert.equal(settings.sandbox?.autoAllowBashIfSandboxed, true);
+  assert.equal(settings.sandbox?.allowUnsandboxedCommands, false);
+  assert.deepEqual(settings.sandbox?.network, { allowLocalBinding: false, allowedDomains: [], deniedDomains: ['*'] });
+  assert.ok(settings.sandbox?.filesystem?.denyRead?.includes('**/.env'));
+  assert.ok(settings.sandbox?.filesystem?.denyRead?.includes('~/.ssh'));
+  assert.ok(settings.sandbox?.filesystem?.denyWrite?.includes('.git/hooks'));
+  assert.ok(settings.permissions?.deny?.includes('Read(/**/.env)'));
+  assert.ok(settings.permissions?.deny?.includes('Read(/**/.env.*)'));
+  assert.ok(settings.permissions?.deny?.includes('WebFetch'));
+  assert.ok(settings.permissions?.deny?.includes('Bash(git push *)'));
+  assert.ok(s.count('srt') > 0, 'mock srt adapter ran for local verification');
+  assert.deepEqual(s.runs().map((e) => [e.brief, e.verdict, e.model_build]), [['a.md', 'PASS', null]]);
 });
 
 test('P1-09: a Builder that rewrites its OWN queued brief cannot change what the Reviewer judges against (verified content is supplied, not the file path)', () => {
