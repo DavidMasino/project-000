@@ -146,8 +146,8 @@ Commands:
   sync    Post-merge cleanup at the repo root: fetch origin, switch to main/master, fast-forward it (never
           force/merge), and safely delete (git branch -d) merged local branches. Refuses dirty trees.
           --no-prune              Skip deleting merged local branches.
-  workbook  Convert <target-dir>/WORKBOOK.md into a native Word (.docx) file in Word Premium Style v3.1
-          (zero dependencies, cross-platform). Default: <target-dir>/exports/<Slug>_Workbook.docx.
+  workbook  Compile <target-dir>/WORKBOOK.md into a native Word (.docx) Project Encyclopedia in Word Premium Style
+          v3.1 (zero dependencies, cross-platform). Default: <target-dir>/exports/<Slug>_Workbook.docx.
           --out <path>            Exact output path (with --both, the dark edition gets a _dark sibling).
           --dark                  Dark edition only.   --both   Light + dark editions.
           --dry-run               Print planned outputs only: zero file writes.
@@ -162,7 +162,7 @@ Commands:
           --all                   Analyze every logged run (cannot be combined with --days).
           --json                  Print a single JSON object.
   studio  Mission Studio (v2.3 Brick 1): local visual founder cockpit served ONLY on http://127.0.0.1 (zero deps).
-          Mission Board (Learning Cards), Queue, Workbooks (.docx download), Setup Check, 1-click sync.
+          Mission Board (Learning Cards), Queue, Project Encyclopedia (.docx download), Kaizen, Setup Check, 1-click sync.
           [project-dir...]        Register projects (saved to ~/.project000/studio-projects.json, or
                                   env PROJECT000_STUDIO_CONFIG). Default: "." when nothing is registered yet.
           --port <n>              Port 0..65535 (default 4310).

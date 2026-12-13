@@ -25,3 +25,12 @@ Use this skill when David finishes a real engineering milestone, uncovers an int
 - **Always Name Exact Models in Brackets:** Whenever naming seats in public X posts or articles, always include the exact verified model in brackets so builders know the real stack (e.g., `Antigravity (Gemini 4 Neon · High)`, `Claude Code (Opus 5.5 · xHigh)`, `Codex (GPT-6.3 Astra · High)`).
 - **2x Retina Code-Rendered Cards & Creative Editorial Covers:** Never reuse blurry, JPEG-compressed chat screenshots on X. For data cards and diagrams, render crisp 2x lossless PNGs (HTML/SVG → PNG); for **X Article hero covers**, go bold and creative (Dan Koe / Dean Cohen–style high-craft editorial artwork, bold visual metaphors, clean typography — zero AI-slop watermarks) so the cover immediately stops the scroll.
 - Present the finished draft + visual/video idea so David spends **≤2 minutes** reviewing over coffee before posting manually.
+
+## 4. X Growth & Distribution Rules (Project-Specific)
+*Project 000 only. These distribution rules never belong in `project-template/`.*
+- **Hook contrast:** Open with a sharp before/after or counter-intuitive contrast that earns the stop-scroll (e.g., "19 review rounds before. 1 pass now.").
+- **Bookmarkable playbooks:** Structure posts around concrete steps, exact commands, or verifiable numbers that readers bookmark and reuse.
+- **Zero external links in the main post:** Keep the main post link-free for reach. Put the GitHub or article link in the first reply if needed.
+- **No redundant `@` tags on quote posts:** Never `@`-mention an author you are already quote-posting.
+- **Natural Project 000 brand drop:** Lead with real build proof and lessons first, then mention Project 000 naturally. Never pitchy.
+- **Voice locks still apply:** Zero em-dashes (`—`) in public copy, and always name exact models in brackets: `Antigravity (Gemini 4 Neon · High)`, `Claude Code (Opus 5.5 · xHigh)`, `Codex (GPT-6.3 Astra · High)`.

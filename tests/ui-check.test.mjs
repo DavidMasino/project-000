@@ -428,7 +428,7 @@ function makeMock(opts = {}) {
     if (opts.collapseOnDarkRailClose && page.theme === 'dark' && page.rail === 'closed') return 0;
     return narrow() ? vp.width : vp.width - (page.rail === 'open' ? 240 : 0) - (page.insp === 'open' ? 300 : 0);
   };
-  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Workbooks', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 } };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 } };
   const stateVal = () => ({
     href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, activeTab: page.tab, menuOpen: page.menuOpen,
     title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),

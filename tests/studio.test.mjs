@@ -1613,7 +1613,7 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   const developer = () => canvas.visibleText(true);
 
   // Every tab renders real server data without a single page error.
-  const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Workbooks', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates' };
+  const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates' };
   for (const tab of UI_TABS) {
     app.goTab(tab);
     assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, expectH2[tab], tab);

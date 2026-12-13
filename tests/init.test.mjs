@@ -110,7 +110,7 @@ test('init on an empty dir creates every manifest file with placeholders substit
   assert.match(agents, /^\*\*OS Version:\*\* v2\.2$/m);
   assert.match(fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'), new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY}`));
   const workbook = fs.readFileSync(path.join(dir, 'WORKBOOK.md'), 'utf8');
-  assert.match(workbook, /^# Acme Rocket — Project Workbook/);
+  assert.match(workbook, /^# Acme Rocket — Project Encyclopedia/);
   assert.match(workbook, new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY} · \\*\\*OS Version:\\*\\* v2\\.2`));
   assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /^exports\/$/m);
 });
@@ -418,10 +418,10 @@ function docxDocumentXml(file) {
   assert.fail(`${file}: word/document.xml missing`);
 }
 
-test('fresh WORKBOOK.md is an 8-chapter executive white paper with zero leftover placeholders that exports to valid .docx', () => {
+test('fresh WORKBOOK.md is a 9-chapter investor-grade Project Encyclopedia with zero leftover placeholders that exports to valid .docx', () => {
   const dir = freshProject();
   const workbook = fs.readFileSync(path.join(dir, 'WORKBOOK.md'), 'utf8');
-  assert.match(workbook, /^# Test Project — Project Workbook\n\n[^\n#*>]+\n\n\*\*Version:\*\* v1\.0 · /);
+  assert.match(workbook, /^# Test Project — Project Encyclopedia\n\n[^\n#*>]+\n\n\*\*Version:\*\* v1\.0 · /);
   assert.match(workbook, /^> \*\*In short\.\*\* /m);
   assert.ok(!workbook.includes('<Project Name>'), 'leftover <Project Name>');
   assert.ok(!workbook.includes('YYYY-MM-DD'), 'leftover YYYY-MM-DD');
@@ -436,6 +436,7 @@ test('fresh WORKBOOK.md is an 8-chapter executive white paper with zero leftover
     '## 6. Safety, Guardrails & Boundaries',
     '## 7. Proof & Current Status',
     '## 8. Roadmap',
+    '## 9. Plain-English Tech Stack & Glossary',
   ];
   let last = -1;
   for (const s of sections) {
@@ -446,12 +447,18 @@ test('fresh WORKBOOK.md is an 8-chapter executive white paper with zero leftover
   assert.ok(workbook.includes(`> **Where it stands · ${TODAY}.**`));
   assert.ok(workbook.includes('> - [x] Repository initialized under Project 000 v2.2'));
   assert.ok(workbook.includes('| Dimension | Test Project | Typical Alternative |'));
+  const glossary = workbook.slice(workbook.indexOf('## 9. Plain-English Tech Stack & Glossary'));
+  assert.ok(glossary.includes('| Layer | Technology | Plain-English Role & Why We Chose It |'), 'Tech Stack table');
+  assert.ok(glossary.includes('| Term | Plain-English Meaning |'), 'Glossary table');
+  for (const term of ['**Rubric**', '**Sandbox**', '**CLI**', '**SHA-256**', '**Zero-dependency**']) {
+    assert.ok(glossary.includes(term), `glossary term ${term}`);
+  }
 
   const res = run('workbook', dir, '--both');
   assert.equal(res.status, 0, res.stderr);
   for (const file of ['Test_Project_Workbook.docx', 'Test_Project_Workbook_dark.docx']) {
     const xml = docxDocumentXml(path.join(dir, 'exports', file));
-    for (const s of ['Test Project — Project Workbook', 'The Problem We Solve', 'Safety, Guardrails &amp; Boundaries', 'Roadmap']) {
+    for (const s of ['Test Project — Project Encyclopedia', 'PROJECT ENCYCLOPEDIA', 'The Problem We Solve', 'Plain-English Tech Stack &amp; Glossary', 'Safety, Guardrails &amp; Boundaries', 'Roadmap']) {
       assert.ok(xml.includes(s), `${file} missing "${s}"`);
     }
   }

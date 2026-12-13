@@ -1,8 +1,8 @@
-# <Project Name> — Project Workbook
+# <Project Name> — Project Encyclopedia
 
-The living executive white paper for <Project Name>, kept in Git.
+The living investor-grade Project Encyclopedia for <Project Name>, kept in Git.
 
-**Version:** v1.0 · **Last Updated:** YYYY-MM-DD · **OS Version:** v2.2
+**Version:** v1.0 · **Last Updated:** YYYY-MM-DD · **OS Version:** v2.2 · **Prepared for:** Founders, partners, investors, and crew
 
 > **In short.** Write one or two plain-English sentences describing what <Project Name> does, who it helps, and why it exists.
 
@@ -84,6 +84,28 @@ Walk through one real job from start to finish:
 - **Next:** Expand active modules based on real usage and evidence.
 - **Later:** Polish, distribution, and compounding automation.
 
+## 9. Plain-English Tech Stack & Glossary
+
+**Tech Stack.** Name each building block and say in one plain sentence why it was chosen.
+
+| Layer | Technology | Plain-English Role & Why We Chose It |
+| :--- | :--- | :--- |
+| **Runtime & Language** | The language and runtime <Project Name> runs on | What it does for us and why it beat the alternatives |
+| **Storage & Data** | Where <Project Name> keeps its data | How data is saved, backed up, and kept private |
+| **Verification & Tooling** | Tests, Git, and `project000 check` | How every change is proven before it ships |
+
+**Plain-English Glossary.** Every technical word a partner or investor might meet in this book, explained over the kitchen table.
+
+| Term | Plain-English Meaning |
+| :--- | :--- |
+| **Rubric** | A short checklist of exactly what "done" looks like, agreed before work starts, so the finished work is judged against it instead of against opinions. |
+| **Sandbox** | A fenced play area on the computer: tools inside it can work, but cannot reach private files, passwords, or the internet unless we allow it. |
+| **CLI** | Command-Line Interface: a tool you drive by typing short commands into a terminal window instead of clicking buttons. |
+| **SHA-256** | A digital fingerprint of a file or folder. Change even one letter and the fingerprint changes, so we can prove nothing was swapped. |
+| **Zero-dependency** | The software uses only built-in tools, with no extra downloaded packages that could break, go stale, or hide security risks. |
+| **Git** | A time machine for files: it records every saved change, who made it, and why, so any version can be restored. |
+| **`WORKBOOK.md`** | This document's plain-text source, kept in Git. It is the single truth that the Word books are built from. |
+
 ---
 
-*`WORKBOOK.md` is the canonical source of truth in Git. Compile it into Light & Dark Word Premium Style `.docx` books anytime with `project000 workbook . --both` (or 1-click inside Mission Studio). Retired ideas and historical choices live in `DECISIONS.md`.*
+*`WORKBOOK.md` is the canonical source of truth in Git. Compile it into Light & Dark Project Encyclopedia `.docx` books anytime with `project000 workbook . --both` (or 1-click inside Mission Studio). Retired ideas and historical choices live in `DECISIONS.md`.*
