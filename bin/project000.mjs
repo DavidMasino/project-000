@@ -6,6 +6,11 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+// Same as lib/runner.mjs SAFE_GIT_FLAGS: a repo-configured core.fsmonitor command never runs from `check` / `init`
+// (legitimate repo hooks stay intact — SECURITY.md). Prepended unconditionally to every git spawn + carried in env.
+const SAFE_GIT_FLAGS = ['-c', 'core.fsmonitor=false'];
+const safeGitArgs = (args) => [...SAFE_GIT_FLAGS, ...args];
+const safeGitEnv = (env) => ({ ...env, GIT_CONFIG_PARAMETERS: `${env.GIT_CONFIG_PARAMETERS ? `${env.GIT_CONFIG_PARAMETERS} ` : ''}'core.fsmonitor=false'` });
 const TEMPLATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'project-template');
 // Canonical allowlist: only these files are ever copied, so stray files in project-template/ never leak.
 const TEMPLATE_MANIFEST = [
@@ -88,10 +93,12 @@ Commands:
           --idle-timeout <sec>    Observable-activity idle watchdog per step (default 10m = 600s; output or workspace
                                   writes reset it — raise for silent compute-bound tests; brief key idle_timeout).
           --lock-tests            Fail closed if Builder or --test-cmd modifies any test file or moves HEAD.
-          --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd).
+          --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd). auto refuses
+                                  --test-cmd / test_cmd when srt is unavailable (pass --sandbox none to opt in).
           --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD; default opus,
                                   auto falls back to the Claude CLI config default).
-          --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW).
+          --model-review <model>  Passed as -m <model> to codex exec (or env PROJECT000_MODEL_REVIEW). auto omits -m so
+                                  Codex uses its CLI default (~/.codex/config.toml stays ignored: --ignore-user-config).
           --title <text>          Commit/PR title (default "chore: <branch>").
           --pr                    On PASS only: commit, push, and open a GitHub PR via gh (.env/.handoff refused).
           --allow-dirty           Allow starting with uncommitted changes (local-only: refused together with --pr).
@@ -99,13 +106,14 @@ Commands:
           --no-sync               Skip auto-sync (by default a fresh branch on a clean tree first fetches origin
                                   and fast-forwards main/master so it starts from the latest origin/main).
           Every real run appends one JSON line to <target-dir>/.handoff/runs.jsonl.
-  plan-review  Pre-build red team: Codex (codex exec -s read-only) audits the brief against the real repo BEFORE
+  plan-review  Pre-build plan review: Codex (codex exec -s read-only) audits the brief against the real repo BEFORE
           any code is written. Zero tracked edits, branches, or PRs; dirty trees allowed; tamper-guarded.
           Prints a 15-Second Plan Check Card (VERDICT: APPROVE exit 0 / REVISE exit 1; every genuine [S0]/[S1]
           blocker, zero S2/S3 nitpicks) and saves it with the Brief SHA-256 to gitignored .handoff/plan-review.md +
           .handoff/plan-reviews.jsonl (never runs.jsonl). run loads its rubric only for APPROVE + same branch + same hash.
           --brief <file>          Brief to review (default <target-dir>/.handoff/builder.md).
-          --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
+          --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW (auto omits -m: Codex
+                                  CLI default, ~/.codex/config.toml stays ignored).
           --json                  Print a single JSON object.
           --dry-run               Print the plan only: zero file writes, zero codex calls.
   queue  Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
@@ -119,10 +127,12 @@ Commands:
           --max-items <1-10>      Max briefs per queue run (default 5).
           --on-fail stop|stash    NEEDS_HUMAN: stop the queue (default), or stash WIP, move brief to failed/, continue.
                                   Hard-stop verdicts (BUILDER_ERROR, REVIEWER_TAMPER, ...) always stop.
-          --sandbox <mode>        auto | srt | none (default auto).
+          --sandbox <mode>        auto | srt | none (default auto; auto refuses test_cmd / --test-cmd when srt is
+                                  unavailable — pass --sandbox none to opt in).
           --model-build <model>   Overrides brief model_build / env PROJECT000_MODEL_BUILD (default opus; auto falls
                                   back to the Claude CLI config default).
-          --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW.
+          --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW (auto omits -m: Codex
+                                  CLI default, ~/.codex/config.toml stays ignored).
           --no-sync               Skip fetch + fast-forward of main/master before each brief.
           --mission-branch <feat/...>
                                   Linked Mission: run the briefs as dependent steps (A → B → C) on ONE branch cut
@@ -399,7 +409,7 @@ function isProtectedPath(f) {
 // Initializes Git on main (if needed), makes the initial commit, then creates a PRIVATE GitHub repo via gh.
 function initGitHubRepo(target, projectName, slug) {
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
-  const git = (args, opts = {}) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env, ...opts });
+  const git = (args, opts = {}) => spawnSync('git', safeGitArgs(args), { cwd: target, encoding: 'utf8', env: safeGitEnv(env), ...opts });
   const gitErr = (r) => firstLine(r.stderr || r.stdout || r.error?.message);
 
   const rp = git(['rev-parse', '--is-inside-work-tree']);
@@ -688,7 +698,7 @@ async function check(argv) {
   }
 
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
-  const git = (args, opts = {}) => spawnSync('git', args, { cwd: target, encoding: 'utf8', env, ...opts });
+  const git = (args, opts = {}) => spawnSync('git', safeGitArgs(args), { cwd: target, encoding: 'utf8', env: safeGitEnv(env), ...opts });
   let gitNote = null;
   const rp = git(['rev-parse', '--is-inside-work-tree']);
   if (rp.error) {

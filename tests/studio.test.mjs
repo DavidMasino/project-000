@@ -1410,11 +1410,13 @@ test('studio sync + delete: the request body is consumed first — 413 over the 
   assert.equal((await lateSync.done).status, 404);
 });
 
-// Fake codex: answers `--version` (Doctor probe) and writes $FAKE_REVIEW only to an explicit `-o <file>`.
+// Fake codex: answers `--version` (Doctor probe) and writes <base>/FAKE_REVIEW only to an explicit `-o <file>`. Disk-backed
+// on purpose: the Reviewer env is a strict allowlist, so a FAKE_REVIEW env var never reaches it.
 const CODEX_FAKE = `const fs = require('node:fs');
 const o = args.indexOf('-o');
 if (o === -1) { console.log('codex 0.0.0-fake'); process.exit(0); }
-fs.writeFileSync(args[o + 1], process.env.FAKE_REVIEW ?? '');`;
+const reviewFile = require('node:path').join(__dirname, '..', 'FAKE_REVIEW');
+fs.writeFileSync(args[o + 1], fs.existsSync(reviewFile) ? fs.readFileSync(reviewFile, 'utf8') : '');`;
 const PLAN_APPROVE = 'VERDICT: APPROVE\nPLAN_CORE_IDEA: The plan is sound.\nPLAN_BLIND_SPOTS: None\nPLAN_SCOPE_GAPS: None\nACCEPTANCE_CRITERIA:\n- First check\n- Second check\n- Third adversarial check\n';
 const PLAN_REVISE = 'VERDICT: REVISE\nPLAN_CORE_IDEA: Right idea, wrong seam.\nPLAN_BLIND_SPOTS: Dirty repo.\nPLAN_SCOPE_GAPS: Missing test.\nACCEPTANCE_CRITERIA:\n- First check\n- Second check\n- Third check\nBLOCKERS:\n1. [S1] The caller contract breaks.\n2. [S0] A write goes through a symlink.\n';
 
@@ -1447,7 +1449,7 @@ test('studio plan review: verdict and saved card are tracked separately; the sum
   assert.deepEqual([s1.project.hasBuilderBrief, s1.project.builderBriefBranch, s1.project.builderBriefTitle], [true, 'feat/plan', 'Ship the plan']);
 
   // 1) REVISE, saved: the job fails (exit 1) but the card IS saved.
-  env.FAKE_REVIEW = PLAN_REVISE;
+  fs.writeFileSync(path.join(base, 'FAKE_REVIEW'), PLAN_REVISE);
   const r1 = await review();
   assert.equal(r1.status, 202, JSON.stringify(r1.json));
   assert.deepEqual([r1.json.job.mode, r1.json.job.branch, r1.json.job.pr], ['plan-review', 'feat/plan', false]);
@@ -1459,7 +1461,7 @@ test('studio plan review: verdict and saved card are tracked separately; the sum
   assert.deepEqual(loadMatchingAcceptanceRubric(repo, 'feat/plan', hash), [], 'runner agrees: a REVISE card yields no rubric');
 
   // 2) APPROVE, saved: eligible, and the runner loads exactly that rubric for the same branch + bytes.
-  env.FAKE_REVIEW = PLAN_APPROVE;
+  fs.writeFileSync(path.join(base, 'FAKE_REVIEW'), PLAN_APPROVE);
   assert.equal((await review()).status, 202);
   const j2 = await waitJob(call, id);
   assert.deepEqual([j2.status, j2.planVerdict, j2.planSaved], ['done', 'APPROVE', true], j2.logTail.join('\n'));
@@ -1510,7 +1512,7 @@ test('studio plan review: an APPROVE that could not be saved is reported as "not
   const base = tmp();
   const env = studioEnv(base);
   env.PROJECT000_CODEX_BIN = fake(path.join(base, 'bins'), 'codex-plan', CODEX_FAKE);
-  env.FAKE_REVIEW = PLAN_APPROVE;
+  fs.writeFileSync(path.join(base, 'FAKE_REVIEW'), PLAN_APPROVE);
   const { repo, g } = makeProject(base, env);
   fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/unsaved\n---\n# Plan\nDo it.\n');
   fs.writeFileSync(path.join(repo, '.gitignore'), '.env\n.env.*\n'); // .handoff/ is no longer ignored → the CLI refuses to save
@@ -2546,7 +2548,7 @@ test('studio safety: launch reserves exclusion before slow branch check, refuses
   fs.mkdirSync(slowBin);
   const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() || '/usr/bin/git';
   fake(slowBin, 'git', `const { spawnSync } = require('node:child_process');
-if (args[0] === 'check-ref-format') {
+if (args.includes('check-ref-format')) {
   const cell = new Int32Array(new SharedArrayBuffer(4));
   Atomics.wait(cell, 0, 0, 260);
 }

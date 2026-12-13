@@ -163,8 +163,8 @@ test('[target-dir]: PASS on fresh project, WARN on empty dir, refuses symlink', 
 
   const fresh = JSON.parse(doctor([project, '--json'], env).stdout);
   assert.equal(byId(fresh, 'project').status, 'PASS', byId(fresh, 'project').detail);
-  // Proves `check` hit the PATH-shadowed fake git, not the real one.
-  assert.match(fs.readFileSync(env.P000_FAKE_GIT_LOG, 'utf8'), /^rev-parse --is-inside-work-tree$/m);
+  // Proves `check` hit the PATH-shadowed fake git (with fsmonitor hardened), not the real one.
+  assert.match(fs.readFileSync(env.P000_FAKE_GIT_LOG, 'utf8'), /^-c core\.fsmonitor=false rev-parse --is-inside-work-tree$/m);
 
   const empty = path.join(base, 'empty');
   fs.mkdirSync(empty);
