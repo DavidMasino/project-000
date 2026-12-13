@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runDoctorChecks, FIXES, detectClaudeAuthExpiry } from '../lib/doctor.mjs';
+import { runDoctorChecks, runDoctorChecksAsync, FIXES, detectClaudeAuthExpiry } from '../lib/doctor.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -210,4 +210,110 @@ test('invalid arguments → exit 1 with ERROR', () => {
   const two = doctor(['a', 'b'], env);
   assert.equal(two.status, 1);
   assert.match(two.stderr, /ERROR {2}doctor takes at most one \[target-dir\]/);
+});
+
+test('runDoctorChecksAsync: identical report to runDoctorChecks (ids, order, statuses, details, fixes, env, osUpdate) for every tool combination', async () => {
+  const dir = tmp();
+  const warnClaude = fake(dir, 'claude', `console.log('1.2.3 (Claude Code fake)');
+process.stderr.write('Note: your sign-in can end before long (valid until 2026-12-20). Run claude auth login to renew.\\n');`);
+  const notExec = path.join(dir, 'srt-not-exec');
+  fs.writeFileSync(notExec, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+  const failing = fake(dir, 'codex-broken', 'process.exit(3);');
+  const combos = [
+    {},
+    { gh: false, claude: false, codex: false, srt: false },
+    { gh: 'installed-not-logged-in' },
+    { git: false },
+    { extra: { PROJECT000_MODEL_BUILD: 'build-model-x', PROJECT000_MODEL_REVIEW: 'review-model-y\nsecond line' } },
+    { extra: { PROJECT000_CLAUDE_BIN: warnClaude } },
+    { extra: { PROJECT000_SRT_BIN: notExec } },
+    { extra: { PROJECT000_SRT_BIN: dir } },
+    { extra: { PROJECT000_CODEX_BIN: failing } },
+  ];
+  for (const opts of combos) {
+    const env = fakeEnv(opts);
+    const sync = runDoctorChecks({ env });
+    const asyncReport = await runDoctorChecksAsync({ env });
+    assert.deepEqual(asyncReport, sync, JSON.stringify(opts));
+  }
+  const env = fakeEnv();
+  assert.deepEqual(await runDoctorChecksAsync({ env, nodeVersion: '20.11.0' }), runDoctorChecks({ env, nodeVersion: '20.11.0' }));
+  assert.equal((await runDoctorChecksAsync({ env, nodeVersion: '20.11.0' })).ok, false);
+  const withAuth = await runDoctorChecksAsync({ env: fakeEnv({ extra: { PROJECT000_CLAUDE_BIN: warnClaude } }) });
+  assert.deepEqual(withAuth.checks.map((c) => c.id), ['node', 'git', 'gh', 'claude', 'claude_auth', 'codex', 'srt'], 'same ordering as the sync doctor');
+
+  // [target-dir]: the project check and the OS-update block match too (fresh project PASS, empty dir WARN).
+  const base = tmp();
+  const project = path.join(base, 'fresh');
+  const init = spawnSync(NODE, [CLI, 'init', project, '--name', 'Doctor Async'], { encoding: 'utf8', env });
+  assert.equal(init.status, 0, init.stderr);
+  const empty = path.join(base, 'empty');
+  fs.mkdirSync(empty);
+  for (const targetDir of [project, empty]) {
+    const asyncReport = await runDoctorChecksAsync({ env, targetDir });
+    assert.deepEqual(asyncReport, runDoctorChecks({ env, targetDir }), targetDir);
+    assert.deepEqual(asyncReport.checks.map((c) => c.id), ['node', 'git', 'gh', 'claude', 'codex', 'srt', 'project']);
+  }
+  assert.equal(byId(await runDoctorChecksAsync({ env, targetDir: project }), 'project').status, 'PASS');
+  assert.equal(byId(await runDoctorChecksAsync({ env, targetDir: empty }), 'project').status, 'WARN');
+});
+
+test('runDoctorChecksAsync: probes run in parallel and never block the event loop; a hung tool is killed at the timeout', async () => {
+  const dir = tmp();
+  const DELAY = 400;
+  const slow = (name, out) => fake(dir, name, `setTimeout(() => { console.log(${JSON.stringify(out)}); process.exit(0); }, ${DELAY});`);
+  const env = fakeEnv({
+    extra: {
+      PROJECT000_GIT_BIN: slow('git-slow', 'git version 9.9.9-slow'),
+      PROJECT000_GH_BIN: slow('gh-slow', 'gh version 9.9.9-slow'),
+      PROJECT000_CLAUDE_BIN: slow('claude-slow', '1.2.3 (slow)'),
+      PROJECT000_CODEX_BIN: slow('codex-slow', 'codex 0.0.1-slow'),
+    },
+  });
+  // 5 probes × 400 ms (git, gh --version, gh auth status, claude, codex): ≥ 2000 ms if run one after another.
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 10);
+  const t0 = performance.now();
+  const report = await runDoctorChecksAsync({ env });
+  const elapsed = performance.now() - t0;
+  clearInterval(timer);
+  assert.deepEqual(report.checks.map((c) => [c.id, c.status]), [['node', 'PASS'], ['git', 'PASS'], ['gh', 'PASS'], ['claude', 'PASS'], ['codex', 'PASS'], ['srt', srtSupported ? 'PASS' : 'WARN']]);
+  assert.equal(byId(report, 'git').detail, 'git version 9.9.9-slow');
+  assert.ok(elapsed >= DELAY * 2 - 50, `gh --version then gh auth status are sequential (${elapsed.toFixed(0)} ms)`);
+  assert.ok(elapsed < DELAY * 5 - 300, `probes overlapped: ${elapsed.toFixed(0)} ms is well under the ${DELAY * 5} ms serial time`);
+  assert.ok(ticks >= 20, `the event loop kept turning while tools were probed (${ticks} timer ticks)`);
+
+  // PATH lookups honor the injected env.PATH with zero spawns: a bare `srt` found only via env.PATH is PASS.
+  if (srtSupported) {
+    const bins = path.join(tmp(), 'only-here');
+    fs.mkdirSync(bins);
+    fake(bins, 'srt', 'process.exit(0);');
+    const viaPath = fakeEnv();
+    delete viaPath.PROJECT000_SRT_BIN;
+    viaPath.PATH = `${bins}${path.delimiter}${viaPath.PATH}`;
+    assert.equal(byId(await runDoctorChecksAsync({ env: viaPath }), 'srt').status, 'PASS');
+    const noPath = { ...viaPath, PATH: tmp() };
+    assert.equal(byId(await runDoctorChecksAsync({ env: noPath }), 'srt').status, 'WARN');
+  }
+
+  // A tool that never answers is killed (whole process group) at the 5 s probe timeout and reported, not awaited forever.
+  const pidFile = path.join(dir, 'hung.pid');
+  const hung = fake(dir, 'codex-hung', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); setTimeout(() => {}, 120000);`);
+  const t1 = performance.now();
+  const stuck = await runDoctorChecksAsync({ env: fakeEnv({ extra: { PROJECT000_CODEX_BIN: hung } }) });
+  const waited = performance.now() - t1;
+  assert.deepEqual([byId(stuck, 'codex').status, byId(stuck, 'codex').detail], ['WARN', `not working: ${hung} (ETIMEDOUT)`]);
+  assert.equal(stuck.ok, true, 'an optional tool hanging never fails the required checks');
+  assert.ok(waited >= 4500 && waited < 9000, `bounded by the probe timeout (${waited.toFixed(0)} ms)`);
+  const hungPid = Number(fs.readFileSync(pidFile, 'utf8'));
+  let alive = true;
+  for (let i = 0; i < 40 && alive; i++) {
+    try {
+      process.kill(hungPid, 0);
+      await new Promise((r) => setTimeout(r, 25));
+    } catch (err) {
+      alive = err.code !== 'ESRCH';
+    }
+  }
+  assert.equal(alive, false, 'the hung probe (which ignores SIGTERM) was SIGKILLed');
 });

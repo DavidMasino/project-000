@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { isSensitivePath, readRegistry, writeRegistry, hasRealAgentsMd, scanProjects, isProject000AgentsMd } from '../lib/registry.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isSensitivePath, readRegistry, writeRegistry, withRegistryLock, mutateRegistry, hasRealAgentsMd, scanProjects, isProject000AgentsMd } from '../lib/registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -384,4 +384,284 @@ test('end-to-end: register --scan → upgrade --all --dry-run → upgrade --all 
 
   r = cli(['register', '--list', '--json'], env);
   assert.deepEqual(JSON.parse(r.stdout).projects.map((p) => p.status), ['up-to-date', 'up-to-date']);
+});
+
+// ───────── Shared registry: lock + atomic write + read-modify-write under the lock (PR-B2) ─────────
+
+function markerRepo(parent, name) {
+  const d = path.join(parent, name);
+  fs.mkdirSync(d);
+  fs.writeFileSync(path.join(d, 'AGENTS.md'), '# Rules\n\n**OS Version:** v2.2\n');
+  return real(d);
+}
+
+test('registry concurrency: parallel CLI registers + in-process mutations (Studio path) never lose an update', async () => {
+  const base = tmp();
+  const cfgDir = tmp();
+  const config = path.join(cfgDir, 'studio-projects.json');
+  const env = envFor(config);
+  const seed = markerRepo(base, 'seed');
+  writeRegistry(config, [seed]);
+  const cliRepos = Array.from({ length: 8 }, (_, i) => markerRepo(base, `cli-${i}`));
+  const studioRepos = Array.from({ length: 12 }, (_, i) => markerRepo(base, `studio-${i}`));
+
+  // 8 CLI processes race each other (each does read → modify → write) while this process mutates in a loop.
+  const procs = cliRepos.map((repo) => new Promise((resolve) => {
+    const child = spawn(NODE, [CLI, 'register', repo], { env, cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('close', (code) => resolve({ repo, code, err }));
+  }));
+  for (const repo of studioRepos) {
+    mutateRegistry(config, (existing) => [...existing, repo]);
+    await new Promise((r) => setTimeout(r, 5)); // let the CLI children interleave
+  }
+  mutateRegistry(config, (existing) => existing.filter((p) => p !== studioRepos[0])); // a Studio-style DELETE in the mix
+  const results = await Promise.all(procs);
+  for (const res of results) assert.equal(res.code, 0, `${res.repo}: ${res.err}`);
+
+  const final = projectsIn(config);
+  assert.equal(new Set(final).size, final.length, 'no duplicates');
+  assert.deepEqual([...final].sort(), [seed, ...cliRepos, ...studioRepos.slice(1)].sort(), 'every registration survived; only the deleted entry is gone');
+  assert.deepEqual(fs.readdirSync(cfgDir), ['studio-projects.json'], 'no lock, temp, or stale files left behind');
+  assert.equal(fs.statSync(config).mode & 0o777, 0o600);
+});
+
+test('mutateRegistry: fail-closed on malformed / symlinked registries, no-op mutators write nothing, errors release the lock', () => {
+  const dir = tmp();
+  const config = path.join(dir, 'reg.json');
+  const a = '/x/a';
+
+  // Missing file → mutator sees []; null / undefined → no write at all.
+  assert.deepEqual(mutateRegistry(config, (existing) => { assert.deepEqual(existing, []); return null; }), []);
+  assert.equal(fs.existsSync(config), false, 'a no-op never creates the registry');
+  assert.deepEqual(mutateRegistry(config, () => [a]), [a]);
+  assert.deepEqual(projectsIn(config), [a]);
+  const before = fs.statSync(config);
+  assert.deepEqual(mutateRegistry(config, () => undefined), [a], 'returns the existing list on a no-op');
+  assert.equal(fs.statSync(config).ino, before.ino, 'no-op: the file was not replaced');
+  mutateRegistry(config, (existing) => [...existing, '/x/b']);
+  assert.notEqual(fs.statSync(config).ino, before.ino, 'a real change is an atomic replace (temp file + rename), never an in-place truncate');
+  assert.deepEqual(projectsIn(config), [a, '/x/b']);
+
+  // A throwing mutator leaves the registry untouched and the lock released.
+  assert.throws(() => mutateRegistry(config, () => { throw new Error('boom'); }), /boom/);
+  assert.deepEqual(projectsIn(config), [a, '/x/b']);
+  assert.deepEqual(fs.readdirSync(dir), ['reg.json']);
+
+  // Malformed JSON: the mutator is never called and the bytes are never replaced with an empty list.
+  fs.writeFileSync(config, '{"projects": [');
+  let called = false;
+  assert.throws(() => mutateRegistry(config, () => { called = true; return []; }), /not valid JSON/);
+  assert.equal(called, false);
+  assert.equal(fs.readFileSync(config, 'utf8'), '{"projects": [');
+  assert.deepEqual(fs.readdirSync(dir), ['reg.json'], 'lock released after the failure');
+  const env = envFor(config);
+  const repo = markerRepo(tmp(), 'alpha');
+  for (const args of [[repo], ['--remove', repo], ['--scan', path.dirname(repo)]]) {
+    const r = cli(['register', ...args], env);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /not valid JSON/);
+  }
+  assert.equal(fs.readFileSync(config, 'utf8'), '{"projects": [', 'the CLI never wipes a malformed registry either');
+
+  // Symlinked registry and secret-shaped paths are refused by the lock path as well.
+  const target = path.join(tmp(), 'real.json');
+  fs.writeFileSync(target, '{"projects":["/keep"]}\n');
+  const link = path.join(tmp(), 'link.json');
+  fs.symlinkSync(target, link);
+  assert.throws(() => mutateRegistry(link, () => []), /not a regular file/);
+  assert.equal(fs.readFileSync(target, 'utf8'), '{"projects":["/keep"]}\n');
+  assert.throws(() => withRegistryLock(path.join(tmp(), '.env'), () => 1), /protected secret file/);
+  const realDir = tmp();
+  const linkDir = path.join(tmp(), 'linkdir');
+  fs.symlinkSync(realDir, linkDir);
+  assert.throws(() => withRegistryLock(path.join(linkDir, 'reg.json'), () => 1), /symlinked ancestor/);
+  assert.deepEqual(fs.readdirSync(realDir), [], 'no lock file was created through the symlinked dir');
+});
+
+test('withRegistryLock: exclusive, times out on a live holder, recovers stale locks (dead PID or too old), never follows a symlinked lock', () => {
+  const dir = tmp();
+  const config = path.join(dir, 'reg.json');
+  const lock = `${config}.lock`;
+
+  // While held: the lock file names this PID, and a nested attempt times out with a clear message.
+  const out = withRegistryLock(config, () => {
+    assert.match(fs.readFileSync(lock, 'utf8'), new RegExp(`^${process.pid}\\n\\d+\\n[0-9a-f]{24}\\n$`));
+    assert.equal(fs.statSync(lock).mode & 0o777, 0o600);
+    const t0 = Date.now();
+    assert.throws(() => withRegistryLock(config, () => 'never', { timeoutMs: 150 }), /timed out after 150ms waiting for the studio registry lock/);
+    assert.ok(Date.now() - t0 >= 140, 'waited for the bounded retry window');
+    return 'done';
+  });
+  assert.equal(out, 'done');
+  assert.equal(fs.existsSync(lock), false, 'released');
+
+  // A lock held by another LIVE process (fresh) is respected: bounded wait, then a clear error; the lock is not stolen.
+  fs.writeFileSync(lock, `${process.ppid}\n${Date.now()}\n`);
+  assert.throws(() => withRegistryLock(config, () => 1, { timeoutMs: 120 }), /timed out/);
+  assert.equal(fs.existsSync(lock), true, 'a live holder keeps its lock');
+
+  // Dead PID → stale → recovered immediately.
+  const dead = spawnSync(NODE, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+  fs.writeFileSync(lock, `${Number(dead.stdout.trim())}\n${Date.now()}\n`);
+  assert.equal(withRegistryLock(config, () => 'recovered', { timeoutMs: 500 }), 'recovered');
+  assert.equal(fs.existsSync(lock), false);
+
+  // A LIVE PID lock is NEVER stolen solely on clock age (even > staleMs), preventing displaced live writers.
+  // An empty (half-written) FRESH lock is not stolen, while an empty lock older than staleMs IS recovered.
+  fs.writeFileSync(lock, `${process.ppid}\n1\nlive-old-token\n`);
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, past, past);
+  assert.throws(() => withRegistryLock(config, () => 'never', { timeoutMs: 120, staleMs: 30_000 }), /timed out/);
+  assert.equal(fs.readFileSync(lock, 'utf8').split('\n')[2], 'live-old-token', 'live PID lock kept even past staleMs');
+  fs.writeFileSync(lock, '');
+  assert.throws(() => withRegistryLock(config, () => 1, { timeoutMs: 100 }), /timed out/);
+  fs.utimesSync(lock, past, past);
+  assert.equal(withRegistryLock(config, () => 'old empty lock recovered', { timeoutMs: 500, staleMs: 30_000 }), 'old empty lock recovered');
+
+  // A symlink planted at the lock path is refused (fail closed) and its target is never touched.
+  const victim = path.join(tmp(), 'victim.txt');
+  fs.writeFileSync(victim, 'keep\n');
+  fs.symlinkSync(victim, lock);
+  assert.throws(() => withRegistryLock(config, () => 1, { timeoutMs: 100 }), /lock is not a regular file/);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep\n');
+  fs.unlinkSync(lock);
+  assert.deepEqual(fs.readdirSync(dir), [], 'nothing left behind');
+
+  // writeRegistry alone is atomic too: a pre-existing symlink / directory at the target is refused, temp files are cleaned up.
+  fs.mkdirSync(config);
+  assert.throws(() => writeRegistry(config, ['/x']), /not a regular file/);
+  fs.rmdirSync(config);
+  writeRegistry(config, ['/x']);
+  assert.deepEqual(readRegistry(config), ['/x']);
+  assert.deepEqual(fs.readdirSync(dir), ['reg.json']);
+});
+
+test('readRegistry / mutateRegistry: valid JSON with a damaged structure fails closed — the mutator never runs and the original bytes survive', () => {
+  const dir = tmp();
+  const config = path.join(dir, 'reg.json');
+  const repo = markerRepo(tmp(), 'alpha');
+  const env = envFor(config);
+  for (const [raw, re] of [
+    ['{"projects": {"a": "/x/a"}}', /invalid structure \(expected \{"projects": \[\.\.\.\]\}\)/],
+    ['{"project": ["/x/a"]}', /invalid structure/],
+    ['["/x/a"]', /invalid structure/],
+    ['null', /invalid structure/],
+    ['{"projects": ["/x/a", 7, "/x/b"]}', /projects\[1\] is not a path string/],
+    ['{"projects": ["/x/a", {"path": "/x/b"}]}', /projects\[1\] is not a path string/],
+    ['{"projects": ["/x/a", ""]}', /projects\[1\] is not a path string/],
+  ]) {
+    fs.writeFileSync(config, raw);
+    assert.throws(() => readRegistry(config), re, raw);
+    let called = false;
+    assert.throws(() => mutateRegistry(config, () => { called = true; return ['/x/new']; }), re, raw);
+    assert.equal(called, false, `mutator must not run for ${raw}`);
+    for (const args of [[repo], ['--remove', '/x/a'], ['--scan', path.dirname(repo)], ['--list']]) {
+      const r = cli(['register', ...args], env);
+      assert.equal(r.status, 1, `${raw} ${args.join(' ')}: ${r.stdout}`);
+      assert.match(r.stderr, /invalid structure/);
+    }
+    assert.equal(fs.readFileSync(config, 'utf8'), raw, 'the damaged registry is byte-for-byte untouched');
+    assert.deepEqual(fs.readdirSync(dir), ['reg.json'], 'lock + guard released, no temp files');
+  }
+  fs.writeFileSync(config, '{"projects": []}');
+  assert.deepEqual(readRegistry(config), [], 'an empty list is still a valid registry');
+});
+
+test('withRegistryLock: competing stale-lock recoveries stay mutually exclusive — crashed owners are recovered and no update is lost', async () => {
+  const dir = tmp();
+  const config = path.join(dir, 'reg.json');
+  const lock = `${config}.lock`;
+  const inside = path.join(dir, 'inside.marker');
+  const dead = Number(spawnSync(NODE, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
+
+  // A lock that is live by the time a waiter may recover is never removed.
+  fs.writeFileSync(lock, `${process.ppid}\n${Date.now()}\nlive-owner-token\n`);
+  assert.throws(() => withRegistryLock(config, () => 1, { timeoutMs: 120 }), /timed out/);
+  assert.equal(fs.readFileSync(lock, 'utf8').split('\n')[2], 'live-owner-token');
+  // An owner whose lock was recovered and re-acquired by someone else never releases the new owner's lock.
+  fs.rmSync(lock);
+  withRegistryLock(config, () => {
+    fs.writeFileSync(lock, `${process.ppid}\n${Date.now()}\nsomeone-else\n`); // simulates: broken as stale, then re-acquired
+  });
+  assert.equal(fs.readFileSync(lock, 'utf8').split('\n')[2], 'someone-else', 'release is by owner token, never by path');
+  fs.rmSync(lock);
+  // A held recovery guard blocks recovery (fail closed) instead of being stolen: the stale lock stays put.
+  fs.writeFileSync(lock, `${dead}\n${Date.now()}\n`);
+  fs.writeFileSync(`${lock}.recover`, `${process.ppid}\n${Date.now()}\n`);
+  assert.throws(() => withRegistryLock(config, () => 1, { timeoutMs: 120 }), /recovery guard: .*\.lock\.recover \(if no project000 process is running, delete this file by hand/);
+  assert.equal(fs.existsSync(lock), true, 'a lock is only ever removed under the guard');
+  fs.rmSync(`${lock}.recover`);
+
+  // 6 processes × 20 appends. Every 4th round a worker "crashes" while owning the lock (really acquired with O_EXCL,
+  // then abandoned under a dead PID), so the others race to recover the same stale lock again and again.
+  const script = `
+    import fs from 'node:fs';
+    import { mutateRegistry } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'lib', 'registry.mjs')).href)};
+    const [config, inside, id, dead] = process.argv.slice(1);
+    let overlaps = 0;
+    for (let i = 0; i < 20; i++) {
+      if (i % 4 === 1) {
+        try { fs.writeFileSync(config + '.lock', dead + '\\n' + Date.now() + '\\n', { flag: 'wx' }); } catch { /* someone holds it */ }
+      }
+      mutateRegistry(config, (cur) => {
+        try { fs.writeFileSync(inside, id, { flag: 'wx' }); } catch { overlaps++; }
+        const end = Date.now() + 2;
+        while (Date.now() < end); // hold the critical section long enough for a second writer to show up
+        try { fs.rmSync(inside); } catch { overlaps++; }
+        return [...cur, '/w/' + id + '/' + i];
+      });
+    }
+    console.log(JSON.stringify({ overlaps }));
+  `;
+  fs.writeFileSync(lock, `${dead}\n${Date.now()}\n`); // start from a crashed owner too
+  const results = await Promise.all(Array.from({ length: 6 }, (_, w) => new Promise((resolve) => {
+    const child = spawn(NODE, ['--input-type=module', '-e', script, config, inside, String(w), String(dead)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('close', (code) => resolve({ code, out, err }));
+  })));
+  for (const r of results) {
+    assert.equal(r.code, 0, r.err);
+    assert.equal(JSON.parse(r.out).overlaps, 0, 'two writers were never inside the critical section together');
+  }
+  const final = readRegistry(config);
+  assert.equal(final.length, 120, 'zero lost updates');
+  assert.equal(new Set(final).size, 120);
+  assert.deepEqual(fs.readdirSync(dir), ['reg.json'], 'no lock, guard, or temp files left behind');
+});
+
+test('mutateRegistry: displaced writer cannot commit over a newer writer (fenced lock ownership)', () => {
+  const dir = tmp();
+  const config = path.join(dir, 'reg.json');
+  const lock = `${config}.lock`;
+  writeRegistry(config, ['/base']);
+
+  // Writer A begins a mutation; while A is mid-mutation, its lock is externally removed and Writer B acquires & commits [/base, /B].
+  // When A resumes and tries to commit [/base, /A], the fenced commit check MUST refuse and preserve [/base, /B].
+  assert.throws(() => {
+    mutateRegistry(config, (existing) => {
+      assert.deepEqual(existing, ['/base']);
+      // Simulate external displacement: A's lock removed, B takes lock and saves ['/base', '/B'].
+      fs.rmSync(lock);
+      mutateRegistry(config, (cur) => [...cur, '/B']);
+      return [...existing, '/A'];
+    });
+  }, /studio registry lock was lost before commit/);
+
+  assert.deepEqual(readRegistry(config), ['/base', '/B'], 'displaced writer A did not clobber writer B');
+  assert.deepEqual(fs.readdirSync(dir), ['reg.json'], 'no stray lock or temp files');
+});
+
+test('readRegistry / mutateRegistry: invalid UTF-8 bytes fail closed and stay untouched byte-for-byte', () => {
+  const dir = tmp();
+  const config = path.join(dir, 'reg.json');
+  const bad = Buffer.concat([Buffer.from('{"projects":["/ok/', 'utf8'), Buffer.from([0xff]), Buffer.from('"]}\n', 'utf8')]);
+  fs.writeFileSync(config, bad);
+  assert.throws(() => readRegistry(config), /not valid JSON/);
+  assert.throws(() => mutateRegistry(config, (cur) => [...cur, '/new']), /not valid JSON/);
+  assert.equal(Buffer.compare(fs.readFileSync(config), bad), 0, 'invalid UTF-8 registry preserved byte-for-byte');
 });
