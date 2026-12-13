@@ -35,7 +35,8 @@ const tmp = () => {
 const PRELUDE = (name) => `const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const STATE = process.env.MOCK_STATE;
+// The Reviewer (codex) runs with a strict allowlist env (MOCK_STATE stripped): fall back to <base>/state next to <base>/bin.
+const STATE = process.env.MOCK_STATE || path.join(__dirname, '..', 'state');
 const countFile = path.join(STATE, '${name}.count');
 const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
 fs.writeFileSync(countFile, String(n));
@@ -51,10 +52,12 @@ const CLAUDE_NEW_FILE = `fs.writeFileSync(path.join(process.cwd(), 'out-' + n + 
 // The nth codex call writes the nth reply (the last one repeats) to its -o verdict file and exits 0.
 const codexSays = (...replies) => `const v = ${JSON.stringify(replies)};
 fs.writeFileSync(args[args.indexOf('-o') + 1], v[Math.min(n, v.length) - 1] + '\\n');`;
-// Env-driven codex for plan-review: $FAKE_REVIEW → -o file, optional $FAKE_TAMPER edit, exit $FAKE_EXIT.
-const CODEX_ENV = `if (process.env.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
-fs.writeFileSync(args[args.indexOf('-o') + 1], process.env.FAKE_REVIEW ?? '');
-process.exit(Number(process.env.FAKE_EXIT ?? 0));`;
+// Disk-driven codex for plan-review (the Reviewer env is a strict allowlist, so FAKE_* env vars never reach it):
+// <state>/fake.json FAKE_REVIEW → -o file, optional FAKE_TAMPER edit, exit FAKE_EXIT.
+const CODEX_ENV = `const FAKE = JSON.parse(fs.readFileSync(path.join(STATE, 'fake.json'), 'utf8'));
+if (FAKE.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
+fs.writeFileSync(args[args.indexOf('-o') + 1], FAKE.FAKE_REVIEW ?? '');
+process.exit(Number(FAKE.FAKE_EXIT ?? 0));`;
 const GH = `console.log('https://github.com/example/repo/pull/' + n);`;
 const SRT_PASSTHROUGH = `if (args[0] !== '--settings') process.exit(97);
 const rest = args[2] === '--' ? args.slice(3) : args.slice(2);
@@ -138,7 +141,7 @@ function setup({ claude = CLAUDE_EDIT, codex = codexSays('VERDICT: PASS'), srt =
   const runs = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const digestFile = path.join(handoff, 'queue-last.md');
   return {
-    base, repo, brief, env, handoff, g, cli, cliWith, run, plan, writePlanBrief, setMock, queueDir, writeBriefs,
+    base, repo, brief, env, state, handoff, g, cli, cliWith, run, plan, writePlanBrief, setMock, queueDir, writeBriefs,
     count, stdinOf, argsOf, logFile, runs, digestFile,
   };
 }
@@ -559,8 +562,7 @@ test('e2e plan-review: refusal → PLAN_REVIEW_ERROR (policy issue); fixtures, m
   const s = setup({ codex: CODEX_ENV });
   s.writePlanBrief();
   const review = (text, extra = {}) => {
-    for (const k of ['FAKE_EXIT', 'FAKE_TAMPER']) delete s.env[k];
-    Object.assign(s.env, { FAKE_REVIEW: text }, extra);
+    fs.writeFileSync(path.join(s.state, 'fake.json'), JSON.stringify({ FAKE_REVIEW: text, ...extra }));
     return planJson(s);
   };
 

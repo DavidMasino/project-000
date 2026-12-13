@@ -10,10 +10,15 @@
       "/Users/**/.env.*",
       "**/.env",
       "**/.env.*",
+      "/home/**/.env",
+      "/home/**/.env.*",
       "~/.ssh",
       "~/.aws",
       "~/.config/gh",
       "~/.gnupg",
+      "~/.codex",
+      "~/.claude",
+      "~/.config/gcloud",
       "~/.npmrc",
       "~/.git-credentials",
       "~/.netrc",
@@ -23,7 +28,7 @@
     ],
     "allowRead": [],
     "allowWrite": [".", "/tmp", "/private/tmp"],
-    "denyWrite": [".env", "**/.env", "**/.env.*", ".git/hooks"]
+    "denyWrite": [".env", "**/.env", "**/.env.*", ".git/hooks", ".git/config"]
   },
   "allowAppleEvents": false
 }

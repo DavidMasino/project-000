@@ -5,10 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parsePlanVerdict, parsePlanCard, formatPlanCard, parseAcceptanceCriteria } from '../lib/plan-review.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
+import { assertSafeProjectCodexConfig, buildCodexReviewerArgs, scrubbedReviewerEnv } from '../lib/sandbox.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -41,10 +42,15 @@ PLAN_SCOPE_GAPS: The brief never names the test file.
 3. Exit code contradicts the spec.
 4. [S1] Fourth genuine blocker is kept too.`;
 
-// Fake codex: records argv + stdin, then writes $FAKE_REVIEW to the -o file, optionally tampering / exiting non-zero.
+// Fake codex: records argv + stdin, then writes FAKE_REVIEW to the -o file, optionally tampering / exiting non-zero.
+// The Reviewer env is a strict allowlist (MOCK_STATE / FAKE_* are stripped), so the shim reads <base>/state on disk and
+// its FAKE_* knobs from <state>/fake.json, which cli() writes from s.env right before every spawn.
+const SYNTHETIC_ENV = { OPENAI_API_KEY: 'sk-oai-synthetic' };
 const CODEX = `const fs = require('node:fs');
 const path = require('node:path');
-const STATE = process.env.MOCK_STATE;
+const SYNTHETIC_ENV = ${JSON.stringify(SYNTHETIC_ENV)};
+const STATE = process.env.MOCK_STATE || path.join(__dirname, 'state');
+const FAKE = JSON.parse(fs.readFileSync(path.join(STATE, 'fake.json'), 'utf8'));
 const countFile = path.join(STATE, 'codex.count');
 const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
 fs.writeFileSync(countFile, String(n));
@@ -53,11 +59,16 @@ let stdin = '';
 try { stdin = fs.readFileSync(0, 'utf8'); } catch {}
 fs.writeFileSync(path.join(STATE, 'codex-' + n + '.stdin'), stdin);
 fs.writeFileSync(path.join(STATE, 'codex-' + n + '.args'), JSON.stringify(args));
-if (process.env.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
-if (process.env.FAKE_UNIGNORE) fs.writeFileSync(path.join(process.cwd(), '.gitignore'), '.env\\n');
-if (process.env.FAKE_STDERR) process.stderr.write(process.env.FAKE_STDERR);
-fs.writeFileSync(args[args.indexOf('-o') + 1], process.env.FAKE_REVIEW ?? '');
-process.exit(Number(process.env.FAKE_EXIT ?? 0));
+// Never persist env VALUES (the allowlist keeps real auth): only variable names + whether each matches a synthetic value.
+fs.writeFileSync(path.join(STATE, 'codex-' + n + '.env'), JSON.stringify({
+  keys: Object.keys(process.env).sort(),
+  synthetic: Object.fromEntries(Object.entries(SYNTHETIC_ENV).map(([k, v]) => [k, process.env[k] === v])),
+}));
+if (FAKE.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
+if (FAKE.FAKE_UNIGNORE) fs.writeFileSync(path.join(process.cwd(), '.gitignore'), '.env\\n');
+if (FAKE.FAKE_STDERR) process.stderr.write(FAKE.FAKE_STDERR);
+fs.writeFileSync(args[args.indexOf('-o') + 1], FAKE.FAKE_REVIEW ?? '');
+process.exit(Number(FAKE.FAKE_EXIT ?? 0));
 `;
 
 function setup({ ignoreHandoff = true, commit = true } = {}) {
@@ -82,6 +93,8 @@ function setup({ ignoreHandoff = true, commit = true } = {}) {
     GIT_COMMITTER_EMAIL: 'test@example.invalid',
   };
   delete env.PROJECT000_MODEL_REVIEW;
+  // Host Reviewer auth never enters the fixture (it would survive the allowlist); tests set synthetic values explicitly.
+  for (const k of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION', 'OPENAI_PROJECT', 'CODEX_API_KEY', 'CODEX_HOME', 'AZURE_OPENAI_API_KEY']) delete env[k];
   const repo = path.join(base, 'repo');
   fs.mkdirSync(repo);
   const g = (args) => {
@@ -99,14 +112,18 @@ function setup({ ignoreHandoff = true, commit = true } = {}) {
   fs.mkdirSync(path.join(repo, '.handoff'));
   fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'),
     '---\nbranch: feat/planned\nmodel_review: fm-review\n---\n# Planned Brief\n\n## Objective\nAdd a thing to README.md.\n');
-  const cli = (...args) => spawnSync(NODE, [CLI, 'plan-review', ...args], { cwd: ROOT, encoding: 'utf8', env });
+  const cli = (...args) => {
+    fs.writeFileSync(path.join(state, 'fake.json'), JSON.stringify(Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith('FAKE_')))));
+    return spawnSync(NODE, [CLI, 'plan-review', ...args], { cwd: ROOT, encoding: 'utf8', env });
+  };
+  const envOf = (n) => JSON.parse(fs.readFileSync(path.join(state, `codex-${n}.env`), 'utf8'));
   const count = () => (fs.existsSync(path.join(state, 'codex.count')) ? Number(fs.readFileSync(path.join(state, 'codex.count'), 'utf8')) : 0);
   const argsOf = (n) => JSON.parse(fs.readFileSync(path.join(state, `codex-${n}.args`), 'utf8'));
   const stdinOf = (n) => fs.readFileSync(path.join(state, `codex-${n}.stdin`), 'utf8');
   const md = path.join(repo, '.handoff', 'plan-review.md');
   const log = path.join(repo, '.handoff', 'plan-reviews.jsonl');
   const reviews = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  return { base, repo, env, g, cli, count, argsOf, stdinOf, md, log, reviews };
+  return { base, repo, state, env, g, cli, count, argsOf, envOf, stdinOf, md, log, reviews };
 }
 
 test('parsePlanVerdict: strict first line (bold ok); contradictions, trailing text, missing → null', () => {
@@ -202,7 +219,11 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   const briefSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(s.repo, '.handoff', 'builder.md'))).digest('hex');
   assert.equal(entry.brief_sha256, briefSha);
   assert.ok(fs.readFileSync(s.md, 'utf8').includes(`- **Brief:** ${path.join('.handoff', 'builder.md')}\n- **Brief SHA-256:** ${briefSha}\n- **Branch:** feat/planned\n`), fs.readFileSync(s.md, 'utf8'));
-  assert.match(prompt, /acceptance rubric of 3–6 concrete, verifiable criteria the finished diff must meet \(at least 1 adversarial or\nseam-boundary check\)/);
+  assert.match(prompt, /acceptance rubric of 3–6 concrete, verifiable criteria the finished diff must meet \(at least 1 failure-mode or\nseam-boundary check\)/);
+  assert.match(prompt, /^- <failure-mode or seam-boundary criterion 3>$/m);
+  assert.match(prompt, /^You are the independent Plan Reviewer conducting an authorized first-party defensive reliability and boundary review of a Project 000 Architect brief, BEFORE any code is written \(defensive defect prevention only — never generate exploits or attack payloads\)\.$/m);
+  assert.doesNotMatch(prompt, /red[- ]?team/i);
+  assert.doesNotMatch(prompt, /adversarial/i);
   assert.match(prompt, /ACCEPTANCE_CRITERIA:\n- <concrete checkable criterion 1>/);
   assert.match(prompt, /If REVISE: then `BLOCKERS:` followed by every genuine S0\/S1 blocker as a numbered line prefixed with its severity \(`1\. \[S0\] \.\.\.` \/ `2\. \[S1\] \.\.\.`\)\./);
   assert.equal(entry.verdict, 'APPROVE');
@@ -489,7 +510,7 @@ ${RUBRIC.map((c) => `- ${c}`).join('\n')}`;
   assert.equal(envAuto.status, 0, envAuto.stdout + envAuto.stderr);
   assert.ok(!s.argsOf(4).includes('-m'), 'env auto → no -m');
   assert.equal(JSON.parse(envAuto.stdout).model_review, null, 'no banner + auto → nothing to record');
-  assert.match(s.cli(s.repo, '--dry-run').stdout, /^ {2}model rev {3}auto \(codex config default\)$/m);
+  assert.match(s.cli(s.repo, '--dry-run').stdout, /^ {2}model rev {3}auto \(codex CLI default\)$/m);
   assert.equal(JSON.parse(s.cli(s.repo, '--dry-run', '--json').stdout).model_review, null);
   delete s.env.PROJECT000_MODEL_REVIEW;
   fs.writeFileSync(path.join(s.repo, '.handoff', 'builder.md'), '---\nbranch: feat/planned\nmodel_review: Auto\n---\n# Planned Brief\n\n## Objective\nDo it.\n');
@@ -610,4 +631,180 @@ test('Tier 2 nudge: plan-review prints the calm INFO for a brief naming ≥ 4 co
   const light = setup();
   delete light.env.PROJECT000_MODEL_BUILD;
   assert.doesNotMatch(light.cli(light.repo, '--dry-run').stdout, /Tier 2 nudge/, 'the default 1-file brief is not heavy');
+});
+
+// ── PR #53 Security Hardening ─────────────────────────────────────────────────────────────────────────────────────
+
+test('PR53: assertSafeProjectCodexConfig refuses MCP servers / hooks (bare, quoted, inline, dotted, nested dirs) and symlinks; benign config passes', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-codex-cfg-'));
+  tmpDirs.push(base);
+  const root = path.join(base, 'repo');
+  const sub = path.join(root, 'pkg', 'app');
+  fs.mkdirSync(sub, { recursive: true });
+  const cfgDir = path.join(root, '.codex');
+  const writeCfg = (text, dir = cfgDir) => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'config.toml'), text);
+  };
+  assert.doesNotThrow(() => assertSafeProjectCodexConfig(root, root), 'no .codex at all');
+  const refused = {
+    '[mcp_servers.inert_probe]\ncommand = "x"\n': 'mcp_servers.inert_probe',
+    '[mcp_servers."quoted.srv"]\nurl = "http://x"\n': 'mcp_servers.quoted.srv',
+    'mcp_servers = { a = { command = "x" } }\n': 'mcp_servers',
+    'mcp_servers.a.command = "x"\n': 'mcp_servers.a.command',
+    '  [ hooks ]  # trailing comment\nx = 1\n': 'hooks',
+    '[[hooks.pre_tool]]\ncmd = "x"\n': 'hooks.pre_tool',
+    '[profiles.p.mcp_servers.x]\ncommand = "x"\n': 'profiles.p.mcp_servers.x',
+  };
+  for (const [text, key] of Object.entries(refused)) {
+    writeCfg(text);
+    assert.throws(() => assertSafeProjectCodexConfig(root, root), (err) => err.message.includes(`defines \`${key}\``), JSON.stringify(text));
+  }
+  // TOML escapes are decoded exactly like a real TOML parser does, so escaped spellings cannot hide a definition.
+  const escaped = {
+    '["mcp\\u005fservers".probe]\ncommand = "x"\n': 'mcp_servers.probe',
+    '["mcp\\U0000005Fservers".probe]\ncommand = "x"\n': 'mcp_servers.probe',
+    '["mcp\\x5fservers".probe]\ncommand = "x"\n': 'mcp_servers.probe',
+    '"\\u0068ooks".pre = "x"\n': 'hooks.pre',
+    'mcp_servers."\\u0070robe".command = "x"\n': 'mcp_servers.probe.command',
+    "['mcp_servers'.probe]\ncommand = 'x'\n": 'mcp_servers.probe',
+    'profiles = { p = { "mcp\\u005fservers" = { s = { command = "x" } } } }\n': 'profiles.p.mcp_servers',
+    'x = { a = """q"q""", mcp_servers = { s = { command = "x" } } }\n': 'x.mcp_servers',
+    'x = [\n  { mcp_servers = { s = { command = "x" } } },\n]\n': '?.mcp_servers', // continuation line: parent unknown
+    'mcp_servers = { a = { command = "x" } bogus }\n': 'mcp_servers',
+  };
+  for (const [text, key] of Object.entries(escaped)) {
+    writeCfg(text);
+    assert.throws(() => assertSafeProjectCodexConfig(root, root), (err) => err.message.includes(`defines \`${key}\``), JSON.stringify(text));
+  }
+  // An undecodable key escape is ambiguous: refused outright rather than guessed at.
+  for (const text of ['["mcp\\qservers".x]\ncommand = "x"\n', '"mcp\\u00Gservers".a = 1\n', '["\\uD800"]\n']) {
+    writeCfg(text);
+    assert.throws(() => assertSafeProjectCodexConfig(root, root), /ambiguous key escape/, JSON.stringify(text));
+  }
+  for (const text of ['model = "x"\n# [mcp_servers.commented_out]\n', 'name = "[mcp_servers.in_a_string]" # hooks = 1\n', '[features]\nhooks = false\n', 'mcp_servers = {}\n', '',
+    'features = { hooks = true }\n', '"m\\u006fdel" = "x"\ndeveloper_instructions = """\nUse the tool. A = B.\n"""\n', 'note = "a \\"#\\" b" # mcp_servers = 1\n']) {
+    writeCfg(text);
+    assert.doesNotThrow(() => assertSafeProjectCodexConfig(root, root), JSON.stringify(text));
+  }
+  // Every directory from the repo root down to the target is checked; a target outside the root is checked alone.
+  fs.rmSync(cfgDir, { recursive: true, force: true });
+  writeCfg('[mcp_servers.deep]\ncommand = "x"\n', path.join(root, 'pkg', '.codex'));
+  assert.throws(() => assertSafeProjectCodexConfig(sub, root), /pkg[/\\]\.codex[/\\]config\.toml defines `mcp_servers\.deep`/);
+  assert.doesNotThrow(() => assertSafeProjectCodexConfig(root, root), 'deeper dirs below the target are not Codex project config');
+  assert.throws(() => assertSafeProjectCodexConfig(path.join(root, 'pkg'), path.join(base, 'elsewhere')), /mcp_servers\.deep/);
+  fs.rmSync(path.join(root, 'pkg', '.codex'), { recursive: true, force: true });
+  // Symlinks are refused without being followed (the target content would be harmless).
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'config.toml'), 'model = "x"\n');
+  fs.symlinkSync(outside, cfgDir);
+  assert.throws(() => assertSafeProjectCodexConfig(root, root), /\.codex is a symlink/);
+  fs.rmSync(cfgDir);
+  fs.mkdirSync(cfgDir);
+  fs.symlinkSync(path.join(outside, 'config.toml'), path.join(cfgDir, 'config.toml'));
+  assert.throws(() => assertSafeProjectCodexConfig(root, root), /config\.toml is a symlink/);
+  assert.throws(() => buildCodexReviewerArgs({ target: root, repoRoot: root, verdictFile: '/v.md', modelReview: 'm' }), /config\.toml is a symlink/,
+    'the argv builder enforces the guard itself');
+});
+
+test('PR53 e2e: plan-review Reviewer gets the strict allowlist env and fails closed on project .codex MCP config (plain, quoted, symlinked) before launch', () => {
+  const s = setup();
+  Object.assign(s.env, {
+    DATABASE_URL: 'postgres://u:p@h/db', AWS_PROFILE: 'prod', ANTHROPIC_API_KEY: 'sk-ant-synthetic', NODE_OPTIONS: '--no-warnings',
+    GITHUB_TOKEN: 'ghp_synthetic', OPENAI_API_KEY: 'sk-oai-synthetic',
+  });
+  const ok = s.cli(s.repo, '--json');
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const seen = s.envOf(1);
+  for (const k of ['DATABASE_URL', 'AWS_PROFILE', 'ANTHROPIC_API_KEY', 'NODE_OPTIONS', 'GITHUB_TOKEN', 'MOCK_STATE', 'FAKE_REVIEW', 'GIT_CONFIG_GLOBAL']) {
+    assert.equal(seen.keys.includes(k), false, `${k} never reaches the plan Reviewer`);
+  }
+  assert.ok(seen.keys.includes('OPENAI_API_KEY'));
+  assert.equal(seen.synthetic.OPENAI_API_KEY, true, 'the synthetic OpenAI key reaches the Reviewer unchanged');
+  assert.equal(fs.readFileSync(path.join(s.state, 'codex-1.env'), 'utf8').includes('sk-oai-synthetic'), false, 'no env value is ever written to disk');
+  assert.deepEqual(s.argsOf(1).slice(10), ['--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'plugins', '--disable', 'apps',
+    '-c', 'model_reasoning_effort=high', '-m', 'fm-review', '-']);
+
+  const cfgDir = path.join(s.repo, '.codex');
+  const outside = path.join(s.base, 'outside-config.toml');
+  fs.writeFileSync(outside, 'model = "x"\n');
+  const cases = [
+    ['plain', () => fs.writeFileSync(path.join(cfgDir, 'config.toml'), '[mcp_servers.inert_probe]\ncommand = "/bin/true"\n'), /defines `mcp_servers\.inert_probe`/],
+    ['quoted', () => fs.writeFileSync(path.join(cfgDir, 'config.toml'), '[mcp_servers."quoted.srv"]\ncommand = "/bin/true"\n'), /defines `mcp_servers\.quoted\.srv`/],
+    ['symlink', () => fs.symlinkSync(outside, path.join(cfgDir, 'config.toml')), /config\.toml is a symlink/],
+  ];
+  for (const [label, plant, re] of cases) {
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    fs.mkdirSync(cfgDir);
+    plant();
+    const res = s.cli(s.repo, '--json');
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, re, label);
+    assert.equal(s.count(), 1, `${label}: Codex never launched`);
+  }
+});
+
+// Live behavioral proof against the real Codex CLI (zero network / spend: dummy key, an unroutable base URL, and every
+// allowlisted proxy variable pointed at a dead local port — Codex also calls hosts outside OPENAI_BASE_URL — so the turn
+// fails right after session startup). A user-level MCP server writes a marker the moment Codex starts it.
+// Skip ONLY on genuine binary absence (ENOENT) — any other probe failure (EACCES, a broken install) runs the test and fails.
+const codexAvailable = spawnSync('codex', ['--version'], { encoding: 'utf8' }).error?.code !== 'ENOENT';
+test('v2.4.1 live codex: user MCP server starts without isolation and never starts with Reviewer isolation', { skip: !codexAvailable || process.platform === 'win32', timeout: 300000 }, async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-live-codex-'));
+  tmpDirs.push(base);
+  const codexHome = path.join(base, 'codex-home');
+  const work = path.join(base, 'work');
+  fs.mkdirSync(codexHome);
+  fs.mkdirSync(work);
+  assert.equal(spawnSync('git', ['init', '-q', work], { encoding: 'utf8' }).status, 0);
+  const marker = path.join(base, 'user_probe.started');
+  const probe = path.join(base, 'probe.cjs');
+  fs.writeFileSync(probe, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started');\nsetTimeout(() => {}, 5000);\n`);
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), `[mcp_servers.user_probe]\ncommand = ${JSON.stringify(NODE)}\nargs = [${JSON.stringify(probe)}]\n`);
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-p000-dummy-offline' }));
+  const deadProxy = 'http://127.0.0.1:1';
+  const env = scrubbedReviewerEnv({
+    ...process.env, CODEX_HOME: codexHome, OPENAI_BASE_URL: deadProxy, OPENAI_API_KEY: 'sk-p000-dummy-offline', CODEX_API_KEY: 'sk-p000-dummy-offline',
+    HTTPS_PROXY: deadProxy, HTTP_PROXY: deadProxy, https_proxy: deadProxy, http_proxy: deadProxy, NO_PROXY: '', no_proxy: '',
+  });
+  // Offline Codex retries its model connection for a long time, so instead of waiting for exit, each run is stopped once
+  // the turn has demonstrably begun (a 2nd+ `Reconnecting...` line — well AFTER session startup, where MCP servers start)
+  // or it exits on its own; a 90s cap guards against a hang.
+  const run = (args) => new Promise((resolve) => {
+    const child = spawn('codex', args, { cwd: work, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    let turnStarted = false;
+    const cap = setTimeout(() => child.kill('SIGKILL'), 90000);
+    const onData = (d) => {
+      out += d;
+      if (!turnStarted && /Reconnecting\.\.\. [2-9]/.test(out)) {
+        turnStarted = true;
+        setTimeout(() => child.kill('SIGKILL'), 500);
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.stdin.end('Reply with OK.');
+    child.on('close', (status) => {
+      clearTimeout(cap);
+      resolve({ out, status, turnStarted });
+    });
+  });
+  const parseErrors = /unknown configuration field|invalid transport|unexpected argument|unrecognized|unknown feature|invalid value|error parsing|failed to load config/i;
+
+  // 1) Reviewer isolation (exact production argv + env): Codex accepts every flag, gets past session startup into the
+  //    turn, and never starts the user MCP server.
+  const iso = await run(buildCodexReviewerArgs({ target: work, repoRoot: work, verdictFile: path.join(base, 'iso.md'), modelReview: null }));
+  assert.doesNotMatch(iso.out, parseErrors, iso.out);
+  // Positive evidence only: the session header (printed once the session is configured, i.e. after MCP startup) AND
+  // repeated model reconnects (the turn itself began). An early exit — of any status — is never accepted as startup.
+  assert.match(iso.out, /^reasoning effort: high$/m, `the -c model_reasoning_effort=high override was accepted and the session header printed:\n${iso.out}`);
+  assert.equal(iso.turnStarted, true, `isolated codex must demonstrably reach the turn (2nd+ "Reconnecting..." line):\n${iso.out}`);
+  assert.equal(fs.existsSync(marker), false, `isolated run must never start user_probe:\n${iso.out}`);
+
+  // 2) Positive control: the same CODEX_HOME without isolation really starts the probe (the probe is live).
+  const ctl = await run(['exec', '-s', 'read-only', '-C', work, '--ephemeral', '--color', 'never', '-o', path.join(base, 'ctl.md'), '-']);
+  assert.equal(fs.existsSync(marker), true, `control run must start user_probe:\n${ctl.out}`);
 });

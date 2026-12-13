@@ -21,7 +21,8 @@ after(() => {
 const PRELUDE = (name) => `const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const STATE = process.env.MOCK_STATE;
+// The Reviewer (codex) runs with a strict allowlist env (MOCK_STATE stripped): fall back to <base>/state next to <base>/bin.
+const STATE = process.env.MOCK_STATE || path.join(__dirname, '..', 'state');
 const countFile = path.join(STATE, '${name}.count');
 const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
 fs.writeFileSync(countFile, String(n));
@@ -258,7 +259,7 @@ test('--dry-run prints the batch plan with model sources (flag > brief > env > d
   assert.match(c.stdout, /build opus \(default\) · review gpt-6\.3-astra \(default\)/);
   const d = s.cli('queue', s.repo, '--sandbox', 'none', '--model-review', 'Auto', '--dry-run');
   assert.equal(d.status, 0, d.stderr);
-  assert.match(d.stdout, /build opus \(default\) · review auto \(codex config default\)/);
+  assert.match(d.stdout, /build opus \(default\) · review auto \(codex CLI default\)/);
 
   assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
   assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
@@ -1013,4 +1014,117 @@ test('v2.4.0 A5: queue refuses to write a tracked or un-ignored .handoff/queue-l
   assert.match(r2.stderr, /^ERROR {2}logbook write failed: \.handoff\/runs\.jsonl is not gitignored/m);
   assert.match(r2.stderr, /^ERROR {2}digest write failed: \.handoff\/queue-last\.md is not gitignored/m);
   assert.equal(fs.existsSync(path.join(u.repo, '.handoff')), false, 'no un-ignored .handoff/ is ever created');
+});
+
+// ── PR #53 Security Hardening ─────────────────────────────────────────────────────────────────────────────────────
+
+test('PR53: queue --sandbox auto without srt refuses ANY selected test_cmd / --test-cmd (dry-run included) before brief #1 or any branch', { skip: process.platform === 'win32' }, () => {
+  const s = setup();
+  s.env.PROJECT000_SRT_BIN = path.join(s.base, 'missing-srt');
+  const marker = path.join(s.base, 'test-cmd.ran');
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': `---\ntest_cmd: touch '${marker}'\n---\n${brief('B')}` });
+  const refuse = /^ERROR {2}--sandbox auto fell back to none \(srt binary not found: .*missing-srt\) and refuses to run test_cmd \/ --test-cmd unsandboxed on the host for: b\.md — install srt, or pass --sandbox none to opt in explicitly\.$/m;
+  for (const extra of [['--sandbox', 'auto'], [], ['--sandbox', 'auto', '--dry-run'], ['--dry-run']]) {
+    const r = s.cli('queue', s.repo, ...extra);
+    assert.equal(r.status, 1, `${extra.join(' ')}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, refuse, extra.join(' '));
+  }
+  // No brief test_cmd, but a CLI --test-cmd default applies to every brief.
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const cliTc = s.cli('queue', s.repo, '--sandbox', 'auto', '--test-cmd', `touch '${marker}'`);
+  assert.equal(cliTc.status, 1, cliTc.stdout + cliTc.stderr);
+  assert.match(cliTc.stderr, /refuses to run test_cmd \/ --test-cmd unsandboxed on the host for: a\.md, b\.md/);
+  assert.equal(s.count('claude') + s.count('codex'), 0, 'no Builder ever ran');
+  assert.equal(fs.existsSync(marker), false, 'test cmd never ran on host');
+  assert.equal(s.g(['branch', '--list', 'feat/*']), '', 'no branch created');
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(fs.existsSync(s.digestFile), false);
+  // Control: no test cmd anywhere → `auto` still degrades to `none` as before; explicit `none` + test cmd is allowed.
+  assert.equal(s.cli('queue', s.repo, '--sandbox', 'auto', '--dry-run').status, 0);
+  const none = s.cli('queue', s.repo, '--sandbox', 'none', '--test-cmd', `touch '${marker}'`, '--dry-run');
+  assert.equal(none.status, 0, none.stdout + none.stderr);
+});
+
+test('PR53: queue hard-stops on BUILDER_GIT_TAMPER — no stash (even with --on-fail stash), no digest check-ignore, zero further git, brief #2 never runs', { skip: process.platform === 'win32' }, () => {
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-queue-gitlog-'));
+  tmpDirs.push(logDir);
+  const log = path.join(logDir, 'git-calls.log');
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realGit, 'real git found on PATH');
+  fs.writeFileSync(path.join(logDir, 'git'), `#!${NODE}
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(logDir, 'package.json'), '{"type":"commonjs"}\n');
+  const s = setup({
+    remote: true,
+    claude: `${BODIES.claudeNewFile}
+fs.appendFileSync('.git/config', '\\n[alias]\\n\\tinjected = status\\n');
+fs.appendFileSync(${JSON.stringify(log)}, '"BUILDER_DONE"\\n');`,
+  });
+  s.env.PATH = `${logDir}${path.delimiter}${s.env.PATH}`;
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--on-fail', 'stash');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /^FAIL {4}BUILDER_GIT_TAMPER: \.git config\/hooks changed during the Builder step$/m);
+  assert.match(res.stderr, /^ERROR {2}queue stopped at a\.md: BUILDER_GIT_TAMPER: .* — no stash, digest, or further git commands were run against the compromised repo\.$/m);
+  assert.equal(s.count('claude'), 1, 'brief #2 never runs');
+  assert.equal(s.count('codex') + s.count('gh'), 0);
+  const lines = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const after = lines.slice(lines.lastIndexOf('BUILDER_DONE') + 1);
+  const expectedTamperCalls = [
+    ['-c', 'core.fsmonitor=false', 'rev-parse', '--git-dir'],
+    ['-c', 'core.fsmonitor=false', 'rev-parse', '--git-common-dir'],
+    ['-c', 'core.fsmonitor=false', 'config', '--path', '--get', 'core.hooksPath'],
+  ];
+  assert.deepEqual(after, expectedTamperCalls,
+    'only the hardened tamper detection ran — no stash, check-ignore, or checkout');
+  assert.equal(fs.existsSync(s.digestFile), false, 'no digest written');
+  assert.equal(fs.existsSync(s.logFile), false, 'no logbook written');
+  assert.equal(s.g(['stash', 'list']), '', 'WIP never stashed');
+  assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'feat/queue-a', 'left exactly where it stopped');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], 'briefs not moved');
+  assert.ok(HARD_STOP_VERDICTS.has('BUILDER_GIT_TAMPER'));
+});
+
+test('PR53: queue treats an unverifiable PRE-Builder Git fingerprint as BUILDER_GIT_TAMPER — no digest check-ignore, no stash, zero further git', { skip: process.platform === 'win32' }, () => {
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-queue-gitlog-'));
+  tmpDirs.push(logDir);
+  const log = path.join(logDir, 'git-calls.log');
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realGit, 'real git found on PATH');
+  fs.writeFileSync(path.join(logDir, 'git'), `#!${NODE}
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(logDir, 'package.json'), '{"type":"commonjs"}\n');
+  const s = setup({ remote: true });
+  // core.hooksPath beneath a symlinked ancestor: the fingerprint refuses to walk it, so it cannot even be taken.
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-queue-outside-hooks-'));
+  tmpDirs.push(outside);
+  fs.mkdirSync(path.join(outside, 'hooks'));
+  fs.symlinkSync(outside, path.join(s.repo, '.githooks'));
+  s.g(['add', '.githooks']);
+  s.g(['commit', '-qm', 'hooks link']);
+  s.g(['push', '-q', 'origin', 'main']); // keep main == origin/main so the --pr base guard passes
+  s.g(['config', 'core.hooksPath', '.githooks/hooks']);
+  s.env.PATH = `${logDir}${path.delimiter}${s.env.PATH}`;
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--on-fail', 'stash');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /^FAIL {4}BUILDER_GIT_TAMPER: could not fingerprint Git config\/hooks before the Builder runs: .*is a symlink$/m);
+  assert.match(res.stderr, /^ERROR {2}queue stopped at a\.md: BUILDER_GIT_TAMPER: .* — no stash, digest, or further git commands were run against the compromised repo\.$/m);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0, 'no Builder, Reviewer, or PR');
+  const lines = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.slice(-3), [
+    ['-c', 'core.fsmonitor=false', 'rev-parse', '--git-dir'],
+    ['-c', 'core.fsmonitor=false', 'rev-parse', '--git-common-dir'],
+    ['-c', 'core.fsmonitor=false', 'config', '--path', '--get', 'core.hooksPath'],
+  ],
+    'the failed fingerprint is the last host git activity — no check-ignore, stash, or checkout after it');
+  assert.equal(fs.existsSync(s.digestFile), false, 'no digest written');
+  assert.equal(fs.existsSync(s.logFile), false, 'no logbook written');
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], 'briefs not moved');
 });
