@@ -112,6 +112,16 @@ test('deriveSlug strips "Project Workbook" suffix and sanitizes', () => {
   assert.equal(deriveSlug('# Project Workbook', '!!!'), 'Project');
 });
 
+test('deriveSlug strips a separated "Project Encyclopedia" suffix but never an unseparated one', () => {
+  assert.equal(deriveSlug('# Demo Lab — Project Encyclopedia\n', 'x'), 'Demo_Lab');
+  assert.equal(deriveSlug('# Demo Lab – Project Encyclopedia', 'x'), 'Demo_Lab');
+  assert.equal(deriveSlug('# Demo Lab - Project Encyclopedia', 'x'), 'Demo_Lab');
+  assert.equal(deriveSlug('# Demo Lab — Project Workbook', 'x'), 'Demo_Lab');
+  // No separator: an ordinary title, kept verbatim, so it never collides with "# Demo Lab".
+  assert.equal(deriveSlug('# Demo Lab Project Encyclopedia', 'x'), 'Demo_Lab_Project_Encyclopedia');
+  assert.notEqual(deriveSlug('# Demo Lab Project Encyclopedia', 'x'), deriveSlug('# Demo Lab', 'x'));
+});
+
 // 2. escapeXml, parseInline, parseMarkdown
 test('escapeXml escapes markup and strips illegal XML control characters', () => {
   assert.equal(escapeXml(`<script>&"'`), '&lt;script&gt;&amp;&quot;&apos;');
@@ -223,7 +233,7 @@ test('buildDocx light edition matches Word Premium Style v3.1', () => {
     'w:top="1247" w:right="1247" w:bottom="1247" w:left="1247"',
     '<w:footerReference w:type="default" r:id="rId3"/>',
     'w:ascii="Georgia"', 'w:ascii="Aptos"', 'w:ascii="Courier New"',
-    'DEMO LAB · PROJECT WORKBOOK', '<w:sz w:val="56"/>', 'w:sz="8" w:space="8" w:color="3B82F6"', // eyebrow + title + accent rule
+    'DEMO LAB · PROJECT ENCYCLOPEDIA', '<w:sz w:val="56"/>', 'w:sz="8" w:space="8" w:color="3B82F6"', // eyebrow + title + accent rule
     'w:fill="EFF6FF"', '<w:left w:val="single" w:sz="24" w:space="0" w:color="3B82F6"/>', // In short box
     'w:fill="F3F4F6"', '<w:left w:val="single" w:sz="24" w:space="0" w:color="9CA3AF"/>', // Where it stands box
     '<w:color w:val="1D4ED8"/>', // In short lead-in
@@ -443,12 +453,15 @@ test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
   const light = assertValidDocx(lightFile);
   const dark = assertValidDocx(darkFile);
   const doc = light['word/document.xml'];
-  for (const s of ['Project 000 — The Zero Layer', 'One human in command of AI crews.', '>Contents</w:t>', '<w:br w:type="page"/>']) assert.ok(doc.includes(s), s);
+  for (const s of ['Project 000 — The Zero Layer', 'Investor-grade Project Encyclopedia · One human in command of AI crews.', '>Contents</w:t>', '<w:br w:type="page"/>', 'PROJECT ENCYCLOPEDIA']) assert.ok(doc.includes(s), s);
+  const ch13 = doc.slice(doc.lastIndexOf('Plain-English Tech Stack'));
+  assert.ok(doc.includes('Plain-English Tech Stack &amp; Glossary'), 'Chapter 13 heading');
+  for (const term of ['Plain-English Tech Stack', 'Rubric', 'Sandbox', 'SHA-256']) assert.ok(ch13.includes(term), `Chapter 13 term ${term}`);
   for (let n = 1; n <= 13; n++) {
     const num = String(n).padStart(2, '0');
     assert.ok(doc.includes(`<w:t xml:space="preserve">${num}</w:t>`), `TOC ${num}`);
   }
-  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.3\.3 · \d{4}-\d{2}-\d{2} · Page /);
+  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.4\.1 · \d{4}-\d{2}-\d{2} · Page /);
   assert.ok(dark['word/document.xml'].includes('<w:background w:color="0E1117"/>'));
   // All 3 diagrams embed in both editions; dark swaps to the byte-identical *_dark.png siblings.
   const lightMedia = readZipEntries(fs.readFileSync(lightFile), true);
@@ -516,7 +529,7 @@ test('multi-section workbook gets a cover page, metadata table, page break, and 
   const [cover, rest] = doc.split('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
   assert.ok(rest, 'explicit page break present');
   assert.equal(doc.split('<w:br w:type="page"/>').length, 2, 'exactly one page break');
-  for (const s of ['DEMO LAB · PROJECT WORKBOOK', '<w:sz w:val="64"/>', 'w:sz="8" w:space="8" w:color="3B82F6"', 'Cover-page summary.', 'w:fill="EFF6FF"', '<w:cantSplit/>']) {
+  for (const s of ['DEMO LAB · PROJECT ENCYCLOPEDIA', '<w:sz w:val="64"/>', 'w:sz="8" w:space="8" w:color="3B82F6"', 'Cover-page summary.', 'w:fill="EFF6FF"', '<w:cantSplit/>']) {
     assert.ok(cover.includes(s), s);
   }
   for (const [k, v] of [['Prepared for', 'Board &amp; crew'], ['Version', 'v3.2'], ['OS Version', 'v2.1'], ['As of', '2026-12-05']]) {
@@ -570,6 +583,20 @@ function makePng(w, h, shade = 0) {
   for (let y = 0; y < h; y++) rows[y * (w + 1)] = 0; // per-row filter byte: none
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
 }
+
+test('eyebrow recognizes both "Project Encyclopedia" and legacy "Project Workbook" headings (single-flow + cover)', () => {
+  for (const suffix of ['Project Encyclopedia', 'Project Workbook']) {
+    for (const sep of ['—', '–', '-']) {
+      const single = readZipEntries(buildDocx(SAMPLE.replace('# Demo Lab — Project Workbook', `# Demo Lab ${sep} ${suffix}`)))['word/document.xml'];
+      assert.ok(single.includes('DEMO LAB · PROJECT ENCYCLOPEDIA'), `single-flow ${sep} ${suffix}`);
+      const cover = readZipEntries(buildDocx(MULTI.replace('# Demo Lab — Project Workbook', `# Demo Lab ${sep} ${suffix}`)))['word/document.xml'];
+      assert.ok(cover.includes('DEMO LAB · PROJECT ENCYCLOPEDIA'), `cover ${sep} ${suffix}`);
+    }
+  }
+  const plainTitle = readZipEntries(buildDocx('# Demo Lab\n\nBody.\n'))['word/document.xml'];
+  assert.ok(plainTitle.includes('>PROJECT ENCYCLOPEDIA<'), 'no suffix → bare eyebrow');
+  assert.ok(!plainTitle.includes('DEMO LAB · PROJECT'), 'no suffix → no name prefix');
+});
 
 const DIAGRAM_MD = '# Demo Lab — Project Workbook\n\n## Architecture\n\n![Architecture diagram](diagrams/arch.png)\n\nAfter.\n';
 

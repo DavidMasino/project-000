@@ -1,30 +1,30 @@
 # Project 000 — Active Task
 
-## T06.6 · Live CLI Stranger-Onboarding & Stress Test (Path B on Hardened `v2.3.3`)
-- **Status:** Active — starts right after the `v2.3.3` Full Release Sync merges
+## `v2.4.1` Release Sync & `T06.6` Live CLI Stranger-Onboarding
+- **Status:** Active — Move 1 Release Sync PR ready for merge (Codex fact-check, diagrams, `.docx`, and 2x Studio PNGs verified); `upgrade --all` & `T06.6` next
 - **Owner:** Antigravity Gemini (Architect) · David (Final GO) · Claude Code (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Live Path B Day-1 test following `ONBOARDING.md` (`doctor` → tidy `~/code/` → read-only audit → `.gitignore` first → `init` → `register` → `plan-review` → `run`/`queue` → `kaizen` → `sync` → `upgrade` → `workbook`) on a safe copy of an external repo, ending with `project000 check . --strict` → PASS.
+- **Goal:** Merge Move 1 PR → run `project000 upgrade --all` across registered repos → run `T06.6` Path B (`ONBOARDING.md` end-to-end on a safe copy of an external repo) on hardened `v2.4.1`, ending with `project000 check . --strict` → PASS.
 
-## Next Up (Foundation-First Queue)
-- **T06.7 · Mission Studio UX Polish + Kaizen Dashboard:** Fix sidebar collapse CSS glitch (wide Chrome & narrow side-pane), split Main Mission Board (active + unresolved) from History / Archive (+ 1-click Dismiss), full readable card titles & timing, hide raw `reviewer FAIL` traces behind Developer View, wire 1-click **Upgrade OS Rules**, **Red-Team Plan**, and **`project000 kaizen` Weekly Reflection**, include before/after UI PR screenshots (`P000-v2-008`), and add a persistent **"Upgrade Due"** banner.
-- **T06.8 · Release Sync & Public Launch:**
-  - [x] Export fresh Light & Dark Word `.docx` (`project000 workbook . --both`) & GitHub Social Preview uploaded
-  - [x] Published: Pre-Build Plan Review (`project000 plan-review`) + 3 Anti-Hypnosis Guardrails X Article
-  - [ ] Add spotless Mission Studio Day & Dark screenshots to `README.md` (after `T06.7`)
-  - [ ] Run `project000 upgrade --all` across registered repos
-  - [ ] Publish 3-Article X Series (with creative Dan Koe / Dean Cohen–style editorial covers): (1) *"86% Non-Overlapping Bugs Across 2 Repos (0 False Alarms)"* + 3-Gear Model Routing, (2) *"Zero-Token Weekly Kaizen & 80/20 Last Mile"*, (3) *"Hardening a Multi-AI OS + Mission Studio Launch"*
+## Next Up (`T06.8` · Public Launch & X Growth)
+- [x] Published X Articles: Pre-Build Plan Review (`project000 plan-review`) + "Same Codebase. Two Frontier Labs. 86% Different Bugs." (Dec 11)
+- [ ] Run `project000 upgrade --all` across registered repos (upgrading onboarded repos cleanly while preserving repo-owned files & `<!-- PROJECT-SPECIFIC -->` blocks)
+- [ ] Publish **5-Article Weekly X Growth Plan** with anonymized 2x retina cards & editorial covers (rules: `.agents/skills/x-craft/SKILL.md` §4)
+- [ ] Build **Isometric `solid.tech`-style Remotion 4-seat Cockpit Explainer Video** (local render, capped 1-scene prototype first)
+- [ ] Enforce **Milestone Codex `WORKBOOK.md` Fact-Check** before every release `.docx` export (`P000-v2-011`)
 
 ## Next Up (v2.4+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
 - **Optional `project000 audit` (Automated Milestone Dual-Vendor Sweep: Astra + Fable 5.2 in parallel):** *Revisit when `T06.8` public launch ships (double-replicated `21 / 86%` non-overlap already proved value).*
 - **Bi-Weekly Lab Radar (`/schedule` check of Anthropic/OpenAI/Google official changelogs + `srt`):** *Revisit when `T06.6` finishes so major model/CLI changes trigger blind A/B tests early.*
 - **Swappable Seats & Local Open-Weight Models (Ollama / LM Studio):** *Revisit when an external user requests non-Claude/Codex CLIs or local open-weight models match Opus 5.5 / Astra on our Kaizen scorecard.*
 - **Parallel Gear 2 via Git worktrees (max 2 lanes + scope-overlap guard, `arXiv:2604.03551`):** *Revisit when sequential overnight `project000 queue` durations exceed 30 minutes across 4+ independent briefs.*
-- **1-tap `Merge & Sync`, `REVIEW.md` auto-load & local MCP diary bridge:** *Revisit when `T06.7` Mission Studio UX polish is merged and daily cockpit use reveals top friction.*
+- **1-tap `Merge & Sync`, `REVIEW.md` auto-load & local MCP diary bridge:** *Revisit when daily Mission Studio cockpit use (post-`T06.7`) reveals top friction.*
 - **Mission Studio Pro / Cloud (`v2.5+`, see `P000-v2-007` — Mobile Bridge PWA, Pro Intelligence Tab, Team Seats):** *Revisit when `T06.8` public launch proves external founder demand (≥50 GitHub stars or ≥10 active external users).*
-- **Security Audit & Reviewer Role Research Pass:** *Revisit right after `v2.4.0` PR-B — arXiv + lab docs + blind cross-lab A/B of `6.3 Astra` cyber refusals vs. `6.2 Astra` / `Fable 5.2` / `Gemini 4 Neon` for `project000 audit` so no vendor grades its own homework.*
-- **Tony Bui Fire-Event Hit Clock (`lib/kaizen.mjs`):** *Revisit right after `v2.4.0` PR-B — drive the 30-day rule renewal clock off real fire events in `.handoff/runs.jsonl` & `.handoff/plan-reviews.jsonl` (did the rule actually change a verdict?) instead of last Git touch.*
+- **Security Audit & Reviewer Role Research Pass:** *Revisit after `v2.4.1` publication — arXiv + lab docs + blind cross-lab A/B of `6.3 Astra` cyber refusals vs. `6.2 Astra` / `Fable 5.2` / `Gemini 4 Neon` for `project000 audit` so no vendor grades its own homework.*
+- **Tony Bui Fire-Event Hit Clock (`lib/kaizen.mjs`):** *Revisit after `v2.4.1` publication — drive the 30-day rule renewal clock off real fire events in `.handoff/runs.jsonl` & `.handoff/plan-reviews.jsonl` (did the rule actually change a verdict?) instead of last Git touch.*
+- **S2 Async Registry Lock (`lib/registry.mjs`):** *Revisit when two concurrent `register` / `upgrade --all` / Studio writers are observed racing on the shared registry JSON.*
 
 ## Done
+- **PR #48–#53 + Move 1 Assets · `v2.4.0` SawStop Engine → `v2.4.1` 5-Lock Hardening & Encyclopedia Sync:** SawStop Builder sandbox, 10m/60m Idle/Step Watchdog & Reviewer Refusal Guard, `project000 ui-check` Real-Eyes Gate, `T06.7` Mission Studio UX Polish & Kaizen Tab, `v2.4.1` Opus Default Builder & Anti-Tautological Gate, PR #53 5-Lock Security Hardening, Investor-Grade Project Encyclopedia (Codex fact-checked + `.docx`), `v2.4.1` diagrams & 2x Studio PNGs *(Move 1 PR awaiting merge; `upgrade --all` next)*.
 - **`v2.3.3` Studio Hardening & Full Release Sync:** `lib/studio.mjs` 5 catches (64 KB cycles reload wipe, tracked-file guard, running-job DELETE 409, Host/env/SIGTERM, OS revision), `P000-v2-010`, version stamps, docs & PNGs synced to `v2.3.3` / `GPT-6.3 Astra (High)`.
 - **PR #46 · GPT-6.3 Astra CLI Hardening, Default Reviewer & Tier 2/3 Nudges:** Closed verified CLI catches from the blind `GPT-6.3 Astra` audit, `gpt-6.3-astra` default Reviewer (`auto` opt-out), Tier 2 `--model-build fable` & Tier 3 Milestone Audit nudges, Tony Bui renewal rule in `kaizen`.
 - **PR #45 · Dual-Vendor Super-Review Hardening & Day-1 Stranger Polish:** Closed all 21/21 verified catches from Project 000's blind `Astra` vs. `Fable 5.2` sweep (10 P1 security/Git/Studio fixes, 6 Stranger Friction fixes incl. `<Owner Name>` template + `GPT-6.2 Astra` PNG refresh + `--version`, 5 blind spots + Claude auth-expiry & Milestone Audit nudges).

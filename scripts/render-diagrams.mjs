@@ -111,7 +111,7 @@ body{
 }
 
 // ── Shared 1600×900 Diagram Frame (@2x = 3200×1800) ────────────────────────────────────────────
-function page(p, eyebrow, title, inner, footerLeft = '', footerRight = 'Project 000 · v2.3.3') {
+function page(p, eyebrow, title, inner, footerLeft = '', footerRight = 'Project 000 · v2.4.1') {
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{width:${VIEW_W}px;height:${VIEW_H}px;overflow:hidden;background:${p.bg};-webkit-font-smoothing:antialiased}
@@ -154,7 +154,7 @@ function seats(p) {
     {
       role: 'REVIEWER · SINGLE-PASS BUILD REVIEW', name: 'GPT-6.3 Astra (High)', sub: 'OpenAI Codex CLI',
       down: 'plan or diff ↓', up: '↑ verdict',
-      body: `Pre-build red-team (${c('plan-review')}: 1 pass, max 3 blockers + Fail-Closed Rubric) + Single-Pass Build Review (${c('VERDICT: PASS/FAIL')}, test-tamper audit).`,
+      body: `Pre-build red-team (${c('plan-review')}: 1 pass, uncapped [S0]/[S1] blockers + Fail-Closed Rubric) + Single-Pass Build Review (${c('VERDICT: PASS/FAIL')}, test-tamper audit).`,
       never: 'edit files, hijack planning, or loop endlessly.',
     },
   ];
@@ -205,10 +205,10 @@ function seats(p) {
       <div style="font-size:22px;font-weight:800;color:${p.heading};margin-top:4px">Git Repository · Single Source of Truth</div>
     </div>
     <div style="font-family:${MONO};font-size:14.5px;color:${p.body}">
-      AGENTS.md (v2.3.3) + srt Sandbox + Watchdog + O_NOFOLLOW + reviewed_hash
+      AGENTS.md (v2.4.1) + SawStop srt + Watchdog + gitMetaHash + reviewed_hash
     </div>
   </div>`;
-  return page(p, 'Diagram 01 · The Zero Layer (v2.3.3)', 'Four seats, one human owner: authority flows down, findings flow up', inner);
+  return page(p, 'Diagram 01 · The Zero Layer (v2.4.1)', 'Four seats, one human owner: authority flows down, findings flow up', inner);
 }
 
 // ── Diagram 02 · One Job End-to-End ────────────────────────────────────────────────────────────
@@ -259,7 +259,7 @@ function oneJob(p) {
   </div>`;
   return page(
     p,
-    'Diagram 02 · One Job End-to-End (v2.3.3)',
+    'Diagram 02 · One Job End-to-End (v2.4.1)',
     'One job end-to-end: pre-build plan check + hard breakers stop AI slop',
     inner,
     `Build runs log to ${c('.handoff/runs.jsonl')} · Pre-build red-team checks log separately to ${c('.handoff/plan-reviews.jsonl')}.`,
@@ -278,7 +278,7 @@ function twoLayer(p) {
         <div style="font-size:26px;font-weight:800;color:${p.heading};margin:6px 0 10px">Hard cap &lt;= 200 lines</div>
         <span class="pill" style="background:${p.blueTint};border-color:${p.blue};color:${p.blueInk};margin-bottom:14px">project000 check --strict</span>
         <div style="font-size:14.5px;color:${p.muted};margin-bottom:8px">Loaded on Message #1 (Context-Rot Detector checks all paths):</div>
-        ${row('AGENTS.md', 'OS v2.3.3 laws · Build Review · Kaizen')}
+        ${row('AGENTS.md', 'OS v2.4.1 laws · Build Review · Kaizen')}
         ${row('PROFILE.md', 'partner tone · Rooms, Tools & Dominoes')}
         ${row('STATUS.md', '2-sentence plain-English Coffee Brief')}
         ${row('TASKS.md', 'active card + Default-Cut parked queue')}
@@ -286,7 +286,7 @@ function twoLayer(p) {
         ${row('CLAUDE.md', 'Builder adapter · &lt;!-- PROJECT-SPECIFIC --&gt;')}
       </div>
       <div style="margin-top:14px">
-        <span class="pill" style="background:${p.greenTint};border-color:${p.green};color:${p.greenInk}">~149 lines live · 0 dead paths</span>
+        <span class="pill" style="background:${p.greenTint};border-color:${p.green};color:${p.greenInk}">&lt;=200 lines · 0 dead paths</span>
       </div>
     </div>
 
@@ -297,8 +297,8 @@ function twoLayer(p) {
     <div class="card" style="background:${p.surface};border-color:${p.cardBorder}">
       <div class="role" style="color:${p.muted}">LAYER 2 · ON-DEMAND · ZONE 2 BRAIN</div>
       <div style="font-size:26px;font-weight:800;color:${p.heading};margin:6px 0 14px">Untouched by OS upgrades</div>
-      ${rowStack('WORKBOOK.md', 'Living White Paper &amp; Light/Dark diagrams')}
-      ${rowStack('README.md', 'Product-First GitHub hub + 14-command CLI')}
+      ${rowStack('WORKBOOK.md', 'Project Encyclopedia &amp; Light/Dark diagrams')}
+      ${rowStack('README.md', 'Product-First GitHub hub + 15-command CLI')}
       ${rowStack('SECURITY.md', 'Secrets, spend gates &amp; srt sandbox law')}
       ${rowStack('DECISIONS.md', 'Append-only architecture &amp; benchmark log')}
       ${rowStack('.agents/skills/', 'model-audit, x-craft (editorial covers)')}
@@ -331,7 +331,7 @@ function twoLayer(p) {
       </div>
       <div class="card" style="background:${p.greenTint};border-color:${p.green};padding:15px 18px">
         <code style="color:${p.greenInk};font-size:15.5px">project000 kaizen · studio</code>
-        <div style="font-size:14.5px;color:${p.body};margin-top:4px;line-height:1.4">Zero-token weekly funnel &amp; pairing scorecard · Local Studio preview</div>
+        <div style="font-size:14.5px;color:${p.body};margin-top:4px;line-height:1.4">Zero-token weekly funnel &amp; pairing scorecard · Mission Studio + ui-check</div>
       </div>
     </div>
   </div>
@@ -340,7 +340,7 @@ function twoLayer(p) {
     <span class="role" style="color:${p.muted};margin-right:14px">INIT &amp; OPT-IN UPGRADES</span>
     ${c('project000 init --github')} stamps a private-by-default repo · ${c('project000 upgrade --all')} refreshes Zone 1 OS rules while keeping ${c('&lt;!-- PROJECT-SPECIFIC --&gt;')} blocks &amp; Zone 2/3 intact.
   </div>`;
-  return page(p, 'Diagram 03 · Two-Layer Brain & 3-Zone Upgrades (v2.3.3)', 'Lean always-on context, rich on-demand truth, safe opt-in upgrades', inner);
+  return page(p, 'Diagram 03 · Two-Layer Brain & 3-Zone Upgrades (v2.4.1)', 'Lean always-on context, rich on-demand truth, safe opt-in upgrades', inner);
 }
 
 const DIAGRAMS = [
