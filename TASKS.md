@@ -6,7 +6,7 @@
 - **Goal:** Merge Move 1 PR → run `project000 upgrade --all` across registered repos → run `T06.6` Path B (`ONBOARDING.md` end-to-end on a safe copy of an external repo) on hardened `v2.4.1`, ending with `project000 check . --strict` → PASS.
 
 ## Next Up (`T06.8` · Public Launch & X Growth)
-- [x] Published: Pre-Build Plan Review (`project000 plan-review`) + Anti-Hypnosis Guardrails X Article
+- [x] Published X Articles: Pre-Build Plan Review (`project000 plan-review`) + "Same Codebase. Two Frontier Labs. 86% Different Bugs." (Dec 11)
 - [ ] Run `project000 upgrade --all` across registered repos (upgrading onboarded repos cleanly while preserving repo-owned files & `<!-- PROJECT-SPECIFIC -->` blocks)
 - [ ] Publish **5-Article Weekly X Growth Plan** with anonymized 2x retina cards & editorial covers (rules: `.agents/skills/x-craft/SKILL.md` §4)
 - [ ] Build **Isometric `solid.tech`-style Remotion 4-seat Cockpit Explainer Video** (local render, capped 1-scene prototype first)
