@@ -1,7 +1,7 @@
 # <Project Name> — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.4.0
+**OS Revision:** 2.4.1
 **Source of Truth:** This Git repository.
 **Final Approver:** Human Owner.
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).
@@ -41,6 +41,7 @@ If `project000 check` or `project000 doctor` prints an OS update notice, flag it
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **OS Upgrade Priority & Active-Use Law:** Never postpone an OS upgrade past the next clean `main` window, and actively use newly upgraded OS tools (e.g. `project000 plan-review` before coding risky or rule-design briefs) instead of leaving them idle.
+- **Personal Repo Extensions & Buffered Gardening:** Domain-specific Layer 2 ledgers (such as RESULTS.md), custom PROJECT-SPECIFIC rule blocks, and repo-owned `test_cmd` verifiers stay repo-owned and are never overwritten by `project000 upgrade`; park non-urgent friction notes in `.handoff/garden.md` during the week and fix their shared root causes together in Weekly Kaizen (`project000 kaizen`).
 
 <!-- PROJECT-SPECIFIC -->
 <!-- Repo-specific rules go here — project000 upgrade always preserves this block -->

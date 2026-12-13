@@ -1,7 +1,7 @@
 # Project 000 — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.4.0
+**OS Revision:** 2.4.1
 **Motto:** Build systems that build better systems.
 **Source of Truth:** This Git repository. Chats, Word/PDF exports, and external memory are work surfaces, never canonical truth.
 **Final Approver:** David Masino.
@@ -46,6 +46,7 @@ Discussion or planning never authorizes execution. David separately approves:
 - **Zero-Amnesia Capture Law:** Whenever the owner and Architect lock an idea, UX fix, rule change, or roadmap item in chat, immediately offer a 1-click GO to log it into `TASKS.md` or `DECISIONS.md` — never leave agreed plans living only in chat.
 - **Release Sync Law:** No milestone release is complete until code/version stamps, docs/Workbook, and public visuals/socials are synced together.
 - **OS Upgrade Priority & Active-Use Law:** Never let an OS upgrade sit postponed past the next clean `main` window, and never treat upgraded rules as shelfware — actively use newly shipped OS gates (such as `project000 plan-review` on risky or rule-design briefs) on the very next qualifying task.
+- **Personal Repo Extensions & Buffered Gardening:** Domain-specific Layer 2 ledgers (such as RESULTS.md), custom PROJECT-SPECIFIC rule blocks, and repo-owned `test_cmd` verifiers stay repo-owned and are never overwritten by `project000 upgrade`; park non-urgent friction notes in `.handoff/garden.md` during the week and fix their shared root causes together in Weekly Kaizen (`project000 kaizen`).
 - **Adaptive Path, Fixed North Star:** Shifting cleanly from `A → B` to `FG → NM` when real data or building reveals a sharper path is smart evolution — never drift — as long as the North Star stays fixed and gates are respected.
 - **Evidence Over Vibe:** Cite real command output, line counts, and test passes. Label unverified items explicitly as `Not verified`.
 - **Honest Model Checker:** If any model (Gemini, Claude, or Codex) slows down, bloats output, or misses instructions, flag it immediately via `.agents/skills/model-audit/SKILL.md`.

@@ -183,6 +183,10 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   assert.match(prompt, /Flag ALL genuine \[S0\] blockers \(security \/ secret leak, silent data loss, temporal ML leakage, unreviewed push\)/);
   assert.match(prompt, /genuine \[S1\] blockers \(flawed core idea, crash, broken caller\/seam contract, guaranteed broken test or file omission\)/);
   assert.match(prompt, /Never cap real S0\/S1 blockers\./);
+  assert.match(prompt, /No Tautological Tests \[S1\]: flag test plans that merely mirror implementation logic or assert stubbed mock values\n {2}instead of verifying real contracts, invariants, or failure modes\./);
+  // The anti-tautology rule sits inside the Guardrails block, before the S2/S3 cap and the Output format.
+  const guard = prompt.slice(prompt.indexOf('## Guardrails'), prompt.indexOf('## Output format'));
+  assert.match(guard, /No Tautological Tests \[S1\]/);
   assert.match(prompt, /Hard 0 cap on S2 \(polish, scope expansion, extra flags or docs\) and S3 \(sci-fi paranoia, style nitpicks\)/);
   assert.match(prompt, /If 0 S0\/S1 blockers exist, APPROVE\./);
   assert.match(prompt, /## 1-Hop Neighbor Seam & Invariant Check\nDo not stop at the files the brief names: trace 1 hop into the neighboring callers, consumers, schemas, and temporal\/data\nboundaries the brief does NOT name/);
@@ -596,6 +600,13 @@ test('Tier 2 nudge: plan-review prints the calm INFO for a brief naming ≥ 4 co
 
   fs.writeFileSync(briefFile, `---\nbranch: feat/heavy\nmodel_build: fable\n---\n${heavy}`);
   assert.doesNotMatch(s.cli(s.repo, '--dry-run').stdout, /Tier 2 nudge/, 'silent once a Builder model is chosen');
+  fs.writeFileSync(briefFile, `---\nbranch: feat/heavy\nmodel_build: auto\n---\n${heavy}`);
+  assert.doesNotMatch(s.cli(s.repo, '--dry-run').stdout, /Tier 2 nudge/, 'an explicit model_build: auto opt-out is silent too');
+  fs.writeFileSync(briefFile, `---\nbranch: feat/heavy\n---\n${heavy}`);
+  s.env.PROJECT000_MODEL_BUILD = 'AUTO';
+  assert.doesNotMatch(s.cli(s.repo, '--dry-run').stdout, /Tier 2 nudge/, 'env auto is an explicit choice');
+  delete s.env.PROJECT000_MODEL_BUILD;
+  assert.match(s.cli(s.repo, '--dry-run').stdout, nudgeRe, 'unset model_build → default opus Builder → nudge fires');
   const light = setup();
   delete light.env.PROJECT000_MODEL_BUILD;
   assert.doesNotMatch(light.cli(light.repo, '--dry-run').stdout, /Tier 2 nudge/, 'the default 1-file brief is not heavy');

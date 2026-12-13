@@ -203,7 +203,7 @@ test('kaizen: repeated mistake radar clusters 2× patterns (different line refs)
   ]);
   assert.equal(pats[0].label, 'Local test command failed');
   assert.match(pats[1].label, /^Reviewer FAIL: Missing symlink guard/);
-  assert.equal(pats[0].suggestion, 'Promote to a hard CLI/test check or 1 crisp line in CLAUDE.md');
+  assert.equal(pats[0].suggestion, 'Promote to an architecture/test/lint guard first (prose rule in CLAUDE.md last)');
   assert.ok(!pats.some((p) => p.key === 'pr_error'), '1-off PR_ERROR is not promoted');
   assert.ok(!pats.some((p) => /missing validation/.test(p.key)), 'order.id vs user.email stay distinct 1-offs');
   assert.ok(!pats.some((p) => /dropped/.test(p.key)), 'read/write vs start/stop stay distinct 1-offs');
@@ -338,6 +338,8 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   assert.match(text, /opus-5\.5 → gpt-6\.2-astra/);
   assert.match(text, /Quick Guide/);
   assert.match(text, /lock ONE strict Reviewer/);
+  assert.match(text, /Buffered gardening: park non-urgent friction notes in \.handoff\/garden\.md .*Weekly Kaizen/);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'garden.md')), false, 'the gardening hint never creates .handoff/garden.md');
 });
 
 test('classifyRun: local watchdog timeout → local_timeout (reviewer skipped); NEEDS_HUMAN + legacy NEEDS_DAVID empty-issue → legacy_stop', () => {
