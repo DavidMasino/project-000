@@ -10,8 +10,11 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { createStudioServer, projectId, weeklyReview, buildLaunchArgv } from '../lib/studio.mjs';
+import vm from 'node:vm';
+import { createStudioServer, projectId, weeklyReview, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows } from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
+import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
+import { mutateRegistry } from '../lib/registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -168,8 +171,159 @@ async function startStudio(opts) {
     if ((hdrs.get('content-type') ?? '').includes('application/json')) json = JSON.parse(buf.toString('utf8'));
     return { status: res.statusCode, headers: hdrs, json, buf };
   };
-  return { studio, port, listening, call, raw };
+  // Opens a request whose headers are sent now and whose body the caller finishes later (req.end(body)).
+  const open = (method, p, headers = {}) => {
+    let req;
+    const done = new Promise((resolve, reject) => {
+      req = http.request(
+        { host: '127.0.0.1', port, method, path: p, headers: { 'Content-Type': 'application/json', ...headers }, ...(listening ? {} : { createConnection: connect }) },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null') }));
+          res.on('error', reject);
+        },
+      );
+      req.on('error', reject);
+      req.flushHeaders();
+    });
+    return { req, done };
+  };
+  return { studio, port, listening, call, raw, open };
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitJob(call, id, { timeoutMs = 30000 } = {}) {
+  let job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  for (const deadline = Date.now() + timeoutMs; job?.status === 'running' && Date.now() < deadline; ) {
+    await sleep(50);
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  return job;
+}
+
+// ───────── Minimal fake DOM: runs the REAL page script (no browser) so UI behavior is tested, not just grepped ─────────
+class FakeNode {}
+class FakeEl extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag).toUpperCase();
+    this.attrs = {};
+    this.children = [];
+    this.parent = null;
+    this.listeners = {};
+    this.className = '';
+    this.dataset = {};
+    this.value = '';
+    this._text = '';
+    const el = this;
+    this.classList = {
+      contains: (c) => el.className.split(/\s+/).includes(c),
+      toggle: (c, on) => {
+        const set = new Set(el.className.split(/\s+/).filter(Boolean));
+        const want = on === undefined ? !set.has(c) : Boolean(on);
+        if (want) set.add(c); else set.delete(c);
+        el.className = [...set].join(' ');
+        return want;
+      },
+    };
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === 'value') this.value = String(v);
+    if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v);
+  }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  get id() { return this.attrs.id ?? ''; }
+  get hidden() { return 'hidden' in this.attrs; }
+  set hidden(v) { if (v) this.attrs.hidden = ''; else delete this.attrs.hidden; }
+  get disabled() { return 'disabled' in this.attrs; }
+  set disabled(v) { if (v) this.attrs.disabled = ''; else delete this.attrs.disabled; }
+  get isConnected() { for (let n = this; n; n = n.parent) if (n.isRoot) return true; return false; }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  dispatch(type, ev = {}) { for (const fn of this.listeners[type] ?? []) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev }); }
+  click() { this.dispatch('click'); }
+  focus() {}
+  _adopt(kids) { return kids.map((k) => { const n = k instanceof FakeNode ? k : Object.assign(new FakeEl('#text'), { _text: String(k) }); n.parent = this; return n; }); }
+  append(...kids) { this.children.push(...this._adopt(kids)); }
+  prepend(...kids) { this.children.unshift(...this._adopt(kids)); }
+  replaceChildren(...kids) { this.children = this._adopt(kids); this._text = ''; }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.children = []; this._text = String(v); }
+  walk(fn) { fn(this); for (const c of this.children) c.walk(fn); }
+  find(pred) { let hit = null; this.walk((n) => { if (!hit && pred(n)) hit = n; }); return hit; }
+  findAll(pred) { const out = []; this.walk((n) => { if (pred(n)) out.push(n); }); return out; }
+  byText(tag, text) { return this.find((n) => n.tagName === tag.toUpperCase() && n.textContent.trim() === text); }
+  // Text a user actually sees in the given view: [hidden] plus the .dev-only / .plain-only rules of the real CSS.
+  visibleText(dev) {
+    if (this.hidden) return '';
+    const cls = this.className.split(/\s+/);
+    if ((!dev && cls.includes('dev-only')) || (dev && cls.includes('plain-only'))) return '';
+    return this._text + this.children.map((c) => c.visibleText(dev)).join(' ');
+  }
+}
+
+const APP_SCRIPT = renderStudioHtml().match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath'];
+const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'];
+
+// Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
+async function bootUi(fetchImpl, { dev = false, storage = {} } = {}) {
+  const rootEl = Object.assign(new FakeEl('html'), { isRoot: true });
+  rootEl.dataset = { dev: dev ? 'true' : 'false', theme: 'light', rail: 'open', insp: 'open' };
+  for (const id of STATIC_IDS) {
+    const el = new FakeEl(id === 'addpath' ? 'input' : 'div');
+    el.setAttribute('id', id);
+    rootEl.append(el);
+  }
+  for (const t of UI_TABS) {
+    const li = new FakeEl('li');
+    li.className = 'tab';
+    li.setAttribute('data-tab', t);
+    rootEl.append(li);
+  }
+  const match = (sel) => (n) => (sel.startsWith('#') ? n.id === sel.slice(1) : sel.startsWith('.') ? n.classList.contains(sel.slice(1)) : n.tagName === sel.toUpperCase());
+  const store = new Map(Object.entries(storage));
+  const confirms = [];
+  const errors = [];
+  const sandbox = {
+    Node: FakeNode,
+    document: {
+      documentElement: rootEl,
+      querySelector: (s) => rootEl.find(match(s)),
+      querySelectorAll: (s) => rootEl.findAll(match(s)),
+      getElementById: (id) => rootEl.find((n) => n.id === id),
+      createElement: (tag) => new FakeEl(tag),
+      createElementNS: (_ns, tag) => new FakeEl(tag),
+    },
+    localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    fetch: async (url, opts = {}) => fetchImpl(url, opts),
+    confirm: (msg) => { confirms.push(msg); return sandbox.confirmAnswer; },
+    confirmAnswer: true,
+    navigator: {},
+    setTimeout: () => 0, // polling / toast timers never fire on their own in tests
+    clearTimeout: () => {},
+    console: { log() {}, error: (...a) => errors.push(a.join(' ')) },
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const exported = ['S', 'setActiveProject', 'splitRuns', 'runKey', 'verdictLabel', 'plainIssueSummary', 'humanTitle', 'jobView', 'planBadge', 'renderCanvas',
+    'loadState', 'loadKaizen', 'selectProject', 'refresh', 'goTab', 'pollJob', 'saveCycles', 'mutate', 'doSync', 'doUpgrade', 'doPlanReview', 'doLaunch', 'doStop', 'upgradeConfirmText',
+    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen'];
+  vm.runInContext(`${APP_SCRIPT}\n;globalThis.app = { ${exported.join(', ')} };`, sandbox);
+  const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+  await settle();
+  const $ = (id) => rootEl.find((n) => n.id === id);
+  return { app: sandbox.app, root: rootEl, canvas: $('canvas'), toastEl: $('toast'), $, settle, confirms, errors, sandbox, store,
+    setDev: (on) => { rootEl.dataset.dev = on ? 'true' : 'false'; } };
+}
+
+// fetch → the real Studio server (in-memory or loopback), so the page script is exercised end to end.
+const fetchVia = (call) => async (url, opts = {}) => {
+  const r = await call(opts.method ?? 'GET', url, { body: opts.body, headers: opts.headers ?? {} });
+  return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.json ?? {} };
+};
+const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
 const MUT = { 'X-Project000-Studio': '1' };
 
@@ -456,9 +610,14 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   fs.writeFileSync(outside, 'keep\n');
   fs.rmSync(file);
   fs.symlinkSync(outside, file);
-  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT })).status, 400, 'symlinked cycles.json refused');
+  const viaLink = await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT });
+  assert.equal(viaLink.status, 409, 'symlinked cycles.json is "unreadable": refused, never replaced');
+  assert.equal(viaLink.json.cyclesStatus, 'unreadable');
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep\n');
-  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.cycles.cycleTitle, 'Active Cycle', 'symlink never followed on read');
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), true, 'the symlink itself is left in place');
+  const linked = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(linked.cycles.cycleTitle, 'Active Cycle', 'symlink never followed on read');
+  assert.equal(linked.cyclesStatus, 'unreadable');
 });
 
 test('studio cycles: PUT refuses to write when .handoff/ is not Git-ignored (never dirties Git)', async () => {
@@ -481,11 +640,12 @@ test('studio cycles: PUT refuses to write when .handoff/ is not Git-ignored (nev
 
 test('studio weeklyReview: fixed-clock 7-day window, all-runs fallback, plain-English wins only', () => {
   const runs = [...RUNS].reverse(); // newest first, as served
-  const both = { windowDays: 7, totalRuns: 2, passCount: 1, failCount: 1, attempt1PassRate: 50, recentWins: ['Added alpha'] };
+  const both = { windowDays: 7, scope: 'last_7_days', totalRuns: 2, passCount: 1, failCount: 1, attempt1PassRate: 50, recentWins: ['Added alpha'] };
   assert.deepEqual(weeklyReview(runs, Date.parse('2026-12-06T12:00:00Z')), both);
-  assert.deepEqual(weeklyReview(runs, Date.parse('2026-12-12T12:00:00Z')), { windowDays: 7, totalRuns: 1, passCount: 0, failCount: 1, attempt1PassRate: 0, recentWins: [] });
-  assert.deepEqual(weeklyReview(runs, Date.parse('2030-01-01T00:00:00Z')), both, 'no recent runs → all runs');
-  assert.deepEqual(weeklyReview([]), { windowDays: 7, totalRuns: 0, passCount: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+  assert.deepEqual(weeklyReview(runs, Date.parse('2026-12-12T12:00:00Z')), { windowDays: 7, scope: 'last_7_days', totalRuns: 1, passCount: 0, failCount: 1, attempt1PassRate: 0, recentWins: [] });
+  // A12-3: when nothing ran in the last 7 days the numbers are all-time, and the scope says so (never "last 7 days").
+  assert.deepEqual(weeklyReview(runs, Date.parse('2030-01-01T00:00:00Z')), { ...both, scope: 'all_time' }, 'no recent runs → all runs, labelled all_time');
+  assert.deepEqual(weeklyReview([]), { windowDays: 7, scope: 'last_7_days', totalRuns: 0, passCount: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
   for (const w of weeklyReview(runs, Date.parse('2026-12-06T12:00:00Z')).recentWins) assert.doesNotMatch(w, /feat\//);
 });
 
@@ -573,6 +733,8 @@ setTimeout(() => {}, 60000);`);
     assert.equal(isPidAlive(workerPid), false, 'nested worker killed too');
     assert.notEqual(job.status, 'running');
     assert.equal(job.cancelled, true);
+    // Honest "Stopped cleanly": the watchdog confirmed the worker group within the grace window — no forced kill, no warning.
+    assert.deepEqual([job.stopping, job.forcedKill, job.cleanupWarning], [false, false, null]);
   } finally {
     for (const pid of [workerPid, builderPid]) {
       if (pid && isPidAlive(pid)) {
@@ -803,4 +965,1625 @@ test('studio osVersion: prefers **OS Revision:** and falls back to legacy **OS V
   const { call } = await startStudio({ projects: [revised, legacy, bare], configPath: path.join(base, 'cfg.json'), env });
   const byPath = Object.fromEntries((await call('GET', '/api/projects')).json.projects.map((p) => [p.path, p.osVersion]));
   assert.deepEqual(byPath, { [revised]: 'v2.3.2', [legacy]: 'v2.2', [bare]: null });
+});
+
+// ───────────────────────── PR-B2 seam proofs ─────────────────────────
+
+const POSIX = process.platform !== 'win32';
+const REAL_GIT = POSIX ? spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() : 'git';
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+const registryOf = (configPath) => JSON.parse(fs.readFileSync(configPath, 'utf8')).projects;
+
+function markerRepo(base, name) {
+  const d = path.join(base, name);
+  fs.mkdirSync(d);
+  fs.writeFileSync(path.join(d, 'AGENTS.md'), '# Rules\n\n**OS Version:** v2.2\n');
+  return d;
+}
+
+test('studio registry: shared with the CLI — unrelated entries survive POST/DELETE, CLI changes appear live, malformed registry fails closed', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo: a } = makeProject(base, env);
+  const b = path.join(base, 'plain-b');
+  fs.mkdirSync(b);
+  const c = markerRepo(base, 'cli-c');
+  const ghost = path.join(base, 'not-mounted-right-now'); // registered elsewhere, missing today: must never be dropped
+  const cfgDir = path.join(base, 'cfg');
+  const configPath = path.join(cfgDir, 'studio-projects.json');
+  fs.mkdirSync(cfgDir);
+  fs.writeFileSync(configPath, `${JSON.stringify({ projects: [ghost] })}\n`);
+  const cliEnv = { ...env, PROJECT000_STUDIO_CONFIG: configPath };
+  const cli = (...args) => spawnSync(NODE, [CLI, 'register', ...args], { encoding: 'utf8', env: cliEnv });
+
+  const { call } = await startStudio({ projects: [a], configPath, env });
+  assert.deepEqual(registryOf(configPath), [ghost, a], 'startup merges under the lock; the unloadable entry is kept');
+  assert.deepEqual((await call('GET', '/api/projects')).json.projects.map((p) => p.path), [a]);
+
+  const added = await call('POST', '/api/projects', { body: { path: b }, headers: MUT });
+  assert.equal(added.status, 201);
+  assert.deepEqual(registryOf(configPath), [ghost, a, b]);
+  assert.equal((await call('POST', '/api/projects', { body: { path: b }, headers: MUT })).status, 201, 'adding twice is idempotent');
+  assert.deepEqual(registryOf(configPath), [ghost, a, b]);
+
+  // The CLI registers a project while Studio is running: Studio sees it on the next request, no restart.
+  const reg = cli(c);
+  assert.equal(reg.status, 0, reg.stderr);
+  assert.deepEqual(registryOf(configPath), [ghost, a, b, c]);
+  assert.deepEqual((await call('GET', '/api/projects')).json.projects.map((p) => p.path), [a, b, c]);
+  const d = markerRepo(base, 'cli-d');
+  assert.equal(cli(d).status, 0);
+  assert.equal((await call('GET', `/api/projects/${projectId(d)}/job`)).status, 200, 'unknown id triggers a registry re-read before 404');
+
+  // Studio DELETE removes ONLY its own entry — everything the CLI wrote (and the ghost) survives.
+  const del = await call('DELETE', `/api/projects/${projectId(a)}`, { headers: MUT });
+  assert.equal(del.status, 200);
+  assert.deepEqual(registryOf(configPath), [ghost, b, c, d]);
+  assert.equal(cli('--remove', b).status, 0);
+  assert.deepEqual((await call('GET', '/api/projects')).json.projects.map((p) => p.path), [c, d]);
+  assert.equal((await call('GET', `/api/projects/${projectId(b)}/job`)).status, 404, 'CLI removal is honored live');
+
+  // Malformed registry: reads keep the last good view and say so; writes fail closed and never overwrite the file.
+  fs.writeFileSync(configPath, '{nope');
+  const list = await call('GET', '/api/projects');
+  assert.equal(list.status, 200);
+  assert.match(list.json.registryError, /not valid JSON/);
+  assert.deepEqual(list.json.projects.map((p) => p.path), [c, d]);
+  const e = path.join(base, 'plain-e');
+  fs.mkdirSync(e);
+  const refusedAdd = await call('POST', '/api/projects', { body: { path: e }, headers: MUT });
+  assert.equal(refusedAdd.status, 500);
+  assert.match(refusedAdd.json.error, /not valid JSON/);
+  const refusedDel = await call('DELETE', `/api/projects/${projectId(c)}`, { headers: MUT });
+  assert.equal(refusedDel.status, 500);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), '{nope', 'a broken registry is never "repaired" into an empty one');
+  assert.throws(() => createStudioServer({ projects: [e], port: 0, configPath, env }), /not valid JSON/, 'startup fails closed too');
+  assert.equal(fs.readFileSync(configPath, 'utf8'), '{nope');
+  assert.deepEqual(fs.readdirSync(cfgDir), ['studio-projects.json'], 'no lock or temp files left behind');
+});
+
+test('studio cycles concurrency: missing / ok / unreadable versions; an unreadable file is never overwritten; two-tab conflict → 409 with the fresh copy', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const put = (body, headers = {}) => call('PUT', `/api/projects/${id}/cycles`, { body, headers: { ...MUT, ...headers } });
+  const mk = (title) => ({ cycleTitle: title, northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] });
+  const state = async () => (await call('GET', `/api/projects/${id}/state`)).json;
+
+  const s0 = await state();
+  assert.deepEqual([s0.cyclesStatus, s0.cyclesVersion, s0.cyclesError], ['missing', 'missing', null]);
+  assert.equal(fs.existsSync(file), false);
+
+  // Tab A and Tab B both loaded "missing". A saves first.
+  const a1 = await put({ ...mk('Tab A'), expectedVersion: 'missing' });
+  assert.equal(a1.status, 200, JSON.stringify(a1.json));
+  const v1 = sha256(fs.readFileSync(file));
+  assert.deepEqual([a1.json.cyclesVersion, a1.json.cyclesStatus], [v1, 'ok'], 'version = sha256 of the exact bytes on disk');
+  assert.equal((await state()).cyclesVersion, v1);
+  // B is stale: refused, handed the fresh copy, nothing written.
+  const b1 = await put({ ...mk('Tab B'), expectedVersion: 'missing' });
+  assert.equal(b1.status, 409);
+  assert.equal(b1.json.error, 'Cycles were updated in another tab — reloaded the latest version');
+  assert.deepEqual([b1.json.cycles.cycleTitle, b1.json.cyclesVersion, b1.json.cyclesStatus], ['Tab A', v1, 'ok']);
+  assert.equal(sha256(fs.readFileSync(file)), v1, 'the conflicting save wrote nothing');
+  // B retries on top of the fresh version and wins; If-Match works the same way (quotes stripped).
+  const b2 = await put({ ...mk('Tab B'), expectedVersion: v1 });
+  assert.equal(b2.status, 200);
+  const v2 = b2.json.cyclesVersion;
+  assert.notEqual(v2, v1);
+  assert.equal((await put(mk('Stale header'), { 'If-Match': `"${v1}"` })).status, 409);
+  const viaHeader = await put(mk('Fresh header'), { 'If-Match': `"${v2}"` });
+  assert.equal(viaHeader.status, 200);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycleTitle, 'Fresh header');
+  for (const bad of [42, '', null, 'x'.repeat(200)]) assert.equal((await put({ ...mk('Bad'), expectedVersion: bad })).status, 400, `expectedVersion ${JSON.stringify(bad)}`);
+  assert.equal((await put(mk('No version sent'))).status, 200, 'a client that sends no version still saves over a READABLE file');
+
+  // Anything that EXISTS but cannot be loaded safely is "unreadable": reported, and never replaced by a save.
+  const big = JSON.stringify({ ...mk('Big'), northStar: 'x'.repeat(300), pad: 'y'.repeat(300 * 1024) });
+  for (const [label, corrupt] of [['malformed JSON', '{nope'], ['wrong shape', '{"tracked":true}\n'], ['oversized', big], ['empty', '']]) {
+    fs.writeFileSync(file, corrupt);
+    const s = await state();
+    assert.deepEqual([s.cyclesStatus, s.cyclesVersion], ['unreadable', null], label);
+    assert.match(s.cyclesError, /could not be loaded safely — inspect or fix it before saving/, label);
+    assert.equal(s.cycles.cycleTitle, 'Active Cycle', `${label}: the UI still gets a default to show`);
+    for (const body of [mk('Overwrite'), { ...mk('Overwrite'), expectedVersion: 'missing' }, { ...mk('Overwrite'), expectedVersion: v2 }]) {
+      const r = await put(body);
+      assert.equal(r.status, 409, label);
+      assert.deepEqual([r.json.cyclesStatus, r.json.cyclesVersion], ['unreadable', null], label);
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), corrupt, `${label}: bytes untouched`);
+  }
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.equal((await state()).cyclesStatus, 'unreadable', 'a directory in its place');
+  assert.equal((await put(mk('Overwrite'))).status, 409);
+  fs.rmdirSync(file);
+
+  // Genuinely absent again → 'missing' → a save is allowed.
+  assert.equal(readCyclesWithVersion(repo).status, 'missing');
+  assert.equal((await put({ ...mk('Fresh start'), expectedVersion: 'missing' })).status, 200);
+  assert.equal(readCyclesWithVersion(repo).version, sha256(fs.readFileSync(file)));
+  assert.equal(readCyclesWithVersion(path.join(base, 'bins')).status, 'missing', 'no .handoff/ at all is "missing", not an error');
+  assert.equal(g(['status', '--porcelain']), '', 'Git working tree stays clean throughout');
+});
+
+test('studio Stop truth: a stop that needs a forced kill is reported as unconfirmed, never as "Stopped cleanly"', { skip: !POSIX }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const readyFile = path.join(base, 'builder.ready');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `process.on('SIGTERM', () => {});
+require('node:fs').writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '# Wait\nNever finishes.\n');
+  // Zero grace: the CLI cannot finish its own confirmed shutdown in time, so Studio must escalate to SIGKILL.
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env, cancelGraceMs: 0 });
+  const id = projectId(repo);
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/forced-stop' }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  assert.deepEqual([started.json.job.stopping, started.json.job.forcedKill, started.json.job.cleanupWarning], [false, false, null]);
+  let builderPid = null;
+  try {
+    for (const deadline = Date.now() + 15000; Date.now() < deadline && !fs.existsSync(readyFile); ) await sleep(50);
+    builderPid = Number(fs.readFileSync(readyFile, 'utf8'));
+    const cancel = await call('POST', `/api/projects/${id}/job/cancel`, { headers: MUT });
+    assert.equal(cancel.status, 200);
+    assert.deepEqual([cancel.json.job.cancelled, cancel.json.job.stopping, cancel.json.job.status], [true, true, 'running'], 'UI shows "Stopping…" first');
+    const job = await waitJob(call, id);
+    assert.equal(job.status, 'failed');
+    assert.equal(job.forcedKill, true);
+    assert.equal(job.stopping, false);
+    assert.equal(job.cleanupWarning, 'Stop required forced kill — worker cleanup could not be verified; check active processes before retrying.');
+    assert.equal((await call('GET', `/api/projects/${id}/state`)).json.job.forcedKill, true, 'the warning survives a full reload');
+  } finally {
+    if (builderPid && isPidAlive(builderPid)) {
+      try { process.kill(builderPid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+    }
+  }
+});
+
+test('studio job evidence: cleanup warnings, plan verdict vs saved card, and the PR link come only from what the CLI printed', () => {
+  const mk = (over = {}) => ({ jobId: 'j', mode: 'single', branch: 'feat/x', dryRun: false, pr: true, status: 'running', stage: 'sync', exitCode: null, startedAt: 't', finishedAt: null, cancelled: false, logLines: [], killTimer: null, child: { pid: 1 }, ...over });
+  const feed = (job, ...lines) => { for (const l of lines) noteJobLine(job, l); return job; };
+
+  for (const line of [
+    'STOP    verdict WATCHDOG_CLEANUP_FAILED',
+    'watchdog cancel could not confirm process group termination (group still alive)',
+    'builder watchdog cleanup failed — process group still alive; check for stray processes',
+    'Check for stray background processes on feat/x before retrying; nothing was committed or stashed.',
+  ]) {
+    const job = feed(mk({ cancelled: true }), 'BUILD   claude -p', line);
+    assert.match(job.cleanupWarning, /cleanup could not be confirmed/i, line);
+    closeJob(job, 143);
+    assert.equal(sanitizeJob(job).cleanupWarning, job.cleanupWarning);
+  }
+  const clean = feed(mk({ cancelled: true }), 'SYNC    main', 'BUILD   claude -p');
+  closeJob(clean, 143);
+  assert.deepEqual([clean.cleanupWarning ?? null, clean.status, clean.exitCode], [null, 'failed', 143], 'a normal cancel exit raises no warning');
+  const exit70 = mk({ cancelled: true });
+  closeJob(exit70, 70);
+  assert.match(exit70.cleanupWarning, /cleanup could not be confirmed/i, 'watchdog exit code 70 = unconfirmed worker cleanup');
+  closeJob(exit70, 0);
+  assert.equal(exit70.status, 'failed', 'a finished job is never re-closed');
+
+  // `pr: true` is only a request. Without a printed PR link the job never claims one.
+  const noPr = feed(mk({ pr: true }), 'SYNC    main', 'REVIEW  codex exec', 'PASS    reviewer approved', 'NEXT    Push the branch and open a PR manually.');
+  closeJob(noPr, 0);
+  assert.deepEqual([sanitizeJob(noPr).pr, sanitizeJob(noPr).prUrl, noPr.status], [true, null, 'done']);
+  // A link that merely APPEARS in the output is never a PR claim — not in a goal, a NEXT hint, or a "PR" line.
+  const mentioned = feed(mk({ pr: false }), 'GOAL   Follow up on https://github.com/acme/app/pull/12', 'PR      https://github.com/acme/app/pull/12', 'NEXT    Review PR https://github.com/acme/app/pull/12 and give merge GO.');
+  closeJob(mentioned, 0);
+  assert.deepEqual([mentioned.prUrl ?? null, mentioned.prLine ?? null, sanitizeJob(mentioned).prUrl], [null, null, null]);
+  const started = new Date(Date.now() - 60_000).toISOString();
+  const at = (ms) => new Date(Date.parse(started) + ms).toISOString();
+  const receipt = (over = {}) => ({ timestamp: at(30_000), branch: 'feat/x', verdict: 'PASS', pr_url: 'https://github.com/acme/app/pull/40', ...over });
+  const single = (over = {}) => mk({ startedAt: started, ...over });
+  // Gear 1: only a PASS receipt written after the job started, on the job's branch, that carries the link.
+  assert.equal(confirmedPrUrl('/nowhere', single(), { runs: [receipt()] }), 'https://github.com/acme/app/pull/40');
+  assert.equal(confirmedPrUrl('/nowhere', single({ pr: false }), { runs: [receipt()] }), null, 'a local (no-PR) run never claims a PR');
+  assert.equal(confirmedPrUrl('/nowhere', single({ dryRun: true }), { runs: [receipt()] }), null, 'a dry run never has a PR');
+  assert.equal(confirmedPrUrl('/nowhere', single({ mode: 'plan-review' }), { runs: [receipt()] }), null);
+  assert.equal(confirmedPrUrl('/nowhere', single(), { runs: [receipt({ timestamp: at(-5000) })] }), null, 'an older receipt is someone else’s PR');
+  assert.equal(confirmedPrUrl('/nowhere', single(), { runs: [receipt({ branch: 'feat/other' })] }), null, 'another branch’s PR is unrelated');
+  assert.equal(confirmedPrUrl('/nowhere', single(), { runs: [receipt({ verdict: 'PR_ERROR' })] }), null);
+  assert.equal(confirmedPrUrl('/nowhere', single(), { runs: [receipt({ pr_url: null })] }), null);
+  assert.equal(confirmedPrUrl('/nowhere', single(), { runs: [receipt({ pr_url: 'javascript:alert(1)' })] }), null);
+  assert.equal(confirmedPrUrl('/nowhere', single({ mode: 'queue', branch: null }), { runs: [receipt({ branch: 'feat/q2' })] }), 'https://github.com/acme/app/pull/40', 'Gear 2: any PASS receipt from this queue run');
+  // Gear 3: the CLI's own "PR <url>" creation line AND the same link as the digest's Combined PR.
+  const mission = feed(single({ mode: 'mission' }), 'GOAL   see https://github.com/acme/app/pull/12', 'PR      https://github.com/acme/app/pull/77');
+  assert.equal(mission.prUrl ?? null, null, 'still only a candidate while running');
+  assert.equal(confirmedPrUrl('/nowhere', mission, { digest: '# Digest\n- **Combined PR:** https://github.com/acme/app/pull/77\n' }), 'https://github.com/acme/app/pull/77');
+  assert.equal(confirmedPrUrl('/nowhere', mission, { digest: '# Digest\n- **Combined PR:** FAILED — gh pr create failed\n' }), null);
+  assert.equal(confirmedPrUrl('/nowhere', mission, { digest: '- **Combined PR:** https://github.com/acme/app/pull/12\n' }), null, 'a different link than the one just created');
+  assert.equal(confirmedPrUrl('/nowhere', mission, { digest: null }), null);
+  assert.equal(confirmedPrUrl('/nowhere', single({ mode: 'mission' }), { digest: '- **Combined PR:** https://github.com/acme/app/pull/77\n' }), null, 'no creation line → no claim');
+
+  // Windows Stop (simulated): a forced tree kill is never "clean"; a failed tree kill says workers may survive.
+  const fakeTaskkill = () => {
+    const handlers = {};
+    const proc = { on: (ev, fn) => { handlers[ev] = fn; return proc; } };
+    const calls = [];
+    return { handlers, calls, spawnFn: (bin, args, opts) => { calls.push([bin, args, opts.shell]); return proc; } };
+  };
+  const winJob = () => { const kills = []; return { job: mk({ cancelled: true, child: { pid: 4242, kill: (s) => kills.push(s) } }), kills }; };
+  const okKill = fakeTaskkill();
+  const w1 = winJob();
+  stopJobWindows(w1.job, { spawnFn: okKill.spawnFn });
+  assert.deepEqual(okKill.calls, [['taskkill', ['/PID', '4242', '/T', '/F'], false]]);
+  okKill.handlers.close(0);
+  closeJob(w1.job, 1);
+  assert.deepEqual([w1.job.forcedKill, w1.kills.length], [true, 0]);
+  assert.match(sanitizeJob(w1.job).cleanupWarning, /forced kill — worker cleanup could not be verified/, 'a successful forced tree kill is still not a confirmed clean stop');
+  for (const failWith of [(k) => k.handlers.close(1), (k) => k.handlers.close(128), (k) => k.handlers.error(new Error('ENOENT'))]) {
+    const bad = fakeTaskkill();
+    const w = winJob();
+    stopJobWindows(w.job, { spawnFn: bad.spawnFn });
+    failWith(bad);
+    closeJob(w.job, 0); // even a "successful" close of the CLI parent stays unconfirmed
+    assert.deepEqual(w.kills, ['SIGTERM'], 'falls back to stopping the parent only');
+    assert.equal(w.job.forcedKill, true);
+    assert.match(sanitizeJob(w.job).cleanupWarning, /could not end the whole process tree .* background workers may still be running/);
+  }
+  const w3 = winJob();
+  stopJobWindows(w3.job, { spawnFn: () => { throw new Error('spawn failed'); } });
+  assert.match(w3.job.cleanupWarning, /could not end the whole process tree/);
+
+  // Plan review: the verdict and "card saved" are tracked separately.
+  const approveUnsaved = feed(mk({ mode: 'plan-review', pr: false }), 'REVIEW  codex exec -s read-only (plan review)', '15-Second Plan Check Card', '  Verdict      APPROVE', '  Core idea    Fine');
+  assert.equal(approveUnsaved.stage, 'review');
+  closeJob(approveUnsaved, 0);
+  assert.deepEqual([sanitizeJob(approveUnsaved).planVerdict, sanitizeJob(approveUnsaved).planSaved], ['APPROVE', false]);
+  const reviseSaved = feed(mk({ mode: 'plan-review', pr: false }), '  Verdict      REVISE', 'Saved: .handoff/plan-review.md');
+  assert.deepEqual([reviseSaved.planVerdict, reviseSaved.planSaved, reviseSaved.prUrl ?? null], ['REVISE', true, null]);
+  assert.equal(feed(mk({ mode: 'plan-review' }), '  Verdict      PLAN_REVIEW_ERROR').planVerdict, 'PLAN_REVIEW_ERROR');
+  assert.equal(feed(mk({ mode: 'plan-review' }), 'Saved: somewhere/else.md', 'the brief says Verdict APPROVE somewhere').planSaved ?? false, false);
+  assert.equal(feed(mk({ mode: 'single' }), '  Verdict      APPROVE').planVerdict ?? null, null, 'only plan-review jobs carry a plan verdict');
+
+  const pub = sanitizeJob(approveUnsaved);
+  assert.deepEqual(Object.keys(pub).sort(), ['branch', 'cancelled', 'cleanupWarning', 'dryRun', 'exitCode', 'finishedAt', 'forcedKill', 'jobId', 'logTail', 'mode', 'planSaved', 'planVerdict', 'pr', 'prUrl', 'stage', 'startedAt', 'status', 'stopping']);
+});
+
+function initLegacyProject(base, env, name = 'legacy-app') {
+  const dir = path.join(base, name);
+  const init = spawnSync(NODE, [CLI, 'init', dir, '--name', name], { encoding: 'utf8', env });
+  assert.equal(init.status, 0, init.stderr);
+  const agents = path.join(dir, 'AGENTS.md');
+  fs.writeFileSync(agents, fs.readFileSync(agents, 'utf8').replace(/^\*\*OS Revision:\*\*.*\n/m, '')); // behind the CLI
+  const g = gitIn(dir, env);
+  g(['init', '-q', '-b', 'main']);
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'init']);
+  return { dir: fs.realpathSync(dir), g };
+}
+
+test('studio upgrade: preview writes nothing; apply touches only the 5 Zone 1 rule files, never commits, never forces', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { dir, g } = initLegacyProject(base, env);
+  const { call } = await startStudio({ projects: [dir], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(dir);
+  const upgrade = (body, headers = MUT) => call('POST', `/api/projects/${id}/upgrade`, { body, headers });
+  const ZONE1 = ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'PROFILE.md', '.github/pull_request_template.md'];
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.osUpdate.updateAvailable, true);
+
+  assert.equal((await upgrade({ dryRun: true }, {})).status, 403, 'CSRF header required');
+  for (const bad of [{ force: true }, { force: false }, { dryRun: true, force: true }, { dryRun: 'yes' }, { dryRun: 1 }]) {
+    const r = await upgrade(bad);
+    assert.equal(r.status, 400, JSON.stringify(bad));
+  }
+  assert.match((await upgrade({ force: true })).json.error, /force is never allowed/);
+  assert.equal(g(['status', '--porcelain']), '', 'rejected requests change nothing');
+
+  const head = g(['rev-parse', 'HEAD']);
+  const preview = await upgrade({ dryRun: true });
+  assert.equal(preview.status, 200);
+  assert.deepEqual([preview.json.ok, preview.json.dryRun, preview.json.exitCode], [true, true, 0], preview.json.output);
+  assert.deepEqual(preview.json.result.files.map((f) => f.rel).sort(), [...ZONE1].sort(), 'the preview names exactly the 5 Zone 1 files');
+  assert.ok(preview.json.result.files.some((f) => f.action === 'update'));
+  assert.equal(g(['status', '--porcelain']), '', 'preview writes nothing');
+
+  // Uncommitted edits in a rule file: the CLI refuses and Studio never passes --force.
+  const agents = path.join(dir, 'AGENTS.md');
+  const committed = fs.readFileSync(agents, 'utf8');
+  fs.writeFileSync(agents, `${committed}\nlocal edit\n`);
+  const refused = await upgrade({});
+  assert.equal(refused.status, 200);
+  assert.deepEqual([refused.json.ok, refused.json.dryRun], [false, false]);
+  assert.equal(refused.json.result.status, 'error');
+  assert.equal(fs.readFileSync(agents, 'utf8'), `${committed}\nlocal edit\n`, 'dirty rule file untouched');
+  fs.writeFileSync(agents, committed);
+
+  const applied = await upgrade({});
+  assert.equal(applied.status, 200);
+  assert.deepEqual([applied.json.ok, applied.json.dryRun, applied.json.result.status], [true, false, 'upgraded'], applied.json.output);
+  const changed = g(['status', '--porcelain']).split('\n').map((l) => l.trim().replace(/^\S+\s+/, '')).filter(Boolean);
+  assert.ok(changed.length >= 1 && changed.every((f) => ZONE1.includes(f) || f === '.github/'), `only Zone 1 files changed: ${changed.join(', ')}`);
+  assert.equal(g(['rev-parse', 'HEAD']), head, 'nothing was committed');
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.osUpdate.updateAvailable, false);
+  const again = await upgrade({});
+  assert.deepEqual([again.json.ok, again.json.result.status], [false, 'error'], 'now-dirty rule files are refused again (still no --force)');
+
+  // What changed is measured from the files themselves, never assumed from the CLI's exit code.
+  assert.deepEqual(preview.json.changedFiles, [], 'preview: verified zero writes');
+  assert.deepEqual(refused.json.changedFiles, [], 'refused before writing: verified zero writes');
+  assert.deepEqual(again.json.changedFiles, []);
+  assert.ok(applied.json.changedFiles.length >= 1 && applied.json.changedFiles.every((f) => ZONE1.includes(f)));
+  assert.ok(applied.json.changedFiles.includes('AGENTS.md'));
+});
+
+test('studio upgrade: a failure partway through reports the files that were ALREADY changed — never "nothing changed"', { skip: !POSIX || process.getuid?.() === 0 }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { dir, g } = initLegacyProject(base, env);
+  // Two committed rule files are behind the template; the second one's folder is read-only, so the CLI writes the
+  // first file and then fails on the second (AGENTS.md, written last, is never reached).
+  const gemini = path.join(dir, 'GEMINI.md');
+  const tpl = path.join(dir, '.github', 'pull_request_template.md');
+  fs.writeFileSync(gemini, `${fs.readFileSync(gemini, 'utf8')}\nolder wording\n`);
+  fs.writeFileSync(tpl, `${fs.readFileSync(tpl, 'utf8')}\nolder wording\n`);
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'older rule files']);
+  const agentsBefore = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+  const { call } = await startStudio({ projects: [dir], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(dir);
+  fs.chmodSync(path.join(dir, '.github'), 0o555);
+  let r;
+  try {
+    r = await call('POST', `/api/projects/${id}/upgrade`, { body: {}, headers: MUT });
+  } finally {
+    fs.chmodSync(path.join(dir, '.github'), 0o755);
+  }
+  assert.equal(r.status, 200);
+  assert.deepEqual([r.json.ok, r.json.dryRun, r.json.result?.status], [false, false, 'error'], JSON.stringify(r.json));
+  assert.deepEqual(r.json.changedFiles, ['GEMINI.md'], 'the reply names the file the failed upgrade had already rewritten');
+  assert.doesNotMatch(fs.readFileSync(gemini, 'utf8'), /older wording/);
+  assert.match(fs.readFileSync(tpl, 'utf8'), /older wording/);
+  assert.equal(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), agentsBefore);
+});
+
+test('studio sync + delete: the request body is consumed first — 413 over the cap, and a stalled body is re-checked after it arrives', { skip: !POSIX }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const other = path.join(base, 'other');
+  fs.mkdirSync(other);
+  const configPath = path.join(base, 'cfg.json');
+  const { call, open } = await startStudio({ projects: [repo, other], configPath, env });
+  const id = projectId(repo);
+  const otherId = projectId(fs.realpathSync(other));
+  const url = (action) => `/api/projects/${id}/${action}`;
+  const huge = JSON.stringify({ pad: 'x'.repeat(70 * 1024) });
+  const CHUNKED = { ...MUT, 'Transfer-Encoding': 'chunked' }; // a DELETE has no body framing by default: force a real stalled body
+
+  // Oversized bodies are refused with 413 and nothing happens.
+  const bigSync = await call('POST', url('sync'), { body: huge, headers: MUT });
+  assert.equal(bigSync.status, 413);
+  const bigDel = await call('DELETE', `/api/projects/${id}`, { body: huge, headers: MUT });
+  assert.equal(bigDel.status, 413);
+  for (const bad of ['{not json', '[1]']) {
+    assert.equal((await call('POST', url('sync'), { body: bad, headers: MUT })).status, 400);
+    assert.equal((await call('DELETE', `/api/projects/${id}`, { body: bad, headers: MUT })).status, 400);
+  }
+  assert.deepEqual(registryOf(configPath).sort(), [repo, fs.realpathSync(other)].sort(), 'refused deletes changed nothing');
+
+  // A sync whose body stalls loses to an upgrade that claimed the project meanwhile (checked AFTER the body).
+  slowTools(base, env, 300);
+  const stalledSync = open('POST', url('sync'), MUT);
+  await sleep(60);
+  const upgrading = call('POST', url('upgrade'), { body: { dryRun: true }, headers: MUT });
+  await sleep(80);
+  stalledSync.req.end('{}');
+  const rs = await stalledSync.done;
+  assert.equal(rs.status, 409);
+  assert.equal(rs.json.error, 'a upgrade is already in progress for this project');
+
+  // A delete whose body stalls is also re-checked after the body: the upgrade still holds the project → 409.
+  const stalledDel = open('DELETE', `/api/projects/${id}`, CHUNKED);
+  await sleep(40);
+  stalledDel.req.end();
+  const rd = await stalledDel.done;
+  assert.equal(rd.status, 409);
+  assert.match(rd.json.error, /upgrade is in progress/);
+  assert.equal((await upgrading).status, 200);
+  assert.ok(registryOf(configPath).includes(repo), 'the refused delete changed nothing');
+
+  // Delete re-validates the directory after the body: a folder swapped for a symlink mid-request is refused (404)
+  // and the registry entry is left for the CLI to remove.
+  const stalledDel2 = open('DELETE', `/api/projects/${otherId}`, CHUNKED);
+  await sleep(60);
+  fs.rmdirSync(other);
+  fs.symlinkSync(repo, other);
+  stalledDel2.req.end('{}');
+  const rd2 = await stalledDel2.done;
+  assert.equal(rd2.status, 404);
+  assert.equal(rd2.json.error, 'project path is no longer a valid directory');
+  assert.equal(registryOf(configPath).length, 2, 'registry untouched');
+
+  // A stalled sync for a project deleted meanwhile is refused after the body: nothing is spawned.
+  const lateSync = open('POST', url('sync'), MUT);
+  await sleep(60);
+  assert.equal((await call('DELETE', `/api/projects/${id}`, { headers: MUT })).status, 200);
+  lateSync.req.end();
+  assert.equal((await lateSync.done).status, 404);
+});
+
+// Fake codex: answers `--version` (Doctor probe) and writes $FAKE_REVIEW only to an explicit `-o <file>`.
+const CODEX_FAKE = `const fs = require('node:fs');
+const o = args.indexOf('-o');
+if (o === -1) { console.log('codex 0.0.0-fake'); process.exit(0); }
+fs.writeFileSync(args[o + 1], process.env.FAKE_REVIEW ?? '');`;
+const PLAN_APPROVE = 'VERDICT: APPROVE\nPLAN_CORE_IDEA: The plan is sound.\nPLAN_BLIND_SPOTS: None\nPLAN_SCOPE_GAPS: None\nACCEPTANCE_CRITERIA:\n- First check\n- Second check\n- Third adversarial check\n';
+const PLAN_REVISE = 'VERDICT: REVISE\nPLAN_CORE_IDEA: Right idea, wrong seam.\nPLAN_BLIND_SPOTS: Dirty repo.\nPLAN_SCOPE_GAPS: Missing test.\nACCEPTANCE_CRITERIA:\n- First check\n- Second check\n- Third check\nBLOCKERS:\n1. [S1] The caller contract breaks.\n2. [S0] A write goes through a symlink.\n';
+
+test('studio plan review: verdict and saved card are tracked separately; the summary is eligible exactly when the runner would load the rubric', { skip: !POSIX }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  env.PROJECT000_CODEX_BIN = fake(path.join(base, 'bins'), 'codex-plan', CODEX_FAKE);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const review = (body = {}, headers = MUT) => call('POST', `/api/projects/${id}/plan-review`, { body, headers });
+  const state = async () => (await call('GET', `/api/projects/${id}/state`)).json;
+  const briefFile = path.join(repo, '.handoff', 'builder.md');
+  const cardFile = path.join(repo, '.handoff', 'plan-review.md');
+
+  assert.equal((await review({}, {})).status, 403, 'CSRF header required');
+  assert.equal((await review({ dryRun: 'yes' })).status, 400);
+  for (const bad of ['-x', 'a b', 42, null]) assert.equal((await review({ modelReview: bad })).status, 400, `modelReview ${JSON.stringify(bad)}`);
+  const noBrief = await review();
+  assert.equal(noBrief.status, 400);
+  assert.match(noBrief.json.error, /missing \.handoff\/builder\.md/);
+  const s0 = await state();
+  assert.deepEqual([s0.project.hasBuilderBrief, s0.project.builderBriefBranch, s0.project.builderBriefTitle, s0.planReview], [false, null, null, null]);
+
+  // Raw bytes on purpose (CRLF + an invalid UTF-8 byte): the hash must cover the bytes, not a decoded string.
+  const briefBytes = Buffer.concat([Buffer.from('---\r\nbranch: feat/plan\r\ntitle: Ship the plan\r\n---\r\n# Plan\r\nDo it.\r\n'), Buffer.from([0xff, 0x0a])]);
+  fs.writeFileSync(briefFile, briefBytes);
+  const hash = sha256(briefBytes);
+  const s1 = await state();
+  assert.deepEqual([s1.project.hasBuilderBrief, s1.project.builderBriefBranch, s1.project.builderBriefTitle], [true, 'feat/plan', 'Ship the plan']);
+
+  // 1) REVISE, saved: the job fails (exit 1) but the card IS saved.
+  env.FAKE_REVIEW = PLAN_REVISE;
+  const r1 = await review();
+  assert.equal(r1.status, 202, JSON.stringify(r1.json));
+  assert.deepEqual([r1.json.job.mode, r1.json.job.branch, r1.json.job.pr], ['plan-review', 'feat/plan', false]);
+  assert.equal((await review()).status, 409, 'one plan review at a time');
+  const j1 = await waitJob(call, id);
+  assert.deepEqual([j1.status, j1.planVerdict, j1.planSaved], ['failed', 'REVISE', true], j1.logTail.join('\n'));
+  const p1 = (await state()).planReview;
+  assert.deepEqual([p1.verdict, p1.branch, p1.briefSha256, p1.briefHashMatches, p1.criteriaCount, p1.blockerCount, p1.rubricEligibleBase], ['REVISE', 'feat/plan', hash, true, 3, 2, false]);
+  assert.deepEqual(loadMatchingAcceptanceRubric(repo, 'feat/plan', hash), [], 'runner agrees: a REVISE card yields no rubric');
+
+  // 2) APPROVE, saved: eligible, and the runner loads exactly that rubric for the same branch + bytes.
+  env.FAKE_REVIEW = PLAN_APPROVE;
+  assert.equal((await review()).status, 202);
+  const j2 = await waitJob(call, id);
+  assert.deepEqual([j2.status, j2.planVerdict, j2.planSaved], ['done', 'APPROVE', true], j2.logTail.join('\n'));
+  const p2 = (await state()).planReview;
+  assert.deepEqual([p2.verdict, p2.branch, p2.briefHashMatches, p2.criteriaCount, p2.blockerCount, p2.rubricEligibleBase], ['APPROVE', 'feat/plan', true, 3, 0, true]);
+  assert.equal(p2.coreIdea, 'The plan is sound.');
+  assert.deepEqual(loadMatchingAcceptanceRubric(repo, 'feat/plan', hash), ['First check', 'Second check', 'Third adversarial check']);
+  assert.deepEqual(loadMatchingAcceptanceRubric(repo, 'feat/other', hash), [], 'a different branch gets no rubric — the UI compares pr.branch to the effective branch');
+
+  // 3) The brief changes by a single byte: same card, no longer eligible — exactly like the runner.
+  fs.writeFileSync(briefFile, Buffer.concat([briefBytes, Buffer.from('\n')]));
+  const p3 = (await state()).planReview;
+  assert.deepEqual([p3.verdict, p3.briefHashMatches, p3.rubricEligibleBase], ['APPROVE', false, false]);
+  assert.deepEqual(loadMatchingAcceptanceRubric(repo, 'feat/plan', sha256(fs.readFileSync(briefFile))), []);
+  fs.writeFileSync(briefFile, briefBytes);
+
+  // 4) Hand-written cards: only the card ABOVE `## Full Codex Review` counts, metadata only above the first `## `.
+  const card = (meta, body) => `# 15-Second Plan Check Card\n\n${meta}\n${body}`;
+  const transcriptTrap = card(`- **Verdict:** REVISE\n- **Brief SHA-256:** ${hash}\n- **Branch:** feat/plan\n`,
+    `\n## Blockers\n1. [S1] Real blocker.\n\n## Full Codex Review\n\n- **Verdict:** APPROVE\n## Acceptance Rubric (Fail-Closed)\n- echoed criterion\n`);
+  fs.writeFileSync(cardFile, transcriptTrap);
+  const p4 = (await state()).planReview;
+  assert.deepEqual([p4.verdict, p4.criteriaCount, p4.blockerCount, p4.rubricEligibleBase], ['REVISE', 0, 1, false], 'an APPROVE echoed inside the transcript never counts');
+  fs.writeFileSync(cardFile, card('- **Branch:** feat/plan\n', `\n## Notes\n- **Verdict:** APPROVE\n- **Brief SHA-256:** ${hash}\n\n## Acceptance Rubric (Fail-Closed)\n- a\n`));
+  const p5 = (await state()).planReview;
+  assert.deepEqual([p5.verdict, p5.briefSha256, p5.rubricEligibleBase], [null, null, false], 'metadata below the first heading is ignored');
+  assert.deepEqual(loadMatchingAcceptanceRubric(repo, 'feat/plan', hash), []);
+  const many = Array.from({ length: 11 }, (_, i) => `- criterion ${i + 1}`).join('\n');
+  fs.writeFileSync(cardFile, card(`- **Verdict:** approve\n- **Brief SHA-256:** ${hash.toUpperCase()}\n- **Branch:** feat/plan\n`, `\n## Acceptance Rubric (Fail-Closed)\n${many}\n`));
+  const p6 = (await state()).planReview;
+  assert.deepEqual([p6.criteriaCount, p6.rubricEligibleBase], [8, true], 'case-insensitive verdict + hash, capped at 8 like the runner');
+  assert.equal(loadMatchingAcceptanceRubric(repo, 'feat/plan', hash).length, 8);
+  const outside = path.join(base, 'outside-card.md');
+  fs.writeFileSync(outside, fs.readFileSync(cardFile));
+  fs.rmSync(cardFile);
+  fs.symlinkSync(outside, cardFile);
+  assert.equal((await state()).planReview, null, 'a symlinked card is never read');
+  fs.rmSync(cardFile);
+
+  // 5) Dry run: argv carries --dry-run, nothing is reviewed or saved.
+  assert.equal((await review({ dryRun: true, modelReview: 'review-model-z' })).status, 202);
+  const j5 = await waitJob(call, id);
+  assert.deepEqual([j5.status, j5.dryRun, j5.planVerdict, j5.planSaved], ['done', true, null, false], j5.logTail.join('\n'));
+  assert.equal(fs.existsSync(cardFile), false);
+});
+
+test('studio plan review: an APPROVE that could not be saved is reported as "not saved" (verdict ≠ persistence)', { skip: !POSIX }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  env.PROJECT000_CODEX_BIN = fake(path.join(base, 'bins'), 'codex-plan', CODEX_FAKE);
+  env.FAKE_REVIEW = PLAN_APPROVE;
+  const { repo, g } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/unsaved\n---\n# Plan\nDo it.\n');
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.env\n.env.*\n'); // .handoff/ is no longer ignored → the CLI refuses to save
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'handoff not ignored']);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  assert.equal((await call('POST', `/api/projects/${id}/plan-review`, { body: {}, headers: MUT })).status, 202);
+  const job = await waitJob(call, id);
+  assert.equal(job.planVerdict, 'APPROVE', job.logTail.join('\n'));
+  assert.equal(job.planSaved, false, 'approved, but the card was not written');
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'plan-review.md')), false);
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.planReview, null, 'no saved card → no rubric badge');
+});
+
+// ───────── UI behavior: the real page script running against a fake DOM ─────────
+
+async function until(pred, label, timeoutMs = 20000) {
+  for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
+    const v = pred();
+    if (v) return v;
+    await sleep(20);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+const defer = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const hoursAgo = (h) => new Date(Date.now() - h * 3600000).toISOString();
+const cardsIn = (el) => el.findAll((n) => n.classList.contains('card'));
+const boxOf = (ui, nodes) => {
+  const box = ui.sandbox.document.createElement('div');
+  box.append(...nodes.filter(Boolean));
+  return box;
+};
+
+function stubState(id, over = {}) {
+  return {
+    project: {
+      id, name: `Project ${id}`, path: `/p/${id}`, branch: 'main', headSha: 'abc1234', dirtyCount: 0, osVersion: 'v2.4.0', hasWorkbook: false, runCount: 0,
+      passCount: 0, failCount: 0, lastVerdict: null, lastTimestamp: null, queuedCount: 0, hasBuilderBrief: true, builderBriefBranch: `feat/${id}-brief`, builderBriefTitle: 'A brief',
+      osUpdate: { updateAvailable: false, repoVersion: '2.4.0', cliVersion: '2.4.0', pendingReleases: [] }, ...(over.project ?? {}),
+    },
+    coffeeBrief: 'Brief.', activeTask: 'Task', runs: [], queue: { pending: [], doneCount: 0, failedCount: 0, lastDigest: null },
+    doctor: { ok: true, checks: [], env: { model_build: null, model_review: null } },
+    cycles: { cycleTitle: 'Cycle', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }] },
+    cyclesVersion: 'v1', cyclesStatus: 'ok', cyclesError: null,
+    weeklyReview: { windowDays: 7, scope: 'last_7_days', totalRuns: 0, passCount: 0, failCount: 0, attempt1PassRate: null, recentWins: [] },
+    kaizen: null, planReview: null, job: null,
+    ...Object.fromEntries(Object.entries(over).filter(([k]) => k !== 'project')),
+  };
+}
+const stubProjects = (...ids) => ({ projects: ids.map((id) => stubState(id).project) });
+
+// Routes "METHOD url" → response | () => response | Promise<response>; records every request.
+function stubFetch(routes) {
+  const calls = [];
+  const impl = async (url, opts = {}) => {
+    const key = `${opts.method ?? 'GET'} ${url}`;
+    calls.push({ key, body: opts.body ? JSON.parse(opts.body) : undefined });
+    const hit = routes[key];
+    if (hit === undefined) return jsonRes(404, { error: `no stub for ${key}` });
+    return typeof hit === 'function' ? hit(calls.length) : hit;
+  };
+  return { impl, calls };
+}
+
+test('studio UI (real script): all 6 tabs render from the real server; Founder View hides raw failures in cards, toast, and digest; Dismiss never resurrects a superseded FAIL', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const runs = [
+    { timestamp: hoursAgo(30), branch: 'feat/x', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, brief: 'x-task.md', issue: 'reviewer FAIL: 1. RAW_OLD_BLOCKER in lib/a.mjs:12', last_blockers: 'RAW_OLD_BLOCKERS', model_build: 'b1', model_review: 'r1' },
+    { timestamp: hoursAgo(20), branch: 'feat/p', verdict: 'STASHED', rounds: 1, max_rounds: 2, brief: 'p-task.md', issue: 'stashed after RAW_PAUSED_TRACE' },
+    { timestamp: hoursAgo(12), branch: 'feat/r1', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, brief: '01-repeat-one.md', issue: 'reviewer FAIL: RAW_REPEAT missing guard', model_build: 'b1', model_review: 'r1' },
+    { timestamp: hoursAgo(11), branch: 'feat/r2', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, brief: '02-repeat-two.md', issue: 'reviewer FAIL: RAW_REPEAT missing guard', last_blockers: 'RAW_BLOCKERS detail', model_build: 'b1', model_review: 'r1' },
+    { timestamp: hoursAgo(6), branch: 'feat/y', verdict: 'PASS', rounds: 1, max_rounds: 2, brief: 'y-task.md', pr_url: 'https://github.com/example/repo/pull/9', learning: { what: 'Shipped y', how: 'h', why: 'w', watch: 'c' }, model_build: 'b1', model_review: 'r1' },
+    { timestamp: hoursAgo(2), branch: 'feat/x', verdict: 'PASS', rounds: 2, max_rounds: 2, title: 'X finally passes', brief: 'x-task.md', pr_url: null, model_build: 'b1', model_review: 'r1' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  fs.writeFileSync(path.join(repo, '.handoff', 'queue-last.md'), [
+    '# Morning Coffee Digest', '', '| BRIEF | BRANCH | VERDICT | ROUNDS | PR / DETAIL |', '|---|---|---|---|---|',
+    '| 01-a.md | feat/a | PASS | 1 | https://github.com/example/repo/pull/3 |',
+    '| 02-b.md | feat/b | NEEDS_HUMAN | 2 | reviewer FAIL: RAW_DIGEST_TRACE in lib/b.mjs |', '',
+  ].join('\n'));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  let jobReply = null; // when set, GET /job is answered by the test (to script a run finishing)
+  const live = fetchVia(call);
+  const ui = await bootUi(async (url, opts = {}) => (jobReply && url.endsWith('/job') ? jsonRes(200, { job: jobReply }) : live(url, opts)));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'first state load');
+  assert.equal(app.S.activeId, id);
+  const RAW = /RAW_|reviewer FAIL/i;
+  const founder = () => canvas.visibleText(false);
+  const developer = () => canvas.visibleText(true);
+
+  // Every tab renders real server data without a single page error.
+  const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Workbooks', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates' };
+  for (const tab of UI_TABS) {
+    app.goTab(tab);
+    assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, expectH2[tab], tab);
+    assert.doesNotMatch(founder(), RAW, `Founder View on ${tab} never shows raw failure text`);
+    assert.match(founder(), /Upgrade Due/, `persistent upgrade banner on ${tab}`);
+    for (const label of ["See What's New", 'Preview Upgrade', 'Upgrade OS Rules']) assert.ok(canvas.byText('button', label), `${label} on ${tab}`);
+  }
+  assert.deepEqual(ui.errors, []);
+
+  // Board: branch precedence first (newest run per branch), then paused/dismissed → History.
+  app.goTab('board');
+  assert.ok(canvas.byText('button', 'Active (4)'), founder());
+  assert.ok(canvas.byText('button', 'History & Archive (2)'));
+  const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
+  assert.equal(metricOf('Ready to Merge'), 'Ready to Merge1', 'only the PASS with a real PR link is "Ready to Merge"');
+  assert.match(founder(), /1 more passed locally/);
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye2');
+  assert.equal(cardsIn(canvas).length, 4);
+  assert.match(founder(), /X finally passes/);
+  assert.match(founder(), /Passed Locally/);
+  assert.match(founder(), /The Reviewer found problems that still need fixing/);
+  assert.match(founder(), /Attempt 2 of 2/);
+  assert.doesNotMatch(founder(), /feat\/|rounds 2/, 'no branch slugs or raw counters in Founder View');
+  assert.match(developer(), /reviewer FAIL: RAW_REPEAT missing guard/);
+  assert.match(developer(), /RAW_BLOCKERS detail/);
+  assert.doesNotMatch(developer(), /RAW_OLD_BLOCKER/, 'the superseded FAIL on feat/x is not on the Board even in Developer View');
+
+  // Dismiss the newer PASS on feat/x: it moves to History and the older FAIL on the same branch stays buried.
+  const passCard = cardsIn(canvas).find((c) => /X finally passes/.test(c.textContent));
+  passCard.byText('button', 'Dismiss').click();
+  assert.ok(canvas.byText('button', 'Active (3)'));
+  assert.ok(canvas.byText('button', 'History & Archive (3)'));
+  assert.doesNotMatch(developer(), /RAW_OLD_BLOCKER|X finally passes/, 'dismissing the PASS never resurrects the superseded FAIL');
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye2', 'the old failure is not counted again');
+  const split = app.splitRuns(app.S.state.runs, new Set([app.runKey(app.S.state.runs[0])]));
+  // (Array.from: values built inside the page script's own JS context are copied into this one before comparing.)
+  assert.deepEqual(Array.from(split.activeRuns, (r) => r.branch), ['feat/y', 'feat/r2', 'feat/r1']);
+  assert.deepEqual(Array.from(split.superseded, (r) => r.verdict + ' ' + r.branch), ['NEEDS_HUMAN feat/x']);
+  // History shows it all (superseded, paused, dismissed); Restore brings back exactly the dismissed run.
+  canvas.byText('button', 'History & Archive (3)').click();
+  assert.equal(cardsIn(canvas).length, 3);
+  assert.match(founder(), /Replaced by a newer run/);
+  assert.match(founder(), /Dismissed/);
+  assert.doesNotMatch(founder(), RAW);
+  assert.match(developer(), /RAW_OLD_BLOCKER/);
+  assert.equal(canvas.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Restore').length, 1, 'only the dismissed run can be restored');
+  canvas.byText('button', 'Restore').click();
+  assert.ok(canvas.byText('button', 'History & Archive (2)'));
+  canvas.byText('button', 'Active (4)').click();
+  assert.match(founder(), /X finally passes/);
+  assert.doesNotMatch(developer(), /RAW_OLD_BLOCKER/);
+
+  // Queue digest: clean summary for the founder, raw digest only in Developer View.
+  app.goTab('queue');
+  assert.match(founder(), /Last queue run handled 2 tasks: 1 passed review, 1 needs your eye\./);
+  assert.doesNotMatch(founder(), /Nothing needs you right now/);
+  assert.doesNotMatch(founder(), RAW);
+  assert.match(developer(), /reviewer FAIL: RAW_DIGEST_TRACE/);
+
+  // Kaizen: repeated-mistake rows use plain categories; the raw Reviewer sentence is Developer View only.
+  app.goTab('kaizen');
+  assert.match(founder(), /The Reviewer flagged the same kind of problem/);
+  assert.match(founder(), /Crew Pairing Scorecard/);
+  assert.match(founder(), /Tier 3 Milestone Audit/);
+  assert.match(founder(), /\/ 200 lines/);
+  assert.match(developer(), /Reviewer FAIL: RAW_REPEAT missing guard/);
+  assert.equal(canvas.findAll((n) => n.classList.contains('metric')).length, 3);
+
+  // Job-finish toast: plain English in Founder View; raw log lines exist only while Developer View is on.
+  const finished = { jobId: 'j1', mode: 'single', branch: 'feat/t', dryRun: false, pr: true, status: 'failed', stage: 'failed', exitCode: 1, startedAt: hoursAgo(0), finishedAt: hoursAgo(0), cancelled: false, stopping: false, forcedKill: false, cleanupWarning: null, planVerdict: null, planSaved: false, prUrl: null, logTail: ['REVIEW  codex', 'reviewer FAIL: RAW_TOAST_TRACE'] };
+  jobReply = finished;
+  app.S.job = { ...finished, status: 'running', stage: 'review' };
+  await app.pollJob();
+  assert.match(ui.toastEl.textContent, /Run needs your eye/);
+  assert.match(ui.toastEl.textContent, /stopped before finishing and needs a look/);
+  assert.doesNotMatch(ui.toastEl.textContent, RAW, 'raw log lines are not even in the page in Founder View');
+  ui.setDev(true);
+  app.S.job = { ...finished, status: 'running', stage: 'review' };
+  await app.pollJob();
+  assert.match(ui.toastEl.textContent, /reviewer FAIL: RAW_TOAST_TRACE/);
+  ui.setDev(false);
+  // A cleanup warning replaces the summary in Founder View too.
+  jobReply = { ...finished, cancelled: true, forcedKill: true, cleanupWarning: 'Stop required forced kill — worker cleanup could not be verified; check active processes before retrying.' };
+  app.S.job = { ...finished, status: 'running', cancelled: true };
+  await app.pollJob();
+  assert.match(ui.toastEl.textContent, /Stop could not be confirmed/);
+  assert.match(ui.toastEl.textContent, /Stop required forced kill/);
+  assert.doesNotMatch(ui.toastEl.textContent, RAW);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): honest job rail + badges — dry run, plan review, Passed Locally vs PR Ready, and Stop states', async () => {
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) });
+  const ui = await bootUi(fx.impl);
+  const { app } = ui;
+  const job = (over) => ({ jobId: 'j', mode: 'single', branch: 'feat/x', dryRun: false, pr: false, status: 'done', stage: 'done', exitCode: 0, startedAt: hoursAgo(0), finishedAt: hoursAgo(0), cancelled: false, stopping: false, forcedKill: false, cleanupWarning: null, planVerdict: null, planSaved: false, prUrl: null, logTail: [], ...over });
+  const view = (over) => boxOf(ui, app.jobView(job(over)));
+  const steps = (box) => box.findAll((n) => n.classList.contains('step')).map((s) => s.children[1].textContent);
+  const badge = (box) => box.find((n) => n.classList.contains('badge')).textContent;
+
+  // A12-4: a dry run has its own 2-step rail — it never pretends to build, test, or open a PR.
+  const dry = view({ dryRun: true, pr: true });
+  assert.deepEqual(steps(dry), ['Check Config & Brief', 'Dry Run Plan Checked']);
+  assert.equal(badge(dry), 'Dry Run Plan Checked');
+  assert.deepEqual(steps(view({ dryRun: true, status: 'running', stage: 'sync' })), ['Check Config & Brief', 'Dry Run Plan Checked']);
+
+  // `pr: true` alone never earns "PR Ready": only a real printed PR link does.
+  const noPr = view({ pr: true, prUrl: null });
+  assert.deepEqual(steps(noPr), ['Sync main', 'Claude Build', 'Tests (srt)', 'Codex Review', 'Finished (No PR Opened)']);
+  assert.equal(badge(noPr), 'Finished (No PR Opened)');
+  assert.doesNotMatch(noPr.textContent, /PR Ready/);
+  const withPr = view({ pr: true, prUrl: 'https://github.com/acme/app/pull/12' });
+  assert.equal(steps(withPr)[4], 'PR Ready');
+  assert.equal(badge(withPr), 'PR Ready');
+  assert.equal(withPr.find((n) => n.tagName === 'A').getAttribute('href'), 'https://github.com/acme/app/pull/12');
+  assert.equal(view({ pr: true, prUrl: 'javascript:alert(1)' }).find((n) => n.tagName === 'A'), null, 'an unsafe link is never rendered');
+  const local = view({ pr: false });
+  assert.deepEqual([steps(local)[4], badge(local)], ['Passed Locally', 'Passed Locally']);
+  assert.equal(steps(view({ pr: true, status: 'running', stage: 'build' }))[4], 'Passed Locally', 'while running, no PR is promised');
+  assert.equal(badge(view({ status: 'failed', stage: 'failed', exitCode: 1 })), 'Needs Your Eye');
+
+  // Plan review: 3-step rail; verdict and "card saved" are reported separately.
+  const pr = (over) => view({ mode: 'plan-review', ...over });
+  assert.deepEqual(steps(pr({ planVerdict: 'APPROVE', planSaved: true })), ['Read Brief', 'Codex Red-Team', 'Plan Card Saved']);
+  assert.equal(badge(pr({ planVerdict: 'APPROVE', planSaved: true })), 'Plan Approved (Card Saved)');
+  assert.deepEqual([steps(pr({ planVerdict: 'APPROVE', planSaved: false }))[2], badge(pr({ planVerdict: 'APPROVE', planSaved: false }))], ['Not Saved', 'Approved (Not Saved)']);
+  assert.equal(badge(pr({ planVerdict: 'REVISE', planSaved: true, status: 'failed', stage: 'failed', exitCode: 1 })), 'Revise Requested (Card Saved)');
+  assert.equal(badge(pr({ planVerdict: 'REVISE', planSaved: false, status: 'failed', stage: 'failed', exitCode: 1 })), 'Revise Requested (Not Saved)');
+  assert.equal(steps(pr({ status: 'running', stage: 'review' }))[2], 'Save Plan Card');
+  assert.match(badge(pr({ planVerdict: 'PLAN_REVIEW_ERROR', status: 'failed', stage: 'failed', exitCode: 1 })), /Did Not Finish/);
+
+  // Stop: Stopping… → Stopped cleanly, or an explicit warning that is visible in BOTH Founder and Developer View.
+  const stopping = view({ cancelled: true, stopping: true, status: 'running', stage: 'build' });
+  assert.equal(badge(stopping), 'Stopping…');
+  assert.match(stopping.visibleText(false), /giving the workers a few seconds to shut down safely/);
+  const cleanStop = view({ cancelled: true, status: 'failed', stage: 'failed', exitCode: 1 });
+  assert.equal(badge(cleanStop), 'Stopped cleanly');
+  assert.equal(cleanStop.find((n) => n.classList.contains('err')), null);
+  const warn = 'Stop required forced kill — worker cleanup could not be verified; check active processes before retrying.';
+  for (const over of [{ forcedKill: true, cleanupWarning: warn }, { cleanupWarning: 'Worker cleanup could not be confirmed — a background process may still be running; check active processes before retrying.' }, { forcedKill: true }]) {
+    const box = view({ cancelled: true, status: 'failed', stage: 'failed', exitCode: 1, ...over });
+    assert.equal(badge(box), 'Stop Unconfirmed', JSON.stringify(over));
+    assert.doesNotMatch(box.textContent, /Stopped cleanly/);
+    const banner = box.find((n) => n.classList.contains('note') && n.classList.contains('err'));
+    assert.ok(banner, 'prominent warning banner');
+    for (const dev of [false, true]) assert.match(box.visibleText(dev), /forced kill|could not be confirmed/, `visible with Developer View ${dev ? 'on' : 'off'}`);
+  }
+  assert.equal(badge(view({ status: 'failed', stage: 'failed', exitCode: 1, cleanupWarning: 'x' })), 'Cleanup Unconfirmed', 'a non-cancelled run with a cleanup warning');
+
+  // Run-card label + Founder View wording.
+  assert.equal(app.verdictLabel('PASS', 'https://github.com/a/b/pull/1').text, 'Ready to Merge');
+  assert.equal(app.verdictLabel('PASS', null).text, 'Passed Locally');
+  assert.equal(app.verdictLabel('PASS', 'javascript:alert(1)').text, 'Passed Locally');
+  assert.equal(app.verdictLabel('STASHED').text, 'Paused');
+  assert.equal(app.verdictLabel('NEEDS_HUMAN').text, 'Needs Your Eye');
+  for (const r of [
+    { verdict: 'NEEDS_HUMAN', issue: 'reviewer FAIL: 1. secret trace' }, { verdict: 'BUILDER_ERROR', issue: 'claude timed out after 20m: trace' },
+    { verdict: 'REVIEWER_ERROR', issue: 'reviewer error: exit 2 trace' }, { verdict: 'NEEDS_HUMAN', issue: 'local verification failed: test cmd trace' },
+    { verdict: 'WATCHDOG_CLEANUP_FAILED', issue: 'trace' }, { verdict: 'SOMETHING_NEW', issue: 'trace' },
+  ]) {
+    const s = app.plainIssueSummary(r);
+    assert.ok(s.length > 20, JSON.stringify(r));
+    assert.doesNotMatch(s, /trace|reviewer FAIL|exit \d|test cmd/, s);
+  }
+  assert.equal(app.plainIssueSummary({ verdict: 'PASS' }), '');
+  assert.equal(app.humanTitle({ title: '  Ship the bridge  ', branch: 'feat/secret-slug', brief: 'x.md' }), 'Ship the bridge');
+  assert.equal(app.humanTitle({ brief: '.handoff/queue/03-add-login_flow.md', branch: 'feat/secret-slug' }), 'Add login flow');
+  const long = app.humanTitle({ brief: 'builder.md', learning: { what: 'w'.repeat(300) }, branch: 'feat/secret-slug' });
+  assert.equal(long.length, 138);
+  assert.equal(app.humanTitle({ brief: 'builder.md', branch: 'feat/secret-slug', verdict: 'PASS' }), 'Completed task');
+
+  // A12-3: the Weekly Review header says "All time" when the 7-day window is empty.
+  app.S.state.weeklyReview = { windowDays: 7, scope: 'all_time', totalRuns: 5, passCount: 3, failCount: 2, attempt1PassRate: 40, recentWins: [] };
+  app.goTab('cycles');
+  assert.match(ui.canvas.textContent, /All time \(no runs in last 7d\) · 5 runs/);
+  assert.doesNotMatch(ui.canvas.textContent, /Last 7 days · 5 runs/);
+  app.S.state.weeklyReview.scope = 'last_7_days';
+  app.renderCanvas();
+  assert.match(ui.canvas.textContent, /Last 7 days · 5 runs/);
+
+  // Upgrade confirmation spells out all 5 rule files and what stays untouched.
+  const text = app.upgradeConfirmText('Demo', { cliVersion: '2.4.0' });
+  for (const f of ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'PROFILE.md', '.github/pull_request_template.md']) assert.ok(text.includes(`• ${f}`), f);
+  assert.match(text, /These 5 rule files will be updated/);
+  assert.match(text, /Zone 2 Project Brain, Zone 3 App Code/);
+  assert.ok(text.includes('<!-- PROJECT-SPECIFIC -->'));
+  assert.match(text, /Nothing is committed/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): upgrade buttons confirm with the 5-file list before applying; Gear 1 branch auto-fill + runner-exact plan badge', async () => {
+  const update = { updateAvailable: true, repoVersion: '2.2', cliVersion: '2.4.0', pendingReleases: [{ version: '2.4.0', title: 'T', scope: 'both', highlights: ['h'] }] };
+  const approved = { exists: true, verdict: 'APPROVE', branch: 'feat/p1-brief', briefSha256: 'a'.repeat(64), timestamp: 't', coreIdea: 'c', blindSpots: null, scopeGaps: null, criteriaCount: 3, blockerCount: 0, briefHashMatches: true, rubricEligibleBase: true };
+  const st = stubState('p1', { project: { osUpdate: update }, planReview: approved });
+  const result = { status: 'up-to-date', files: [{ rel: 'AGENTS.md', action: 'update' }, { rel: 'CLAUDE.md', action: 'up-to-date' }], warnings: [], dirty: [] };
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, { projects: [st.project] }),
+    'GET /api/projects/p1/state': jsonRes(200, st),
+    'POST /api/projects/p1/upgrade': jsonRes(200, { ok: true, dryRun: true, exitCode: 0, result, output: '' }),
+    'POST /api/projects/p1/plan-review': jsonRes(202, { ok: true, job: { jobId: 'j', mode: 'plan-review', status: 'running', stage: 'sync', dryRun: false, pr: false, cancelled: false, logTail: [] } }),
+    'GET /api/projects/p1/job': jsonRes(200, { job: null }),
+    'POST /api/projects/p1/launch': jsonRes(202, { ok: true, job: null }),
+  });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  const upgrades =() => fx.calls.filter((c) => c.key === 'POST /api/projects/p1/upgrade');
+
+  // Preview never asks (it changes nothing) and never sends force.
+  canvas.byText('button', 'Preview Upgrade').click();
+  await ui.settle();
+  assert.equal(ui.confirms.length, 0);
+  assert.deepEqual(upgrades().map((c) => c.body), [{ dryRun: true }]);
+  assert.equal(app.S.tab, 'setup', 'the preview result is shown on Setup & Updates');
+  assert.match(canvas.visibleText(false), /Preview — nothing was changed/);
+  assert.match(canvas.visibleText(false), /Would update 1 of 5 rule files/);
+
+  // Both apply buttons (banner + Setup panel) confirm with the explicit 5-file list; declining sends nothing.
+  const applyButtons = canvas.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Upgrade OS Rules');
+  assert.equal(applyButtons.length, 2, 'banner + OS panel');
+  ui.sandbox.confirmAnswer = false;
+  for (const btn of applyButtons) btn.click();
+  await ui.settle();
+  assert.equal(ui.confirms.length, 2);
+  for (const msg of ui.confirms) {
+    for (const f of ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'PROFILE.md', '.github/pull_request_template.md']) assert.ok(msg.includes(f), f);
+    assert.match(msg, /Nothing is committed/);
+  }
+  assert.equal(upgrades().length, 1, 'declined: no apply request');
+  ui.sandbox.confirmAnswer = true;
+  canvas.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Upgrade OS Rules')[0].click();
+  await ui.settle();
+  assert.deepEqual(upgrades().at(-1).body, { dryRun: false });
+  assert.ok(upgrades().every((c) => !('force' in c.body)));
+
+  // A12-5: the branch box follows the brief until the user types; the badge follows the EFFECTIVE branch live.
+  app.goTab('board');
+  const branchInput = () => canvas.find((n) => n.tagName === 'INPUT' && n.getAttribute('aria-label') === 'Branch name');
+  const planText = () => canvas.find((n) => n.id === 'planbox').visibleText(false);
+  assert.equal(app.S.launch.branch, 'feat/p1-brief');
+  assert.equal(branchInput().value, 'feat/p1-brief');
+  assert.match(planText(), /Plan Rubric Ready/);
+  assert.match(planText(), /3 acceptance checks locked in/);
+  const type = (v) => { const el = branchInput(); el.value = v; el.dispatch('input'); };
+  type('feat/something-else');
+  assert.equal(app.S.launch.branchEdited, true);
+  assert.match(planText(), /Different branch/);
+  assert.doesNotMatch(planText(), /Plan Rubric Ready/);
+  await app.loadState();
+  assert.equal(app.S.launch.branch, 'feat/something-else', 'a reload never overwrites a branch the user typed');
+  assert.match(planText(), /Different branch/);
+  type('  feat/p1-brief  ');
+  assert.match(planText(), /Plan Rubric Ready/, 'typing the approved branch back is eligible again');
+  type('');
+  assert.equal(app.S.launch.branchEdited, false);
+  assert.match(planText(), /Plan Rubric Ready/, 'empty box falls back to the brief branch');
+  const badgeFor = (planReview) => { app.S.state.planReview = planReview; return app.planBadge(app.S.state).t; };
+  assert.equal(badgeFor({ ...approved, briefHashMatches: false, rubricEligibleBase: false }), 'Brief changed');
+  assert.equal(badgeFor({ ...approved, verdict: 'REVISE', rubricEligibleBase: false, blockerCount: 2 }), 'Revise requested');
+  assert.equal(badgeFor({ ...approved, verdict: 'PLAN_REVIEW_ERROR', rubricEligibleBase: false }), 'Plan review did not finish');
+  assert.equal(badgeFor({ ...approved, criteriaCount: 0, rubricEligibleBase: false }), 'No checklist saved');
+  assert.equal(badgeFor({ ...approved, branch: 'feat/other' }), 'Different branch');
+  assert.equal(badgeFor(null), 'No Plan Review Yet');
+  assert.equal(badgeFor(approved), 'Plan Rubric Ready');
+
+  // Red-Team Plan posts to /plan-review.
+  app.renderCanvas();
+  canvas.byText('button', 'Red-Team Plan').click();
+  await ui.settle();
+  assert.deepEqual(fx.calls.filter((c) => c.key === 'POST /api/projects/p1/plan-review').map((c) => c.body), [{ dryRun: false }]);
+  assert.equal(app.S.job.mode, 'plan-review');
+
+  // The badge and the launch agree: with the box cleared, "Plan Rubric Ready" was computed for the brief's branch,
+  // and that is exactly the branch the launch request carries (never an empty one).
+  app.S.job = null;
+  app.S.gear = 'single';
+  app.S.state.planReview = approved;
+  app.renderCanvas();
+  type('');
+  assert.match(planText(), /Plan Rubric Ready/);
+  assert.equal(branchInput().getAttribute('placeholder'), 'feat/p1-brief', 'the empty box shows which branch will be used');
+  await app.doLaunch();
+  const launches = () => fx.calls.filter((c) => c.key === 'POST /api/projects/p1/launch').map((c) => c.body);
+  assert.equal(launches().at(-1).branch, 'feat/p1-brief');
+  assert.equal(launches().at(-1).branch, app.effectiveBranch(app.S.state));
+  app.S.job = null;
+  app.renderCanvas();
+  type('feat/typed');
+  assert.match(planText(), /Different branch/);
+  await app.doLaunch();
+  assert.equal(launches().at(-1).branch, 'feat/typed', 'a typed branch is what gets launched — and the badge already said so');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): setActiveProject is the one switch — it resets per-project state and late replies for the old project are ignored', async () => {
+  const p1State = defer();
+  const p2Kaizen30 = defer();
+  const p1Sync = defer();
+  let list = stubProjects('p1', 'p2');
+  let p1Loads = 0;
+  const routes = {
+    'GET /api/projects': () => jsonRes(200, list),
+    'GET /api/projects/p1/state': () => (++p1Loads === 1 ? p1State.promise : jsonRes(200, stubState('p1', { kaizen: { tag: 'p1-7d', window: '7d' } }))),
+    'GET /api/projects/p2/state': jsonRes(200, stubState('p2', { kaizen: { tag: 'p2-7d', window: '7d' } })),
+    'GET /api/projects/p2/kaizen?window=30d': p2Kaizen30.promise,
+    'GET /api/projects/p2/kaizen?window=all': jsonRes(200, { ok: true, kaizen: { tag: 'p2-all', window: 'all' } }),
+    'POST /api/projects/p1/sync': p1Sync.promise,
+  };
+  const fx = stubFetch(routes);
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app } = ui;
+  assert.equal(app.S.activeId, 'p1');
+  assert.equal(app.S.state, null, 'p1 state is still loading');
+
+  // Switch to p2 while p1's state is in flight; p1's reply then arrives late and must be dropped.
+  await app.selectProject('p2');
+  assert.equal(app.S.state.project.id, 'p2');
+  p1State.resolve(jsonRes(200, stubState('p1')));
+  await ui.settle();
+  assert.equal(app.S.state.project.id, 'p2', 'a late state reply for p1 never repaints p2');
+  assert.equal(ui.$('ptitle').textContent, 'Project p2');
+  assert.equal(ui.store.get('p000-project'), 'p2');
+
+  // Per-project UI state is reset by the switch (branch box, board view, Kaizen window + data).
+  assert.equal(app.S.launch.branch, 'feat/p2-brief', 'branch re-filled from the new project brief');
+  app.S.launch.branch = 'feat/typed-on-p2';
+  app.S.launch.branchEdited = true;
+  app.S.boardView = 'history';
+  const slow30 = app.loadKaizen('30d');
+  assert.equal(app.S.kaizenWindow, '30d');
+  await app.selectProject('p1');
+  assert.deepEqual([app.S.launch.branch, app.S.launch.branchEdited, app.S.boardView, app.S.kaizenWindow], ['feat/p1-brief', false, 'active', '7d']);
+  assert.equal(app.S.kaizenData.tag, 'p1-7d');
+  p2Kaizen30.resolve(jsonRes(200, { ok: true, kaizen: { tag: 'p2-30d', window: '30d' } }));
+  await slow30;
+  assert.deepEqual([app.S.kaizenData.tag, app.S.kaizenWindow], ['p1-7d', '7d'], 'a late Kaizen reply for p2 is ignored');
+
+  // A late sync reply for p1 after switching away: no toast, no refresh of the wrong project.
+  const syncBtn = ui.sandbox.document.createElement('button');
+  const syncing = app.doSync(syncBtn);
+  await app.selectProject('p2');
+  const toastBefore = ui.toastEl.textContent;
+  const callsBefore = fx.calls.length;
+  p1Sync.resolve(jsonRes(200, { ok: true, exitCode: 0, output: 'SYNC   main at abc' }));
+  await syncing;
+  assert.equal(ui.toastEl.textContent, toastBefore);
+  assert.equal(fx.calls.length, callsBefore, 'no follow-up requests for the old project');
+  assert.equal(app.S.state.project.id, 'p2');
+
+  // Same project, two Kaizen windows racing: only the newest request wins.
+  const slowWindow = defer();
+  routes['GET /api/projects/p2/kaizen?window=30d'] = slowWindow.promise;
+  const older = app.loadKaizen('30d');
+  await app.loadKaizen('all');
+  assert.deepEqual([app.S.kaizenData.tag, app.S.kaizenWindow], ['p2-all', 'all']);
+  slowWindow.resolve(jsonRes(200, { ok: true, kaizen: { tag: 'p2-30d-late', window: '30d' } }));
+  await older;
+  assert.deepEqual([app.S.kaizenData.tag, app.S.kaizenWindow], ['p2-all', 'all'], 'the slower, older window request is dropped');
+
+  // The registry reload path uses the same switch: when the active project disappears, everything resets too.
+  app.S.launch.branch = 'feat/typed-on-p2';
+  app.S.launch.branchEdited = true;
+  app.S.boardView = 'history';
+  list = stubProjects('p1'); // p2 was unregistered from the CLI
+  await app.refresh();
+  assert.equal(app.S.activeId, 'p1');
+  assert.deepEqual([app.S.launch.branch, app.S.launch.branchEdited, app.S.boardView, app.S.kaizenWindow], ['feat/p1-brief', false, 'active', '7d']);
+  assert.equal(app.S.state.project.id, 'p1');
+  assert.equal(app.setActiveProject('p1'), false, 'same project: nothing is reset');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): cycle saves are serialized per project, carry the confirmed version, coalesce rapid edits, and honor 409 / unreadable', async () => {
+  const puts = [];
+  const pending = [];
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1')),
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2', { cyclesVersion: 'p2-v1' })),
+    'PUT /api/projects/p1/cycles': () => { const d = defer(); pending.push(d); return d.promise; },
+  });
+  const ui = await bootUi(async (url, opts = {}) => {
+    if (opts.method === 'PUT') puts.push(JSON.parse(opts.body));
+    return fx.impl(url, opts);
+  }, { storage: { 'p000-project': 'p1' } });
+  const { app } = ui;
+  app.goTab('cycles');
+  const addItem = (title) => app.mutate((c) => { c.weeks[0].items.push({ id: title, title, done: false }); });
+  const titles = (c) => Array.from(c.weeks[0].items, (i) => i.title);
+
+  // Three rapid edits: ONE request in flight; when it lands, only the newest edit is sent, with the new version.
+  addItem('A');
+  addItem('B');
+  addItem('C');
+  await ui.settle();
+  assert.equal(puts.length, 1, 'edits made while a save is in flight wait for it');
+  assert.equal(puts[0].expectedVersion, 'v1');
+  assert.deepEqual(titles(puts[0]), ['One', 'A']);
+  assert.deepEqual(titles(app.S.state.cycles), ['One', 'A', 'B', 'C'], 'the screen shows every edit immediately');
+  pending[0].resolve(jsonRes(200, { ok: true, cycles: puts[0], cyclesVersion: 'v2', cyclesStatus: 'ok' }));
+  await ui.settle();
+  assert.equal(puts.length, 2, 'the intermediate edit was coalesced away');
+  assert.equal(puts[1].expectedVersion, 'v2', 'always the latest confirmed version — never the stale one');
+  assert.deepEqual(titles(puts[1]), ['One', 'A', 'B', 'C']);
+  assert.deepEqual(titles(app.S.state.cycles), ['One', 'A', 'B', 'C'], 'an older reply never rolls the screen back');
+  pending[1].resolve(jsonRes(200, { ok: true, cycles: puts[1], cyclesVersion: 'v3', cyclesStatus: 'ok' }));
+  await ui.settle();
+  assert.equal(app.S.state.cyclesVersion, 'v3');
+
+  // Another tab saved in between: 409 → adopt the server copy + version, tell the user, send nothing else.
+  addItem('D');
+  await ui.settle();
+  assert.equal(puts[2].expectedVersion, 'v3');
+  const theirs = { cycleTitle: 'Theirs', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'z', title: 'From other tab', done: true }] }] };
+  pending[2].resolve(jsonRes(409, { error: 'Cycles were updated in another tab — reloaded the latest version', cycles: theirs, cyclesVersion: 'v9', cyclesStatus: 'ok' }));
+  await ui.settle();
+  assert.deepEqual(titles(app.S.state.cycles), ['From other tab']);
+  assert.equal(app.S.state.cyclesVersion, 'v9');
+  assert.match(ui.toastEl.textContent, /Cycle changed in another tab/);
+  assert.match(ui.canvas.textContent, /From other tab/);
+  assert.equal(puts.length, 3);
+  addItem('E');
+  await ui.settle();
+  assert.equal(puts[3].expectedVersion, 'v9', 'the next save builds on the adopted version');
+
+  // A conflict reply that arrives after switching projects must not touch the new project's cycles.
+  await app.selectProject('p2');
+  const p2Cycles = JSON.stringify(app.S.state.cycles);
+  pending[3].resolve(jsonRes(409, { error: 'conflict', cycles: theirs, cyclesVersion: 'v10', cyclesStatus: 'ok' }));
+  await ui.settle();
+  assert.equal(JSON.stringify(app.S.state.cycles), p2Cycles);
+  assert.equal(app.S.state.cyclesVersion, 'p2-v1');
+  assert.equal(app.S.state.project.id, 'p2');
+
+  // Unreadable file on disk: a clear warning, editing locked, and zero save requests.
+  app.S.state.cyclesStatus = 'unreadable';
+  app.S.state.cyclesError = 'Existing .handoff/cycles.json could not be loaded safely — inspect or fix it before saving';
+  app.renderCanvas();
+  const before = puts.length;
+  addItem('Nope');
+  await ui.settle();
+  assert.equal(puts.length, before, 'no save is even attempted');
+  const warn = ui.canvas.find((n) => n.classList.contains('note') && n.classList.contains('warn'));
+  assert.match(warn.textContent, /could not be read safely, so editing is paused/);
+  assert.match(warn.textContent, /inspect or fix it before saving/);
+  assert.equal(ui.canvas.find((n) => n.tagName === 'FIELDSET').disabled, true, 'every cycle control is disabled');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): a refresh during an outstanding cycle save never rolls the screen back, so the next edit cannot erase the one being saved', async () => {
+  const puts = [];
+  const pending = [];
+  const stateReplies = [];
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => { const d = defer(); stateReplies.push(d); return d.promise; },
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2')),
+    'PUT /api/projects/p1/cycles': () => { const d = defer(); pending.push(d); return d.promise; },
+  });
+  const boot = bootUi(async (url, opts = {}) => {
+    if (opts.method === 'PUT') puts.push(JSON.parse(opts.body));
+    return fx.impl(url, opts);
+  }, { storage: { 'p000-project': 'p1' } });
+  for (let i = 0; i < 30 && !stateReplies.length; i++) await new Promise((r) => setImmediate(r));
+  stateReplies[0].resolve(jsonRes(200, stubState('p1')));
+  const ui = await boot;
+  const { app } = ui;
+  const addItem = (title) => app.mutate((c) => { c.weeks[0].items.push({ id: title, title, done: false }); });
+  const titles = (c) => Array.from(c.weeks[0].items, (i) => i.title);
+  const ok = (i, version) => pending[i].resolve(jsonRes(200, { ok: true, cycles: puts[i], cyclesVersion: version, cyclesStatus: 'ok' }));
+
+  // The Reviewer's case: edit-1 is in flight, a Refresh answers with the OLD server copy, then the user makes edit-2.
+  addItem('edit-1');
+  await ui.settle();
+  assert.deepEqual([puts.length, puts[0].expectedVersion, titles(puts[0]).join()], [1, 'v1', 'One,edit-1']);
+  const refreshing = app.refresh();
+  await ui.settle();
+  stateReplies[1].resolve(jsonRes(200, stubState('p1'))); // computed before the save landed: [One] at v1
+  await refreshing;
+  assert.deepEqual(titles(app.S.state.cycles), ['One', 'edit-1'], 'the reload did not roll the unsaved edit off the screen');
+  addItem('edit-2');
+  ok(0, 'v2');
+  await ui.settle();
+  assert.equal(puts.length, 2);
+  assert.equal(puts[1].expectedVersion, 'v2');
+  assert.deepEqual(titles(puts[1]), ['One', 'edit-1', 'edit-2'], 'edit-1 survives: the second save was built on top of it');
+  ok(1, 'v3');
+  await ui.settle();
+  assert.deepEqual([titles(app.S.state.cycles).join(), app.S.state.cyclesVersion], ['One,edit-1,edit-2', 'v3']);
+
+  // Other order: the save lands first, THEN the stale reload (requested while it was in flight) arrives.
+  addItem('edit-3');
+  await ui.settle();
+  const reload2 = app.loadState();
+  await ui.settle();
+  ok(2, 'v4');
+  await ui.settle();
+  stateReplies[2].resolve(jsonRes(200, stubState('p1', { cyclesVersion: 'v3' }))); // stale: [One] at v3
+  await reload2;
+  assert.deepEqual([titles(app.S.state.cycles).join(), app.S.state.cyclesVersion], ['One,edit-1,edit-2,edit-3', 'v4'], 'a reload that overlapped a finished save cannot roll it back');
+  addItem('edit-4');
+  await ui.settle();
+  assert.deepEqual([puts[3].expectedVersion, titles(puts[3]).join()], ['v4', 'One,edit-1,edit-2,edit-3,edit-4']);
+
+  // Switching away and back while a save is in flight keeps the pending edit too.
+  await app.selectProject('p2');
+  const back = app.selectProject('p1');
+  await ui.settle();
+  stateReplies[3].resolve(jsonRes(200, stubState('p1', { cyclesVersion: 'v4' })));
+  await back;
+  assert.deepEqual(titles(app.S.state.cycles), ['One', 'edit-1', 'edit-2', 'edit-3', 'edit-4']);
+  ok(3, 'v5');
+  await ui.settle();
+  assert.equal(app.S.state.cyclesVersion, 'v5');
+
+  // With NO save overlapping, a reload is authoritative again (this is how another tab's changes arrive).
+  const reload3 = app.loadState();
+  await ui.settle();
+  const theirs = () => { // a fresh object per reply: the app mutates the state it is given
+    const s = stubState('p1', { cyclesVersion: 'v9' });
+    s.cycles.weeks[0].items = [{ id: 'z', title: 'From other tab', done: false }];
+    return s;
+  };
+  stateReplies[4].resolve(jsonRes(200, theirs()));
+  await reload3;
+  assert.deepEqual([titles(app.S.state.cycles).join(), app.S.state.cyclesVersion], ['From other tab', 'v9']);
+
+  // A save that fails outright releases ownership: the server copy is re-read instead of keeping the failed edit.
+  addItem('doomed');
+  await ui.settle();
+  pending[4].resolve(jsonRes(500, { error: 'disk full' }));
+  await ui.settle();
+  assert.equal(stateReplies.length, 6, 'the failed save triggered one re-read');
+  stateReplies[5].resolve(jsonRes(200, theirs()));
+  await ui.settle();
+  assert.deepEqual(titles(app.S.state.cycles), ['From other tab']);
+  assert.match(ui.toastEl.textContent, /Could not save cycle/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): when the active project disappears, its canvas and controls are cleared at once — no button can act on another project', async () => {
+  const p1State = defer();
+  let list = stubProjects('a', 'b');
+  const fx = stubFetch({
+    'GET /api/projects': () => jsonRes(200, list),
+    'GET /api/projects/a/state': jsonRes(200, stubState('a')),
+    'GET /api/projects/b/state': () => p1State.promise,
+    'POST /api/projects/a/plan-review': jsonRes(202, { ok: true, job: null }),
+    'POST /api/projects/b/plan-review': jsonRes(202, { ok: true, job: null }),
+  });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'a' } });
+  const { app, canvas } = ui;
+  const buttons = (el) => el.findAll((n) => n.tagName === 'BUTTON' || n.tagName === 'A');
+  assert.equal(ui.$('ptitle').textContent, 'Project a');
+  const staleBtn = canvas.byText('button', 'Red-Team Plan');
+  assert.ok(staleBtn && buttons(ui.$('insp')).length >= 1);
+
+  // Project A is unregistered from the CLI; the refresh switches to B, whose state is still loading.
+  list = stubProjects('b');
+  const refreshing = app.refresh();
+  await ui.settle();
+  assert.equal(app.S.activeId, 'b');
+  assert.equal(app.S.state, null);
+  assert.notEqual(ui.$('ptitle').textContent, 'Project a', 'the old project name is gone');
+  assert.equal(canvas.byText('button', 'Red-Team Plan') ?? null, null, 'no launch controls from project A remain');
+  assert.deepEqual([buttons(canvas).length, buttons(ui.$('insp')).length], [0, 0], 'canvas + inspector hold no controls while B loads');
+  assert.match(canvas.textContent, /Loading…/);
+  assert.equal(fx.calls.filter((c) => /plan-review/.test(c.key)).length, 0);
+
+  p1State.resolve(jsonRes(200, stubState('b')));
+  await refreshing;
+  assert.equal(ui.$('ptitle').textContent, 'Project b');
+  canvas.byText('button', 'Red-Team Plan').click();
+  await ui.settle();
+  assert.deepEqual(fx.calls.filter((c) => /plan-review/.test(c.key)).map((c) => c.key), ['POST /api/projects/b/plan-review'], 'the visible button belongs to the project named on screen');
+  assert.deepEqual(ui.errors, []);
+});
+
+const kaizenStub = (window, runs) => ({
+  target: '/p', window, total_runs: 40, window_runs: runs,
+  funnel: { approved: runs, approved_try1: runs, stopped_before_review: 0, caught_by_reviewer: 0 },
+  planner: { total_reviews: 0, approved: 0, revised: 0, traps_caught: 0, errors: 0 },
+  pairings: [], drift_alerts: [], repeated_patterns: [],
+  prune_check: { layer1_lines: 120, layer1_limit: 200, custom_rule_blocks: 0, stale_custom_files: [], stale_days: 30, unverified_custom_files: [], warnings: [] },
+  milestone_audit: null,
+});
+
+test('studio UI (real script): Kaizen figures always belong to the selected window — a failed window shows no figures, and Refresh re-requests it', async () => {
+  let thirty = () => jsonRes(500, { error: 'git timed out' });
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { kaizen: kaizenStub('7d', 7) })),
+    'GET /api/projects/p1/kaizen?window=30d': () => thirty(),
+    'GET /api/projects/p1/kaizen?window=all': jsonRes(200, { ok: true, kaizen: kaizenStub('7d', 7) }), // wrong window in the reply
+  });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  app.goTab('kaizen');
+  const metrics = () => canvas.findAll((n) => n.classList.contains('metric'));
+  const loadedWindow = () => canvas.find((n) => n.getAttribute?.('data-kaizen-window'))?.getAttribute('data-kaizen-window') ?? null;
+  const pressed = () => canvas.findAll((n) => n.tagName === 'BUTTON' && n.getAttribute('aria-pressed') === 'true').map((n) => n.textContent).join();
+  assert.deepEqual([metrics().length, loadedWindow(), pressed()], [3, '7d', 'Last 7 days']);
+  assert.match(canvas.textContent, /Jobs in Window\s*7/);
+
+  // The 30-day request fails: the 30-day pill stays selected, and NO 7-day figures remain under it.
+  await app.loadKaizen('30d');
+  assert.equal(pressed(), 'Last 30 days');
+  assert.deepEqual([metrics().length, loadedWindow()], [0, null], 'no figures and no placeholder cards');
+  assert.match(canvas.textContent, /last 30 days report could not be loaded, so no figures are shown/);
+  assert.doesNotMatch(canvas.textContent, /Jobs in Window/);
+  assert.match(ui.toastEl.textContent, /Could not load Kaizen/);
+
+  // Refresh: the state reply carries only the 7-day report — it must not be shown as 30 days; 30 days is re-requested.
+  const before = fx.calls.filter((c) => c.key.endsWith('kaizen?window=30d')).length;
+  await app.refresh();
+  await ui.settle();
+  assert.equal(fx.calls.filter((c) => c.key.endsWith('kaizen?window=30d')).length, before + 1, 'the selected window was re-requested');
+  assert.deepEqual([pressed(), metrics().length, loadedWindow()], ['Last 30 days', 0, null]);
+  thirty = () => jsonRes(200, { ok: true, kaizen: kaizenStub('30d', 30) });
+  await app.refresh();
+  await ui.settle();
+  assert.deepEqual([pressed(), metrics().length, loadedWindow()], ['Last 30 days', 3, '30d']);
+  assert.match(canvas.textContent, /Jobs in Window\s*30/);
+
+  // While a window is loading its predecessor's figures are hidden; a reply for the wrong window is refused.
+  const loading = app.loadKaizen('all');
+  assert.deepEqual([pressed(), metrics().length], ['All time', 0]);
+  assert.match(canvas.textContent, /Loading the all time report/);
+  await loading;
+  assert.deepEqual([metrics().length, loadedWindow()], [0, null], 'a 7-day report is never shown under "All time"');
+  assert.match(canvas.textContent, /all time report could not be loaded/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): the Founder digest honours queue failures — an unfiled PASS, skipped tasks, and a failed combined PR are never "Nothing needs you"', async () => {
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) });
+  const ui = await bootUi(fx.impl);
+  const { app } = ui;
+  const digest = (counts, rows, extra = []) => ['# Morning Coffee Digest — project000 queue', '', '- **Queue ID:** `q1`', ...extra, `- **Counts:** ${counts}`, '',
+    '| BRIEF | BRANCH | VERDICT | ROUNDS | PR / DETAIL |', '|---|---|---|---|---|', ...rows, ''].join('\n');
+  const text = (lastDigest, q = {}) => boxOf(ui, [app.digestPanel({ pending: [], doneCount: 0, failedCount: 0, lastDigest, ...q })]).textContent;
+
+  // The Reviewer's case: a reviewed PASS whose brief could not be archived stays pending and fails the queue.
+  const unfiled = digest('PASS 0 · FAIL/NEEDS_HUMAN 1 · SKIPPED 0', ['| 01-a.md | feat/a | PASS | 1/2 | local PASS (uncommitted on branch) · brief not moved: EACCES: permission denied |']);
+  const c = app.digestCounts(unfiled);
+  assert.deepEqual([c.passed, c.unfiled, c.failed, c.skipped, c.attention], [0, 1, 0, 0, 1]);
+  const t = text(unfiled, { pending: [{ file: '01-a.md', title: 'A' }] });
+  assert.doesNotMatch(t, /Nothing needs you right now|Nothing went wrong/);
+  assert.match(t, /0 passed review, 1 passed review but could not be filed as finished/);
+  assert.match(t, /still in the queue, so the next queue run would do it again/);
+  assert.doesNotMatch(t, /EACCES/, 'still no raw text in Founder View');
+
+  // Skipped tasks, a failed combined PR, and parked work all need attention.
+  const skipped = digest('PASS 1 · FAIL/NEEDS_HUMAN 0 · SKIPPED 1', ['| 01-a.md | feat/a | PASS | 1/2 | local PASS |', '| 02-b.md | feat/b | SKIPPED | - | SKIPPED: previous PASS left uncommitted local changes |']);
+  assert.match(text(skipped), /1 was skipped/);
+  assert.doesNotMatch(text(skipped), /Nothing needs you/);
+  const prFailed = digest('PASS 2 · FAIL/NEEDS_HUMAN 0 · SKIPPED 0', ['| 01-a.md | m | PASS | 1/2 | commit abc |', '| 02-b.md | m | PASS | 1/2 | commit def |'], ['- **Combined PR:** FAILED — gh pr create failed']);
+  assert.match(text(prFailed), /combined pull request could not be opened/);
+  assert.doesNotMatch(text(prFailed), /Nothing needs you/);
+  const parked = digest('PASS 0 · FAIL/NEEDS_HUMAN 1 · SKIPPED 0', ['| 01-a.md | feat/a | NEEDS_HUMAN (parked) | 2/2 | reviewer FAIL: RAW \\| piped · stash:abc |']);
+  assert.match(text(parked), /1 needs your eye/);
+  // The digest's own Counts line is the floor: a failure the table does not show is still counted.
+  assert.equal(app.digestCounts(digest('PASS 1 · FAIL/NEEDS_HUMAN 2 · SKIPPED 0', ['| 01-a.md | feat/a | PASS | 1/2 | https://x.test/pr/1 |'])).failed, 2);
+  // An unreadable digest never reads as "all clear"; a set-aside brief on disk always needs a look.
+  assert.match(text('garbage with no table'), /summary could not be read here/);
+  assert.doesNotMatch(text('garbage with no table'), /Nothing needs you/);
+  const clean = digest('PASS 2 · FAIL/NEEDS_HUMAN 0 · SKIPPED 0', ['| 01-a.md | feat/a | PASS | 1/2 | https://x.test/pr/1 |', '| 02-b.md | feat/b | PASS | 1/2 | https://x.test/pr/2 |']);
+  assert.doesNotMatch(text(clean, { failedCount: 1 }), /Nothing needs you/);
+  assert.match(text(clean), /Last queue run handled 2 tasks: 2 passed review\./);
+  assert.match(text(clean), /Nothing needs you right now\./, 'only a fully clean queue run is calm');
+  assert.match(text(clean, { pending: [{ file: '03-c.md', title: 'C' }] }), /Nothing went wrong\. 1 brief is still waiting/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI (real script): a failed upgrade says exactly what was changed — verified untouched, stopped partway, or unknown', async () => {
+  const update = { updateAvailable: true, repoVersion: '2.2', cliVersion: '2.4.0', pendingReleases: [] };
+  const st = stubState('p1', { project: { osUpdate: update } });
+  let reply = null;
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, { projects: [st.project] }),
+    'GET /api/projects/p1/state': () => jsonRes(200, st),
+    'POST /api/projects/p1/upgrade': () => jsonRes(200, reply),
+  });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  const failed = (changedFiles) => ({ ok: false, dryRun: false, exitCode: 1, result: { status: 'error', error: 'upgrade failed on PROFILE.md: EACCES', files: [], warnings: [], dirty: [] }, output: 'RAW_CLI_ERROR', ...(changedFiles === undefined ? {} : { changedFiles }) });
+  const run = async (r) => {
+    reply = r;
+    await app.doUpgrade(false, ui.sandbox.document.createElement('button'));
+    await ui.settle();
+    return `${ui.toastEl.textContent} ## ${canvas.visibleText(false)}`;
+  };
+
+  const partial = await run(failed(['GEMINI.md', 'CLAUDE.md']));
+  assert.match(partial, /Upgrade stopped partway — 2 rule files were already changed/);
+  assert.match(partial, /failed after rewriting: GEMINI\.md, CLAUDE\.md/);
+  assert.match(partial, /review those files/);
+  assert.doesNotMatch(partial, /Nothing was changed|nothing was changed|without changing anything|stopped safely/i);
+  assert.doesNotMatch(partial, /RAW_CLI_ERROR/, 'raw CLI text stays behind Developer View');
+  assert.equal(app.S.tab, 'setup');
+  assert.ok(canvas.find((n) => n.classList.contains('note') && n.classList.contains('err') && n.getAttribute('role') === 'alert'), 'a prominent warning in both views');
+
+  for (const unknown of [failed(null), failed(undefined)]) {
+    const text = await run(unknown);
+    assert.match(text, /Upgrade failed — check the rule files/);
+    assert.match(text, /could not confirm whether any rule file was changed\. Inspect these files before continuing: AGENTS\.md, GEMINI\.md, CLAUDE\.md, PROFILE\.md, \.github\/pull_request_template\.md/);
+    assert.doesNotMatch(text, /nothing was changed|stopped safely/i);
+  }
+
+  const untouched = await run(failed([]));
+  assert.match(untouched, /Upgrade did not run — nothing was changed/);
+  assert.match(untouched, /Stopped before changing any file \(checked against the 5 rule files\)/);
+  assert.equal(app.upgradeFailure({ ok: false, dryRun: true, changedFiles: [] }).title, 'Preview found something to fix first');
+  assert.equal(app.upgradeFailure({ ok: false, dryRun: true, changedFiles: ['AGENTS.md'] }).partial, true, 'even a "preview" that changed a file is reported');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio UI v2.4.0 markup: Kaizen tab, pinned grid tracks (A12-1), upgrade banner, zero external resources', () => {
+  const html = renderStudioHtml();
+  assert.match(html, /<li class="tab" data-tab="kaizen">Kaizen<\/li>/);
+  assert.match(html, /const TABS = \['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'\];/);
+  assert.match(html, /kaizen: \['M3 3v18h18'/, 'ICONS.kaizen');
+  assert.match(html, /h\('h2', \{ text: 'Weekly Kaizen' \}\)/);
+  for (const label of ['Last 7 days', 'Last 30 days', 'All time', 'Crew Pairing Scorecard', 'Pre-Build Plan Reviews', 'Drift Alerts', 'Repeated Mistakes (2+×)', 'Rule Hygiene', 'Tier 3 Milestone Audit', 'Tony Bui renewal rule']) {
+    assert.ok(html.includes(label), label);
+  }
+  // A12-1: every pane is pinned to an explicit grid track at all three widths, so hiding a sidebar can never
+  // auto-place the canvas into a 0px column.
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const [desktop, mid, narrow] = [css.split('@media (max-width: 1100px)')[0], css.split('@media (max-width: 1100px)')[1].split('@media (max-width: 760px)')[0], css.split('@media (max-width: 760px)')[1]];
+  assert.match(desktop, /\.rail \{ grid-column: 1;/);
+  assert.match(desktop, /\.canvas \{ grid-column: 2;/);
+  assert.match(desktop, /\.insp \{ grid-column: 3;/);
+  assert.match(mid, /\.rail \{ grid-column: 1; \}/);
+  assert.match(mid, /\.canvas \{ grid-column: 2;/);
+  assert.match(mid, /\.insp \{ grid-column: 2;/);
+  assert.match(narrow, /\.rail, \.canvas, \.insp \{ grid-column: 1; \}/);
+  assert.match(narrow, /\[data-rail="closed"\] \.rail\.open, \.rail\.open \{ display: block; \}/);
+  assert.match(css, /\.banner \{[^}]*flex-wrap: wrap;/);
+  assert.match(css, /\.controls \{[^}]*flex-wrap: wrap;/);
+  assert.ok(html.includes("class: 'banner upd'"));
+  assert.ok(html.includes("wr.scope === 'all_time'"));
+  assert.ok(html.includes("root.dataset.dev === 'true'"), 'raw toast detail is gated on Developer View');
+  assert.ok(html.includes('[hidden] { display: none !important; }'));
+  assert.doesNotMatch(html, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  assert.doesNotMatch(html, /<script[^>]+src=/i);
+  assert.doesNotMatch(html, /<link[^>]+href=/i);
+  assert.doesNotMatch(html, /url\(|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'no external URLs anywhere in the page');
+});
+
+// A `git` on PATH (plus gh / claude probes) that takes ~350 ms per call, then behaves like the real thing.
+function slowTools(base, env, ms = 350) {
+  const dir = path.join(base, 'slow');
+  fs.mkdirSync(dir);
+  fake(dir, 'git', `setTimeout(() => { const r = require('node:child_process').spawnSync(${JSON.stringify(REAL_GIT)}, args, { stdio: 'inherit' }); process.exit(r.status ?? 1); }, ${ms});`);
+  env.PATH = `${dir}${path.delimiter}${env.PATH ?? ''}`;
+  env.PROJECT000_GH_BIN = fake(dir, 'gh', `setTimeout(() => { if (args[0] === '--version') console.log('gh version 9.9.9-slow'); process.exit(0); }, ${ms});`);
+  env.PROJECT000_CLAUDE_BIN = fake(dir, 'claude', `setTimeout(() => console.log('1.0.0 (slow)'), ${ms});`);
+}
+
+// While `pending` is in flight, GET /job must keep answering fast (median of the samples < 150 ms).
+async function assertResponsiveWhile(label, pending, call, id) {
+  let settled = false;
+  const tracked = pending.finally(() => { settled = true; });
+  const samples = [];
+  await sleep(40);
+  while (!settled && samples.length < 6) {
+    const t = performance.now();
+    const r = await call('GET', `/api/projects/${id}/job`);
+    assert.equal(r.status, 200);
+    samples.push(performance.now() - t);
+    await sleep(15);
+  }
+  assert.ok(samples.length >= 3, `${label}: the slow operation was in flight long enough to sample (${samples.length})`);
+  samples.sort((x, y) => x - y);
+  const median = samples[Math.floor(samples.length / 2)];
+  assert.ok(median < 150, `${label}: GET /job median ${median.toFixed(1)} ms while it runs (samples ${samples.map((s) => s.toFixed(0)).join(', ')})`);
+  return tracked;
+}
+
+test('studio event loop: slow git, Doctor (gh/claude), Kaizen, sync, and upgrade never block a concurrent GET /job', { skip: !POSIX }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  slowTools(base, env); // after the fixture repo is built
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const timed = async (label, start) => {
+    const t = performance.now();
+    const r = await assertResponsiveWhile(label, start(), call, id);
+    assert.ok(performance.now() - t >= 300, `${label}: really went through the slow tool`);
+    return r;
+  };
+  const st = await timed('GET /state (git + Doctor + Kaizen)', () => call('GET', `/api/projects/${id}/state`));
+  assert.equal(st.status, 200);
+  assert.equal(st.json.project.branch, 'main', 'slow git still answered');
+  assert.equal(st.json.doctor.checks.find((c) => c.id === 'gh').status, 'PASS');
+  assert.equal(st.json.kaizen.window, '7d');
+  assert.equal(st.json.kaizen.total_runs, 2);
+  const list = await timed('GET /api/projects', () => call('GET', '/api/projects'));
+  assert.equal(list.json.projects[0].branch, 'main');
+  const kz = await timed('GET /kaizen', () => call('GET', `/api/projects/${id}/kaizen?window=all`));
+  assert.equal(kz.status, 200);
+  assert.deepEqual([kz.json.ok, kz.json.kaizen.window, kz.json.kaizen.window_runs], [true, 'all', 2]);
+  assert.equal(typeof kz.json.kaizen.milestone_audit.commits, 'number');
+  assert.equal((await call('GET', `/api/projects/${id}/kaizen?window=90d`)).status, 400);
+  assert.equal((await call('GET', `/api/projects/${id}/kaizen?window=30d`)).json.kaizen.window, '30d');
+  const sync = await timed('POST /sync', () => call('POST', `/api/projects/${id}/sync`, { headers: MUT }));
+  assert.equal(sync.status, 200);
+  assert.equal(typeof sync.json.exitCode, 'number');
+  const up = await timed('POST /upgrade', () => call('POST', `/api/projects/${id}/upgrade`, { body: { dryRun: true }, headers: MUT }));
+  assert.equal(up.status, 200);
+  assert.equal(up.json.dryRun, true);
+});
+
+test('studio exclusion: the busy check happens AFTER the body arrives — overlapping launch / plan-review / sync / upgrade / delete have exactly one winner', { skip: !POSIX }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const readyFile = path.join(base, 'builder.ready');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '# Wait\nNever finishes.\n');
+  const configPath = path.join(base, 'cfg.json');
+  const { call, open } = await startStudio({ projects: [repo], configPath, env, cancelGraceMs: 3000 });
+  const id = projectId(repo);
+  const url = (action) => `/api/projects/${id}/${action}`;
+  const launchBody = JSON.stringify({ mode: 'single', branch: 'feat/overlap' });
+
+  // Request A sends its headers and stalls; nothing is running yet, so a pre-body check would wave it through.
+  const a = open('POST', url('launch'), MUT);
+  const planA = open('POST', url('plan-review'), MUT);
+  const upA = open('POST', url('upgrade'), MUT);
+  await sleep(60);
+  const b = await call('POST', url('launch'), { body: launchBody, headers: MUT });
+  assert.equal(b.status, 202, JSON.stringify(b.json));
+  a.req.end(launchBody);
+  planA.req.end('{}');
+  upA.req.end('{"dryRun":true}');
+  const [ra, rp, ru] = await Promise.all([a.done, planA.done, upA.done]);
+  assert.equal(ra.status, 409, 'the stalled launch lost: exactly one job was started');
+  assert.equal(ra.json.error, 'a run is already in progress for this project');
+  assert.equal(rp.status, 409);
+  assert.equal(ru.status, 409);
+  assert.equal(ru.json.error, 'cannot upgrade while a run is in progress for this project');
+  assert.equal((await call('POST', url('sync'), { headers: MUT })).status, 409);
+  assert.equal((await call('GET', url('job'))).json.job.jobId, b.json.job.jobId);
+
+  let builderPid = null;
+  try {
+    for (const deadline = Date.now() + 15000; Date.now() < deadline && !fs.existsSync(readyFile); ) await sleep(50);
+    builderPid = Number(fs.readFileSync(readyFile, 'utf8'));
+    assert.equal((await call('POST', url('job/cancel'), { headers: MUT })).status, 200);
+    const job = await waitJob(call, id);
+    assert.notEqual(job.status, 'running');
+
+    // Sync holds the project: upgrade / launch / plan-review / delete are all refused until it finishes.
+    slowTools(base, env, 300);
+    const syncing = call('POST', url('sync'), { headers: MUT });
+    await sleep(80);
+    const during = await Promise.all([
+      call('POST', url('upgrade'), { body: { dryRun: true }, headers: MUT }),
+      call('POST', url('launch'), { body: launchBody, headers: MUT }),
+      call('POST', url('plan-review'), { body: {}, headers: MUT }),
+      call('POST', url('sync'), { headers: MUT }),
+      call('DELETE', `/api/projects/${id}`, { headers: MUT }),
+    ]);
+    assert.deepEqual(during.map((r) => r.status), [409, 409, 409, 409, 409]);
+    assert.equal(during[0].json.error, 'a sync is already in progress for this project');
+    assert.match(during[4].json.error, /sync is in progress/);
+    assert.equal((await syncing).status, 200);
+    assert.deepEqual(registryOf(configPath), [repo], 'the refused delete changed nothing');
+
+    // A project removed while a request body is still in flight is refused after the body: nothing is spawned.
+    const late = open('POST', url('launch'), MUT);
+    await sleep(60);
+    assert.equal((await call('DELETE', `/api/projects/${id}`, { headers: MUT })).status, 200, 'busy flag released after sync');
+    late.req.end(launchBody);
+    const rl = await late.done;
+    assert.equal(rl.status, 404);
+    assert.equal((await call('GET', url('job'))).status, 404);
+  } finally {
+    if (builderPid && isPidAlive(builderPid)) {
+      try { process.kill(builderPid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+    }
+  }
+});
+
+test('studio cycles: invalid UTF-8 bytes are unreadable (409) and preserved byte-for-byte; Git failure fails closed', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  // Valid JSON structure except an invalid UTF-8 byte (0xFF) inside northStar.
+  const badBytes = Buffer.concat([
+    Buffer.from('{"cycleTitle":"Keep","northStar":"hi ', 'utf8'),
+    Buffer.from([0xff]),
+    Buffer.from('","weeks":[{"id":"w1","label":"Week 1","items":[]}]}', 'utf8'),
+  ]);
+  fs.writeFileSync(file, badBytes);
+
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = await call('GET', `/api/projects/${id}/state`);
+  assert.equal(st.status, 200);
+  assert.equal(st.json.cyclesStatus, 'unreadable');
+  assert.equal(st.json.cyclesVersion, null);
+
+  const body = { cycleTitle: 'Overwrite', northStar: 'nope', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] };
+  const put = await call('PUT', `/api/projects/${id}/cycles`, { body, headers: MUT });
+  assert.equal(put.status, 409);
+  assert.equal(put.json.cyclesStatus, 'unreadable');
+  assert.equal(Buffer.compare(fs.readFileSync(file), badBytes), 0, 'invalid UTF-8 file preserved byte-for-byte');
+
+  // Fail-closed Git ignore check: when git is missing (ENOENT) in a repo with .git, PUT /cycles refuses to write.
+  fs.rmSync(file);
+  const emptyBin = path.join(base, 'empty-bin');
+  fs.mkdirSync(emptyBin);
+  const noGitEnv = { ...env, PATH: emptyBin };
+  const s2 = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg2.json'), env: noGitEnv });
+  const blocked = await s2.call('PUT', `/api/projects/${id}/cycles`, { body, headers: MUT });
+  assert.equal(blocked.status, 400);
+  assert.match(blocked.json.error, /could not verify Git ignore state/);
+  assert.equal(fs.existsSync(file), false, 'cycles.json never written when Git check fails');
+});
+
+test('studio safety: launch reserves exclusion before slow branch check, refuses spawn during close(), and CLI removal revokes membership immediately', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '# Brief\nDo it.\n');
+  const slowBin = path.join(base, 'slow-git-bin');
+  fs.mkdirSync(slowBin);
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() || '/usr/bin/git';
+  fake(slowBin, 'git', `const { spawnSync } = require('node:child_process');
+if (args[0] === 'check-ref-format') {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(cell, 0, 0, 260);
+}
+const r = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);`);
+  env.PATH = `${slowBin}${path.delimiter}${env.PATH ?? ''}`;
+
+  const configPath = path.join(base, 'cfg.json');
+  const { studio, call } = await startStudio({ projects: [repo], configPath, env });
+  const id = projectId(repo);
+
+  // Overlapping POST /sync while POST /launch is awaiting slow branchNameErrorAsync must be rejected with 409.
+  const launchP = call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/slow-branch', dryRun: true }, headers: MUT });
+  await new Promise((r) => setTimeout(r, 70));
+  const syncDuring = await call('POST', `/api/projects/${id}/sync`, { headers: MUT });
+  assert.equal(syncDuring.status, 409, `expected 409 during launch branch validation, got ${syncDuring.status}: ${JSON.stringify(syncDuring.json)}`);
+  assert.match(syncDuring.json.error, /launch is already in progress/);
+  const launchRes = await launchP;
+  assert.equal(launchRes.status, 202);
+  let job = launchRes.json.job;
+  for (const deadline = Date.now() + 15000; job.status === 'running' && Date.now() < deadline; ) {
+    await new Promise((r) => setTimeout(r, 50));
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  assert.equal(job.status, 'done');
+
+  // CLI removal (via shared mutateRegistry) immediately revokes Studio membership without an intervening GET /api/projects.
+  mutateRegistry(configPath, () => []);
+  const revoked = await call('POST', `/api/projects/${id}/plan-review`, { body: { dryRun: true }, headers: MUT });
+  assert.equal(revoked.status, 404);
+  assert.equal(revoked.json.error, 'unknown project id');
+
+  // Re-register, start a slow-branch launch, and call studio.close() mid-validation: launch returns 503 and never spawns a job.
+  mutateRegistry(configPath, () => [repo]);
+  const launchClosingP = call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/during-close', dryRun: true }, headers: MUT });
+  await new Promise((r) => setTimeout(r, 60));
+  await studio.close();
+  const launchClosing = await launchClosingP;
+  assert.equal(launchClosing.status, 503, `expected 503 during shutdown, got ${launchClosing.status}: ${JSON.stringify(launchClosing.json)}`);
 });

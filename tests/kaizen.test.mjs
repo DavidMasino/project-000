@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeKaizen, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence } from '../lib/kaizen.mjs';
+import { analyzeKaizen, analyzeKaizenAsync, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence } from '../lib/kaizen.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -490,4 +490,58 @@ test('kaizen: Tier 3 Milestone Audit counter — N / 15 commits since the last d
   fs.mkdirSync(path.join(repo, '.handoff'), { recursive: true });
   fs.writeFileSync(path.join(repo, '.handoff', 'audits.jsonl'), `${JSON.stringify({ commit: g(['rev-parse', 'HEAD~1']), models: ['astra', 'fable-5.2'] })}\n`);
   assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 1, threshold: 15, due: false });
+});
+
+test('analyzeKaizenAsync: identical report to analyzeKaizen (no repo, stale custom rules, audits, every window) and honors the injected env', async () => {
+  const nowMs = Date.now();
+  const same = async (target, opts = {}) => {
+    const a = await analyzeKaizenAsync(target, { nowMs, ...opts });
+    assert.deepEqual(a, analyzeKaizen(target, { nowMs, ...opts }), `${target} ${JSON.stringify(opts)}`);
+    return a;
+  };
+  // Not a Git repo at all.
+  const bare = freshRepo().repo;
+  assert.equal((await same(bare)).milestone_audit, null);
+
+  // Real history: stale custom rule (AGENTS.md), unstaged + staged edits, receipts, plan reviews, an audit entry.
+  const { base, repo } = freshRepo();
+  const env = gitEnv(base);
+  const g = (args, extraEnv = {}) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...env, ...extraEnv } });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const custom = '\n<!-- PROJECT-SPECIFIC -->\n- Always run the data validator before merge.\n<!-- /PROJECT-SPECIFIC -->\n';
+  for (const f of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) fs.appendFileSync(path.join(repo, f), custom);
+  const old = new Date(nowMs - 45 * DAY).toISOString();
+  g(['init', '-q', '-b', 'main']);
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'init'], { GIT_AUTHOR_DATE: old, GIT_COMMITTER_DATE: old });
+  for (let i = 0; i < 3; i++) g(['commit', '-q', '--allow-empty', '-m', `chore ${i}`]);
+  fs.appendFileSync(path.join(repo, 'CLAUDE.md'), '\nunstaged tweak\n');
+  fs.appendFileSync(path.join(repo, 'GEMINI.md'), '\nstaged tweak\n');
+  g(['add', 'GEMINI.md']);
+  writeRuns(repo, [
+    { timestamp: iso(nowMs - 2 * DAY), branch: 'feat/a', verdict: 'PASS', rounds: 1, model_build: 'b', model_review: 'r', duration_ms: 1000 },
+    { timestamp: iso(nowMs - 20 * DAY), branch: 'feat/b', verdict: 'NEEDS_HUMAN', rounds: 2, issue: 'reviewer FAIL: x', model_build: 'b', model_review: 'r' },
+    'not json',
+  ]);
+  fs.writeFileSync(path.join(repo, '.handoff', 'plan-reviews.jsonl'), `${JSON.stringify({ timestamp: iso(nowMs - DAY), verdict: 'REVISE', blockers: ['x'] })}\n`);
+  for (const opts of [{}, { days: 30 }, { all: true }, { staleDays: 10 }]) {
+    const a = await same(repo, { env, ...opts });
+    assert.deepEqual(a.prune_check.stale_custom_files.map((s) => s.file), ['AGENTS.md']);
+    assert.deepEqual(a.milestone_audit, { commits: 4, threshold: 15, due: false });
+  }
+  assert.equal((await same(repo, { env })).window_runs, 1);
+  assert.equal((await same(repo, { env, all: true })).window_runs, 2);
+  fs.writeFileSync(path.join(repo, '.handoff', 'audits.jsonl'), `${JSON.stringify({ commit: g(['rev-parse', 'HEAD~1']) })}\n`);
+  assert.equal((await same(repo, { env })).milestone_audit.commits, 1);
+
+  // Injected env: with no usable `git` on PATH, both variants degrade the same way instead of using the host git.
+  const noGit = { ...env, PATH: path.join(base, 'empty-bin') };
+  fs.mkdirSync(noGit.PATH);
+  const blind = await same(repo, { env: noGit });
+  assert.equal(blind.milestone_audit, null);
+  assert.deepEqual(blind.prune_check.stale_custom_files, []);
+  assert.equal(blind.prune_check.custom_rule_blocks, 3, 'disk-only facts still reported');
 });

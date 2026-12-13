@@ -428,16 +428,22 @@ function makeMock(opts = {}) {
     if (opts.collapseOnDarkRailClose && page.theme === 'dark' && page.rail === 'closed') return 0;
     return narrow() ? vp.width : vp.width - (page.rail === 'open' ? 240 : 0) - (page.insp === 'open' ? 300 : 0);
   };
-  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Workbooks', wbs: 1 }, setup: { h2: 'Setup & Updates', rows: 3 } };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Workbooks', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 } };
   const stateVal = () => ({
     href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, activeTab: page.tab, menuOpen: page.menuOpen,
     title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
-    cards: 0, weeks: 0, rows: 0, wbs: 0, ...TABS[page.tab],
+    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, ...TABS[page.tab],
   });
-  const measureVal = () => ({
-    selector: opts.mode === 'custom' ? 'main' : '.canvas', width: canvasWidth(), height: 900, visible: canvasWidth() > 0,
-    scrollWidth: opts.overflow ? vp.width + 40 : vp.width, innerWidth: vp.width, clipped: opts.clipped ? ['#go "Run"'] : [],
-  });
+  // overflowOn / collapseOn: defects that only exist on one tab at one viewport (e.g. { tab: 'kaizen', narrow: true }).
+  const onlyOn = (spec) => Boolean(spec) && page.tab === spec.tab && narrow() === Boolean(spec.narrow) && (spec.rail === undefined || page.rail === spec.rail);
+  const measureVal = () => {
+    const width = onlyOn(opts.collapseOn) ? 0 : canvasWidth();
+    return {
+      selector: opts.mode === 'custom' ? 'main' : '.canvas', width, height: 900, visible: width > 0,
+      scrollWidth: opts.overflow || onlyOn(opts.overflowOn) ? vp.width + 40 : vp.width, innerWidth: vp.width,
+      clipped: opts.clipped || onlyOn(opts.clippedOn) ? ['#go "Run"'] : [],
+    };
+  };
   const click = (sel) => {
     if (sel === '#toggle-rail' && !opts.deadRail) page.rail = page.rail === 'open' ? 'closed' : 'open';
     else if (sel === '#toggle-insp') page.insp = page.insp === 'open' ? 'closed' : 'open';
@@ -508,6 +514,25 @@ async function runMock(opts = {}, vopts = {}) {
   return { m, result, dir };
 }
 const failed = (r, re) => r.failures.some((f) => re.test(f));
+const ALL_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'];
+// Every tab must have PASSED its content check and all 3 geometry checks at desktop AND narrow, in light AND dark.
+function assertAllTabsVerified(r) {
+  const ok = (name) => r.checks.some((c) => c.name === name && c.ok);
+  // The measured element is reported as `.canvas` by the mock and `#canvas` by a real browser (the id wins).
+  const okWidth = (p) => r.checks.some((c) => c.ok && (c.name === `${p}: .canvas visible with width >= 320` || c.name === `${p}: #canvas visible with width >= 320`));
+  for (const vp of ['desktop', 'narrow']) {
+    for (const theme of ['light', 'dark']) {
+      for (const tab of ALL_TABS) {
+        const p = `${vp}/${theme}: tab ${tab}`;
+        assert.ok(ok(`${p} becomes active`), `${p} becomes active`);
+        assert.ok(ok(`${p} shows loaded content`), `${p} shows loaded content`);
+        assert.ok(okWidth(p), `${p} canvas width`);
+        assert.ok(ok(`${p}: no horizontal overflow`), `${p} no overflow`);
+        assert.ok(ok(`${p}: no clipped buttons`), `${p} no clipped buttons`);
+      }
+    }
+  }
+}
 
 test('verifyUi (mock CDP): clean Studio pass — containment armed, controls flip, 4 valid 2x PNGs, full cleanup', async () => {
   const { m, result } = await runMock();
@@ -525,7 +550,12 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   }
   assert.deepEqual(result.screenshots.map((s) => s.name).sort(), ['studio-desktop-dark.png', 'studio-desktop-light.png', 'studio-narrow-dark.png', 'studio-narrow-light.png']);
   const names = result.checks.map((c) => c.name).join('\n');
-  for (const tab of ['board', 'cycles', 'queue', 'workbooks', 'setup']) assert.match(names, new RegExp(`tab ${tab} shows loaded content`));
+  // All 6 tabs are verified (loaded content + geometry) at BOTH viewports in BOTH themes.
+  assertAllTabsVerified(result);
+  assert.match(names, /desktop\/light: tab kaizen with left rail closed: \.canvas visible with width >= 320/);
+  assert.match(names, /desktop\/dark: tab kaizen with left rail closed: no clipped buttons/);
+  assert.match(names, /narrow\/light: #menu opens rail for tab kaizen/);
+  assert.match(names, /narrow\/dark: #menu closes rail after tab board/);
   assert.match(names, /left rail open → closed/);
   assert.match(names, /inspector closed → open/);
   assert.match(names, /#menu opens rail/);
@@ -957,6 +987,40 @@ http.createServer((q, s) => {
   fs.readFile(f, (e, b) => { if (e) { s.writeHead(404); return s.end('no'); } s.writeHead(200, { 'Content-Type': 'text/html' }); s.end(b); });
 }).listen(port, '127.0.0.1');
 `;
+test('verifyUi (mock CDP): Kaizen tab and narrow-width tab traversal catch tab-specific defects', async () => {
+  const emptyKaizen = await runMock({ kaizenEmpty: true });
+  assert.equal(emptyKaizen.result.ok, false);
+  assert.ok(failed(emptyKaizen.result, /desktop\/light: tab kaizen shows loaded content: expected "Weekly Kaizen" with metrics >= 1/), JSON.stringify(emptyKaizen.result.failures));
+
+  // Metric-shaped placeholders without a loaded report (the "data unavailable" screen) are NOT loaded content.
+  const placeholderKaizen = await runMock({ kaizenPlaceholders: true });
+  assert.equal(placeholderKaizen.result.ok, false);
+  assert.ok(failed(placeholderKaizen.result, /narrow\/dark: tab kaizen shows loaded content: expected "Weekly Kaizen" with metrics >= 1 inside a loaded report \(kaizenReport >= 1\)/), JSON.stringify(placeholderKaizen.result.failures));
+
+  const deadKaizen = await runMock({ deadTabs: ['kaizen'] });
+  assert.equal(deadKaizen.result.ok, false);
+  assert.ok(failed(deadKaizen.result, /narrow\/dark: tab kaizen becomes active/), JSON.stringify(deadKaizen.result.failures));
+
+  // Overflow / clipped button that exists ONLY on one tab at 680px: invisible to the old desktop-only tab walk.
+  const narrowOverflow = await runMock({ overflowOn: { tab: 'kaizen', narrow: true } });
+  assert.equal(narrowOverflow.result.ok, false);
+  assert.ok(failed(narrowOverflow.result, /narrow\/light: tab kaizen: no horizontal overflow/), JSON.stringify(narrowOverflow.result.failures));
+  assert.equal(failed(narrowOverflow.result, /desktop\//), false, 'desktop stays clean');
+  const narrowClip = await runMock({ clippedOn: { tab: 'setup', narrow: true } });
+  assert.ok(failed(narrowClip.result, /narrow\/dark: tab setup: no clipped buttons/), JSON.stringify(narrowClip.result.failures));
+  assert.equal(failed(narrowClip.result, /desktop\//), false);
+
+  // A12-1 regression shape: the canvas collapses only on a non-board tab while the left rail is closed.
+  const collapsed = await runMock({ collapseOn: { tab: 'kaizen', narrow: false, rail: 'closed' } });
+  assert.equal(collapsed.result.ok, false);
+  assert.ok(failed(collapsed.result, /desktop\/light: tab kaizen with left rail closed: \.canvas visible with width >= 320/), JSON.stringify(collapsed.result.failures));
+
+  // A dead #menu means the narrow tabs cannot be reached honestly: reported, never silently skipped.
+  const deadMenu = await runMock({ deadMenu: true });
+  assert.equal(deadMenu.result.ok, false);
+  assert.ok(failed(deadMenu.result, /narrow\/light: #menu opens rail for tab cycles/), JSON.stringify(deadMenu.result.failures));
+});
+
 function livePage(name, html) {
   const dir = tmp();
   fs.writeFileSync(path.join(dir, 'index.html'), html);
@@ -1010,8 +1074,15 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
   assert.ok(passed(/left rail (open → closed|closed → open)/), 'rail control transition verified');
   assert.ok(passed(/inspector (open → closed|closed → open)/), 'inspector control transition verified');
   assert.ok(passed(/theme light → dark/), 'theme toggle verified');
-  for (const tab of ['cycles', 'queue', 'workbooks', 'setup', 'board']) assert.ok(passed(new RegExp(`tab ${tab} becomes active`)), `tab ${tab}`);
-  // Pre-PR-B2 Studio collapses the canvas when a sidebar toggles; the gate must catch it (flip this once PR-B2 lands).
-  assert.equal(r.ok, false);
-  assert.ok(failed(r, /width >= 320/), JSON.stringify(r.failures));
+  // PR-B2: the polished Studio passes the whole gate — every tab, both widths, both themes, sidebars open and closed.
+  assert.deepEqual(r.failures, []);
+  assert.equal(r.ok, true);
+  assert.equal(r.completed, true);
+  assert.equal(r.screenshots.length, 4);
+  for (const s of r.screenshots) validatePngBuffer(fs.readFileSync(s.path), { label: s.name });
+  assertAllTabsVerified(r);
+  for (const theme of ['light', 'dark']) {
+    assert.ok(passed(new RegExp(`^desktop/${theme}: tab kaizen with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
+    assert.ok(passed(new RegExp(`^desktop/${theme}: (left rail|inspector) closed: [.#]canvas visible with width >= 320$`)), `collapsed sidebar on the board (${theme})`);
+  }
 });
