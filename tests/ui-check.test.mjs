@@ -12,10 +12,38 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
-  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
 } from '../lib/ui-check.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
+
+// Runs the REAL PAGE_GEARS_JS expression against simulated layout geometry (a fake window/document; no browser).
+// geom: { vw, scrollWidth?, panel: {left,right} | null, gears: [{ text, left, right, width?, height?, scrollWidth?, clientWidth? }] }
+function runGearsProbe(geom) {
+  const panelEl = geom.panel ? { getBoundingClientRect: () => ({ ...geom.panel, width: geom.panel.right - geom.panel.left, height: 200 }) } : null;
+  const gears = geom.gears.map((g) => {
+    const width = g.width ?? g.right - g.left;
+    return {
+      textContent: g.text,
+      scrollWidth: g.scrollWidth ?? 150, clientWidth: g.clientWidth ?? 150,
+      getBoundingClientRect: () => ({ left: g.left, right: g.right, width, height: g.height ?? 60 }),
+      closest: (sel) => (sel === '.panel' ? panelEl : null),
+    };
+  });
+  const document = { querySelectorAll: () => gears, documentElement: { scrollWidth: geom.scrollWidth ?? geom.vw } };
+  return new Function('window', 'document', `return (${PAGE_GEARS_JS});`)({ innerWidth: geom.vw }, document);
+}
+// A clean 842px board: 3 gears side by side inside the Launch Engine panel. clip: 'panel' | 'viewport' | 'text' adds a 1px fault.
+function gearGeometry(vw, clip = null) {
+  const panel = { left: 280, right: vw - 20 };
+  const w = Math.floor((panel.right - panel.left - 2 * 12 - 2 * 8) / 3);
+  const names = ['Gear 1 · Single Mission', 'Gear 2 · Batch Mission', 'Gear 3 · Linked Mission'];
+  const gears = names.map((text, i) => ({ text, left: panel.left + 12 + i * (w + 8), right: panel.left + 12 + i * (w + 8) + w }));
+  if (clip === 'panel') gears[2].right = panel.right + 1;
+  if (clip === 'viewport') { panel.right = vw + 1; gears[2].right = vw + 1; }
+  if (clip === 'text') Object.assign(gears[2], { scrollWidth: 151, clientWidth: 150 });
+  return { vw, panel, gears };
+}
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
 const NODE = process.execPath;
 
@@ -426,7 +454,9 @@ function makeMock(opts = {}) {
     if (opts.canvasWidth !== undefined) return opts.canvasWidth;
     if (opts.collapseOnInspClose && page.insp === 'closed') return 0;
     if (opts.collapseOnDarkRailClose && page.theme === 'dark' && page.rail === 'closed') return 0;
-    return narrow() ? vp.width : vp.width - (page.rail === 'open' ? 240 : 0) - (page.insp === 'open' ? 300 : 0);
+    if (narrow()) return vp.width;
+    // <= 1100px (the real CSS breakpoint): the inspector drops below the canvas, so only the rail takes width.
+    return vp.width - (page.rail === 'open' ? 240 : 0) - (vp.width > 1100 && page.insp === 'open' ? 300 : 0);
   };
   const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 } };
   const stateVal = () => ({
@@ -475,6 +505,8 @@ function makeMock(opts = {}) {
           const e = params.expression;
           if (e.includes('p000:state')) return { result: { value: stateVal() } };
           if (e.includes('p000:measure')) return { result: { value: measureVal() } };
+          // The real probe expression is executed against simulated geometry; a 1px fault is injected at 842px only.
+          if (e.includes('p000:gears')) return { result: { value: runGearsProbe(gearGeometry(vp.width, opts.gearClip && vp.width === 842 ? opts.gearClip : null)) } };
           const m = e.match(/p000:click:([^*]*)\*\//);
           if (m) return { result: { value: click(decodeURIComponent(m[1])) } };
           return { result: { value: null } };
@@ -570,6 +602,50 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   const metrics = m.calls.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').map((c) => c.params);
   assert.ok(metrics.some((p) => p.width === 1440 && p.height === 900 && p.deviceScaleFactor === 2 && p.mobile === false));
   assert.ok(metrics.some((p) => p.width === 680 && p.height === 900 && p.deviceScaleFactor === 2));
+  // Intermediate 842px width (between the 1100px and 760px breakpoints): board geometry + every Launch Engine gear fits.
+  assert.ok(metrics.some((p) => p.width === 842 && p.height === 800 && p.deviceScaleFactor === 2));
+  for (const name of ['intermediate/light: tab board: no horizontal overflow', 'intermediate/light: tab board: no clipped buttons', 'intermediate/light: Launch Engine gears fit inside panel and viewport']) {
+    assert.ok(result.checks.some((c) => c.name === name && c.ok), name);
+  }
+  assert.equal(result.screenshots.length, 4, 'the intermediate check adds measurements, not screenshots');
+});
+
+test('verifyUi (mock CDP): a Launch Engine gear clipped at 842px fails the intermediate-width check only', async () => {
+  const { result } = await runMock({ gearClip: 'panel' });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.failures, ['intermediate/light: Launch Engine gears fit inside panel and viewport: .gear "Gear 3 · Linked Mission" overflows its panel']);
+});
+
+test('PAGE_GEARS_JS (real expression, simulated geometry): clean layout passes; a 1px panel, viewport, or text overflow fails', () => {
+  const clean = runGearsProbe(gearGeometry(842));
+  assert.deepEqual(clean, { gears: 3, bad: [], scrollWidth: 842, innerWidth: 842 });
+  // Exactly touching the panel / viewport edge is still inside (zero overflow, not "negative" overflow).
+  const flush = gearGeometry(842);
+  flush.gears[2].right = flush.panel.right;
+  assert.deepEqual(runGearsProbe(flush).bad, []);
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'panel')).bad, ['.gear "Gear 3 · Linked Mission" overflows its panel']);
+  // The panel itself is 1px past the viewport: Gear 3 leaves it, and Gears 1–2 are flagged for their overflowing panel.
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'viewport')).bad, [
+    '.gear "Gear 1 · Single Mission" panel leaves the viewport', '.gear "Gear 2 · Batch Mission" panel leaves the viewport', '.gear "Gear 3 · Linked Mission" leaves the viewport',
+  ]);
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'text')).bad, ['.gear "Gear 3 · Linked Mission" clips its text']);
+  const left = gearGeometry(842);
+  left.gears[0].left = left.panel.left - 1;
+  assert.deepEqual(runGearsProbe(left).bad, ['.gear "Gear 1 · Single Mission" overflows its panel']);
+  const orphan = gearGeometry(842);
+  orphan.panel = null;
+  assert.equal(runGearsProbe(orphan).bad.length, 3, 'a gear outside any .panel is never silently accepted');
+  assert.equal(runGearsProbe({ ...gearGeometry(842), scrollWidth: 843 }).scrollWidth, 843, 'page overflow is reported for the caller to reject');
+});
+
+test('verifyUi (mock CDP): a 1px text clip or viewport overflow at 842px also fails the intermediate check', async () => {
+  for (const [clip, msg] of [['text', 'clips its text'], ['viewport', 'leaves the viewport']]) {
+    const { result } = await runMock({ gearClip: clip });
+    assert.equal(result.ok, false);
+    assert.equal(result.failures.length, 1);
+    assert.ok(result.failures[0].startsWith('intermediate/light: Launch Engine gears fit inside panel and viewport: '));
+    assert.ok(result.failures[0].includes(`.gear "Gear 3 · Linked Mission" ${msg}`), result.failures[0]);
+  }
 });
 
 test('verifyUi (mock CDP): clean custom-page pass (no Studio controls) and --no-screenshots', async () => {
@@ -1081,6 +1157,10 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
   assert.equal(r.screenshots.length, 4);
   for (const s of r.screenshots) validatePngBuffer(fs.readFileSync(s.path), { label: s.name });
   assertAllTabsVerified(r);
+  // Real browser at 842px: the actual gear probe ran against real geometry (zero overflow), not a mocked answer.
+  for (const name of ['intermediate/light: tab board: no horizontal overflow', 'intermediate/light: Launch Engine gears fit inside panel and viewport']) {
+    assert.ok(passed(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)), name);
+  }
   for (const theme of ['light', 'dark']) {
     assert.ok(passed(new RegExp(`^desktop/${theme}: tab kaizen with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
     assert.ok(passed(new RegExp(`^desktop/${theme}: (left rail|inspector) closed: [.#]canvas visible with width >= 320$`)), `collapsed sidebar on the board (${theme})`);

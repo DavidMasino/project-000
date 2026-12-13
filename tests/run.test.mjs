@@ -994,6 +994,214 @@ test('sync docs nudge: WORKBOOK.md 15 commits behind → silent; 16 behind → e
   assert.equal(s.g(['status', '--porcelain']), '');
 });
 
+// A finished feature: its own commit, merged into main with --no-ff, so `sync` prunes the branch.
+function mergedBranch(s, branch) {
+  s.g(['checkout', '-q', '-b', branch]);
+  fs.writeFileSync(path.join(s.repo, `${branch.replace(/\W+/g, '-')}.txt`), 'x\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', `work on ${branch}`]);
+  s.g(['checkout', '-q', 'main']);
+  s.g(['merge', '-q', '--no-ff', branch, '-m', `Merge ${branch}`]);
+}
+const briefFor = (branch) => `---\nbranch: ${branch}\n---\n# Brief for ${branch}\nDo it.\n`;
+const planCardFor = (branch, sha = 'f'.repeat(64)) => `# 15-Second Plan Check Card\n\n- **Verdict:** REVISE\n- **Branch:** ${branch}\n- **Brief SHA-256:** ${sha}\n\n## Blockers\n1. x\n`;
+
+test('sync stale-brief cleanup: a pruned branch archives builder.md + its plan card; Git stays clean and the logbooks are untouched', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/done');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  const keep = {
+    'runs.jsonl': `${JSON.stringify({ timestamp: '2026-12-01T00:00:00.000Z', branch: 'feat/done', verdict: 'PASS' })}\n`,
+    'plan-reviews.jsonl': '{"verdict":"REVISE"}\n',
+    'cycles.json': '{"cycleTitle":"C","northStar":"","weeks":[]}\n',
+    'garden.md': '# Garden\n- note\n',
+  };
+  for (const [f, body] of Object.entries(keep)) fs.writeFileSync(path.join(h, f), body);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/done'));
+  // An existing archive file is never overwritten (unique timestamp + slug names).
+  fs.mkdirSync(path.join(h, 'archive'));
+  fs.writeFileSync(path.join(h, 'archive', 'older-builder.md'), 'older\n');
+
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/done$/m);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → \.handoff\/archive\/\d{8}-\d{6}-feat-done-builder\.md \(feat\/done pruned\)$/m);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/plan-review\.md → \.handoff\/archive\/\d{8}-\d{6}-feat-done-plan-review\.md$/m);
+  assert.equal(fs.existsSync(path.join(h, 'builder.md')), false);
+  assert.equal(fs.existsSync(path.join(h, 'plan-review.md')), false);
+  const archived = fs.readdirSync(path.join(h, 'archive')).sort();
+  assert.equal(archived.length, 3);
+  assert.equal(fs.readFileSync(path.join(h, 'archive', 'older-builder.md'), 'utf8'), 'older\n');
+  assert.equal(fs.readFileSync(path.join(h, 'archive', archived.find((f) => f.endsWith('-feat-done-builder.md'))), 'utf8'), briefFor('feat/done'));
+  for (const [f, body] of Object.entries(keep)) assert.equal(fs.readFileSync(path.join(h, f), 'utf8'), body, `${f} untouched`);
+  assert.equal(s.g(['status', '--porcelain']), '');
+
+  // Positive evidence without pruning: a logged run whose branch is gone locally is also closed (sync --no-prune).
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  const again = s.cli('sync', s.repo, '--no-prune');
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/done no longer local\)$/m);
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync stale-brief cleanup: a fresh unrun brief, an active unmerged branch, and a non-matching plan card are never archived', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/other'); // something IS pruned this sync — just not the brief's branch
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  // Fresh brief: zero runs, its branch simply has not been created yet.
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/brand-new'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/brand-new'));
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/other$/m);
+  assert.doesNotMatch(res.stdout, /ARCHIVE/);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/brand-new'));
+  assert.equal(fs.existsSync(path.join(h, 'archive')), false, 'nothing created');
+
+  // A logged FAIL on a branch that still exists unmerged is active work: kept.
+  s.g(['checkout', '-q', '-b', 'feat/wip']);
+  s.g(['commit', '-q', '--allow-empty', '-m', 'wip']);
+  s.g(['checkout', '-q', 'main']);
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/wip', verdict: 'NEEDS_HUMAN' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/wip'));
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout, /ARCHIVE/);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+
+  // Closed brief, but the plan card belongs to a different brief: only builder.md moves.
+  fs.appendFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/gone', verdict: 'NEEDS_HUMAN' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/gone'));
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/gone no longer local\)$/m);
+  assert.doesNotMatch(res.stdout, /plan-review\.md →/);
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), planCardFor('feat/brand-new'));
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync stale-brief cleanup: refuses to move a tracked brief or into an unignored archive — Git stays clean', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/done');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  s.g(['add', '-f', '.handoff/builder.md']);
+  s.g(['commit', '-q', '-m', 'oops: tracked brief']);
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(\.handoff\/builder\.md is (?:tracked by Git|not gitignored)\) — nothing was moved$/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.equal(s.g(['status', '--porcelain']), '');
+
+  // Untracked + ignored source, but the archive destination is NOT ignored: refused before anything is created.
+  s.g(['rm', '-q', '--cached', '.handoff/builder.md']);
+  fs.writeFileSync(path.join(s.repo, '.gitignore'), `${fs.readFileSync(path.join(s.repo, '.gitignore'), 'utf8').replace(/^\.handoff\/$/m, '.handoff/*\n!.handoff/archive/')}`);
+  s.g(['add', '.gitignore']);
+  s.g(['commit', '-q', '-m', 'untrack brief; archive not ignored']);
+  mergedBranch(s, 'feat/done-2');
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done-2'));
+  assert.equal(s.g(['status', '--porcelain']), '');
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(\.handoff\/archive\/.*-builder\.md is not gitignored\) — nothing was moved$/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.equal(fs.existsSync(path.join(h, 'archive')), false);
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync stale-brief cleanup is all-or-nothing: a tracked matching plan card keeps BOTH files in place', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/done');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/done', verdict: 'PASS' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/done'));
+  s.g(['add', '-f', '.handoff/plan-review.md']);
+  s.g(['commit', '-q', '-m', 'oops: tracked plan card']);
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/done$/m);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(plan card: \.handoff\/plan-review\.md is (?:tracked by Git|not gitignored)\) — nothing was moved$/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/done'), 'brief left intact');
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), planCardFor('feat/done'), 'plan card left intact');
+  assert.equal(fs.existsSync(path.join(h, 'archive')), false, 'no archive directory created');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync protects an unresolved stashed branch at base HEAD (never pruned, brief kept); an empty never-run branch is pruned without archiving its fresh brief', () => {
+  const s = setup();
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  // A failed run whose work was stashed: the branch tip equals main, so `git branch --merged` lists it vacuously.
+  s.g(['branch', 'feat/stashed', 'main']);
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/stashed', verdict: 'NEEDS_HUMAN' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/stashed'));
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/stashed — unresolved NEEDS_HUMAN run; its tip equals main, nothing was merged$/m);
+  assert.doesNotMatch(res.stdout, /^PRUNE/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(s.g(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/stashed']).length > 0, true, 'branch still exists');
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.match(res.stdout, /pruned 0 merged branch\(es\)/);
+
+  // A later PASS on that branch (still at base) is resolved: pruned, and that is closure evidence for its brief.
+  fs.appendFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/stashed', verdict: 'PASS' })}\n`);
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/stashed$/m);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/stashed pruned\)$/m);
+
+  // An empty branch at base HEAD with ZERO runs is tidied away, but its fresh brief is never archived.
+  s.g(['branch', 'feat/fresh', 'main']);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/fresh'));
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/fresh$/m);
+  assert.match(res.stdout, /pruned 1 merged branch\(es\)/);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/fresh'));
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync qualifies refs/heads/<base> when checking merged branches so a colliding tag named main never prunes unmerged work or archives its brief', () => {
+  const s = setup();
+  const bare = tmp();
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  s.g(['remote', 'add', 'origin', bare]);
+  s.g(['push', '-q', '-u', 'origin', 'main']);
+
+  // Create an unmerged feature branch pushed to origin (so git branch -d WOULD delete it if listed by --merged).
+  s.g(['checkout', '-q', '-b', 'feat/tag-collision']);
+  fs.writeFileSync(path.join(s.repo, 'unmerged-feature.txt'), 'wip\n');
+  s.g(['add', 'unmerged-feature.txt']);
+  s.g(['commit', '-q', '-m', 'unmerged feature work']);
+  s.g(['push', '-q', '-u', 'origin', 'feat/tag-collision']);
+  // Create a colliding tag named `main` pointing at the unmerged feature commit.
+  s.g(['checkout', '-q', 'main']);
+  s.g(['tag', 'main', 'refs/heads/feat/tag-collision']);
+
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/tag-collision', verdict: 'NEEDS_HUMAN' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/tag-collision'));
+
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout, /PRUNE {2}feat\/tag-collision/);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(s.g(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/tag-collision']).length > 0, true, 'unmerged branch survived sync');
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/tag-collision'), 'brief was not archived');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
 test('sync docs nudge: a committed deletion is never reported as a stale doc', () => {
   const s = setup();
   s.g(['rm', '-q', 'WORKBOOK.md']);

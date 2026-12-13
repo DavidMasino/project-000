@@ -204,7 +204,13 @@ test('kaizen: repeated mistake radar clusters 2× patterns (different line refs)
   assert.equal(pats[0].label, 'Local test command failed');
   assert.match(pats[1].label, /^Reviewer FAIL: Missing symlink guard/);
   assert.equal(pats[0].suggestion, 'Promote to an architecture/test/lint guard first (prose rule in CLAUDE.md last)');
-  assert.ok(!pats.some((p) => p.key === 'pr_error'), '1-off PR_ERROR is not promoted');
+  // Each pattern carries its own failing runs (newest first, max 10) with a clean 1-line root cause.
+  assert.deepEqual(pats.map((p) => p.runs.length), [2, 2, 2]);
+  for (const p of pats) {
+    assert.ok(Date.parse(p.runs[0].timestamp) >= Date.parse(p.runs[1].timestamp), `${p.key} newest first`);
+    for (const x of p.runs) assert.ok(typeof x.summary === 'string' && x.summary.length > 0 && x.summary.length <= 140 && !x.summary.includes('\n'));
+  }
+  assert.match(pats[1].runs[0].summary, /^reviewer FAIL: 1\. \*\*Missing symlink guard\*\*/);
   assert.ok(!pats.some((p) => /missing validation/.test(p.key)), 'order.id vs user.email stay distinct 1-offs');
   assert.ok(!pats.some((p) => /dropped/.test(p.key)), 'read/write vs start/stop stay distinct 1-offs');
   assert.notEqual(classifyRun(mk(7, 'NEEDS_DAVID', 'reviewer FAIL: Missing validation in order.id')).key,
@@ -469,20 +475,23 @@ test('kaizen: Tier 3 Milestone Audit counter — N / 15 commits since the last d
   g(['add', '-A']);
   g(['commit', '-q', '-m', 'init']);
   for (let i = 0; i < 13; i++) commit(`chore ${i}`); // 14 commits total, never audited
-  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 14, threshold: 15, due: false });
+  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 14, threshold: 15, due: false, last_audit: null });
   assert.match(formatKaizenReport(analyzeKaizen(repo)), /\nMilestone Audit \(Tier 3\)\n {2}14 \/ 15 commits since last dual-vendor sweep\n/);
 
   commit('chore 13'); // 15 total
   const json = cli('kaizen', repo, '--json');
   assert.equal(json.status, 0, json.stderr);
-  assert.deepEqual(JSON.parse(json.stdout).milestone_audit, { commits: 15, threshold: 15, due: true });
+  assert.deepEqual(JSON.parse(json.stdout).milestone_audit, { commits: 15, threshold: 15, due: true, last_audit: null });
   const human = cli('kaizen', repo);
   assert.equal(human.status, 0, human.stderr);
   assert.match(human.stdout, /^Milestone Audit \(Tier 3\)\n {2}15 \/ 15 commits since last dual-vendor sweep {2}⚠ DUE/m);
 
   // An audit commit resets the counter (matched case-insensitively, P000-v2-010 included).
   commit('docs: milestone audit sweep (p000-v2-010)');
-  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 0, threshold: 15, due: false });
+  // last_audit names the anchor that was really counted from (short SHA, subject, committer date).
+  const anchorOf = (rev, source) => ({ source, sha: g(['rev-parse', '--short', rev]), subject: g(['log', '-1', '--format=%s', rev]), date: new Date(g(['log', '-1', '--format=%cI', rev])).toISOString() });
+  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 0, threshold: 15, due: false, last_audit: anchorOf('HEAD', 'commit') });
+  assert.equal(analyzeKaizen(repo).milestone_audit.last_audit.subject, 'docs: milestone audit sweep (p000-v2-010)');
   commit('post 0');
   commit('post 1');
   commit('post 2');
@@ -491,7 +500,7 @@ test('kaizen: Tier 3 Milestone Audit counter — N / 15 commits since the last d
   // The newest .handoff/audits.jsonl entry wins over commit-message history.
   fs.mkdirSync(path.join(repo, '.handoff'), { recursive: true });
   fs.writeFileSync(path.join(repo, '.handoff', 'audits.jsonl'), `${JSON.stringify({ commit: g(['rev-parse', 'HEAD~1']), models: ['astra', 'fable-5.2'] })}\n`);
-  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 1, threshold: 15, due: false });
+  assert.deepEqual(analyzeKaizen(repo).milestone_audit, { commits: 1, threshold: 15, due: false, last_audit: anchorOf('HEAD~1', 'audits.jsonl') });
 });
 
 test('analyzeKaizenAsync: identical report to analyzeKaizen (no repo, stale custom rules, audits, every window) and honors the injected env', async () => {
@@ -526,18 +535,25 @@ test('analyzeKaizenAsync: identical report to analyzeKaizen (no repo, stale cust
   writeRuns(repo, [
     { timestamp: iso(nowMs - 2 * DAY), branch: 'feat/a', verdict: 'PASS', rounds: 1, model_build: 'b', model_review: 'r', duration_ms: 1000 },
     { timestamp: iso(nowMs - 20 * DAY), branch: 'feat/b', verdict: 'NEEDS_HUMAN', rounds: 2, issue: 'reviewer FAIL: x', model_build: 'b', model_review: 'r' },
+    { timestamp: iso(nowMs - 25 * DAY), branch: 'feat/c', verdict: 'NEEDS_HUMAN', rounds: 2, issue: 'reviewer FAIL: x', model_build: 'b', model_review: 'r' },
     'not json',
   ]);
   fs.writeFileSync(path.join(repo, '.handoff', 'plan-reviews.jsonl'), `${JSON.stringify({ timestamp: iso(nowMs - DAY), verdict: 'REVISE', blockers: ['x'] })}\n`);
   for (const opts of [{}, { days: 30 }, { all: true }, { staleDays: 10 }]) {
     const a = await same(repo, { env, ...opts });
     assert.deepEqual(a.prune_check.stale_custom_files.map((s) => s.file), ['AGENTS.md']);
-    assert.deepEqual(a.milestone_audit, { commits: 4, threshold: 15, due: false });
+    assert.deepEqual(a.milestone_audit, { commits: 4, threshold: 15, due: false, last_audit: null });
   }
   assert.equal((await same(repo, { env })).window_runs, 1);
-  assert.equal((await same(repo, { env, all: true })).window_runs, 2);
+  const allTime = await same(repo, { env, all: true });
+  assert.equal(allTime.window_runs, 3);
+  // Repeated-pattern drill-down rows are identical in both analyzers, newest first.
+  assert.deepEqual(allTime.repeated_patterns.map((p) => p.runs.map((x) => x.branch)), [['feat/b', 'feat/c']]);
+  assert.deepEqual(allTime.repeated_patterns[0].runs[0], { timestamp: iso(nowMs - 20 * DAY), branch: 'feat/b', title: null, verdict: 'NEEDS_HUMAN', summary: 'reviewer FAIL: x' });
   fs.writeFileSync(path.join(repo, '.handoff', 'audits.jsonl'), `${JSON.stringify({ commit: g(['rev-parse', 'HEAD~1']) })}\n`);
-  assert.equal((await same(repo, { env })).milestone_audit.commits, 1);
+  const audited = await same(repo, { env });
+  assert.equal(audited.milestone_audit.commits, 1);
+  assert.deepEqual(audited.milestone_audit.last_audit, { source: 'audits.jsonl', sha: g(['rev-parse', '--short', 'HEAD~1']), subject: 'chore 1', date: new Date(g(['log', '-1', '--format=%cI', 'HEAD~1'])).toISOString() });
 
   // Injected env: with no usable `git` on PATH, both variants degrade the same way instead of using the host git.
   const noGit = { ...env, PATH: path.join(base, 'empty-bin') };

@@ -1585,7 +1585,13 @@ function stubFetch(routes) {
 test('studio UI (real script): all 6 tabs render from the real server; Founder View hides raw failures in cards, toast, and digest; Dismiss never resurrects a superseded FAIL', async () => {
   const base = tmp();
   const env = studioEnv(base);
-  const { repo } = makeProject(base, env);
+  const { repo, g } = makeProject(base, env);
+  // Active runs live on real, unmerged local branches (one commit ahead of main), exactly as after a real run.
+  for (const b of ['feat/x', 'feat/r1', 'feat/r2', 'feat/y']) {
+    g(['checkout', '-q', '-b', b, 'main']);
+    g(['commit', '-q', '--allow-empty', '-m', `work on ${b}`]);
+  }
+  g(['checkout', '-q', 'main']);
   const runs = [
     { timestamp: hoursAgo(30), branch: 'feat/x', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, brief: 'x-task.md', issue: 'reviewer FAIL: 1. RAW_OLD_BLOCKER in lib/a.mjs:12', last_blockers: 'RAW_OLD_BLOCKERS', model_build: 'b1', model_review: 'r1' },
     { timestamp: hoursAgo(20), branch: 'feat/p', verdict: 'STASHED', rounds: 1, max_rounds: 2, brief: 'p-task.md', issue: 'stashed after RAW_PAUSED_TRACE' },
@@ -1737,7 +1743,7 @@ test('studio UI (real script): honest job rail + badges — dry run, plan review
 
   // Plan review: 3-step rail; verdict and "card saved" are reported separately.
   const pr = (over) => view({ mode: 'plan-review', ...over });
-  assert.deepEqual(steps(pr({ planVerdict: 'APPROVE', planSaved: true })), ['Read Brief', 'Codex Red-Team', 'Plan Card Saved']);
+  assert.deepEqual(steps(pr({ planVerdict: 'APPROVE', planSaved: true })), ['Read Brief', 'Codex Plan Check', 'Plan Card Saved']);
   assert.equal(badge(pr({ planVerdict: 'APPROVE', planSaved: true })), 'Plan Approved (Card Saved)');
   assert.deepEqual([steps(pr({ planVerdict: 'APPROVE', planSaved: false }))[2], badge(pr({ planVerdict: 'APPROVE', planSaved: false }))], ['Not Saved', 'Approved (Not Saved)']);
   assert.equal(badge(pr({ planVerdict: 'REVISE', planSaved: true, status: 'failed', stage: 'failed', exitCode: 1 })), 'Revise Requested (Card Saved)');
@@ -1878,9 +1884,16 @@ test('studio UI (real script): upgrade buttons confirm with the 5-file list befo
   assert.equal(badgeFor(null), 'No Plan Review Yet');
   assert.equal(badgeFor(approved), 'Plan Rubric Ready');
 
-  // Red-Team Plan posts to /plan-review.
+  // Check Plan First posts to /plan-review; its plain-English purpose is on the button and in a caption.
   app.renderCanvas();
-  canvas.byText('button', 'Red-Team Plan').click();
+  const planBtn = canvas.byText('button', 'Check Plan First');
+  assert.equal(planBtn.getAttribute('title'), 'Ask Codex to check the brief for traps and broken seams before coding');
+  const hintText = canvas.find((n) => n.classList.contains('hints')).visibleText(false);
+  for (const s of ['Push branch and open a GitHub PR automatically after Codex approves', 'Preview exact commands and checks without editing files or calling AI models',
+    'Ask Codex to check the brief for traps and broken seams before coding']) assert.ok(hintText.includes(s), s);
+  for (const label of ['Open PR on PASS', 'Dry Run']) assert.ok(canvas.find((n) => n.tagName === 'LABEL' && n.textContent === label && n.getAttribute('title')), label);
+  assert.equal(canvas.byText('button', 'Red-Team Plan') ?? null, null);
+  planBtn.click();
   await ui.settle();
   assert.deepEqual(fx.calls.filter((c) => c.key === 'POST /api/projects/p1/plan-review').map((c) => c.body), [{ dryRun: false }]);
   assert.equal(app.S.job.mode, 'plan-review');
@@ -2167,7 +2180,7 @@ test('studio UI (real script): when the active project disappears, its canvas an
   const { app, canvas } = ui;
   const buttons = (el) => el.findAll((n) => n.tagName === 'BUTTON' || n.tagName === 'A');
   assert.equal(ui.$('ptitle').textContent, 'Project a');
-  const staleBtn = canvas.byText('button', 'Red-Team Plan');
+  const staleBtn = canvas.byText('button', 'Check Plan First');
   assert.ok(staleBtn && buttons(ui.$('insp')).length >= 1);
 
   // Project A is unregistered from the CLI; the refresh switches to B, whose state is still loading.
@@ -2177,7 +2190,7 @@ test('studio UI (real script): when the active project disappears, its canvas an
   assert.equal(app.S.activeId, 'b');
   assert.equal(app.S.state, null);
   assert.notEqual(ui.$('ptitle').textContent, 'Project a', 'the old project name is gone');
-  assert.equal(canvas.byText('button', 'Red-Team Plan') ?? null, null, 'no launch controls from project A remain');
+  assert.equal(canvas.byText('button', 'Check Plan First') ?? null, null, 'no launch controls from project A remain');
   assert.deepEqual([buttons(canvas).length, buttons(ui.$('insp')).length], [0, 0], 'canvas + inspector hold no controls while B loads');
   assert.match(canvas.textContent, /Loading…/);
   assert.equal(fx.calls.filter((c) => /plan-review/.test(c.key)).length, 0);
@@ -2185,7 +2198,7 @@ test('studio UI (real script): when the active project disappears, its canvas an
   p1State.resolve(jsonRes(200, stubState('b')));
   await refreshing;
   assert.equal(ui.$('ptitle').textContent, 'Project b');
-  canvas.byText('button', 'Red-Team Plan').click();
+  canvas.byText('button', 'Check Plan First').click();
   await ui.settle();
   assert.deepEqual(fx.calls.filter((c) => /plan-review/.test(c.key)).map((c) => c.key), ['POST /api/projects/b/plan-review'], 'the visible button belongs to the project named on screen');
   assert.deepEqual(ui.errors, []);
@@ -2588,4 +2601,394 @@ process.exit(r.status ?? 1);`);
   await studio.close();
   const launchClosing = await launchClosingP;
   assert.equal(launchClosing.status, 503, `expected 503 during shutdown, got ${launchClosing.status}: ${JSON.stringify(launchClosing.json)}`);
+});
+
+// ───────── v2.5 Reality Polish: the Board, Launch Engine, crew, and Kaizen follow real Git + repo state ─────────
+test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashed FAIL at base HEAD stays Active; History never says "Needs Your Eye"', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/merged']);
+  fs.writeFileSync(path.join(repo, 'merged.txt'), 'm\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'merged work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/merged', '-m', 'Merge pull request #1']);
+  g(['branch', '-q', 'feat/stashed', 'main']); // failed run whose work was stashed: tip == base HEAD, never merged work
+  g(['tag', 'feat/stashed']); // a tag sharing a branch name must never turn it into `heads/feat/stashed`
+  const runs = [
+    { timestamp: hoursAgo(9), branch: 'feat/pruned', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Pruned failure', issue: 'reviewer FAIL: RAW_PRUNED trace' },
+    { timestamp: hoursAgo(8), branch: 'feat/local-pass', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Local pass then deleted', pr_url: null },
+    { timestamp: hoursAgo(7), branch: 'feat/merged', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Merged feature', pr_url: 'https://github.com/example/repo/pull/1' },
+    { timestamp: hoursAgo(6), branch: 'feat/stashed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Stashed failure', issue: 'reviewer FAIL: RAW_STASHED trace' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+
+  // The state API carries the exact Git facts the Board uses; existing project fields are unchanged.
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.branch, 'main');
+  assert.equal(st.git.branch, 'main');
+  assert.equal(st.git.baseBranch, 'main');
+  assert.deepEqual([...st.git.localBranches].sort(), ['feat/merged', 'feat/stashed', 'main']);
+  assert.deepEqual([...st.git.mergedBranches].sort(), ['feat/merged', 'feat/stashed']);
+  assert.deepEqual(st.git.atBaseBranches, ['feat/stashed']);
+  for (const k of ['id', 'name', 'path', 'branch', 'headSha', 'dirtyCount', 'runCount', 'hasBuilderBrief']) assert.ok(k in st.project, k);
+
+  const ui = await bootUi(fetchVia(call));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const founder = () => canvas.visibleText(false);
+  const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
+  assert.ok(canvas.byText('button', 'Active (1)'), founder());
+  assert.ok(canvas.byText('button', 'History & Archive (3)'));
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye1', 'only the unresolved stashed failure needs the founder');
+  assert.match(founder(), /Stashed failure/);
+  assert.doesNotMatch(founder(), /Merged feature|Pruned failure/);
+
+  canvas.byText('button', 'History & Archive (3)').click();
+  const cards = cardsIn(canvas);
+  assert.equal(cards.length, 3);
+  const cardOf = (title) => cards.find((c) => c.textContent.includes(title));
+  const badges = (c) => c.findAll((n) => n.classList.contains('badge') && !n.classList.contains('dev-only')).map((n) => n.textContent);
+  assert.deepEqual(badges(cardOf('Merged feature')), ['Shipped']);
+  assert.match(cardOf('Merged feature').textContent, /Merged into main/);
+  assert.deepEqual(badges(cardOf('Local pass then deleted')), ['Passed · Closed'], 'a PASS with no PR link is never called shipped');
+  assert.match(cardOf('Local pass then deleted').textContent, /Branch no longer local/);
+  assert.doesNotMatch(cardOf('Local pass then deleted').textContent, /Merged into/, 'absence alone never claims a merge');
+  assert.deepEqual(badges(cardOf('Pruned failure')), ['Closed']);
+  assert.equal(cards.reduce((n, c) => n + c.findAll((x) => x.classList.contains('badge') && x.classList.contains('warn')).length, 0), 0, 'zero warn badges in History');
+  assert.equal(cards.filter((c) => c.classList.contains('warn')).length, 0, 'zero warn cards in History');
+  assert.ok(cards.every((c) => !c.textContent.includes('Needs Your Eye')));
+  assert.doesNotMatch(founder(), /RAW_/);
+
+  // Clean main: once the stashed branch is resolved (deleted), the Board is genuinely clear.
+  g(['tag', '-d', 'feat/stashed']);
+  g(['branch', '-q', '-D', 'feat/stashed']);
+  await app.loadState();
+  canvas.byText('button', 'Active (0)').click();
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye0');
+  assert.match(founder(), /Board is clear/);
+
+  // Fail open: when Git cannot list branches, nothing is silently archived.
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: null, mergedBranches: null, atBaseBranches: null, baseBranch: null, branch: null }).activeRuns.length, 4);
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: [], branch: 'main', baseBranch: 'main' }).activeRuns.length, 4);
+  // The checked-out feature branch is never closed, even when a stale list does not include it.
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: ['main'], branch: 'feat/pruned', baseBranch: 'main' }).activeRuns.map((r) => r.branch).join(), 'feat/pruned');
+  // Unknown at-base comparison (base tip unreadable): a merged-listed branch is never closed as "merged".
+  const noTip = { localBranches: ['main', 'feat/stashed'], mergedBranches: ['feat/stashed'], atBaseBranches: null, baseBranch: 'main', branch: 'main' };
+  const stashedRun = app.S.state.runs.find((r) => r.branch === 'feat/stashed');
+  assert.ok(app.splitRuns([stashedRun], new Set(), noTip).activeRuns.length === 1, 'stays Active when the comparison is unavailable');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 (real git): a closed prior brief shows "Merged / Archived"; a fresh unrun brief keeps its real REVISE blockers; an edited brief says "Brief changed"', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const briefFile = path.join(repo, '.handoff', 'builder.md');
+  const writeCard = (branch, hash) => fs.writeFileSync(path.join(repo, '.handoff', 'plan-review.md'),
+    `# 15-Second Plan Check Card\n\n- **Verdict:** REVISE\n- **Branch:** ${branch}\n- **Brief SHA-256:** ${hash}\n\n## Blockers\n1. Missing seam check\n2. Missing guard\n`);
+  // feat/alpha already ran (RUNS[0], PASS + PR) and its branch is gone locally → a confirmed closed prior brief.
+  fs.writeFileSync(briefFile, '---\nbranch: feat/alpha\nmodel_build: fable\n---\n# Alpha Brief\nDo it.\n');
+  writeCard('feat/alpha', sha(briefFile));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.briefClosedReason, 'closed_local');
+  // Crew: brief frontmatter beats env for the Builder; the Reviewer follows env (studioEnv sets both).
+  assert.deepEqual(st.crew, { builderSlug: 'fable', builderLabel: 'Claude Fable 5.2', builderSource: 'brief', reviewerSlug: 'review-model-y', reviewerLabel: 'review-model-y', reviewerSource: 'env' });
+  assert.deepEqual(st.doctor.env, { model_build: 'build-model-x', model_review: 'review-model-y' }, 'doctor env is untouched');
+
+  const ui = await bootUi(fetchVia(call));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const planText = () => canvas.find((n) => n.id === 'planbox').visibleText(false);
+  assert.match(planText(), /Merged \/ Archived/);
+  assert.doesNotMatch(planText(), /Revise requested|to fix/, 'stale revision blockers of a closed brief are hidden');
+  const crewText = (dev) => ui.$('insp').visibleText(dev);
+  assert.match(crewText(false), /Claude Code · Claude Fable 5\.2 · brief/);
+  assert.match(crewText(false), /Codex · review-model-y · env \(Single-Pass Review · Max 2 Attempts\)/);
+  assert.match(crewText(false), /Antigravity Gemini · Gemini 4 Neon \(High\)/);
+  assert.match(crewText(true), /fable \(brief\) \/ review-model-y \(env\)/);
+
+  // A fresh, never-run brief (its branch does not exist yet) is NEVER treated as closed: its real blockers stay visible.
+  fs.writeFileSync(briefFile, '---\nbranch: feat/fresh-idea\nmodel_build: auto\n---\n# Fresh Brief\nDo it.\n');
+  writeCard('feat/fresh-idea', sha(briefFile));
+  await app.loadState();
+  assert.equal(app.S.state.project.briefClosedReason, null);
+  assert.match(planText(), /Revise requested/);
+  assert.match(planText(), /2 to fix/);
+  assert.match(crewText(false), /Claude Code · Claude \(auto\)/);
+  assert.doesNotMatch(crewText(false), /Claude Code · Codex/, 'a Builder `auto` is never labelled Codex');
+
+  // Edited after its review: the old verdict (even REVISE) no longer applies → "Brief changed".
+  fs.appendFileSync(briefFile, '\nOne more line.\n');
+  await app.loadState();
+  assert.match(planText(), /Brief changed/);
+  assert.doesNotMatch(planText(), /Revise requested/);
+  assert.equal(g(['status', '--porcelain']), '', 'nothing above dirtied Git');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 gitInfoAsync (real git + one simulated failure): an unreadable base tip leaves merged/at-base unknown, so a stashed FAIL stays Active', async () => {
+  const { gitInfoAsync, branchClosedReason } = await import('../lib/studio.mjs');
+  const { gitAsync } = await import('../lib/runner.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['branch', '-q', 'feat/stashed', 'main']);
+  const root = fs.realpathSync(repo);
+  const real = await gitInfoAsync(root, env);
+  assert.deepEqual(real.atBaseBranches, ['feat/stashed']);
+  const failTip = (cwd, args, opts) => (args[0] === 'rev-parse' && args.includes('--verify')
+    ? Promise.resolve({ status: 128, stdout: '', stderr: 'fatal: simulated' })
+    : gitAsync(cwd, args, opts));
+  const info = await gitInfoAsync(root, env, failTip);
+  assert.deepEqual(info.localBranches.sort(), ['feat/stashed', 'main']);
+  assert.equal(info.baseHeadSha, null);
+  assert.equal(info.mergedBranches, null, 'merged list withheld without the base tip to compare against');
+  assert.equal(info.atBaseBranches, null);
+  const failed = { branch: 'feat/stashed', verdict: 'NEEDS_HUMAN' };
+  assert.equal(branchClosedReason(failed, info), null, 'unknown comparison: stays Active');
+  // Even if a caller had a merged list but no at-base list, the server helper fails open.
+  assert.equal(branchClosedReason(failed, { ...info, mergedBranches: ['feat/stashed'], atBaseBranches: null }), null);
+  assert.equal(branchClosedReason(failed, real), null, 'real comparison: at base HEAD + non-PASS is unresolved');
+});
+
+test('studio v2.5 (real git): a checked-out merged feature branch that shares its name with a tag is the current branch — never closed', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/example']);
+  fs.writeFileSync(path.join(repo, 'ex.txt'), 'x\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'example work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/example', '-m', 'Merge feat/example']);
+  g(['tag', 'feat/example']); // `symbolic-ref --short` would now print heads/feat/example
+  g(['checkout', '-q', 'feat/example']);
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify({ timestamp: hoursAgo(1), branch: 'feat/example', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Example failure' })}\n`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.equal(st.git.branch, 'feat/example', 'exact branch name, never heads/feat/example');
+  assert.ok(st.git.mergedBranches.includes('feat/example'));
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.ok(ui.canvas.byText('button', 'Active (1)'), 'the checked-out branch stays Active even though it is merged');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 (real git): Sync keeps an unresolved stashed branch at base HEAD, and the refreshed Board still shows it Active', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/done']);
+  fs.writeFileSync(path.join(repo, 'done.txt'), 'd\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'done work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/done', '-m', 'Merge feat/done']);
+  g(['branch', '-q', 'feat/stashed', 'main']); // `queue --on-fail stash` left the tip at base HEAD
+  const runs = [
+    { timestamp: hoursAgo(3), branch: 'feat/done', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Done feature', pr_url: 'https://github.com/example/repo/pull/2' },
+    { timestamp: hoursAgo(2), branch: 'feat/stashed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Stashed failure', issue: 'reviewer FAIL: RAW_TRACE (work stashed)' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/stashed\n---\n# Stashed Brief\nDo it.\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const sync = await call('POST', `/api/projects/${id}/sync`, { headers: MUT });
+  assert.equal(sync.status, 200);
+  assert.equal(sync.json.exitCode, 0, JSON.stringify(sync.json));
+  const branches = g(['for-each-ref', '--format=%(refname:strip=2)', 'refs/heads/']).split('\n').sort();
+  assert.deepEqual(branches, ['feat/stashed', 'main'], 'merged feat/done pruned; unresolved feat/stashed kept');
+  assert.ok(fs.existsSync(path.join(repo, '.handoff', 'builder.md')), 'the unresolved brief is not archived');
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.briefClosedReason, null);
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.ok(ui.canvas.byText('button', 'Active (1)'), ui.canvas.visibleText(false));
+  assert.match(ui.canvas.visibleText(false), /Stashed failure/);
+  assert.equal(g(['status', '--porcelain']), '');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 crewModels: brief > env > default precedence, separate Builder / Reviewer labels', async () => {
+  const { crewModels, formatBuilderModel, formatReviewerModel } = await import('../lib/studio.mjs');
+  assert.deepEqual(crewModels({}, {}), { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'default', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'default' });
+  const env = { PROJECT000_MODEL_BUILD: 'sonnet', PROJECT000_MODEL_REVIEW: 'gpt-6.2-astra' };
+  assert.deepEqual(crewModels({}, env), { builderSlug: 'sonnet', builderLabel: 'Claude Sonnet', builderSource: 'env', reviewerSlug: 'gpt-6.2-astra', reviewerLabel: 'GPT-6.2 Astra', reviewerSource: 'env' });
+  assert.deepEqual(crewModels({ modelBuild: 'opus' }, env).builderSource, 'brief');
+  const auto = crewModels({ modelBuild: 'auto', modelReview: 'AUTO' }, env);
+  assert.deepEqual([auto.builderLabel, auto.builderSource, auto.reviewerLabel, auto.reviewerSource], ['Claude (auto)', 'auto', 'Codex (auto)', 'auto']);
+  assert.equal(formatBuilderModel(null), 'Claude (auto)');
+  assert.equal(formatReviewerModel(null), 'Codex (auto)');
+  assert.equal(formatBuilderModel('custom-x'), 'custom-x');
+});
+
+test('studio v2.5 UI: Developer View model overrides are shown in 3-LLM CREW as the launch override — and exactly those models are launched', async () => {
+  const crew = { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'default', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'default' };
+  const st = stubState('p1', { crew });
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': jsonRes(200, st),
+    'GET /api/projects/p1/job': jsonRes(200, { job: null }),
+    'POST /api/projects/p1/launch': jsonRes(202, { ok: true, job: null }),
+  });
+  const ui = await bootUi(fx.impl, { dev: true });
+  const { app, canvas } = ui;
+  const crewText = (dev) => ui.$('insp').visibleText(dev);
+  const launches = () => fx.calls.filter((c) => c.key === 'POST /api/projects/p1/launch').map((c) => c.body);
+  const typeInto = (label, v) => { const el = canvas.find((n) => n.getAttribute('aria-label') === label); el.value = v; el.dispatch('input'); };
+
+  // No override: the server-resolved crew, and the launch sends no model flags (so the run resolves the same models).
+  assert.match(crewText(false), /Claude Code · Claude Opus 5\.5(?! · launch override)/);
+  assert.match(crewText(true), /opus \(default\) \/ gpt-6\.3-astra \(default\)/);
+  await app.doLaunch();
+  assert.equal(launches().at(-1).modelBuild, undefined);
+  assert.equal(launches().at(-1).modelReview, undefined);
+
+  // Overrides typed in Developer View win at launch (flag > brief > env > default) — the crew says so before launch.
+  typeInto('Build model override', 'sonnet');
+  typeInto('Review model override', 'gpt-6.2-astra');
+  assert.match(crewText(false), /Claude Code · Claude Sonnet · launch override/);
+  assert.match(crewText(false), /Codex · GPT-6\.2 Astra · launch override \(Single-Pass Review · Max 2 Attempts\)/);
+  assert.match(crewText(true), /sonnet \(launch override\) \/ gpt-6\.2-astra \(launch override\)/);
+  app.S.job = null;
+  await app.doLaunch();
+  assert.equal(launches().at(-1).modelBuild, 'sonnet', 'the launched Builder is the one displayed');
+  assert.equal(launches().at(-1).modelReview, 'gpt-6.2-astra', 'the launched Reviewer is the one displayed');
+
+  // `auto` override: Builder stays a Claude label (never Codex).
+  typeInto('Build model override', 'auto');
+  assert.match(crewText(false), /Claude Code · Claude \(auto\) · launch override/);
+  assert.doesNotMatch(crewText(false), /Claude Code · Codex/);
+  // Clearing the override returns to the server-resolved crew.
+  typeInto('Build model override', '');
+  typeInto('Review model override', '');
+  assert.match(crewText(true), /opus \(default\) \/ gpt-6\.3-astra \(default\)/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 UI: Coffee Brief clamp + toggle, backtick-free Cycles copy with a North Star textarea, and default cycle trimming', async () => {
+  const long = 'Studio ships the `[S0]`/`[S1]` lanes with **bold** claims. ' + 'Every sentence here keeps going for a while. '.repeat(6);
+  const st = stubState('p1', {
+    coffeeBrief: long,
+    cycles: { cycleTitle: 'Cycle `v2.5`', northStar: 'Win the **morning** with `zero` noise', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'Ship `lib/studio.mjs` **polish**', done: false }] }] },
+  });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, st) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  const insp = ui.$('insp');
+  const para = () => insp.find((n) => n.classList.contains('cbrief'));
+  assert.ok(para().classList.contains('clamped'), 'a long brief starts clamped to 3 lines');
+  assert.doesNotMatch(para().textContent, /`|\*\*/);
+  insp.byText('button', 'Show more').click();
+  assert.equal(app.S.briefExpanded, true);
+  assert.ok(!para().classList.contains('clamped'));
+  insp.byText('button', 'Show less').click();
+  assert.ok(para().classList.contains('clamped'));
+
+  app.goTab('cycles');
+  const text = canvas.visibleText(false);
+  assert.doesNotMatch(text, /`|\*\*/, 'no raw Markdown ticks or bold markers');
+  assert.match(text, /Cycle v2\.5/);
+  assert.match(text, /Ship lib\/studio\.mjs polish/);
+  const ns = canvas.find((n) => n.getAttribute('aria-label') === 'North Star');
+  assert.equal(ns.tagName, 'TEXTAREA');
+  assert.equal(ns.getAttribute('rows'), '2');
+  assert.equal(ns.getAttribute('maxlength'), '300');
+  assert.equal(ns.value, 'Win the morning with zero noise');
+  assert.deepEqual(ui.errors, []);
+
+  // Short briefs never get a toggle.
+  const short = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) }).impl);
+  assert.equal(short.$('insp').byText('button', 'Show more') ?? null, null);
+  assert.ok(!short.$('insp').find((n) => n.classList.contains('cbrief')).classList.contains('clamped'));
+
+  // Server default cycle: the North Star is clipped at a word / sentence boundary, never mid-token, ≤ 300 chars.
+  const { clipAtBoundary } = await import('../lib/studio.mjs');
+  const clipped = clipAtBoundary('Ship `[S0]`/`[S1]` lanes ' + 'alpha '.repeat(80), 300);
+  assert.ok(clipped.length <= 300);
+  assert.doesNotMatch(clipped, /`|\*\*/);
+  assert.match(clipped, /alpha…$/);
+  assert.equal(clipAtBoundary('One. Two three four five six seven eight nine.' + ' ten'.repeat(5), 48), 'One. Two three four five six seven eight nine.');
+  // Punctuation exactly at the cut is a sentence end ONLY when whitespace follows: `file.mjs` never becomes `file.`.
+  const pre = 'Word '.repeat(59); // 295 chars
+  const dotted = clipAtBoundary(pre + 'file.mjs goes on and on', 300);
+  assert.ok(!dotted.endsWith('file.'), dotted);
+  assert.ok(dotted.endsWith('Word…'), dotted);
+  assert.ok(dotted.length <= 300);
+  assert.equal(clipAtBoundary(pre + 'done. More words follow here', 300), pre + 'done.', 'a genuine sentence end at the cut is kept');
+  // One giant token: no genuine boundary → '' (never a cut through the token); the default cycle falls back.
+  assert.equal(clipAtBoundary('x'.repeat(400), 300), '');
+  assert.equal(clipAtBoundary('`' + 'a/b.c'.repeat(80) + '`', 300), '');
+  // Every clipped result is a whole-word prefix of the plain text.
+  for (const src of [pre + 'file.mjs goes on', 'Ship `[S0]`/`[S1]` lanes ' + 'alpha '.repeat(80), 'aa bb.cc '.repeat(60)]) {
+    const out = clipAtBoundary(src, 300).replace(/…$/, '');
+    const plainSrc = src.replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim();
+    assert.ok(plainSrc.startsWith(out) && /\s/.test(plainSrc[out.length] ?? ' '), `"${out.slice(-20)}" ends on a whole word`);
+  }
+  const base = tmp();
+  const { repo } = makeProject(base, studioEnv(base));
+  fs.writeFileSync(path.join(repo, 'STATUS.md'), `# Alpha\n\n## 2-Sentence Coffee Brief\n${'Lanes `[S0]`/`[S1]` keep **going** forward. '.repeat(12)}\n`);
+  const { cycles } = readCyclesWithVersion(repo);
+  assert.ok(cycles.northStar.length <= 300);
+  assert.doesNotMatch(cycles.northStar, /`|\*\*/);
+  assert.match(cycles.northStar, /forward\.$/);
+});
+
+test('studio v2.5 UI: Kaizen repeated mistakes expand to their runs (raw cause Developer View only), legacy pairings dimmed, honest HEAD audit text', async () => {
+  const kz = {
+    ...kaizenStub('7d', 4),
+    pairings: [
+      { model: 'opus → gpt-6.3-astra', runs: 3, pass: 2, round1_rate: 67, hard_stops: 1, median_duration_ms: 60000 },
+      { model: '(not recorded) → (not recorded)', runs: 9, pass: 4, round1_rate: 40, hard_stops: 5, median_duration_ms: null },
+    ],
+    repeated_patterns: [{ key: 'reviewer_fail:missing guard', label: 'Reviewer FAIL: RAW_LABEL missing guard', count: 2, suggestion: 's', runs: [
+      { timestamp: '2026-12-09T10:00:00.000Z', branch: 'feat/r2', title: 'T2', verdict: 'NEEDS_HUMAN', summary: 'reviewer FAIL: RAW_SUMMARY_TWO' },
+      { timestamp: '2026-12-08T10:00:00.000Z', branch: 'feat/r1', title: 'T1', verdict: 'NEEDS_HUMAN', summary: 'reviewer FAIL: RAW_SUMMARY_ONE' },
+    ] }],
+    milestone_audit: { commits: 15, threshold: 15, due: true, last_audit: { source: 'commit', sha: 'abc1234', subject: 'docs: Milestone Audit sweep', date: '2026-12-01T00:00:00.000Z' } },
+  };
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { kaizen: kz })) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  app.goTab('kaizen');
+  const details = canvas.findAll((n) => n.tagName === 'DETAILS' && n.classList.contains('krow-details'));
+  assert.equal(details.length, 1);
+  const founder = details[0].visibleText(false);
+  assert.match(founder, /feat\/r2/);
+  assert.match(founder, /feat\/r1/);
+  assert.match(founder, /The Reviewer flagged the same kind of problem/);
+  assert.doesNotMatch(founder, /RAW_|reviewer FAIL/i, 'Founder View never shows raw failure text, even expanded');
+  assert.doesNotMatch(canvas.visibleText(false), /RAW_/);
+  const dev = details[0].visibleText(true);
+  assert.match(dev, /RAW_SUMMARY_TWO/);
+  assert.match(dev, /RAW_SUMMARY_ONE/);
+  assert.ok(dev.indexOf('feat/r2') < dev.indexOf('feat/r1'), 'newest first');
+
+  // Recorded pairings come first; legacy "(not recorded)" rows sit in a dimmed group, collapsed by default.
+  const legacy = canvas.find((n) => n.tagName === 'DETAILS' && n.classList.contains('legacy-pairings'));
+  assert.ok(legacy, 'legacy group exists');
+  assert.equal(legacy.getAttribute('open'), null, 'collapsed by default');
+  assert.match(legacy.textContent, /Legacy pre-logging runs \(9\)/);
+  const all = canvas.textContent;
+  assert.ok(all.indexOf('opus → gpt-6.3-astra') < all.indexOf('(not recorded) → (not recorded)'));
+
+  // Tier 3: counts HEAD (never claims "on main"), names the anchor, and states the trigger.
+  assert.match(all, /15 \/ 15 commits on HEAD since last dual-vendor sweep \(commit abc1234 "docs: Milestone Audit sweep"/);
+  assert.match(all, /triggers every 15 commits/);
+  assert.doesNotMatch(all, /on main/);
+
+  // Only legacy rows: shown dimmed without a collapse; no prior sweep logged → an honest "none yet" line.
+  app.S.kaizenData = { ...kz, pairings: [kz.pairings[1]], milestone_audit: { commits: 3, threshold: 15, due: false, last_audit: null } };
+  app.renderCanvas();
+  assert.equal(canvas.find((n) => n.classList.contains('legacy-pairings')) ?? null, null);
+  assert.ok(canvas.find((n) => n.classList.contains('legacy-only')));
+  assert.match(canvas.textContent, /No prior dual-vendor sweep logged yet — 3 \/ 15 commits on HEAD; triggers every 15 commits on HEAD/);
+  assert.deepEqual(ui.errors, []);
 });
