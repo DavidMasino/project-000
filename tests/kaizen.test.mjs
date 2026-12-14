@@ -310,7 +310,7 @@ test('kaizen: symlinks and bad arguments fail closed with exit 1 + clear ERROR',
   assert.match(p.stderr, /refusing to read symlinked plan-reviews\.jsonl/);
 });
 
-test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-column tables, and Quick Guide', () => {
+test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-column tables, and Quick Guide', async () => {
   const { repo } = freshRepo();
   const nowMs = Date.parse('2026-12-10T12:00:00Z');
   writeRuns(repo, [
@@ -321,9 +321,11 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   fs.writeFileSync(
     path.join(repo, '.handoff', 'plan-reviews.jsonl'),
     [
-      JSON.stringify({ timestamp: iso(nowMs - DAY), verdict: 'APPROVE', blockers: [] }),
-      JSON.stringify({ timestamp: iso(nowMs - 2 * DAY), verdict: 'REVISE', blockers: ['Trap A', 'Trap B', 'Trap C'] }),
-      JSON.stringify({ timestamp: iso(nowMs - 20 * DAY), verdict: 'REVISE', blockers: ['Old Trap'] }),
+      JSON.stringify({ timestamp: iso(nowMs - DAY), verdict: 'APPROVE', blockers: [], model_review: 'gpt-6.3-astra' }),
+      JSON.stringify({ timestamp: iso(nowMs - 2 * DAY), verdict: 'REVISE', blockers: ['Trap A', 'Trap B', 'Trap C'], model_review: 'gpt-6.3-astra' }),
+      JSON.stringify({ timestamp: iso(nowMs - 3 * DAY), verdict: 'PLAN_REVIEW_ERROR', blockers: [] }),
+      JSON.stringify({ timestamp: iso(nowMs - 4 * DAY), verdict: 'REVISE', blockers: ['Trap D'], model_review: 'gpt-6.2-astra' }),
+      JSON.stringify({ timestamp: iso(nowMs - 20 * DAY), verdict: 'REVISE', blockers: ['Old Trap'], model_review: 'old-model' }),
     ].join('\n') + '\n',
   );
   const report = analyzeKaizen(repo, { nowMs, days: 7 });
@@ -333,10 +335,20 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
     started: 3, stopped_before_review: 1, reached_reviewer: 2, approved: 1, approved_try1: 1, approved_try2_plus: 0, post_review_failed: 0, refused_by_reviewer: 0, caught_by_reviewer: 1,
   });
   assert.doesNotMatch(formatKaizenReport(report), /then a git\/PR\/guard step failed/, 'post-review line hidden when 0');
-  assert.deepEqual(report.planner, { total_reviews: 2, approved: 1, revised: 1, errors: 0, traps_caught: 3, malformed_lines: 0 });
+  assert.deepEqual(report.planner, {
+    total_reviews: 4, approved: 1, revised: 2, errors: 1, traps_caught: 4, malformed_lines: 0,
+    // Per recorded plan reviewer, most reviews first (ties by name); the out-of-window 'old-model' never appears.
+    by_model: [
+      { model: 'gpt-6.3-astra', reviews: 2, approved: 1, revised: 1, errors: 0, blockers: 3 },
+      { model: '(not recorded)', reviews: 1, approved: 0, revised: 0, errors: 1, blockers: 0 },
+      { model: 'gpt-6.2-astra', reviews: 1, approved: 0, revised: 1, errors: 0, blockers: 1 },
+    ],
+  });
+  const asyncReport = await analyzeKaizenAsync(repo, { nowMs, days: 7 });
+  assert.equal(JSON.stringify(asyncReport.planner), JSON.stringify(report.planner), 'sync/async planner parity, byte for byte');
   const text = formatKaizenReport(report);
   assert.match(text, /3 of 3 logged job\(s\) \(2 Gear 1 · 1 Queue\)/);
-  assert.match(text, /2 plan\(s\) audited · 1 approved cleanly · 1 revised \(3 pre-build trap\(s\) caught\)/);
+  assert.match(text, /4 plan\(s\) audited · 1 approved cleanly · 2 revised \(4 pre-build trap\(s\) caught\) · 1 error\(s\)/);
   assert.match(text, /1 stopped at Step 1–2 \(Builder crashed or local tests failed — saved Reviewer tokens\)/);
   assert.match(text, /2 passed local tests → sent to Reviewer/);
   assert.match(text, /PAIRING\s+REVIEWED\s+APPROVED\s+1ST TRY\s+CAUGHT\s+TYPICAL TIME/);

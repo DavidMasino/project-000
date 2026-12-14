@@ -11,7 +11,10 @@ import { spawnSync } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows } from '../lib/studio.mjs';
+import {
+  createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
+  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
+} from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
@@ -268,7 +271,9 @@ const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbran
 const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'];
 
 // Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
-async function bootUi(fetchImpl, { dev = false, storage = {} } = {}) {
+// realTimers: page timers (polling, GitHub follow-ups, toasts) really fire; call stopTimers() before the test ends.
+async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false } = {}) {
+  const liveTimers = new Set();
   const rootEl = Object.assign(new FakeEl('html'), { isRoot: true });
   rootEl.dataset = { dev: dev ? 'true' : 'false', theme: 'light', rail: 'open', insp: 'open' };
   for (const id of STATIC_IDS) {
@@ -301,8 +306,9 @@ async function bootUi(fetchImpl, { dev = false, storage = {} } = {}) {
     confirm: (msg) => { confirms.push(msg); return sandbox.confirmAnswer; },
     confirmAnswer: true,
     navigator: {},
-    setTimeout: () => 0, // polling / toast timers never fire on their own in tests
-    clearTimeout: () => {},
+    // polling / toast timers never fire on their own in tests, unless realTimers is asked for
+    setTimeout: realTimers ? (fn, ms) => { const t = setTimeout(() => { liveTimers.delete(t); fn(); }, ms); liveTimers.add(t); return t; } : () => 0,
+    clearTimeout: realTimers ? (t) => { clearTimeout(t); liveTimers.delete(t); } : () => {},
     console: { log() {}, error: (...a) => errors.push(a.join(' ')) },
   };
   sandbox.globalThis = sandbox;
@@ -314,7 +320,8 @@ async function bootUi(fetchImpl, { dev = false, storage = {} } = {}) {
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await settle();
   const $ = (id) => rootEl.find((n) => n.id === id);
-  return { app: sandbox.app, root: rootEl, canvas: $('canvas'), toastEl: $('toast'), $, settle, confirms, errors, sandbox, store,
+  const stopTimers = () => { for (const t of liveTimers) clearTimeout(t); liveTimers.clear(); };
+  return { app: sandbox.app, root: rootEl, canvas: $('canvas'), toastEl: $('toast'), $, settle, confirms, errors, sandbox, store, stopTimers,
     setDev: (on) => { rootEl.dataset.dev = on ? 'true' : 'false'; } };
 }
 
@@ -396,9 +403,11 @@ test('studio server: 127.0.0.1 bind, HTML, project list, full state (runs, queue
   assert.equal(st.json.runs[0].last_blockers, RUNS[1].last_blockers);
   assert.deepEqual(st.json.runs[1].learning, RUNS[0].learning);
   assert.deepEqual(st.json.queue.pending, [
-    { file: '01-first.md', title: 'First Thing', branch: 'feat/first-thing' },
-    { file: '02-second.md', title: 'Second Thing', branch: 'feat/queue-02-second' },
+    { file: '01-first.md', title: 'First Thing', branch: 'feat/first-thing', eligible: true, previewed: true, modelBuild: null, modelReview: null },
+    { file: '02-second.md', title: 'Second Thing', branch: 'feat/queue-02-second', eligible: true, previewed: true, modelBuild: null, modelReview: null },
   ]);
+  assert.deepEqual(st.json.queue.warnings, []);
+  assert.equal(st.json.queue.maxItems, 5);
   assert.equal(st.json.queue.doneCount, 1);
   assert.equal(st.json.queue.failedCount, 0);
   assert.match(st.json.queue.lastDigest, /Morning Coffee Digest/);
@@ -1264,7 +1273,7 @@ test('studio job evidence: cleanup warnings, plan verdict vs saved card, and the
   assert.equal(feed(mk({ mode: 'single' }), '  Verdict      APPROVE').planVerdict ?? null, null, 'only plan-review jobs carry a plan verdict');
 
   const pub = sanitizeJob(approveUnsaved);
-  assert.deepEqual(Object.keys(pub).sort(), ['branch', 'cancelled', 'cleanupWarning', 'dryRun', 'exitCode', 'finishedAt', 'forcedKill', 'jobId', 'logTail', 'mode', 'planSaved', 'planVerdict', 'pr', 'prUrl', 'stage', 'startedAt', 'status', 'stopping']);
+  assert.deepEqual(Object.keys(pub).sort(), ['branch', 'cancelled', 'cleanupWarning', 'dryRun', 'exitCode', 'finishedAt', 'forcedKill', 'jobId', 'logTail', 'mode', 'planSaved', 'planVerdict', 'pr', 'prUrl', 'stage', 'startedAt', 'status', 'stepStatus', 'stopping']);
 });
 
 function initLegacyProject(base, env, name = 'legacy-app') {
@@ -1553,7 +1562,7 @@ test('studio plan review: an APPROVE that could not be saved is reported as "not
 
 async function until(pred, label, timeoutMs = 20000) {
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
-    const v = pred();
+    const v = await pred(); // sync or async predicates
     if (v) return v;
     await sleep(20);
   }
@@ -1662,8 +1671,12 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   assert.ok(canvas.byText('button', 'Active (4)'), founder());
   assert.ok(canvas.byText('button', 'History & Archive (2)'));
   const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
-  assert.equal(metricOf('Ready to Merge'), 'Ready to Merge1', 'only the PASS with a real PR link is "Ready to Merge"');
-  assert.match(founder(), /1 more passed locally/);
+  // No origin / no GitHub check: a PR link alone is never "Ready to Merge" — it is a passed review with an unverified PR.
+  assert.equal(metricOf('Ready to Merge'), undefined, 'a PR link that GitHub has not confirmed open is never "Ready to Merge"');
+  assert.equal(metricOf('Passed Locally'), 'Passed Locally2');
+  assert.match(founder(), /Review Passed · PR Unverified/);
+  assert.equal(app.S.state.github.status, 'unavailable');
+  assert.deepEqual({ ...app.S.state.boardSummary }, { activeCount: 4, needsEyeCount: 2, readyCount: 0, openPrCount: 0, historyCount: 2 });
   assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye2');
   assert.equal(cardsIn(canvas).length, 4);
   assert.match(founder(), /X finally passes/);
@@ -2450,7 +2463,10 @@ test('studio event loop: slow git, Doctor (gh/claude), Kaizen, sync, and upgrade
   const st = await timed('GET /state (git + Doctor + Kaizen)', () => call('GET', `/api/projects/${id}/state`));
   assert.equal(st.status, 200);
   assert.equal(st.json.project.branch, 'main', 'slow git still answered');
-  assert.equal(st.json.doctor.checks.find((c) => c.id === 'gh').status, 'PASS');
+  // The slow gh probe never holds the state request: the first answer says it is still checking, a later one has it.
+  const ghRow = st.json.doctor.checks.find((c) => c.id === 'gh');
+  assert.deepEqual([ghRow.status, ghRow.pending, ghRow.required], ['WARN', true, false]);
+  await until(async () => (await call('GET', `/api/projects/${id}/state`)).json.doctor.checks.find((c) => c.id === 'gh').status === 'PASS', 'background gh doctor check');
   assert.equal(st.json.kaizen.window, '7d');
   assert.equal(st.json.kaizen.total_runs, 2);
   const list = await timed('GET /api/projects', () => call('GET', '/api/projects'));
@@ -2642,12 +2658,21 @@ test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashe
   g(['commit', '-q', '-m', 'merged work']);
   g(['checkout', '-q', 'main']);
   g(['merge', '-q', '--no-ff', 'feat/merged', '-m', 'Merge pull request #1']);
+  const mergedSha = g(['rev-parse', 'feat/merged']);
+  // Merged by Git too, but its PASS receipt never recorded the commit it made (legacy): no merge PROOF.
+  g(['checkout', '-q', '-b', 'feat/unproven']);
+  fs.writeFileSync(path.join(repo, 'unproven.txt'), 'u\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'unproven work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/unproven', '-m', 'Merge feat/unproven']);
   g(['branch', '-q', 'feat/stashed', 'main']); // failed run whose work was stashed: tip == base HEAD, never merged work
   g(['tag', 'feat/stashed']); // a tag sharing a branch name must never turn it into `heads/feat/stashed`
   const runs = [
     { timestamp: hoursAgo(9), branch: 'feat/pruned', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Pruned failure', issue: 'reviewer FAIL: RAW_PRUNED trace' },
     { timestamp: hoursAgo(8), branch: 'feat/local-pass', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Local pass then deleted', pr_url: null },
-    { timestamp: hoursAgo(7), branch: 'feat/merged', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Merged feature', pr_url: 'https://github.com/example/repo/pull/1' },
+    { timestamp: hoursAgo(7), branch: 'feat/merged', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Merged feature', pr_url: 'https://github.com/example/repo/pull/1', commit_sha: mergedSha },
+    { timestamp: hoursAgo(7), branch: 'feat/unproven', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Unproven merge', pr_url: 'https://github.com/example/repo/pull/5' },
     { timestamp: hoursAgo(6), branch: 'feat/stashed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Stashed failure', issue: 'reviewer FAIL: RAW_STASHED trace' },
   ];
   fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
@@ -2659,10 +2684,16 @@ test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashe
   assert.equal(st.project.branch, 'main');
   assert.equal(st.git.branch, 'main');
   assert.equal(st.git.baseBranch, 'main');
-  assert.deepEqual([...st.git.localBranches].sort(), ['feat/merged', 'feat/stashed', 'main']);
-  assert.deepEqual([...st.git.mergedBranches].sort(), ['feat/merged', 'feat/stashed']);
+  assert.deepEqual([...st.git.localBranches].sort(), ['feat/merged', 'feat/stashed', 'feat/unproven', 'main']);
+  assert.deepEqual([...st.git.mergedBranches].sort(), ['feat/merged', 'feat/stashed', 'feat/unproven']);
   assert.deepEqual(st.git.atBaseBranches, ['feat/stashed']);
   for (const k of ['id', 'name', 'path', 'branch', 'headSha', 'dirtyCount', 'runCount', 'hasBuilderBrief']) assert.ok(k in st.project, k);
+  const merged = st.historyRuns.find((r) => r.branch === 'feat/merged');
+  const unproven = st.historyRuns.find((r) => r.branch === 'feat/unproven');
+  assert.deepEqual([merged.board.closedReason, merged.board.verifiedMerge], ['merged', true], 'its own commit is on main: proof');
+  assert.deepEqual([unproven.board.closedReason, unproven.board.verifiedMerge], ['merged', false], 'PASS + PR link + merged branch without commit proof is not a verified merge');
+  assert.equal(st.reviews.weekly[0].verifiedMerges, 1);
+  assert.equal(st.reviews.weekly[0].uniqueBranchesPassed, 3);
 
   const ui = await bootUi(fetchVia(call));
   const { app, canvas } = ui;
@@ -2670,18 +2701,21 @@ test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashe
   const founder = () => canvas.visibleText(false);
   const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
   assert.ok(canvas.byText('button', 'Active (1)'), founder());
-  assert.ok(canvas.byText('button', 'History & Archive (3)'));
+  assert.ok(canvas.byText('button', 'History & Archive (4)'));
   assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye1', 'only the unresolved stashed failure needs the founder');
   assert.match(founder(), /Stashed failure/);
   assert.doesNotMatch(founder(), /Merged feature|Pruned failure/);
 
-  canvas.byText('button', 'History & Archive (3)').click();
+  canvas.byText('button', 'History & Archive (4)').click();
   const cards = cardsIn(canvas);
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
   const cardOf = (title) => cards.find((c) => c.textContent.includes(title));
   const badges = (c) => c.findAll((n) => n.classList.contains('badge') && !n.classList.contains('dev-only')).map((n) => n.textContent);
-  assert.deepEqual(badges(cardOf('Merged feature')), ['Shipped']);
+  assert.deepEqual(badges(cardOf('Merged feature')), ['Merged']);
   assert.match(cardOf('Merged feature').textContent, /Merged into main/);
+  assert.deepEqual(badges(cardOf('Unproven merge')), ['Passed · Closed'], 'never "Shipped" / "Merged" without proof');
+  assert.match(cardOf('Unproven merge').textContent, /Branch merged into main/);
+  assert.ok(cards.every((c) => !c.textContent.includes('Shipped')));
   assert.deepEqual(badges(cardOf('Local pass then deleted')), ['Passed · Closed'], 'a PASS with no PR link is never called shipped');
   assert.match(cardOf('Local pass then deleted').textContent, /Branch no longer local/);
   assert.doesNotMatch(cardOf('Local pass then deleted').textContent, /Merged into/, 'absence alone never claims a merge');
@@ -2700,8 +2734,8 @@ test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashe
   assert.match(founder(), /Board is clear/);
 
   // Fail open: when Git cannot list branches, nothing is silently archived.
-  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: null, mergedBranches: null, atBaseBranches: null, baseBranch: null, branch: null }).activeRuns.length, 4);
-  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: [], branch: 'main', baseBranch: 'main' }).activeRuns.length, 4);
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: null, mergedBranches: null, atBaseBranches: null, baseBranch: null, branch: null }).activeRuns.length, 5);
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: [], branch: 'main', baseBranch: 'main' }).activeRuns.length, 5);
   // The checked-out feature branch is never closed, even when a stale list does not include it.
   assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: ['main'], branch: 'feat/pruned', baseBranch: 'main' }).activeRuns.map((r) => r.branch).join(), 'feat/pruned');
   // Unknown at-base comparison (base tip unreadable): a merged-listed branch is never closed as "merged".
@@ -2719,11 +2753,16 @@ test('studio v2.5 (real git): a closed prior brief shows "Merged / Archived"; a 
   const briefFile = path.join(repo, '.handoff', 'builder.md');
   const writeCard = (branch, hash) => fs.writeFileSync(path.join(repo, '.handoff', 'plan-review.md'),
     `# 15-Second Plan Check Card\n\n- **Verdict:** REVISE\n- **Branch:** ${branch}\n- **Brief SHA-256:** ${hash}\n\n## Blockers\n1. Missing seam check\n2. Missing guard\n`);
-  // feat/alpha already ran (RUNS[0], PASS + PR) and its branch is gone locally → a confirmed closed prior brief.
+  // feat/alpha already ran THIS exact brief (receipt carries its SHA-256) and its branch is gone locally → closed prior brief.
   fs.writeFileSync(briefFile, '---\nbranch: feat/alpha\nmodel_build: fable\n---\n# Alpha Brief\nDo it.\n');
   writeCard('feat/alpha', sha(briefFile));
+  const logFile = path.join(repo, '.handoff', 'runs.jsonl');
+  const logBefore = fs.readFileSync(logFile, 'utf8');
+  // [S1-01] First: the only receipt on feat/alpha (RUNS[0]) ran a DIFFERENT brief file → a re-used branch name is never closed.
   const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
   const id = projectId(repo);
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.briefClosedReason, null, 'branch-name reuse is not closure evidence');
+  fs.writeFileSync(logFile, `${logBefore}${JSON.stringify({ ...RUNS[0], timestamp: new Date().toISOString(), brief: 'builder.md', brief_sha256: sha(briefFile) })}\n`);
   const st = (await call('GET', `/api/projects/${id}/state`)).json;
   assert.equal(st.project.briefClosedReason, 'closed_local');
   // Crew: brief frontmatter beats env for the Builder; the Reviewer follows env (studioEnv sets both).
@@ -3058,7 +3097,7 @@ test('v2.5 cycles: legacy 1-, 3-, and 6-week v1 files load as ok without touchin
     assert.deepEqual([st.cyclesStatus, st.cyclesVersion], ['ok', sha256(Buffer.from(raw))]);
     assert.equal(fs.readFileSync(file, 'utf8'), raw, `${n} weeks: reading never rewrites the file`);
     assert.equal(fs.statSync(file).mtimeMs, mtime);
-    assert.deepEqual(st.cycles, { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', cycleTitle: legacy.cycleTitle, northStar: legacy.northStar, status: 'active', startedAt: null, endedAt: null, reflection: '', weeks: legacy.weeks }] });
+    assert.deepEqual(st.cycles, { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', cycleTitle: legacy.cycleTitle, northStar: legacy.northStar, status: 'active', startedAt: null, endedAt: null, weeks: legacy.weeks }] });
     // Edit as the new UI does (v2 document + version): every existing outcome survives, even with 6 weeks.
     const edited = structuredClone(st.cycles);
     edited.cycles[0].weeks[0].items.push({ id: 'new', title: 'New outcome', done: false });
@@ -3127,7 +3166,7 @@ test('v2.5 cycles [S0]: a legacy v1 PUT (with AND without expectedVersion) edits
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycles[1].weeks[0].items[0].title, 'Shipped and done');
 });
 
-test('v2.5 cycles [S1]: a valid multi-cycle PUT over 64 KB saves and reloads intact; over 200 KB is 413; other routes keep the 64 KB cap', async () => {
+test('v2.5 cycles [S1]: a valid multi-cycle PUT over 64 KB saves and reloads intact; over 280 KiB is 413; other routes keep the 64 KB cap', async () => {
   const base = tmp();
   const env = studioEnv(base);
   const { repo, g } = makeProject(base, env);
@@ -3166,25 +3205,176 @@ test('v2.5 cycles [S1]: a valid multi-cycle PUT over 64 KB saves and reloads int
   };
   const denseCompact = Buffer.byteLength(`${JSON.stringify(dense)}\n`);
   const densePretty = Buffer.byteLength(`${JSON.stringify(dense, null, 2)}\n`);
-  assert.ok(denseCompact < 200 * 1024, `compact dense body ${denseCompact} fits MAX_CYCLES_BODY`);
+  assert.ok(denseCompact < 256 * 1024, `compact dense body ${denseCompact} fits MAX_CYCLES_FILE`);
   assert.ok(densePretty > 256 * 1024, `pretty dense body ${densePretty} exceeds MAX_CYCLES_FILE`);
-  const denseRes = await call('PUT', `/api/projects/${id}/cycles`, { body: dense, headers: MUT });
+  const v1 = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const denseRes = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...dense, expectedVersion: v1 }, headers: MUT });
   assert.equal(denseRes.status, 200, JSON.stringify(denseRes.json));
   assert.equal(fs.statSync(file).size, denseCompact, 'saved compact within the 256 KB disk cap');
   assert.ok(fs.statSync(file).size <= 256 * 1024);
   assert.deepEqual((await call('GET', `/api/projects/${id}/state`)).json.cycles, dense, 'dense 18-cycle history reloads intact');
   const savedBytes = fs.readFileSync(file);
 
-  const tooBig = await call('PUT', `/api/projects/${id}/cycles`, { body: JSON.stringify({ ...doc, pad: 'y'.repeat(210 * 1024) }), headers: MUT });
+  // The cycles route accepts up to 280 KiB (strictly above the 256 KiB file cap); one byte more is a 413.
+  const tooBig = await call('PUT', `/api/projects/${id}/cycles`, { body: JSON.stringify({ ...doc, pad: 'y'.repeat(281 * 1024) }), headers: MUT });
   assert.equal(tooBig.status, 413);
-  assert.match(tooBig.json.error, /exceeds 204800 bytes/);
+  assert.match(tooBig.json.error, /exceeds 286720 bytes/);
   assert.deepEqual(fs.readFileSync(file), savedBytes, 'a 413 writes nothing');
+  const underBody = JSON.stringify({ ...doc, pad: 'y'.repeat(270 * 1024 - Buffer.byteLength(JSON.stringify(doc))) });
+  assert.ok(Buffer.byteLength(underBody) > 262144 && Buffer.byteLength(underBody) < 280 * 1024);
+  const under = await call('PUT', `/api/projects/${id}/cycles`, { body: underBody, headers: MUT });
+  assert.notEqual(under.status, 413, 'a ~270 KiB request fits the 280 KiB cycles cap');
+  assert.equal(under.status, 409, 'and is then refused for lacking expectedVersion');
+  assert.deepEqual(fs.readFileSync(file), savedBytes);
   // Every other route keeps MAX_BODY = 64 KB.
   const other = await call('POST', '/api/projects', { body: JSON.stringify({ path: 'x'.repeat(70 * 1024) }), headers: MUT });
   assert.equal(other.status, 413);
   assert.match(other.json.error, /exceeds 65536 bytes/);
   assert.equal((await call('POST', `/api/projects/${id}/sync`, { body: JSON.stringify({ pad: 'x'.repeat(70 * 1024) }), headers: MUT })).status, 413);
   assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('[S0-02] cycles: an unversioned or stale v2 PUT, or one that drops a cycle, leaves a 2-cycle history byte-for-byte unchanged; allowDelete removes on purpose', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const two = v2History();
+  two.cycles = two.cycles.slice(0, 2);
+  const raw = `${JSON.stringify(two, null, 2)}\n`;
+  fs.writeFileSync(file, raw);
+  // An older / incomplete client resubmits only ONE cycle.
+  const one = { schemaVersion: 2, activeCycleId: 'c-2', cycles: [two.cycles[1]] };
+
+  const unversioned = await call('PUT', `/api/projects/${id}/cycles`, { body: one, headers: MUT });
+  assert.equal(unversioned.status, 409);
+  assert.match(unversioned.json.error, /expectedVersion is required when updating existing cycle history/);
+  assert.deepEqual(unversioned.json.cycles, two, 'the reply carries the live history for reload');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'unversioned: byte-for-byte unchanged');
+
+  const stale = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...one, expectedVersion: 'f'.repeat(64) }, headers: MUT });
+  assert.equal(stale.status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'stale: byte-for-byte unchanged');
+
+  const v = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const dropping = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...one, expectedVersion: v }, headers: MUT });
+  assert.equal(dropping.status, 409, 'a current version alone never authorizes erasing a cycle');
+  assert.match(dropping.json.error, /refusing to remove existing cycle\(s\) c-1 — send allowDelete: true/);
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'dropping: byte-for-byte unchanged');
+  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: { ...one, expectedVersion: v, allowDelete: 'yes' }, headers: MUT })).status, 400);
+
+  // Ordinary saves can still add, edit, and archive.
+  const added = structuredClone(two);
+  added.cycles[1].status = 'archived';
+  added.cycles.push({ id: 'c-3', cycleTitle: 'Cycle 3', northStar: '', status: 'active', startedAt: '2026-12-13', endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] });
+  added.activeCycleId = 'c-3';
+  const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...added, expectedVersion: v }, headers: MUT });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).cycles.map((c) => c.id), ['c-1', 'c-2', 'c-3']);
+
+  // Explicit, intentional removal.
+  const v2 = ok.json.cyclesVersion;
+  const removed = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...added, cycles: added.cycles.slice(1), expectedVersion: v2, allowDelete: true }, headers: MUT });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).cycles.map((c) => c.id), ['c-2', 'c-3']);
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('[S0-02] validateCycles enforces a single active cycle that activeCycleId must name', () => {
+  const good = v2History();
+  assert.ok(validateCycles(good));
+  const twoActive = structuredClone(good);
+  twoActive.cycles[0].status = 'active';
+  assert.equal(validateCycles(twoActive), null, 'two active cycles');
+  const dangling = { ...structuredClone(good), activeCycleId: 'c-1' }; // c-1 archived while c-2 is active
+  assert.equal(validateCycles(dangling), null, 'pointer at an archived cycle while another is active');
+  const noneActive = structuredClone(good);
+  noneActive.cycles[1].status = 'archived';
+  assert.ok(validateCycles(noneActive), 'every cycle archived: the pointer may rest on the last one');
+});
+
+// Schema-valid 24-cycle document whose compact JSON is EXACTLY `target` bytes (reflections pad the remainder).
+// omitFrom: cycles at index >= omitFrom have NO `reflection` field at all (it is optional).
+function exactCompactCycles(target, { omitFrom = 24 } = {}) {
+  for (let t = 160; t >= 1; t--) {
+    const doc = {
+      schemaVersion: 2,
+      activeCycleId: 'c-24',
+      cycles: Array.from({ length: 24 }, (_, c) => ({
+        id: `c-${c + 1}`, cycleTitle: `Cycle ${c + 1}`, northStar: 'n', status: c === 23 ? 'active' : 'archived',
+        startedAt: '2026-01-01', endedAt: c === 23 ? null : '2026-01-28', ...(c < omitFrom ? { reflection: '' } : {}),
+        weeks: Array.from({ length: 4 }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: Array.from({ length: 30 }, (_, i) => ({ id: `i${i}`, title: 'k'.repeat(t), done: false })) })),
+      })),
+    };
+    let gap = target - Buffer.byteLength(JSON.stringify(doc));
+    if (gap < 0 || gap > omitFrom * 500) continue;
+    for (const c of doc.cycles.slice(0, omitFrom)) {
+      const n = Math.min(500, gap);
+      c.reflection = 'r'.repeat(n);
+      gap -= n;
+    }
+    return doc;
+  }
+  throw new Error('no fit');
+}
+
+test('[S1-04] an exact 262,144-byte compact cycles.json loads, edits, saves back at ≤ 262,144 bytes, and reloads intact', async () => {
+  const doc = exactCompactCycles(MAX_CYCLES_FILE);
+  assert.equal(Buffer.byteLength(JSON.stringify(doc)), 262144);
+  assert.ok(validateCycles(doc));
+  assert.equal(serializeCycles(doc), JSON.stringify(doc), 'compact + "\\n" would be 262,145 bytes → the newline is omitted');
+  const over = exactCompactCycles(MAX_CYCLES_FILE + 1);
+  assert.throws(() => serializeCycles(over), /cycles\.json would exceed 262144 bytes/);
+
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.cyclesStatus, 'ok');
+  assert.deepEqual(st.cycles, doc);
+  const edited = structuredClone(st.cycles);
+  edited.cycles[0].reflection = `s${edited.cycles[0].reflection.slice(1)}`; // same size edit
+  edited.cycles[23].weeks[0].items[0].title = `x${edited.cycles[23].weeks[0].items[0].title.slice(1)}`;
+  const body = JSON.stringify({ ...edited, expectedVersion: st.cyclesVersion });
+  assert.ok(Buffer.byteLength(body) > 262144 && Buffer.byteLength(body) <= 280 * 1024, 'the save request itself exceeds the file cap but fits the 280 KiB route cap');
+  const put = await call('PUT', `/api/projects/${id}/cycles`, { body, headers: MUT });
+  assert.equal(put.status, 200, JSON.stringify(put.json)?.slice(0, 300));
+  const bytes = fs.readFileSync(file);
+  assert.equal(bytes.length, 262144, 'saved at exactly the boundary');
+  assert.notEqual(bytes[bytes.length - 1], 0x0a, 'no trailing newline at the boundary');
+  const again = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(again.cyclesStatus, 'ok');
+  assert.deepEqual(again.cycles, edited, 'reloads intact');
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('[S1-04] a valid exact-262,144-byte document that OMITS optional reflections loads and saves back without growing', async () => {
+  const doc = exactCompactCycles(MAX_CYCLES_FILE, { omitFrom: 12 });
+  assert.equal(Buffer.byteLength(JSON.stringify(doc)), 262144);
+  assert.equal('reflection' in doc.cycles[20], false);
+  const norm = validateCycles(doc);
+  assert.deepEqual(norm, doc, 'normalization inserts nothing');
+  assert.equal(serializeCycles(norm), JSON.stringify(doc));
+
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.cyclesStatus, 'ok');
+  const put = await call('PUT', `/api/projects/${id}/cycles`, { body: JSON.stringify({ ...st.cycles, expectedVersion: st.cyclesVersion }), headers: MUT });
+  assert.equal(put.status, 200, JSON.stringify(put.json)?.slice(0, 300));
+  assert.equal(fs.readFileSync(file).length, 262144);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), doc);
 });
 
 test('v2.5 cycles: new repo default is one active 4-week cycle with a backtick-free North Star and Week 1 task', () => {
@@ -3207,7 +3397,8 @@ test('v2.5 cycles: new repo default is one active 4-week cycle with a backtick-f
 test('v2.5 cycles: validation rejects invalid v2 documents (and the server answers 400)', async () => {
   const good = v2History();
   assert.deepEqual(validateCycles(good), good);
-  assert.equal(validateCycles({ ...good, cycles: [{ ...good.cycles[0], reflection: undefined }], activeCycleId: 'c-1' }).cycles[0].reflection, '', 'reflection defaults to empty');
+  const noReflection = validateCycles({ ...good, cycles: [{ ...good.cycles[0], reflection: undefined }], activeCycleId: 'c-1' }).cycles[0];
+  assert.equal('reflection' in noReflection, false, 'an omitted optional reflection stays omitted (never inserted)');
   const cyc = (over) => ({ ...good, cycles: [{ ...good.cycles[1], ...over }], activeCycleId: 'c-2' });
   const bad = {
     'cycles: []': { ...good, cycles: [] },
@@ -3265,12 +3456,14 @@ test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping bu
   assert.equal(monthly[0].rangeLabel, 'Nov 16 – Dec 13');
   assert.deepEqual(weekly[0], {
     offset: 0, label: 'Last 7 days', rangeLabel: 'Dec 7 – Dec 13', windowDays: 7, scope: 'window', totalRuns: 7,
-    passCount: 4, uniqueBranchesShipped: 3, failCount: 3, attempt1PassRate: 29, recentWins: ['Win 0', 'Win 1'],
+    // Local PASS receipts with no merge proof: 3 branches passed, 0 verified merges (never "shipped").
+    passCount: 4, uniqueBranchesPassed: 3, verifiedMerges: 0, failCount: 3, attempt1PassRate: 29, recentWins: ['Win 0', 'Win 1'],
   });
   assert.deepEqual(monthly[0].recentWins, ['Win 0', 'Win 1', 'Win 2', 'Win 3', 'Win 4'], 'deduped, capped at 5, receipt order');
-  assert.equal(monthly[0].uniqueBranchesShipped, 3);
+  assert.equal(monthly[0].uniqueBranchesPassed, 3);
+  assert.equal(monthly[0].verifiedMerges, 0);
   assert.ok(weekly.every((b) => b.scope === 'window') && monthly.every((b) => b.scope === 'window'));
-  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesShipped: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0, verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
 
   // Half-open (start, end]: a run exactly on a boundary is counted once, in the OLDER bucket; skew only on the newest.
   const at = (ms, verdict = 'PASS') => ({ timestamp: new Date(ms).toISOString(), verdict, rounds: 1, branch: 'feat/edge' });
@@ -3279,11 +3472,44 @@ test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping bu
   assert.equal(edge.weekly.reduce((n, b) => n + b.totalRuns, 0), 3);
   assert.deepEqual(edge.monthly.slice(0, 2).map((b) => b.totalRuns), [2, 1], 'the exact 28d mark belongs to the older month only');
 
-  // Honest fallback: an empty newest window shows all receipts labelled as such; older windows stay strictly scoped.
+  // Honest empty windows: an empty newest week/month shows 0 runs (never all-time substituted into a consecutive
+  // bucket, which would count the same run twice); all-time is its own separate bucket.
   const later = buildReviews(runs, NOW_FIXED + 400 * 86400000);
-  assert.deepEqual([later.weekly[0].scope, later.weekly[0].label, later.weekly[0].totalRuns], ['all_time', 'All time (no runs in last 7d)', 60]);
-  assert.deepEqual([later.monthly[0].scope, later.monthly[0].label, later.monthly[0].totalRuns], ['all_time', 'All time (no runs in last 28d)', 60]);
-  assert.ok(later.weekly.slice(1).every((b) => b.scope === 'window' && b.totalRuns === 0));
+  assert.deepEqual([later.weekly[0].scope, later.weekly[0].label, later.weekly[0].totalRuns], ['window', 'Last 7 days', 0]);
+  assert.deepEqual([later.monthly[0].scope, later.monthly[0].label, later.monthly[0].totalRuns], ['window', 'Last 4 Weeks (28d)', 0]);
+  assert.ok(later.weekly.every((b) => b.scope === 'window' && b.totalRuns === 0));
+  assert.deepEqual([later.allTime.scope, later.allTime.label, later.allTime.totalRuns, later.allTime.passCount], ['all_time', 'All time', 60, 30]);
+  // The audit's case: one run 8 days ago lands in exactly ONE consecutive bucket.
+  const eight = buildReviews([at(NOW_FIXED - 8 * 86400000)], NOW_FIXED);
+  assert.deepEqual(eight.weekly.slice(0, 3).map((b) => b.totalRuns), [0, 1, 0]);
+  // Calendar alignment (audit 5.5): at noon Dec 14 a receipt 167 h old falls on Dec 7, so it belongs to the bucket whose
+  // printed range includes Dec 7 — never to a "Dec 8 – Dec 14" week.
+  const noon14 = Date.parse('2026-12-14T12:00:00Z');
+  const r167 = buildReviews([at(noon14 - 167 * 3600000)], noon14);
+  assert.equal(r167.weekly[0].rangeLabel, 'Dec 8 – Dec 14');
+  assert.deepEqual(r167.weekly.slice(0, 2).map((b) => [b.rangeLabel, b.totalRuns]), [['Dec 8 – Dec 14', 0], ['Dec 1 – Dec 7', 1]]);
+  // weeklyReview counts the same window as weekly[0] (no boundary disagreement).
+  const boundary = [at(NOW_FIXED - 1000), at(NOW_FIXED - 7 * 86400000)];
+  assert.equal(weeklyReview(boundary, NOW_FIXED).totalRuns, buildReviews(boundary, NOW_FIXED).weekly[0].totalRuns);
+
+  // verifiedMerges needs PROOF: a PASS whose commit reached base, or a MERGED PR merged after the run.
+  const mk = (branch, extra = {}) => ({ timestamp: new Date(NOW_FIXED - 3600000).toISOString(), verdict: 'PASS', rounds: 1, branch, ...extra });
+  const proofRuns = [mk('feat/on-main', { commit_sha: 'a'.repeat(40) }), mk('feat/pr-merged'), mk('feat/local-only', { commit_sha: 'c'.repeat(40) })];
+  const proof = buildReviews(proofRuns, NOW_FIXED, {
+    git: { baseCommits: new Set(['a'.repeat(40)]) },
+    github: { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/pr-merged', state: 'MERGED', mergedAt: new Date(NOW_FIXED - 60000).toISOString() }] },
+  });
+  assert.deepEqual([proof.weekly[0].uniqueBranchesPassed, proof.weekly[0].verifiedMerges, proof.allTime.verifiedMerges], [3, 2, 2]);
+
+  // byCycle: each dated cycle's own window; an undated legacy cycle gets null (never invented numbers).
+  const cyc = buildReviews(runs, NOW_FIXED, { cycles: { cycles: [
+    { id: 'c-1', cycleTitle: 'C1', startedAt: '2026-12-01', endedAt: '2026-12-07' },
+    { id: 'c-2', cycleTitle: 'C2', startedAt: '2026-11-16', endedAt: null },
+    { id: 'c-3', cycleTitle: 'Legacy', startedAt: null, endedAt: null },
+  ] } });
+  assert.deepEqual([cyc.byCycle['c-1'].totalRuns, cyc.byCycle['c-1'].rangeLabel, cyc.byCycle['c-1'].scope], [7, 'Dec 1 – Dec 7', 'cycle']);
+  assert.deepEqual([cyc.byCycle['c-2'].totalRuns, cyc.byCycle['c-2'].rangeLabel], [28, 'Nov 16 – Dec 13']);
+  assert.equal(cyc.byCycle['c-3'], null);
   const empty = buildReviews([], NOW_FIXED);
   assert.deepEqual([empty.weekly[0].scope, empty.weekly[0].totalRuns, empty.weekly[0].attempt1PassRate, empty.monthly[0].label], ['window', 0, null, 'Last 4 Weeks (28d)']);
 
@@ -3473,7 +3699,9 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   assert.match(canvas.textContent, /Last 7 days · 7 runs/);
   assert.equal(byLabel('Newer period').disabled, true, 'Next > is disabled on the newest period');
   assert.deepEqual(metricKeys(), ['Merged / Passed', 'Attempt-1 Pass Rate', 'Needs Attention']);
-  assert.match(canvas.textContent, /3 branches shipped/);
+  // Independent expectation: 3 distinct branches passed review, but none has merge proof — nothing is called "shipped".
+  assert.match(canvas.textContent, /3 branches passed · 0 verified merges/);
+  assert.doesNotMatch(canvas.textContent, /shipped/i);
   assert.match(canvas.textContent, /Win 0/);
 
   byLabel('Older period').click();
@@ -3510,4 +3738,520 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   mode('weekly').click();
   assert.equal(app.S.reviewOffset, 0);
   assert.deepEqual(ui.errors, []);
+});
+
+// ───────── PR #55 Brick A: truthful full-history Board, GitHub reconciliation, queue crew parity, scoped Stop ─────────
+const commitOn = (repo, env, branch, iso, file) => {
+  const g = gitIn(repo, env);
+  g(['checkout', '-q', '-B', branch, 'main']);
+  fs.writeFileSync(path.join(repo, file), `${branch}\n`);
+  g(['add', '-A']);
+  const r = spawnSync('git', ['commit', '-q', '-m', `work on ${branch}`], { cwd: repo, encoding: 'utf8', env: { ...env, GIT_COMMITTER_DATE: iso, GIT_AUTHOR_DATE: iso } });
+  assert.equal(r.status, 0, r.stderr);
+  const sha = g(['rev-parse', 'HEAD']);
+  g(['checkout', '-q', 'main']);
+  return sha;
+};
+
+test('[S1] an unresolved branch beyond receipt #50 stays Active on the Board and in BOTH project summaries', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['branch', '-q', 'feat/old-failure', 'main']);
+  g(['checkout', '-q', 'feat/old-failure']);
+  g(['commit', '-q', '--allow-empty', '-m', 'unfinished']);
+  g(['checkout', '-q', 'main']);
+  // Oldest receipt: an unresolved failure on a branch that still exists. Then 60 newer PASS receipts on other,
+  // long-gone branches — the failure is receipt #61 counting from the newest.
+  const runs = [{ timestamp: hoursAgo(100), branch: 'feat/old-failure', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Old failure' }];
+  for (let i = 0; i < 60; i++) runs.push({ timestamp: hoursAgo(90 - i), branch: `feat/gone-${i}`, verdict: 'PASS', rounds: 1, max_rounds: 2, title: `Gone ${i}` });
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.runs.length, 50, 'cards slice unchanged');
+  assert.ok(!st.runs.some((r) => r.branch === 'feat/old-failure'), 'the failure is outside the 50-run slice');
+  assert.deepEqual(st.activeRuns.map((r) => [r.branch, r.board.status]), [['feat/old-failure', 'needs_eye']]);
+  assert.equal(st.historyRuns.length, 50, 'history is capped for display');
+  assert.deepEqual({ ...st.boardSummary }, { activeCount: 1, needsEyeCount: 1, readyCount: 0, openPrCount: 0, historyCount: 60 });
+  assert.deepEqual([st.project.activeCount, st.project.needsEyeCount], [1, 1]);
+  const list = (await call('GET', '/api/projects')).json.projects.find((p) => p.id === id);
+  assert.deepEqual([list.activeCount, list.needsEyeCount, list.readyCount, list.openPrCount, list.runningJobId, list.runningMode], [1, 1, 0, 0, null, null]);
+
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.ok(ui.canvas.byText('button', 'Active (1)'), ui.canvas.visibleText(false));
+  assert.match(ui.canvas.visibleText(false), /Old failure/);
+  assert.ok(ui.canvas.byText('button', 'History & Archive (60)'));
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1-03] a failed and a parked (queue-stashed) branch stay Active after main advances; a local PASS with no merged commit is never a merge', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['branch', '-q', 'feat/failed', 'main']);
+  g(['branch', '-q', 'feat/local-pass', 'main']);
+  g(['checkout', '-q', '-b', 'feat/parked']);
+  fs.writeFileSync(path.join(repo, 'wip.txt'), 'parked\n');
+  g(['stash', 'push', '-u', '-q', '-m', 'project000-queue:feat/parked:run-1']);
+  g(['checkout', '-q', 'main']);
+  const runs = [
+    { timestamp: hoursAgo(5), branch: 'feat/failed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Failed task' },
+    { timestamp: hoursAgo(4), branch: 'feat/parked', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Parked task' },
+    { timestamp: hoursAgo(3), branch: 'feat/local-pass', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Local pass', commit_sha: null },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  // Another task merges: every branch above is now a strict ancestor of main ("merged" only vacuously).
+  commitOn(repo, env, 'feat/other', hoursAgo(2), 'other.txt');
+  g(['merge', '-q', '--no-ff', 'feat/other', '-m', 'Merge feat/other']);
+  g(['branch', '-q', '-D', 'feat/other']);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.deepEqual([...st.git.mergedBranches].sort(), ['feat/failed', 'feat/local-pass', 'feat/parked']);
+  assert.deepEqual(st.git.atBaseBranches, [], 'main advanced past all of them');
+  assert.deepEqual(st.git.stashedBranches, ['feat/parked']);
+  const status = Object.fromEntries(st.activeRuns.map((r) => [r.branch, r.board.status]));
+  assert.deepEqual(status, { 'feat/failed': 'needs_eye', 'feat/parked': 'parked', 'feat/local-pass': 'passed_local' });
+  assert.equal(st.activeRuns.find((r) => r.branch === 'feat/local-pass').board.verifiedMerge, false);
+  assert.equal(st.reviews.weekly[0].verifiedMerges, 0);
+  assert.equal(st.boardSummary.needsEyeCount, 2);
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  const text = ui.canvas.visibleText(false);
+  assert.match(text, /Work Parked · Review Needed/);
+  assert.doesNotMatch(text, /Shipped|Merged into/);
+  assert.equal(g(['status', '--porcelain']), '');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1] GitHub PRs: open PRs found past 40 closed ones, an older MERGED PR never closes a newer failure, code vs title-only edits, merged-after-run is verified', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const bare = path.join(base, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  g(['remote', 'add', 'origin', bare]);
+  const ghDir = path.join(base, 'gh-data');
+  fs.mkdirSync(ghDir);
+  // Every gh command is slow while `delay` says so — the PR lists AND Doctor's `gh --version` / `gh auth status`.
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-prs', `const fs = require('node:fs');
+const dir = ${JSON.stringify(ghDir)};
+const delay = fs.existsSync(dir + '/delay') ? Number(fs.readFileSync(dir + '/delay', 'utf8')) : 0;
+if (args[0] !== 'pr') {
+  setTimeout(() => { console.log('gh version 9.9.9-fake'); process.exit(0); }, delay);
+} else {
+  const state = args[args.indexOf('--state') + 1];
+  fs.appendFileSync(dir + '/calls.log', state + '\\n');
+  setTimeout(() => process.stdout.write(fs.readFileSync(dir + '/' + state + '.json', 'utf8')), delay);
+}`);
+  const titledSha = commitOn(repo, env, 'feat/titled', hoursAgo(5), 'titled.txt');
+  const pushedSha = commitOn(repo, env, 'feat/pushed', hoursAgo(5), 'pushed.txt');
+  commitOn(repo, env, 'feat/reused', hoursAgo(6), 'reused.txt');
+  const runs = [
+    { timestamp: hoursAgo(6), branch: 'feat/merged-later', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Merged on GitHub later', pr_url: 'https://github.com/example/repo/pull/60' },
+    { timestamp: hoursAgo(5), branch: 'feat/reused', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Newer failure on a reused branch' },
+    { timestamp: hoursAgo(4), branch: 'feat/titled', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Title edited only', pr_url: 'https://github.com/example/repo/pull/61', commit_sha: titledSha },
+    { timestamp: hoursAgo(4), branch: 'feat/pushed', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'New commits pushed', pr_url: 'https://github.com/example/repo/pull/62', commit_sha: pushedSha },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const pr = (number, headRefName, extra) => ({ number, headRefName, title: `PR ${number}`, url: `https://github.com/example/repo/pull/${number}`, ...extra });
+  const open = [
+    pr(61, 'feat/titled', { state: 'OPEN', isDraft: false, headRefOid: titledSha, updatedAt: hoursAgo(1) }),
+    pr(62, 'feat/pushed', { state: 'OPEN', isDraft: false, headRefOid: 'f'.repeat(40), updatedAt: hoursAgo(1) }),
+    pr(99, 'feat/no-receipt', { state: 'OPEN', isDraft: true, headRefOid: 'e'.repeat(40), updatedAt: hoursAgo(2) }),
+  ];
+  const closed = [
+    ...Array.from({ length: 40 }, (_, i) => pr(i + 1, `feat/old-${i}`, { state: 'MERGED', headRefOid: 'a'.repeat(40), mergedAt: hoursAgo(50 + i), updatedAt: hoursAgo(50 + i) })),
+    pr(50, 'feat/reused', { state: 'MERGED', headRefOid: 'b'.repeat(40), mergedAt: hoursAgo(10), updatedAt: hoursAgo(10) }),
+    pr(60, 'feat/merged-later', { state: 'MERGED', headRefOid: 'c'.repeat(40), mergedAt: hoursAgo(3), updatedAt: hoursAgo(3) }),
+  ];
+  fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify(open));
+  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify(closed));
+  fs.writeFileSync(path.join(ghDir, 'delay'), '2500'); // a slow gh must never block startup
+
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  let t0 = Date.now();
+  const list = (await call('GET', '/api/projects')).json.projects.find((p) => p.id === id);
+  assert.ok(Date.now() - t0 < 2000, `GET /api/projects returned in ${Date.now() - t0} ms while gh sleeps 2.5 s`);
+  assert.equal(list.githubStatus, 'loading');
+  t0 = Date.now();
+  const cold = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.ok(Date.now() - t0 < 2000, `cold GET /state returned in ${Date.now() - t0} ms while every gh command (incl. Doctor's auth probe) sleeps 2.5 s`);
+  assert.equal(cold.github.status, 'loading', 'cold state answered before gh finished (never awaited)');
+  assert.equal(cold.doctor.checks.find((c) => c.id === 'gh').pending, true, "Doctor's gh probe runs in the background too");
+  assert.deepEqual(cold.activeRuns.map((r) => r.branch).sort(), ['feat/pushed', 'feat/reused', 'feat/titled'], 'without GitHub: local evidence only');
+
+  fs.writeFileSync(path.join(ghDir, 'delay'), '0');
+  const st = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
+  assert.equal(st.github.status, 'ok', JSON.stringify(st.github.error));
+  assert.equal(st.github.openPrs.length, 3);
+  const by = Object.fromEntries([...st.activeRuns, ...st.historyRuns].map((r) => [r.branch, r]));
+  assert.equal(by['feat/no-receipt'].board.status, 'pr_draft', 'an open PR with no receipt is live work (found despite 40+ closed PRs)');
+  assert.equal(by['feat/no-receipt'].board.kind, 'pr');
+  assert.deepEqual([by['feat/reused'].board.mode, by['feat/reused'].board.status, by['feat/reused'].board.verifiedMerge], ['active', 'needs_eye', false], 'older MERGED PR never closes a newer failure');
+  assert.deepEqual([by['feat/titled'].board.status, by['feat/titled'].board.codeUpdatedSinceRun, by['feat/titled'].board.metadataUpdatedSinceRun], ['ready', false, true]);
+  assert.deepEqual([by['feat/pushed'].board.status, by['feat/pushed'].board.codeUpdatedSinceRun], ['changes_since_review', true]);
+  assert.deepEqual([by['feat/merged-later'].board.mode, by['feat/merged-later'].board.closedReason, by['feat/merged-later'].board.verifiedMerge], ['closed', 'merged', true]);
+  assert.deepEqual({ ...st.boardSummary }, { activeCount: 4, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 1 });
+  const calls = () => fs.readFileSync(path.join(ghDir, 'calls.log'), 'utf8').trim().split('\n');
+  assert.deepEqual([...new Set(calls())].sort(), ['closed', 'open'], 'open and closed PRs are separate queries');
+
+  // Cached for 60 s: a new PR is not seen until a forced refresh (?refresh=1, which the Refresh button sends).
+  const n = calls().length;
+  fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify([...open, pr(100, 'feat/brand-new', { state: 'OPEN', isDraft: false, headRefOid: 'd'.repeat(40), updatedAt: hoursAgo(0) })]));
+  const cached = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
+  assert.equal(cached.github.openPrs.length, 3);
+  assert.equal(calls().length, n, 'no gh call inside the cache window');
+  const fresh = (await call('GET', `/api/projects/${id}/state?refresh=1&awaitGh=1`)).json;
+  assert.equal(fresh.github.openPrs.length, 4);
+  assert.ok(fresh.activeRuns.some((r) => r.branch === 'feat/brand-new' && r.board.status === 'pr_open'));
+
+  // UI: a title-only PR edit is never presented as new code.
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state?.github?.status === 'ok', 'gh state');
+  const text = ui.canvas.visibleText(false);
+  assert.match(text, /PR details edited since the run \(no new code\)/);
+  assert.match(text, /Changes Since Review/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1-06] crewByGear: Gear 1 reads builder.md; Gears 2/3 resolve ONLY the selected 5-brief batch with the queue rules; queue parity warnings', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const q = path.join(repo, '.handoff', 'queue');
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/single\nmodel_build: fable\nmodel_review: gpt-6.2-astra\n---\n# Single\n');
+  fs.writeFileSync(path.join(q, '01-first.md'), '---\nbranch: feat/first-thing\nmodel_build: sonnet\n---\n# First Thing\n');
+  for (const n of ['03', '04', '05']) fs.writeFileSync(path.join(q, `${n}-x.md`), `# Brief ${n}\n`);
+  fs.writeFileSync(path.join(q, '06-beyond.md'), '---\nmodel_review: never-used\n---\n# Beyond the batch\n');
+  fs.writeFileSync(path.join(q, '.hidden.md'), '---\nmodel_build: hidden-model\n---\n# Hidden\n');
+  fs.writeFileSync(path.join(base, 'outside.md'), '# Outside\n');
+  fs.symlinkSync(path.join(base, 'outside.md'), path.join(q, '07-link.md'));
+  fs.writeFileSync(path.join(q, '08-bad.md'), '---\nthis line has no colon\n---\n# Bad\n');
+  fs.writeFileSync(path.join(repo, '.handoff', 'queue-last.md'), '# Morning Coffee Digest\n\n- **Queue ID:** `q-77`\n- **Finished:** 2026-12-13T23:42:00.000Z\n- **Counts:** PASS 4 · FAIL/NEEDS_HUMAN 1 · SKIPPED 0 · remaining unqueued 3\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.deepEqual([st.crewByGear.single.builderSlug, st.crewByGear.single.builderSource, st.crewByGear.single.reviewerSlug], ['fable', 'brief', 'gpt-6.2-astra']);
+  const qc = st.crewByGear.queue;
+  assert.deepEqual(qc.items.map((i) => i.file), ['01-first.md', '02-second.md', '03-x.md', '04-x.md', '05-x.md'], 'first 5 eligible, never the hidden file');
+  assert.deepEqual(qc.items.map((i) => `${i.builderSlug}:${i.builderSource}`), ['sonnet:brief', 'build-model-x:env', 'build-model-x:env', 'build-model-x:env', 'build-model-x:env']);
+  assert.deepEqual([qc.mixed, qc.builderLabel, qc.reviewerSlug, qc.reviewerSource, qc.batchSize, qc.maxItems], [true, 'Varies per brief', 'review-model-y', 'env', 5, 5]);
+  assert.ok(!qc.items.some((i) => i.reviewerSlug === 'never-used' || i.builderSlug === 'hidden-model' || i.builderSlug === 'fable'), 'builder.md and out-of-batch briefs never leak into Gear 2/3');
+  assert.deepEqual(st.crewByGear.mission, qc);
+  assert.ok(st.queue.warnings.some((w) => /^07-link\.md: symlinked brief — the queue will refuse to start$/.test(w)), JSON.stringify(st.queue.warnings));
+  assert.ok(st.queue.warnings.some((w) => /^08-bad\.md: .*the queue preflight will fail$/.test(w)));
+  assert.ok(!st.queue.pending.some((p) => p.file.startsWith('.') || p.file === '07-link.md'));
+  assert.deepEqual({ ...st.queue.lastDigestMeta }, { finishedAt: '2026-12-13T23:42:00.000Z', queueId: 'q-77', mode: 'queue', remainingUnqueued: 3 });
+  assert.equal(parseDigestMeta('- **Mode:** linked mission (`feat/m`)\n').mode, 'mission');
+
+  // Inspector shows the crew of the SELECTED gear.
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.match(ui.$('insp').visibleText(false), /Claude Code · Claude Fable 5\.2 · brief/);
+  ui.canvas.find((n) => n.tagName === 'BUTTON' && n.classList.contains('gear') && n.textContent.startsWith('Gear 2')).click();
+  assert.match(ui.$('insp').visibleText(false), /Claude Code · Varies per brief/);
+  assert.match(ui.$('insp').visibleText(false), /Codex · review-model-y · env/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('job-scoped Stop: a mismatched jobId is a 409 that stops nothing; the matching jobId stops it. Gear 1 carries expectedBriefSha256 and fails closed on an edited brief', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const pidFile = path.join(base, 'builder.pid');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(143));
+setTimeout(() => {}, 60000);`);
+  const briefFile = path.join(repo, '.handoff', 'builder.md');
+  fs.writeFileSync(briefFile, '---\nbranch: feat/scoped-stop\n---\n# Scoped Stop\nWait.\n');
+  const shown = crypto.createHash('sha256').update(fs.readFileSync(briefFile)).digest('hex');
+  const plan = buildLaunchArgv(repo, { mode: 'single', branch: 'feat/x', expectedBriefSha256: shown.toUpperCase() }, { branchError: () => null });
+  assert.deepEqual(plan.argv.slice(plan.argv.indexOf('--expected-brief-sha256'), plan.argv.indexOf('--expected-brief-sha256') + 2), ['--expected-brief-sha256', shown]);
+  assert.match(buildLaunchArgv(repo, { mode: 'single', branch: 'feat/x', expectedBriefSha256: 'nope' }, { branchError: () => null }).error, /expectedBriefSha256 must be a 64-character hex/);
+
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.builderBriefSha256, shown);
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/scoped-stop', expectedBriefSha256: shown }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  const jobId = started.json.job.jobId;
+  const ready = Date.now() + 15000;
+  while (Date.now() < ready && !fs.existsSync(pidFile)) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(fs.existsSync(pidFile), 'the matching fingerprint let the Builder start');
+  const wrong = await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: 'not-this-job' }, headers: MUT });
+  assert.equal(wrong.status, 409);
+  assert.match(wrong.json.error, /a different job is running now — nothing was stopped/);
+  assert.equal((await call('GET', `/api/projects/${id}/job`)).json.job.status, 'running');
+  assert.equal((await call('GET', `/api/projects/${id}/job`)).json.job.cancelled, false);
+  assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: 42 }, headers: MUT })).status, 400);
+  const right = await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId }, headers: MUT });
+  assert.equal(right.status, 200);
+  let job = right.json.job;
+  const gone = Date.now() + 15000;
+  while (Date.now() < gone && job.status === 'running') {
+    await new Promise((r) => setTimeout(r, 50));
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  assert.notEqual(job.status, 'running');
+  assert.equal(job.cancelled, true);
+  assert.ok(job.stepStatus && typeof job.stepStatus === 'object', 'per-step evidence is exposed');
+
+  // The brief changes after it was shown: the Gear 1 launch fails closed before anything is built.
+  spawnSync('git', ['checkout', '-q', 'main'], { cwd: repo, env });
+  spawnSync('git', ['branch', '-q', '-D', 'feat/scoped-stop'], { cwd: repo, env });
+  fs.appendFileSync(briefFile, 'Edited after it was displayed.\n');
+  fs.rmSync(pidFile, { force: true });
+  const again = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/scoped-stop', expectedBriefSha256: shown }, headers: MUT });
+  assert.equal(again.status, 202, JSON.stringify(again.json));
+  job = again.json.job;
+  const done = Date.now() + 15000;
+  while (Date.now() < done && job.status === 'running') {
+    await new Promise((r) => setTimeout(r, 50));
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  assert.equal(job.status, 'failed');
+  assert.ok(job.logTail.some((l) => /brief changed since it was shown for launch \(SHA-256 mismatch\)/.test(l)), job.logTail.join('\n'));
+  assert.equal(fs.existsSync(pidFile), false, 'the Builder never started');
+  const last = fs.readFileSync(path.join(repo, '.handoff', 'runs.jsonl'), 'utf8').trim().split('\n').pop();
+  assert.equal(JSON.parse(last).verdict, 'QUEUE_BRIEF_CHANGED');
+});
+
+test('per-step job evidence: steps become done only when the CLI prints them; unseen steps are skipped, never ticked', () => {
+  const job = { mode: 'single', pr: true, dryRun: false, status: 'running', logLines: [], stepStatus: initialStepStatus({ mode: 'single', pr: true, dryRun: false }) };
+  for (const l of ['BUILD   claude -p (round 1)', 'PASS    project000 check (none)', 'REVIEW  codex exec -s read-only (round 1)', 'PASS    VERDICT: PASS']) noteJobLine(job, l);
+  assert.deepEqual({ ...job.stepStatus }, { sync: 'skipped', check: 'done', build: 'done', test: 'skipped', review: 'done', pr: 'pending' });
+  closeJob(job, 0);
+  assert.equal(job.stepStatus.pr, 'unknown', 'a PR is "done" only with a confirmed link');
+  const fail = { mode: 'single', pr: false, dryRun: false, status: 'running', logLines: [], stepStatus: initialStepStatus({ mode: 'single', pr: false, dryRun: false }) };
+  for (const l of ['SYNC    fast-forwarded main from origin/main', 'BUILD   claude -p (round 1)', 'FAIL    project000 check (none)', 'NOW    NEEDS_HUMAN after 1/2 round(s) · sandbox none · 1 file(s) changed']) noteJobLine(fail, l);
+  closeJob(fail, 1);
+  assert.deepEqual({ ...fail.stepStatus }, { sync: 'done', check: 'failed', build: 'done', test: 'skipped', review: 'skipped', pr: 'skipped' });
+  assert.equal(initialStepStatus({ mode: 'plan-review' }), null);
+  assert.equal(sanitizeJob(fail).stepStatus.check, 'failed');
+});
+
+test('classifyBoardRuns (pure): unknown Git fails open; GitHub-closed-unmerged after the run is closed, never merged', () => {
+  const runs = [{ timestamp: '2026-12-10T10:00:00Z', branch: 'feat/a', verdict: 'PASS', pr_url: 'https://github.com/x/y/pull/1' }];
+  assert.equal(classifyBoardRuns(runs, {}, {}).activeRuns[0].board.status, 'pr_unverified');
+  const gh = { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/a', url: 'https://github.com/x/y/pull/1', state: 'CLOSED', updatedAt: '2026-12-11T10:00:00Z' }] };
+  const r = classifyBoardRuns(runs, { localBranches: ['main'], baseBranch: 'main', branch: 'main', stashedBranches: [] }, gh);
+  assert.deepEqual([r.historyRuns[0].board.closedReason, r.historyRuns[0].board.verifiedMerge], ['pr_closed', false]);
+  // Stash list unknown: a failure whose branch is gone may still be parked → stays Active.
+  const unknown = classifyBoardRuns([{ ...runs[0], verdict: 'NEEDS_HUMAN' }], { localBranches: ['main'], baseBranch: 'main', branch: 'main', stashedBranches: null }, {});
+  assert.equal(unknown.activeRuns.length, 1);
+});
+
+test('[S1] an idle Board picks up background GitHub results on its own (cold load AND the real Refresh button); a replacement PR never inherits an old PASS or its link', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const bare = path.join(base, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  g(['remote', 'add', 'origin', bare]);
+  const ghDir = path.join(base, 'gh-data');
+  fs.mkdirSync(ghDir);
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-slow', `const fs = require('node:fs');
+const dir = ${JSON.stringify(ghDir)};
+if (args[0] !== 'pr') {
+  setTimeout(() => { console.log('gh version 9.9.9-fake'); process.exit(0); }, 600);
+} else {
+  const state = args[args.indexOf('--state') + 1];
+  setTimeout(() => process.stdout.write(fs.readFileSync(dir + '/' + state + '.json', 'utf8')), 600);
+}`);
+  // The receipt reviewed PR #1 (nothing committed); PR #2 replaced it on the same branch.
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify({ timestamp: hoursAgo(3), branch: 'feat/a', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Reviewed once', pr_url: 'https://github.com/example/repo/pull/1', commit_sha: null })}\n`);
+  const pr = (number, headRefName, extra) => ({ number, headRefName, title: `PR ${number}`, url: `https://github.com/example/repo/pull/${number}`, state: 'OPEN', isDraft: false, headRefOid: 'e'.repeat(40), updatedAt: hoursAgo(1), ...extra });
+  fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify([pr(2, 'feat/a')]));
+  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify([pr(1, 'feat/a', { state: 'CLOSED', updatedAt: hoursAgo(2) })]));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const urls = [];
+  const ghStatuses = [];
+  const via = fetchVia(call);
+  const ui = await bootUi(async (url, opts) => {
+    urls.push(url);
+    const res = await via(url, opts);
+    if (/\/state/.test(url)) ghStatuses.push((await res.json()).github?.status);
+    return res;
+  }, { realTimers: true });
+  try {
+    await until(() => ghStatuses.length, 'first state');
+    assert.equal(ghStatuses[0], 'loading', 'first paint does not wait for gh');
+    await until(() => ui.app.S.state?.github?.status === 'ok', 'automatic follow-up after a cold load');
+    const a = ui.app.S.state.activeRuns.find((r) => r.branch === 'feat/a');
+    assert.deepEqual([a.board.status, a.board.reviewMatchesPr, a.board.pr.number], ['pr_unreviewed', false, 2], 'replacement PR is never "Ready" on old evidence');
+    assert.match(ui.canvas.visibleText(false), /PR Open · Not the Reviewed Code/);
+    assert.doesNotMatch(ui.canvas.visibleText(false), /Ready to Merge/);
+    const links = ui.canvas.findAll((n) => n.tagName === 'A' && /pull\//.test(n.getAttribute('href') ?? ''));
+    assert.deepEqual(links.map((n) => n.getAttribute('href')), ['https://github.com/example/repo/pull/2'], 'links the reconciled PR, never the stale receipt link');
+    await until(() => !ui.app.S.state.doctor.checks.find((c) => c.id === 'gh').pending, 'background gh doctor check');
+
+    // A new PR appears; the founder presses the real Refresh button and does nothing else.
+    fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify([pr(2, 'feat/a'), pr(3, 'feat/new')]));
+    ui.$('refresh').click();
+    await until(() => ui.app.S.state?.activeRuns?.some((r) => r.branch === 'feat/new'), 'Refresh result arrives without another click');
+    assert.ok(urls.some((u) => /\/state\?refresh=1$/.test(u)), 'Refresh forces a background GitHub refresh');
+    assert.deepEqual(ui.errors, []);
+  } finally {
+    ui.app.S.ghFollows = 99;
+    ui.stopTimers();
+  }
+});
+
+test('[S1] unresolved work never disappears: a stash-only branch is Active, and a closed PR edit never resolves a failure', () => {
+  const git = { localBranches: ['main', 'feat/s', 'feat/f'], baseBranch: 'main', branch: 'main', stashedBranches: ['feat/s'], mergedBranches: [], atBaseBranches: [] };
+  const fail = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/f', verdict: 'NEEDS_HUMAN', pr_url: 'https://github.com/x/y/pull/7' };
+  const gh = { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/f', url: 'https://github.com/x/y/pull/7', state: 'CLOSED', updatedAt: '2026-12-12T10:00:00Z' }] };
+  const r = classifyBoardRuns([fail], git, gh);
+  const by = Object.fromEntries(r.activeRuns.map((x) => [x.branch, x.board]));
+  assert.deepEqual([by['feat/s']?.status, by['feat/s']?.kind, by['feat/s']?.stashed], ['parked', 'stash', true], 'no receipt, still unresolved');
+  assert.equal(by['feat/f']?.status, 'needs_eye', 'a closed PR (even its own) never resolves a failure');
+  assert.equal(r.historyRuns.length, 0);
+  assert.equal(r.boardSummary.needsEyeCount, 2);
+  // An unrelated closed PR on the branch never closes a PASS either.
+  const pass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/f', verdict: 'PASS', pr_url: 'https://github.com/x/y/pull/8', commit_sha: null };
+  assert.equal(classifyBoardRuns([pass], git, gh).activeRuns.find((x) => x.branch === 'feat/f').board.status, 'pr_not_open');
+});
+
+test('[S1] Board and reviews share ONE merge-proof rule: a parked branch is never a verified merge in either; chronology bounds each run', () => {
+  const sha = 'a'.repeat(40);
+  const run = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/p', verdict: 'PASS', rounds: 1, commit_sha: sha };
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const git = { localBranches: ['main', 'feat/p'], baseBranch: 'main', branch: 'main', baseCommits: new Set([sha]), stashedBranches: ['feat/p'], mergedBranches: [], atBaseBranches: [] };
+  const parked = classifyBoardRuns([run], git, {});
+  assert.equal(parked.activeRuns[0].board.verifiedMerge, false);
+  assert.equal(buildReviews([run], now, { git }).allTime.verifiedMerges, 0, 'reviews agree with the Board');
+  const free = { ...git, stashedBranches: [] };
+  assert.equal(classifyBoardRuns([run], free, {}).historyRuns[0].board.verifiedMerge, true);
+  assert.equal(buildReviews([run], now, { git: free }).allTime.verifiedMerges, 1);
+
+  // GitHub path: a PASS merged in its own window counts; a later failure on the re-used branch stays unresolved.
+  const p1 = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/r', verdict: 'PASS', rounds: 1, pr_url: 'https://github.com/x/y/pull/1' };
+  const f2 = { timestamp: '2026-12-12T10:00:00Z', branch: 'feat/r', verdict: 'NEEDS_HUMAN', rounds: 2 };
+  const gh = { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/r', url: 'https://github.com/x/y/pull/1', state: 'MERGED', mergedAt: '2026-12-11T10:00:00Z', headRefOid: 'b'.repeat(40) }] };
+  const g2 = { localBranches: ['main', 'feat/r'], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [] };
+  const runs = [f2, p1]; // newest first
+  assert.equal(isVerifiedMerge(f2, g2, gh), false);
+  assert.equal(isVerifiedMerge(p1, g2, gh, { nextRunTs: Date.parse(f2.timestamp) }), true);
+  assert.equal(classifyBoardRuns(runs, g2, gh).activeRuns[0].board.status, 'needs_eye');
+  assert.equal(buildReviews(runs, now, { git: g2, github: gh }).allTime.verifiedMerges, 1);
+  // A merge that happened only AFTER the newer failure belongs to that newer attempt, never to the old PASS.
+  const late = { ...gh, closedPrs: [{ ...gh.closedPrs[0], mergedAt: '2026-12-13T10:00:00Z' }] };
+  assert.equal(buildReviews(runs, now, { git: g2, github: late }).allTime.verifiedMerges, 0);
+  assert.equal(classifyBoardRuns(runs, g2, late).historyRuns.find((x) => x.board.mode === 'closed').board.verifiedMerge, true);
+});
+
+test('[S1] calendar windows never include a receipt stamped after their last displayed day (clock-skew allowance included)', () => {
+  const now = Date.parse('2026-12-14T23:59:50Z');
+  const nextDay = { timestamp: '2026-12-15T00:00:30Z', branch: 'feat/skew', verdict: 'PASS', rounds: 1 };
+  const today = { timestamp: '2026-12-14T23:59:40Z', branch: 'feat/today', verdict: 'PASS', rounds: 1 };
+  const r = buildReviews([nextDay, today], now);
+  assert.equal(r.weekly[0].rangeLabel, 'Dec 8 – Dec 14');
+  assert.equal(r.weekly[0].totalRuns, 1, 'only the Dec 14 receipt');
+  assert.equal(r.monthly[0].totalRuns, 1);
+  assert.equal(weeklyReview([nextDay, today], now).totalRuns, 1, 'weeklyReview agrees');
+});
+
+test('[S1] briefs too large for Studio to verify are never launched unbound or shown with guessed models', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const big = `---\nbranch: feat/big\nmodel_build: fable\n---\n# Big\n${'x'.repeat(2 * 1024 * 1024)}\n`;
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), big);
+  const q = path.join(repo, '.handoff', 'queue');
+  fs.writeFileSync(path.join(q, '00-big.md'), `---\nbranch: feat/qbig\nmodel_review: special-reviewer\n---\n# Q big\n${'y'.repeat(2 * 1024 * 1024)}\n`);
+  // Larger than the old 256 KB preview cap but verifiable now: its real models are shown.
+  fs.writeFileSync(path.join(q, '00-mid.md'), `---\nbranch: feat/mid\nmodel_build: sonnet\n---\n# Mid\n${'z'.repeat(300 * 1024)}\n`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.deepEqual([st.project.hasBuilderBrief, st.project.builderBriefUnverifiable, st.project.builderBriefSha256], [true, true, null]);
+  const qc = st.crewByGear.queue;
+  assert.deepEqual([qc.unverified, qc.builderSlug, qc.builderSource, qc.reviewerSource], [true, null, 'unverified', 'unverified']);
+  assert.deepEqual(qc.items.map((i) => [i.file, i.verified, i.builderSlug]).slice(0, 2), [['00-big.md', false, null], ['00-mid.md', true, 'sonnet']]);
+  assert.ok(st.queue.warnings.some((w) => /^00-big\.md: larger than 2 MB/.test(w)));
+
+  const single = await call('POST', `/api/projects/${id}/launch`, { body: JSON.stringify({ mode: 'single', branch: 'feat/big' }), headers: MUT });
+  assert.equal(single.status, 400);
+  assert.match(single.json.error, /too large .* for Studio to verify/);
+  const queue = await call('POST', `/api/projects/${id}/launch`, { body: JSON.stringify({ mode: 'queue' }), headers: MUT });
+  assert.equal(queue.status, 400);
+  assert.match(queue.json.error, /too large .* to verify its models/);
+  assert.equal(buildLaunchArgv(repo, { mode: 'queue', modelBuild: 'opus', modelReview: 'gpt-6.3-astra' }).error, undefined, 'both models named: nothing is guessed');
+
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.equal(ui.$('runbtn').disabled, true, 'Gear 1 run disabled');
+  assert.match(ui.canvas.visibleText(false), /too large for Studio to verify/);
+  ui.canvas.find((n) => n.tagName === 'BUTTON' && n.classList.contains('gear') && n.textContent.startsWith('Gear 2')).click();
+  assert.equal(ui.$('runbtn').disabled, true, 'Gear 2 run disabled');
+  assert.match(ui.$('insp').visibleText(false), /Unknown \(brief too large to verify\)/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1] Brick A Round-2 closes: QUEUE_BRIEF_CHANGED never merges, mismatched pr_url never credits replacement PR, briefClosedReason matches baseCommits merge, and open PRs never hide parked stashes or sibling PRs', async () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const git = { localBranches: ['main', 'feat/q', 'feat/m'], baseBranch: 'main', branch: 'main', stashedBranches: ['feat/parked-pr'], mergedBranches: [], atBaseBranches: [] };
+  const gh = {
+    status: 'ok',
+    openPrs: [
+      { number: 20, headRefName: 'feat/parked-pr', title: 'PR 20', url: 'https://github.com/x/y/pull/20', state: 'OPEN', isDraft: false, headRefOid: 'c'.repeat(40), updatedAt: '2026-12-14T10:00:00Z' },
+      { number: 21, headRefName: 'feat/parked-pr', title: 'PR 21 (2nd base)', url: 'https://github.com/x/y/pull/21', state: 'OPEN', isDraft: false, headRefOid: 'c'.repeat(40), updatedAt: '2026-12-14T11:00:00Z' },
+    ],
+    closedPrs: [
+      { number: 10, headRefName: 'feat/q', url: 'https://github.com/x/y/pull/10', state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z', headRefOid: 'a'.repeat(40) },
+      { number: 2, headRefName: 'feat/m', url: 'https://github.com/x/y/pull/2', state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z', headRefOid: 'b'.repeat(40) },
+    ],
+  };
+  // 1. QUEUE_BRIEF_CHANGED is never a verified merge and cannot close via GitHub merge evidence.
+  const qReject = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/q', verdict: 'QUEUE_BRIEF_CHANGED', commit_sha: null };
+  assert.equal(isVerifiedMerge(qReject, git, gh), false);
+  // 2. Receipt explicitly linked to PR #1 cannot receive merge credit when unrelated PR #2 merges on the same branch.
+  const pr1Pass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/m', verdict: 'PASS', rounds: 1, pr_url: 'https://github.com/x/y/pull/1', commit_sha: null };
+  assert.equal(isVerifiedMerge(pr1Pass, git, gh), false);
+  assert.equal(buildReviews([pr1Pass, qReject], now, { git, github: gh }).allTime.verifiedMerges, 0);
+  // 3. Receipt-free open PR on a stashed branch preserves parked status, and sibling open PRs on the same head branch are both shown.
+  const res = classifyBoardRuns([qReject, pr1Pass], git, gh);
+  assert.equal(res.activeRuns.find((r) => r.branch === 'feat/q')?.board.status, 'needs_eye');
+  const openCards = res.activeRuns.filter((r) => r.branch === 'feat/parked-pr');
+  assert.equal(openCards.length, 2, 'both sibling open PRs on the same head branch appear');
+  assert.ok(openCards.every((r) => r.board.stashed === true && r.board.status === 'parked'), 'parked stash is never hidden by an open PR');
+
+  // 4. Studio briefClosedReason agrees with baseCommits verified merge on an existing local branch when commit_sha is present.
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/merged-local']);
+  fs.writeFileSync(path.join(repo, 'shipped.txt'), 'done\n');
+  g(['add', 'shipped.txt']);
+  g(['commit', '-q', '-m', 'ship feat']);
+  const commitSha = g(['rev-parse', 'HEAD']).trim();
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/merged-local', '-m', 'Merge feat/merged-local']);
+  const briefText = '---\nbranch: feat/merged-local\n---\n# Shipped\n';
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), briefText);
+  const briefSha = crypto.createHash('sha256').update(briefText).digest('hex');
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify({ timestamp: new Date().toISOString(), branch: 'feat/merged-local', verdict: 'PASS', rounds: 1, commit_sha: commitSha, brief_sha256: briefSha })}\n`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.briefClosedReason, 'merged', 'briefClosedReason matches Board verified merge on existing local branch');
+  assert.equal(st.activeRuns.length, 0);
+  assert.equal(st.historyRuns[0].board.verifiedMerge, true);
+
+  // 5. Sibling PRs sharing a head commit match the receipt's own pr_url first (PR #1 gets PASS, PR #2 stays pr_open).
+  const sibSha = 'd'.repeat(40);
+  const sibPass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/sib', verdict: 'PASS', rounds: 1, pr_url: 'https://github.com/x/y/pull/1', commit_sha: sibSha };
+  const sibGh = {
+    status: 'ok',
+    openPrs: [
+      { number: 1, headRefName: 'feat/sib', title: 'PR 1', url: 'https://github.com/x/y/pull/1', state: 'OPEN', isDraft: false, headRefOid: sibSha, updatedAt: '2026-12-10T11:00:00Z' },
+      { number: 2, headRefName: 'feat/sib', title: 'PR 2', url: 'https://github.com/x/y/pull/2', state: 'OPEN', isDraft: false, headRefOid: sibSha, updatedAt: '2026-12-12T11:00:00Z' },
+    ],
+    closedPrs: [],
+  };
+  const sibRes = classifyBoardRuns([sibPass], { localBranches: ['main', 'feat/sib'], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [] }, sibGh);
+  const byPr = Object.fromEntries(sibRes.activeRuns.map((x) => [x.board.pr.number, x.board.status]));
+  assert.deepEqual(byPr, { 1: 'ready', 2: 'pr_open' }, 'PR #1 binds its own PASS; newer sibling PR #2 does not steal it');
 });
