@@ -7,7 +7,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parsePlanVerdict, parsePlanCard, formatPlanCard, parseAcceptanceCriteria } from '../lib/plan-review.mjs';
+import {
+  parsePlanVerdict, parsePlanCard, formatPlanCard, parseAcceptanceCriteria, countPriorReviseOnBranch, monolithSplitHint, SPLIT_HINT_MIN_BLOCKERS,
+} from '../lib/plan-review.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { assertSafeProjectCodexConfig, buildCodexReviewerArgs, scrubbedReviewerEnv } from '../lib/sandbox.mjs';
 
@@ -606,7 +608,7 @@ test('Tier 2 nudge: plan-review prints the calm INFO for a brief naming ≥ 4 co
   const briefFile = path.join(s.repo, '.handoff', 'builder.md');
   const heavy = '# Heavy Plan\n\n## Objective\nEdit lib/sandbox.mjs, lib/runner.mjs, lib/queue.mjs and lib/kaizen.mjs (covered by tests/run.test.mjs).\n';
   fs.writeFileSync(briefFile, `---\nbranch: feat/heavy\n---\n${heavy}`);
-  const nudgeRe = /^INFO {4}Tier 2 nudge: brief references 4 core code files — consider --model-build fable for heavy multi-file work\.$/m;
+  const nudgeRe = /^INFO {4}Tier 2 nudge: brief references 4 core code files — first consider splitting into smaller 1-seam bricks \(Gear 2\/3 queue\), or pass --model-build fable if indivisible\.$/m;
   const dry = s.cli(s.repo, '--dry-run');
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, nudgeRe);
@@ -631,6 +633,142 @@ test('Tier 2 nudge: plan-review prints the calm INFO for a brief naming ≥ 4 co
   const light = setup();
   delete light.env.PROJECT000_MODEL_BUILD;
   assert.doesNotMatch(light.cli(light.repo, '--dry-run').stdout, /Tier 2 nudge/, 'the default 1-file brief is not heavy');
+});
+
+// ── Big Map, Small Bricks guardrails ─────────────────────────────────────────────────────────────────────────────
+
+const DIRTY_NOTE = 'NOTE    Working tree has uncommitted edits';
+const reviseWith = (n) => `VERDICT: REVISE
+PLAN_CORE_IDEA: Right problem, too many seams.
+PLAN_BLIND_SPOTS: None
+PLAN_SCOPE_GAPS: None
+ACCEPTANCE_CRITERIA:
+- README.md gains the planned thing.
+BLOCKERS:
+${Array.from({ length: n }, (_, i) => `${i + 1}. [S1] Genuine blocker number ${i + 1}.`).join('\n')}`;
+
+test('dirty-tree preflight NOTE: human dry-run + real run on a dirty tree (tracked edit or untracked file), never on a clean tree or in --json; exit codes unchanged', () => {
+  const s = setup();
+  for (const r of [s.cli(s.repo, '--dry-run'), s.cli(s.repo)]) {
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(!r.stdout.includes(DIRTY_NOTE), `clean tree (ignored .handoff/ output does not count): ${r.stdout}`);
+  }
+  const dirtyCases = [
+    () => fs.appendFileSync(path.join(s.repo, 'README.md'), 'wip\n'),
+    () => {
+      s.g(['checkout', '-q', '--', 'README.md']);
+      fs.writeFileSync(path.join(s.repo, 'NEW.md'), 'untracked\n');
+    },
+  ];
+  for (const makeDirty of dirtyCases) {
+    makeDirty();
+    const dry = s.cli(s.repo, '--dry-run');
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.ok(dry.stdout.includes(`${DIRTY_NOTE} — commit or stash them before running \`project000 run . --pr\` (dirty trees are refused by run --pr).`), dry.stdout);
+    const real = s.cli(s.repo);
+    assert.equal(real.status, 0, real.stdout + real.stderr);
+    const at = real.stdout.indexOf(DIRTY_NOTE);
+    assert.ok(at >= 0 && at < real.stdout.indexOf('REVIEW  '), `NOTE precedes the Codex launch: ${real.stdout}`);
+    const dryJson = s.cli(s.repo, '--dry-run', '--json');
+    assert.equal(dryJson.status, 0, dryJson.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(dryJson.stdout)), ['dry_run', 'target', 'brief', 'model_review']);
+    const json = s.cli(s.repo, '--json');
+    assert.equal(json.status, 0, json.stdout + json.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(json.stdout)), [
+      'verdict', 'target', 'brief', 'brief_sha256', 'branch', 'model_review', 'duration_ms', 'card', 'blockers', 'acceptance_criteria', 'issue', 'saved',
+    ]);
+    assert.ok(!(dryJson.stdout + json.stdout + json.stderr).includes('NOTE'), '--json never carries the NOTE');
+  }
+});
+
+test('monolithSplitHint: fires only on REVISE with ≥ 6 blockers or a repeat REVISE on the branch', () => {
+  assert.equal(SPLIT_HINT_MIN_BLOCKERS, 6);
+  assert.equal(monolithSplitHint({ verdict: 'REVISE', blockersCount: 5, priorReviseCount: 0 }), null);
+  assert.equal(monolithSplitHint({ verdict: 'APPROVE', blockersCount: 10, priorReviseCount: 3 }), null);
+  assert.equal(monolithSplitHint({ verdict: 'PLAN_REVIEW_ERROR', blockersCount: 10, priorReviseCount: 3 }), null);
+  assert.equal(monolithSplitHint({ verdict: 'REVISE', blockersCount: 6, priorReviseCount: 0 }),
+    'HINT    Large/repeating REVISE (6 blockers) — stop patching a monolith; split into narrower 1-seam bricks (or use Gear 2/3 `project000 queue`).');
+  assert.match(monolithSplitHint({ verdict: 'REVISE', blockersCount: 2, priorReviseCount: 1 }), /^HINT {4}Large\/repeating REVISE \(repeat REVISE #2 on this branch\) — /);
+  assert.match(monolithSplitHint({ verdict: 'REVISE', blockersCount: 7, priorReviseCount: 2 }), /\(7 blockers, repeat REVISE #3 on this branch\)/);
+});
+
+test('countPriorReviseOnBranch: trailing REVISE streak per branch; APPROVE resets; malformed / error lines ignored; fails soft to 0', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-plan-log-'));
+  tmpDirs.push(base);
+  const log = path.join(base, 'plan-reviews.jsonl');
+  const line = (branch, verdict) => JSON.stringify({ branch, verdict, blockers: [] });
+  fs.writeFileSync(log, `${[
+    line('feat/a', 'REVISE'),
+    line('feat/a', 'APPROVE'),
+    line('feat/a', 'REVISE'),
+    '{not json',
+    line('feat/b', 'REVISE'),
+    line('feat/a', 'PLAN_REVIEW_ERROR'),
+    '',
+    '42',
+    'null',
+    line('feat/a', 'REVISE'),
+  ].join('\n')}\n`);
+  assert.equal(countPriorReviseOnBranch(log, 'feat/a'), 2, 'counts REVISE after the last APPROVE; error + other branch ignored');
+  assert.equal(countPriorReviseOnBranch(log, '  feat/a  '), 2, 'branch is trimmed');
+  assert.equal(countPriorReviseOnBranch(log, 'feat/b'), 1);
+  assert.equal(countPriorReviseOnBranch(log, 'feat/none'), 0);
+  fs.appendFileSync(log, `${line('feat/a', 'APPROVE')}\n`);
+  assert.equal(countPriorReviseOnBranch(log, 'feat/a'), 0, 'APPROVE resets the streak');
+  assert.equal(countPriorReviseOnBranch(log, ''), 0);
+  assert.equal(countPriorReviseOnBranch(log, undefined), 0);
+  assert.equal(countPriorReviseOnBranch(log, '   '), 0);
+  assert.equal(countPriorReviseOnBranch(path.join(base, 'missing.jsonl'), 'feat/b'), 0);
+  const link = path.join(base, 'link.jsonl');
+  fs.symlinkSync(log, link);
+  assert.equal(countPriorReviseOnBranch(link, 'feat/b'), 0, 'symlinked log is never followed');
+  assert.equal(countPriorReviseOnBranch(base, 'feat/b'), 0, 'a directory is not a regular file');
+  const big = path.join(base, 'big.jsonl');
+  fs.writeFileSync(big, `${line('feat/b', 'REVISE')}\n${' '.repeat(2 * 1024 * 1024)}\n`);
+  assert.equal(countPriorReviseOnBranch(big, 'feat/b'), 0, 'oversized (> 2 MiB) log fails soft');
+  // lstat failures other than ENOENT/ENOTDIR (here ENAMETOOLONG, and ELOOP via a self-loop) must also fail soft, not throw
+  const tooLong = path.join(base, `${'x'.repeat(5000)}.jsonl`);
+  assert.doesNotThrow(() => countPriorReviseOnBranch(tooLong, 'feat/b'));
+  assert.equal(countPriorReviseOnBranch(tooLong, 'feat/b'), 0, 'a failed lstat (ENAMETOOLONG) fails soft to 0');
+  const loop = path.join(base, 'loop');
+  fs.symlinkSync(loop, loop);
+  assert.equal(countPriorReviseOnBranch(path.join(loop, 'plan-reviews.jsonl'), 'feat/b'), 0, 'a failed lstat (ELOOP) fails soft to 0');
+});
+
+test('Monolith Split HINT (CLI): 6-blocker REVISE hints in human mode only; repeat REVISE on a branch hints from #2; APPROVE resets the streak', () => {
+  const hintRe = /^HINT {4}Large\/repeating REVISE \(/m;
+  const big = setup();
+  big.env.FAKE_REVIEW = reviseWith(6);
+  const human = big.cli(big.repo);
+  assert.equal(human.status, 1, human.stdout + human.stderr);
+  assert.match(human.stdout, /^HINT {4}Large\/repeating REVISE \(6 blockers\) — stop patching a monolith; split into narrower 1-seam bricks \(or use Gear 2\/3 `project000 queue`\)\.$/m);
+  const at = human.stdout.indexOf('HINT    ');
+  assert.ok(at > human.stdout.indexOf('\nBlockers\n') && at < human.stdout.indexOf('Saved: '), human.stdout);
+  const json = big.cli(big.repo, '--json');
+  assert.equal(json.status, 1);
+  assert.equal(JSON.parse(json.stdout).blockers.length, 6);
+  assert.doesNotMatch(json.stdout + json.stderr, /HINT/);
+  for (const entry of big.reviews()) {
+    assert.deepEqual(Object.keys(entry), ['timestamp', 'brief', 'brief_sha256', 'branch', 'model_review', 'verdict', 'duration_ms', 'card', 'blockers', 'acceptance_criteria']);
+  }
+
+  const s = setup();
+  s.env.FAKE_REVIEW = reviseWith(2);
+  const first = s.cli(s.repo);
+  assert.equal(first.status, 1);
+  assert.doesNotMatch(first.stdout, hintRe, 'first 2-blocker REVISE: no hint');
+  const second = s.cli(s.repo);
+  assert.equal(second.status, 1);
+  assert.match(second.stdout, /^HINT {4}Large\/repeating REVISE \(repeat REVISE #2 on this branch\) — /m);
+  s.env.FAKE_REVIEW = APPROVE;
+  const ok = s.cli(s.repo);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.doesNotMatch(ok.stdout, hintRe);
+  s.env.FAKE_REVIEW = reviseWith(2);
+  const again = s.cli(s.repo);
+  assert.equal(again.status, 1);
+  assert.doesNotMatch(again.stdout, hintRe, 'APPROVE reset the streak');
+  assert.deepEqual(s.reviews().map((r) => r.verdict), ['REVISE', 'REVISE', 'APPROVE', 'REVISE']);
 });
 
 // ── PR #53 Security Hardening ─────────────────────────────────────────────────────────────────────────────────────

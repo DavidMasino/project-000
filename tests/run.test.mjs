@@ -3294,7 +3294,7 @@ test('Tier 2 nudge: detectHeavyEngineBrief counts distinct core code files (test
   assert.deepEqual(detectHeavyEngineBrief('Update README.md and runs.jsonl; no code.'), { files: [], heavy: false });
   assert.deepEqual(detectHeavyEngineBrief(undefined), { files: [], heavy: false });
 
-  const nudgeRe = /^INFO {4}Tier 2 nudge: brief references 4 core code files — consider --model-build fable for heavy multi-file work\.$/m;
+  const nudgeRe = /^INFO {4}Tier 2 nudge: brief references 4 core code files — first consider splitting into smaller 1-seam bricks \(Gear 2\/3 queue\), or pass --model-build fable if indivisible\.$/m;
   const s = setup();
   delete s.env.PROJECT000_MODEL_BUILD;
   fs.writeFileSync(s.brief, `# Heavy Brief\n\n## Objective\n${heavyText}\n`);
