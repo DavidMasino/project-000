@@ -12,10 +12,38 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
-  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, PAGE_TITLE_JS, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
 } from '../lib/ui-check.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
+
+// Runs the REAL PAGE_GEARS_JS expression against simulated layout geometry (a fake window/document; no browser).
+// geom: { vw, scrollWidth?, panel: {left,right} | null, gears: [{ text, left, right, width?, height?, scrollWidth?, clientWidth? }] }
+function runGearsProbe(geom) {
+  const panelEl = geom.panel ? { getBoundingClientRect: () => ({ ...geom.panel, width: geom.panel.right - geom.panel.left, height: 200 }) } : null;
+  const gears = geom.gears.map((g) => {
+    const width = g.width ?? g.right - g.left;
+    return {
+      textContent: g.text,
+      scrollWidth: g.scrollWidth ?? 150, clientWidth: g.clientWidth ?? 150,
+      getBoundingClientRect: () => ({ left: g.left, right: g.right, width, height: g.height ?? 60 }),
+      closest: (sel) => (sel === '.panel' ? panelEl : null),
+    };
+  });
+  const document = { querySelectorAll: () => gears, documentElement: { scrollWidth: geom.scrollWidth ?? geom.vw } };
+  return new Function('window', 'document', `return (${PAGE_GEARS_JS});`)({ innerWidth: geom.vw }, document);
+}
+// A clean 842px board: 3 gears side by side inside the Launch Engine panel. clip: 'panel' | 'viewport' | 'text' adds a 1px fault.
+function gearGeometry(vw, clip = null) {
+  const panel = { left: 280, right: vw - 20 };
+  const w = Math.floor((panel.right - panel.left - 2 * 12 - 2 * 8) / 3);
+  const names = ['Gear 1 · Single Mission', 'Gear 2 · Batch Mission', 'Gear 3 · Linked Mission'];
+  const gears = names.map((text, i) => ({ text, left: panel.left + 12 + i * (w + 8), right: panel.left + 12 + i * (w + 8) + w }));
+  if (clip === 'panel') gears[2].right = panel.right + 1;
+  if (clip === 'viewport') { panel.right = vw + 1; gears[2].right = vw + 1; }
+  if (clip === 'text') Object.assign(gears[2], { scrollWidth: 151, clientWidth: 150 });
+  return { vw, panel, gears };
+}
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
 const NODE = process.execPath;
 
@@ -426,14 +454,23 @@ function makeMock(opts = {}) {
     if (opts.canvasWidth !== undefined) return opts.canvasWidth;
     if (opts.collapseOnInspClose && page.insp === 'closed') return 0;
     if (opts.collapseOnDarkRailClose && page.theme === 'dark' && page.rail === 'closed') return 0;
-    return narrow() ? vp.width : vp.width - (page.rail === 'open' ? 240 : 0) - (page.insp === 'open' ? 300 : 0);
+    if (narrow()) return vp.width;
+    // <= 1100px (the real CSS breakpoint): the inspector drops below the canvas, so only the rail takes width.
+    return vp.width - (page.rail === 'open' ? 240 : 0) - (vp.width > 1100 && page.insp === 'open' ? 300 : 0);
   };
-  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 } };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
   const stateVal = () => ({
     href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, activeTab: page.tab, menuOpen: page.menuOpen,
     title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
-    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, ...TABS[page.tab],
+    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, ...TABS[page.tab],
   });
+  // Contrast probe result for the Cycles tab: opts.badContrast = { theme, width? } injects one unreadable <select>.
+  const contrastVal = () => {
+    const hit = opts.badContrast && page.theme === opts.badContrast.theme && (opts.badContrast.width === undefined || opts.badContrast.width === vp.width);
+    return { checked: 6, kinds: { select: 1, textarea: 2, badge: 2, disabled: opts.noDisabled ? 0 : 1, input: 1 }, bad: hit ? ['select "Cycle 1" 1.21:1'] : [], scheme: page.theme };
+  };
+  // #ptitle probe: opts.titleHiddenAt = width at which the active project name disappears.
+  const titleVal = () => ({ exists: true, visible: opts.titleHiddenAt !== vp.width, width: opts.titleHiddenAt === vp.width ? 0 : 120, text: 'Fixture Cockpit' });
   // overflowOn / collapseOn: defects that only exist on one tab at one viewport (e.g. { tab: 'kaizen', narrow: true }).
   const onlyOn = (spec) => Boolean(spec) && page.tab === spec.tab && narrow() === Boolean(spec.narrow) && (spec.rail === undefined || page.rail === spec.rail);
   const measureVal = () => {
@@ -449,6 +486,7 @@ function makeMock(opts = {}) {
     else if (sel === '#toggle-insp') page.insp = page.insp === 'open' ? 'closed' : 'open';
     else if (sel === '#themebtn' && !opts.deadTheme) page.theme = page.theme === 'light' ? 'dark' : 'light';
     else if (sel === '#menu' && !opts.deadMenu) page.menuOpen = !page.menuOpen;
+    else if (sel === '#launcher-toggle') { if (!opts.collapsedLauncher) return false; page.launcherOpen = !page.launcherOpen; }
     else if (sel.startsWith('.tab[')) {
       const tabName = sel.match(/data-tab="(\w+)"/)[1];
       if (!(opts.deadTabs ?? []).includes(tabName)) page.tab = tabName;
@@ -475,6 +513,15 @@ function makeMock(opts = {}) {
           const e = params.expression;
           if (e.includes('p000:state')) return { result: { value: stateVal() } };
           if (e.includes('p000:measure')) return { result: { value: measureVal() } };
+          // The real probe expression is executed against simulated geometry; a 1px fault is injected at 842px only.
+          if (e.includes('p000:gears')) {
+            if (opts.collapsedLauncher && !page.launcherOpen) return { result: { value: { gears: 0, bad: [], scrollWidth: vp.width, innerWidth: vp.width } } };
+            const geo = gearGeometry(vp.width, opts.gearClip && vp.width === 842 && (!opts.gearClipTheme || opts.gearClipTheme === page.theme) ? opts.gearClip : null);
+            if (opts.twoGears) geo.gears = geo.gears.slice(0, 2);
+            return { result: { value: runGearsProbe(geo) } };
+          }
+          if (e.includes('p000:contrast')) return { result: { value: contrastVal() } };
+          if (e.includes('p000:title')) return { result: { value: titleVal() } };
           const m = e.match(/p000:click:([^*]*)\*\//);
           if (m) return { result: { value: click(decodeURIComponent(m[1])) } };
           return { result: { value: null } };
@@ -514,7 +561,7 @@ async function runMock(opts = {}, vopts = {}) {
   return { m, result, dir };
 }
 const failed = (r, re) => r.failures.some((f) => re.test(f));
-const ALL_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'];
+const ALL_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 // Every tab must have PASSED its content check and all 3 geometry checks at desktop AND narrow, in light AND dark.
 function assertAllTabsVerified(r) {
   const ok = (name) => r.checks.some((c) => c.name === name && c.ok);
@@ -570,6 +617,167 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   const metrics = m.calls.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').map((c) => c.params);
   assert.ok(metrics.some((p) => p.width === 1440 && p.height === 900 && p.deviceScaleFactor === 2 && p.mobile === false));
   assert.ok(metrics.some((p) => p.width === 680 && p.height === 900 && p.deviceScaleFactor === 2));
+  // Intermediate 842px width (between the 1100px and 760px breakpoints): board geometry + every Launch Engine gear fits.
+  assert.ok(metrics.some((p) => p.width === 842 && p.height === 800 && p.deviceScaleFactor === 2));
+  // 842px Board (all 3 gears) AND Cycles, in BOTH Day and Dark.
+  for (const theme of ['light', 'dark']) {
+    for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons', 'Launch Engine gears fit inside panel and viewport',
+      'tab cycles shows loaded content', 'tab cycles: no horizontal overflow', 'tab cycles: no clipped buttons',
+      'tab cycles controls, badges & disabled buttons contrast >= 4.5:1', 'active project title #ptitle stays visible']) {
+      assert.ok(result.checks.some((c) => c.name === `intermediate/${theme}: ${name}` && c.ok), `intermediate/${theme}: ${name}`);
+    }
+  }
+  // Real computed-style contrast on Cycles & Weeks at desktop in both themes; the active project name at every width.
+  for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) assert.ok(result.checks.some((c) => c.name === `${p}: tab cycles controls, badges & disabled buttons contrast >= 4.5:1` && c.ok), p);
+  for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) assert.ok(result.checks.some((c) => c.name === `${p}: active project title #ptitle stays visible` && c.ok), p);
+  // The Guide tab is visited and verified (all 6 sections) everywhere.
+  assert.ok(result.checks.some((c) => c.name === 'narrow/dark: tab guide shows loaded content' && c.ok));
+  assert.equal(result.screenshots.length, 4, 'the intermediate check adds measurements, not screenshots');
+});
+
+test('verifyUi (mock CDP): a Launch Engine gear clipped at 842px fails the intermediate-width check only', async () => {
+  const { result } = await runMock({ gearClip: 'panel', gearClipTheme: 'light' });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.failures, ['intermediate/light: Launch Engine gears fit inside panel and viewport: .gear "Gear 3 · Linked Mission" overflows its panel']);
+  const dark = await runMock({ gearClip: 'panel', gearClipTheme: 'dark' });
+  assert.deepEqual(dark.result.failures, ['intermediate/dark: Launch Engine gears fit inside panel and viewport: .gear "Gear 3 · Linked Mission" overflows its panel'], 'Dark mode at 842px is verified too');
+});
+
+test('verifyUi (mock CDP): a collapsed Launch Engine is expanded before measuring; fewer than 3 gears fails', async () => {
+  const collapsed = await runMock({ collapsedLauncher: true });
+  assert.deepEqual(collapsed.result.failures, [], 'the check expands the Launcher itself, then all 3 gears are measured');
+  assert.ok(collapsed.result.checks.some((c) => c.name === 'intermediate/light: tab board (Launch Engine expanded): no clipped buttons' && c.ok));
+  const two = await runMock({ twoGears: true });
+  assert.equal(two.result.ok, false);
+  assert.deepEqual(two.result.failures, [
+    'intermediate/light: Launch Engine gears fit inside panel and viewport: expected 3 .gear buttons, found 2',
+    'intermediate/dark: Launch Engine gears fit inside panel and viewport: expected 3 .gear buttons, found 2',
+  ]);
+});
+
+test('verifyUi (mock CDP): unreadable Cycles contrast, a missing disabled-button sample, a hidden #ptitle, or a short Guide each fail', async () => {
+  const dark = await runMock({ badContrast: { theme: 'dark', width: 1440 } });
+  assert.deepEqual(dark.result.failures, ['desktop/dark: tab cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1']);
+  const mid = await runMock({ badContrast: { theme: 'light', width: 842 } });
+  assert.deepEqual(mid.result.failures, ['intermediate/light: tab cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1']);
+  const narrowBad = await runMock({ badContrast: { theme: 'light', width: 680 } });
+  assert.deepEqual(narrowBad.result.failures, ['narrow/light: tab cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1'], 'the 680px width runs the contrast probe too');
+  const none = await runMock({ noDisabled: true });
+  assert.equal(none.result.failures.length, 6, '1440px, 842px and 680px × Day and Dark');
+  assert.ok(none.result.failures.every((f) => f.endsWith('no visible disabled measured')), 'a check that measured nothing never passes');
+  const title = await runMock({ titleHiddenAt: 680 });
+  assert.deepEqual(title.result.failures, ['narrow/light: active project title #ptitle stays visible: #ptitle hidden or clipped (width 0)', 'narrow/dark: active project title #ptitle stays visible: #ptitle hidden or clipped (width 0)']);
+  const guide = await runMock({ guideCards: 5 });
+  assert.equal(guide.result.ok, false);
+  assert.ok(guide.result.failures.every((f) => /tab guide shows loaded content: expected "Mission Studio Guide" with guideCards >= 6/.test(f)));
+  assert.equal(guide.result.failures.length, 4);
+});
+
+test('PAGE_GEARS_JS (real expression, simulated geometry): clean layout passes; a 1px panel, viewport, or text overflow fails', () => {
+  const clean = runGearsProbe(gearGeometry(842));
+  assert.deepEqual(clean, { gears: 3, bad: [], scrollWidth: 842, innerWidth: 842 });
+  // Exactly touching the panel / viewport edge is still inside (zero overflow, not "negative" overflow).
+  const flush = gearGeometry(842);
+  flush.gears[2].right = flush.panel.right;
+  assert.deepEqual(runGearsProbe(flush).bad, []);
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'panel')).bad, ['.gear "Gear 3 · Linked Mission" overflows its panel']);
+  // The panel itself is 1px past the viewport: Gear 3 leaves it, and Gears 1–2 are flagged for their overflowing panel.
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'viewport')).bad, [
+    '.gear "Gear 1 · Single Mission" panel leaves the viewport', '.gear "Gear 2 · Batch Mission" panel leaves the viewport', '.gear "Gear 3 · Linked Mission" leaves the viewport',
+  ]);
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'text')).bad, ['.gear "Gear 3 · Linked Mission" clips its text']);
+  const left = gearGeometry(842);
+  left.gears[0].left = left.panel.left - 1;
+  assert.deepEqual(runGearsProbe(left).bad, ['.gear "Gear 1 · Single Mission" overflows its panel']);
+  const orphan = gearGeometry(842);
+  orphan.panel = null;
+  assert.equal(runGearsProbe(orphan).bad.length, 3, 'a gear outside any .panel is never silently accepted');
+  assert.equal(runGearsProbe({ ...gearGeometry(842), scrollWidth: 843 }).scrollWidth, 843, 'page overflow is reported for the caller to reject');
+});
+
+// Runs the REAL PAGE_CONTRAST_JS expression against simulated computed styles (no browser).
+// spec: [{ tag, disabled?, badge?, color, bg, text }] painted on a canvas whose own background is `canvasBg` over `pageBg`.
+// opacity (per element) and canvasOpacity (an ancestor) are REAL CSS opacity values, not transparent colors.
+function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(255, 255, 255)', scheme = 'light', canvasOpacity } = {}) {
+  const styles = new Map();
+  const html = { parentElement: null };
+  const canvas = { parentElement: html };
+  styles.set(html, { backgroundColor: pageBg, colorScheme: scheme });
+  styles.set(canvas, { backgroundColor: canvasBg, ...(canvasOpacity !== undefined ? { opacity: String(canvasOpacity) } : {}) });
+  const els = spec.map((s) => {
+    const el = {
+      tagName: s.tag.toUpperCase(), parentElement: canvas, textContent: s.text ?? '', value: s.value ?? '',
+      getAttribute: () => null, getBoundingClientRect: () => ({ width: 50, height: 20 }),
+      matches: (sel) => sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled),
+    };
+    styles.set(el, { color: s.color, backgroundColor: s.bg ?? 'rgba(0, 0, 0, 0)', visibility: 'visible', display: 'inline-flex', opacity: s.opacity ?? '1' });
+    return el;
+  });
+  canvas.querySelectorAll = () => els;
+  const document = { querySelector: (sel) => (sel === '#canvas' ? canvas : null), body: canvas, documentElement: html };
+  const getComputedStyle = (n) => styles.get(n) ?? { backgroundColor: 'rgba(0, 0, 0, 0)' };
+  return new Function('document', 'getComputedStyle', `return (${PAGE_CONTRAST_JS});`)(document, getComputedStyle);
+}
+
+test('PAGE_CONTRAST_JS (real expression): readable Day/Dark controls pass; black-on-dark selects, pale badges and faded disabled buttons fail', () => {
+  // Day: muted #4B5563 on #F3F4F6 (disabled), #92400E on a 10% tint (color-mix → color(srgb …)), text on white.
+  const day = runContrastProbe([
+    { tag: 'select', color: 'rgb(17, 24, 39)', bg: 'rgb(255, 255, 255)', text: 'Cycle 1' },
+    { tag: 'textarea', color: 'rgb(17, 24, 39)', bg: 'rgb(255, 255, 255)' },
+    { tag: 'span', badge: true, color: 'rgb(146, 64, 14)', bg: 'color(srgb 0.572549 0.25098 0.054902 / 0.1)', text: 'Needs Your Eye' },
+    { tag: 'button', disabled: true, color: 'rgb(75, 85, 99)', bg: 'rgb(243, 244, 246)', text: '< Prev' },
+  ]);
+  assert.deepEqual(day.bad, []);
+  assert.deepEqual(day.kinds, { select: 1, textarea: 1, badge: 1, disabled: 1, input: 0 });
+  assert.equal(day.scheme, 'light');
+  // Dark: a native <select> left with the UA's black text on the dark surface is caught.
+  const dark = runContrastProbe([
+    { tag: 'select', color: 'rgb(0, 0, 0)', bg: 'rgb(30, 31, 32)', text: 'Cycle 1' },
+    { tag: 'textarea', color: 'rgb(245, 245, 247)', bg: 'rgb(30, 31, 32)' },
+  ], { pageBg: 'rgb(19, 19, 20)', scheme: 'dark' });
+  assert.equal(dark.bad.length, 1);
+  assert.match(dark.bad[0], /^select "Cycle 1" 1\.\d\d:1$/);
+  // The OLD pale Day warn badge (#D97706 on a 10% tint) and an opacity-faded disabled color are both under 4.5:1.
+  const old = runContrastProbe([
+    { tag: 'span', badge: true, color: 'rgb(217, 119, 6)', bg: 'color(srgb 0.85098 0.466667 0.023529 / 0.1)', text: 'Needs Your Eye' },
+    { tag: 'button', disabled: true, color: 'rgba(17, 24, 39, 0.45)', bg: 'rgb(255, 255, 255)', text: 'Next >' },
+  ]);
+  assert.deepEqual(old.bad.map((b) => b.split(' ')[0]), ['badge', 'disabled']);
+  // Real CSS opacity (the old `button:disabled { opacity: 0.45 }`) is composited too: solid colors that pass on their own
+  // fail once the element — or any ancestor — is faded.
+  const solid = { tag: 'button', disabled: true, color: 'rgb(17, 24, 39)', bg: 'rgb(255, 255, 255)', text: 'Next >' };
+  assert.deepEqual(runContrastProbe([solid]).bad, [], 'the same button at full opacity is readable');
+  const faded = runContrastProbe([{ ...solid, opacity: '0.45' }], { pageBg: 'rgb(255, 255, 255)' });
+  assert.equal(faded.bad.length, 1);
+  assert.match(faded.bad[0], /^disabled "Next >" \d\.\d\d:1$/);
+  const darkFaded = runContrastProbe([{ tag: 'span', badge: true, color: 'rgb(245, 245, 247)', bg: 'rgb(30, 31, 32)', text: 'Archived' }], { pageBg: 'rgb(255, 255, 255)', canvasOpacity: 0.3 });
+  assert.equal(darkFaded.bad.length, 1, 'an ancestor faded to 30% is caught as well');
+  assert.equal(runContrastProbe([{ ...solid, opacity: '0' }]).checked, 0, 'a fully transparent element is not visible, so it is not measured');
+  // A color format the probe cannot read is never assumed readable.
+  assert.match(runContrastProbe([{ tag: 'select', color: 'oklch(0.2 0 0)', bg: 'rgb(255, 255, 255)' }]).bad[0], /cannot read/);
+});
+
+test('PAGE_TITLE_JS (real expression): #ptitle must be on screen with a size, inside the viewport, and not display:none', () => {
+  const run = ({ rect = { left: 40, right: 200, width: 160, height: 20 }, display = 'flex', exists = true } = {}) => {
+    const el = { textContent: 'Fixture Cockpit', getBoundingClientRect: () => rect, parentElement: null };
+    const document = { getElementById: () => (exists ? el : null) };
+    return new Function('window', 'document', 'getComputedStyle', `return (${PAGE_TITLE_JS});`)({ innerWidth: 680 }, document, () => ({ display, visibility: 'visible', opacity: '1' }));
+  };
+  assert.deepEqual(run(), { exists: true, visible: true, width: 160, text: 'Fixture Cockpit' });
+  assert.equal(run({ display: 'none' }).visible, false);
+  assert.equal(run({ rect: { left: 0, right: 0, width: 0, height: 0 } }).visible, false);
+  assert.equal(run({ rect: { left: 600, right: 760, width: 160, height: 20 } }).visible, false, 'pushed past the right edge');
+  assert.equal(run({ exists: false }).exists, false);
+});
+
+test('verifyUi (mock CDP): a 1px text clip or viewport overflow at 842px also fails the intermediate check', async () => {
+  for (const [clip, msg] of [['text', 'clips its text'], ['viewport', 'leaves the viewport']]) {
+    const { result } = await runMock({ gearClip: clip, gearClipTheme: 'light' });
+    assert.equal(result.ok, false);
+    assert.equal(result.failures.length, 1);
+    assert.ok(result.failures[0].startsWith('intermediate/light: Launch Engine gears fit inside panel and viewport: '));
+    assert.ok(result.failures[0].includes(`.gear "Gear 3 · Linked Mission" ${msg}`), result.failures[0]);
+  }
 });
 
 test('verifyUi (mock CDP): clean custom-page pass (no Studio controls) and --no-screenshots', async () => {
@@ -1081,6 +1289,10 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
   assert.equal(r.screenshots.length, 4);
   for (const s of r.screenshots) validatePngBuffer(fs.readFileSync(s.path), { label: s.name });
   assertAllTabsVerified(r);
+  // Real browser at 842px: the actual gear probe ran against real geometry (zero overflow), not a mocked answer.
+  for (const name of ['intermediate/light: tab board: no horizontal overflow', 'intermediate/light: Launch Engine gears fit inside panel and viewport']) {
+    assert.ok(passed(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)), name);
+  }
   for (const theme of ['light', 'dark']) {
     assert.ok(passed(new RegExp(`^desktop/${theme}: tab kaizen with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
     assert.ok(passed(new RegExp(`^desktop/${theme}: (left rail|inspector) closed: [.#]canvas visible with width >= 320$`)), `collapsed sidebar on the board (${theme})`);

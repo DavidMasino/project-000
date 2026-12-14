@@ -11,7 +11,10 @@ import { spawnSync } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { createStudioServer, projectId, weeklyReview, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows } from '../lib/studio.mjs';
+import {
+  createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
+  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
+} from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
@@ -234,6 +237,7 @@ class FakeEl extends FakeNode {
     if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v);
   }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
   get id() { return this.attrs.id ?? ''; }
   get hidden() { return 'hidden' in this.attrs; }
   set hidden(v) { if (v) this.attrs.hidden = ''; else delete this.attrs.hidden; }
@@ -265,10 +269,12 @@ class FakeEl extends FakeNode {
 
 const APP_SCRIPT = renderStudioHtml().match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath'];
-const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'];
+const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 
 // Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
-async function bootUi(fetchImpl, { dev = false, storage = {} } = {}) {
+// realTimers: page timers (polling, GitHub follow-ups, toasts) really fire; call stopTimers() before the test ends.
+async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false } = {}) {
+  const liveTimers = new Set();
   const rootEl = Object.assign(new FakeEl('html'), { isRoot: true });
   rootEl.dataset = { dev: dev ? 'true' : 'false', theme: 'light', rail: 'open', insp: 'open' };
   for (const id of STATIC_IDS) {
@@ -301,20 +307,22 @@ async function bootUi(fetchImpl, { dev = false, storage = {} } = {}) {
     confirm: (msg) => { confirms.push(msg); return sandbox.confirmAnswer; },
     confirmAnswer: true,
     navigator: {},
-    setTimeout: () => 0, // polling / toast timers never fire on their own in tests
-    clearTimeout: () => {},
+    // polling / toast timers never fire on their own in tests, unless realTimers is asked for
+    setTimeout: realTimers ? (fn, ms) => { const t = setTimeout(() => { liveTimers.delete(t); fn(); }, ms); liveTimers.add(t); return t; } : () => 0,
+    clearTimeout: realTimers ? (t) => { clearTimeout(t); liveTimers.delete(t); } : () => {},
     console: { log() {}, error: (...a) => errors.push(a.join(' ')) },
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   const exported = ['S', 'setActiveProject', 'splitRuns', 'runKey', 'verdictLabel', 'plainIssueSummary', 'humanTitle', 'jobView', 'planBadge', 'renderCanvas',
     'loadState', 'loadKaizen', 'selectProject', 'refresh', 'goTab', 'pollJob', 'saveCycles', 'mutate', 'doSync', 'doUpgrade', 'doPlanReview', 'doLaunch', 'doStop', 'upgradeConfirmText',
-    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen'];
+    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects'];
   vm.runInContext(`${APP_SCRIPT}\n;globalThis.app = { ${exported.join(', ')} };`, sandbox);
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await settle();
   const $ = (id) => rootEl.find((n) => n.id === id);
-  return { app: sandbox.app, root: rootEl, canvas: $('canvas'), toastEl: $('toast'), $, settle, confirms, errors, sandbox, store,
+  const stopTimers = () => { for (const t of liveTimers) clearTimeout(t); liveTimers.clear(); };
+  return { app: sandbox.app, root: rootEl, canvas: $('canvas'), toastEl: $('toast'), $, settle, confirms, errors, sandbox, store, stopTimers,
     setDev: (on) => { rootEl.dataset.dev = on ? 'true' : 'false'; } };
 }
 
@@ -326,6 +334,11 @@ const fetchVia = (call) => async (url, opts = {}) => {
 const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
 const MUT = { 'X-Project000-Studio': '1' };
+// The founder's local calendar date (what a new cycle's startedAt uses), as YYYY-MM-DD.
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 test('studio UI: Day/Dark + Developer View toggles, zero external scripts, safe DOM only', () => {
   const html = renderStudioHtml();
@@ -391,9 +404,11 @@ test('studio server: 127.0.0.1 bind, HTML, project list, full state (runs, queue
   assert.equal(st.json.runs[0].last_blockers, RUNS[1].last_blockers);
   assert.deepEqual(st.json.runs[1].learning, RUNS[0].learning);
   assert.deepEqual(st.json.queue.pending, [
-    { file: '01-first.md', title: 'First Thing', branch: 'feat/first-thing' },
-    { file: '02-second.md', title: 'Second Thing', branch: 'feat/queue-02-second' },
+    { file: '01-first.md', title: 'First Thing', branch: 'feat/first-thing', eligible: true, previewed: true, modelBuild: null, modelReview: null },
+    { file: '02-second.md', title: 'Second Thing', branch: 'feat/queue-02-second', eligible: true, previewed: true, modelBuild: null, modelReview: null },
   ]);
+  assert.deepEqual(st.json.queue.warnings, []);
+  assert.equal(st.json.queue.maxItems, 5);
   assert.equal(st.json.queue.doneCount, 1);
   assert.equal(st.json.queue.failedCount, 0);
   assert.match(st.json.queue.lastDigest, /Morning Coffee Digest/);
@@ -562,14 +577,26 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   assert.ok(st.json.project.osUpdate.pendingReleases.length >= 1);
   assert.equal(st.json.job, null);
   assert.deepEqual(st.json.cycles, {
-    cycleTitle: 'Active Cycle',
-    northStar: 'Alpha is humming. Next we ship beta.',
-    weeks: [
-      { id: 'w1', label: 'Week 1', items: [{ id: 't-1', title: 'Next Up · Build the beta bridge', done: false }] },
-      { id: 'w2', label: 'Week 2', items: [] },
-      { id: 'w3', label: 'Week 3', items: [] },
-    ],
-  });
+    schemaVersion: 2,
+    activeCycleId: 'c-1',
+    cycles: [{
+      id: 'c-1',
+      cycleTitle: 'Cycle 1',
+      northStar: 'Alpha is humming. Next we ship beta.',
+      status: 'active',
+      startedAt: localToday(),
+      endedAt: null,
+      reflection: '',
+      weeks: [
+        { id: 'w1', label: 'Week 1', items: [{ id: 't-1', title: 'Next Up · Build the beta bridge', done: false }] },
+        { id: 'w2', label: 'Week 2', items: [] },
+        { id: 'w3', label: 'Week 3', items: [] },
+        { id: 'w4', label: 'Week 4', items: [] },
+      ],
+    }],
+  }, 'a new repo gets ONE active 4-week cycle');
+  assert.deepEqual([st.json.reviews.weekly.length, st.json.reviews.monthly.length], [8, 6], 'reviews are exposed next to weeklyReview');
+  assert.deepEqual(st.json.reviews.weekly.map((b) => b.offset), [0, 1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual(st.json.weeklyReview, weeklyReview(st.json.runs), 'weekly review computed from real receipts');
   assert.equal(st.json.weeklyReview.windowDays, 7);
   assert.equal(fs.existsSync(file), false, 'default cycles never written to disk');
@@ -600,7 +627,8 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: cycles, headers: MUT });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.ok, true);
-  assert.equal(ok.json.cycles.cycleTitle, 'Launch Cycle');
+  assert.equal(ok.json.cycles.cycles[0].cycleTitle, 'Launch Cycle', 'a legacy v1 body is saved as normalized v2');
+  assert.equal(ok.json.cycles.schemaVersion, 2);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(g(['status', '--porcelain']), '', 'Git working tree stays clean');
   const again = await call('GET', `/api/projects/${id}/state`);
@@ -616,7 +644,7 @@ test('studio cycles: state has cycles + weeklyReview + osUpdate; PUT guarded, va
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep\n');
   assert.equal(fs.lstatSync(file).isSymbolicLink(), true, 'the symlink itself is left in place');
   const linked = (await call('GET', `/api/projects/${id}/state`)).json;
-  assert.equal(linked.cycles.cycleTitle, 'Active Cycle', 'symlink never followed on read');
+  assert.equal(linked.cycles.cycles[0].cycleTitle, 'Cycle 1', 'symlink never followed on read');
   assert.equal(linked.cyclesStatus, 'unreadable');
 });
 
@@ -833,7 +861,10 @@ test('studio cycles: compact < 64 KB payload whose pretty file exceeds 64 KB sav
     })),
   };
   const compact = Buffer.byteLength(JSON.stringify(cycles));
-  const pretty = Buffer.byteLength(`${JSON.stringify(cycles, null, 2)}\n`);
+  // The legacy body is stored as the normalized v2 document, so that is what lands on disk (pretty-printed).
+  const stored = validateCycles(cycles);
+  assert.deepEqual(stored.cycles[0].weeks, cycles.weeks);
+  const pretty = Buffer.byteLength(`${JSON.stringify(stored, null, 2)}\n`);
   assert.ok(compact < 64 * 1024, `compact body ${compact} fits MAX_BODY`);
   assert.ok(pretty > 64 * 1024, `pretty file ${pretty} exceeds 64 KB`);
 
@@ -843,7 +874,7 @@ test('studio cycles: compact < 64 KB payload whose pretty file exceeds 64 KB sav
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(fs.readdirSync(path.join(repo, '.handoff')).filter((n) => n.endsWith('.tmp')), [], 'no temp files left behind');
   const st = await call('GET', `/api/projects/${id}/state`);
-  assert.deepEqual(st.json.cycles, cycles, 'reloaded intact, not reset to default');
+  assert.deepEqual(st.json.cycles, stored, 'reloaded intact, not reset to default');
   assert.equal(g(['status', '--porcelain']), '');
 });
 
@@ -1067,7 +1098,7 @@ test('studio cycles concurrency: missing / ok / unreadable versions; an unreadab
   const b1 = await put({ ...mk('Tab B'), expectedVersion: 'missing' });
   assert.equal(b1.status, 409);
   assert.equal(b1.json.error, 'Cycles were updated in another tab — reloaded the latest version');
-  assert.deepEqual([b1.json.cycles.cycleTitle, b1.json.cyclesVersion, b1.json.cyclesStatus], ['Tab A', v1, 'ok']);
+  assert.deepEqual([b1.json.cycles.cycles[0].cycleTitle, b1.json.cyclesVersion, b1.json.cyclesStatus], ['Tab A', v1, 'ok']);
   assert.equal(sha256(fs.readFileSync(file)), v1, 'the conflicting save wrote nothing');
   // B retries on top of the fresh version and wins; If-Match works the same way (quotes stripped).
   const b2 = await put({ ...mk('Tab B'), expectedVersion: v1 });
@@ -1077,7 +1108,7 @@ test('studio cycles concurrency: missing / ok / unreadable versions; an unreadab
   assert.equal((await put(mk('Stale header'), { 'If-Match': `"${v1}"` })).status, 409);
   const viaHeader = await put(mk('Fresh header'), { 'If-Match': `"${v2}"` });
   assert.equal(viaHeader.status, 200);
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycleTitle, 'Fresh header');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycles[0].cycleTitle, 'Fresh header');
   for (const bad of [42, '', null, 'x'.repeat(200)]) assert.equal((await put({ ...mk('Bad'), expectedVersion: bad })).status, 400, `expectedVersion ${JSON.stringify(bad)}`);
   assert.equal((await put(mk('No version sent'))).status, 200, 'a client that sends no version still saves over a READABLE file');
 
@@ -1088,7 +1119,7 @@ test('studio cycles concurrency: missing / ok / unreadable versions; an unreadab
     const s = await state();
     assert.deepEqual([s.cyclesStatus, s.cyclesVersion], ['unreadable', null], label);
     assert.match(s.cyclesError, /could not be loaded safely — inspect or fix it before saving/, label);
-    assert.equal(s.cycles.cycleTitle, 'Active Cycle', `${label}: the UI still gets a default to show`);
+    assert.equal(s.cycles.cycles[0].cycleTitle, 'Cycle 1', `${label}: the UI still gets a default to show`);
     for (const body of [mk('Overwrite'), { ...mk('Overwrite'), expectedVersion: 'missing' }, { ...mk('Overwrite'), expectedVersion: v2 }]) {
       const r = await put(body);
       assert.equal(r.status, 409, label);
@@ -1243,7 +1274,7 @@ test('studio job evidence: cleanup warnings, plan verdict vs saved card, and the
   assert.equal(feed(mk({ mode: 'single' }), '  Verdict      APPROVE').planVerdict ?? null, null, 'only plan-review jobs carry a plan verdict');
 
   const pub = sanitizeJob(approveUnsaved);
-  assert.deepEqual(Object.keys(pub).sort(), ['branch', 'cancelled', 'cleanupWarning', 'dryRun', 'exitCode', 'finishedAt', 'forcedKill', 'jobId', 'logTail', 'mode', 'planSaved', 'planVerdict', 'pr', 'prUrl', 'stage', 'startedAt', 'status', 'stopping']);
+  assert.deepEqual(Object.keys(pub).sort(), ['branch', 'cancelled', 'cleanupWarning', 'dryRun', 'exitCode', 'finishedAt', 'forcedKill', 'jobId', 'logTail', 'mode', 'planSaved', 'planVerdict', 'pr', 'prUrl', 'stage', 'startedAt', 'status', 'stepStatus', 'stopping']);
 });
 
 function initLegacyProject(base, env, name = 'legacy-app') {
@@ -1532,7 +1563,7 @@ test('studio plan review: an APPROVE that could not be saved is reported as "not
 
 async function until(pred, label, timeoutMs = 20000) {
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
-    const v = pred();
+    const v = await pred(); // sync or async predicates
     if (v) return v;
     await sleep(20);
   }
@@ -1551,6 +1582,13 @@ const boxOf = (ui, nodes) => {
   return box;
 };
 
+// Wraps a flat v1 cycle as the canonical v2 document the server returns.
+function v2Doc(c, extra = {}) {
+  return { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', status: 'active', startedAt: null, endedAt: null, reflection: '', ...c, ...extra }] };
+}
+// Week 1 of the first cycle, for either document shape (a 409 reply in a test may still carry a v1 copy).
+const week0 = (c) => (c.cycles ? c.cycles[0] : c).weeks[0];
+
 function stubState(id, over = {}) {
   return {
     project: {
@@ -1560,7 +1598,7 @@ function stubState(id, over = {}) {
     },
     coffeeBrief: 'Brief.', activeTask: 'Task', runs: [], queue: { pending: [], doneCount: 0, failedCount: 0, lastDigest: null },
     doctor: { ok: true, checks: [], env: { model_build: null, model_review: null } },
-    cycles: { cycleTitle: 'Cycle', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }] },
+    cycles: v2Doc({ cycleTitle: 'Cycle', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }] }),
     cyclesVersion: 'v1', cyclesStatus: 'ok', cyclesError: null,
     weeklyReview: { windowDays: 7, scope: 'last_7_days', totalRuns: 0, passCount: 0, failCount: 0, attempt1PassRate: null, recentWins: [] },
     kaizen: null, planReview: null, job: null,
@@ -1585,7 +1623,13 @@ function stubFetch(routes) {
 test('studio UI (real script): all 6 tabs render from the real server; Founder View hides raw failures in cards, toast, and digest; Dismiss never resurrects a superseded FAIL', async () => {
   const base = tmp();
   const env = studioEnv(base);
-  const { repo } = makeProject(base, env);
+  const { repo, g } = makeProject(base, env);
+  // Active runs live on real, unmerged local branches (one commit ahead of main), exactly as after a real run.
+  for (const b of ['feat/x', 'feat/r1', 'feat/r2', 'feat/y']) {
+    g(['checkout', '-q', '-b', b, 'main']);
+    g(['commit', '-q', '--allow-empty', '-m', `work on ${b}`]);
+  }
+  g(['checkout', '-q', 'main']);
   const runs = [
     { timestamp: hoursAgo(30), branch: 'feat/x', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, brief: 'x-task.md', issue: 'reviewer FAIL: 1. RAW_OLD_BLOCKER in lib/a.mjs:12', last_blockers: 'RAW_OLD_BLOCKERS', model_build: 'b1', model_review: 'r1' },
     { timestamp: hoursAgo(20), branch: 'feat/p', verdict: 'STASHED', rounds: 1, max_rounds: 2, brief: 'p-task.md', issue: 'stashed after RAW_PAUSED_TRACE' },
@@ -1613,11 +1657,12 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   const developer = () => canvas.visibleText(true);
 
   // Every tab renders real server data without a single page error.
-  const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates' };
+  const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates', guide: 'Mission Studio Guide' };
   for (const tab of UI_TABS) {
     app.goTab(tab);
     assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, expectH2[tab], tab);
     assert.doesNotMatch(founder(), RAW, `Founder View on ${tab} never shows raw failure text`);
+    if (tab === 'guide') continue; // the Guide is project-independent (it works with zero projects)
     assert.match(founder(), /Upgrade Due/, `persistent upgrade banner on ${tab}`);
     for (const label of ["See What's New", 'Preview Upgrade', 'Upgrade OS Rules']) assert.ok(canvas.byText('button', label), `${label} on ${tab}`);
   }
@@ -1628,22 +1673,37 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   assert.ok(canvas.byText('button', 'Active (4)'), founder());
   assert.ok(canvas.byText('button', 'History & Archive (2)'));
   const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
-  assert.equal(metricOf('Ready to Merge'), 'Ready to Merge1', 'only the PASS with a real PR link is "Ready to Merge"');
-  assert.match(founder(), /1 more passed locally/);
+  // No origin / no GitHub check: a PR link alone is never "Ready to Merge" — it is a passed review with an unverified PR.
+  assert.equal(metricOf('Ready to Merge'), undefined, 'a PR link that GitHub has not confirmed open is never "Ready to Merge"');
+  assert.equal(metricOf('Open PRs / Ready'), 'Open PRs / Ready0 / 0', 'no live GitHub PR is open, so nothing is Ready for Decision');
+  assert.match(founder(), /Review Passed · PR Unverified/);
+  // Decision-first: the Active cards render ABOVE the (collapsible) Manual Launch Engine.
+  const order = canvas.children.map((n) => (n.classList.contains('cards') ? 'cards' : n.classList.contains('launcher-panel') ? 'launcher' : null)).filter(Boolean);
+  assert.deepEqual(order, ['cards', 'launcher']);
+  assert.equal(app.S.state.github.status, 'unavailable');
+  assert.deepEqual({ ...app.S.state.boardSummary }, { activeCount: 4, needsEyeCount: 2, readyCount: 0, openPrCount: 0, historyCount: 2 });
   assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye2');
   assert.equal(cardsIn(canvas).length, 4);
   assert.match(founder(), /X finally passes/);
   assert.match(founder(), /Passed Locally/);
   assert.match(founder(), /The Reviewer found problems that still need fixing/);
   assert.match(founder(), /Attempt 2 of 2/);
-  assert.doesNotMatch(founder(), /feat\/|rounds 2/, 'no branch slugs or raw counters in Founder View');
+  assert.doesNotMatch(founder(), /rounds 2|models b1/, 'no raw counters or model slugs in Founder View');
+  // Every card names its branch (and PR) in BOTH views, so the founder always knows what a card represents.
+  const yCard = cardsIn(canvas).find((c) => /feat\/y/.test(c.visibleText(false)));
+  assert.ok(yCard, 'branch pill visible in Founder View');
+  const prPill = yCard.find((n) => n.classList.contains('prpill'));
+  assert.equal(prPill.textContent, 'PR #9');
+  assert.equal(prPill.getAttribute('href'), 'https://github.com/example/repo/pull/9');
   assert.match(developer(), /reviewer FAIL: RAW_REPEAT missing guard/);
   assert.match(developer(), /RAW_BLOCKERS detail/);
   assert.doesNotMatch(developer(), /RAW_OLD_BLOCKER/, 'the superseded FAIL on feat/x is not on the Board even in Developer View');
 
   // Dismiss the newer PASS on feat/x: it moves to History and the older FAIL on the same branch stays buried.
   const passCard = cardsIn(canvas).find((c) => /X finally passes/.test(c.textContent));
-  passCard.byText('button', 'Dismiss').click();
+  const hide = passCard.byText('button', 'Hide from board');
+  assert.equal(hide.getAttribute('title'), 'Hides this card in this browser only; does not change Git or GitHub');
+  hide.click();
   assert.ok(canvas.byText('button', 'Active (3)'));
   assert.ok(canvas.byText('button', 'History & Archive (3)'));
   assert.doesNotMatch(developer(), /RAW_OLD_BLOCKER|X finally passes/, 'dismissing the PASS never resurrects the superseded FAIL');
@@ -1656,7 +1716,9 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   canvas.byText('button', 'History & Archive (3)').click();
   assert.equal(cardsIn(canvas).length, 3);
   assert.match(founder(), /Replaced by a newer run/);
-  assert.match(founder(), /Dismissed/);
+  assert.match(founder(), /Hidden/);
+  assert.doesNotMatch(cardsIn(canvas).map((c) => c.visibleText(false)).join(' '), /Needs Your Eye/, 'History never asks for the founder’s eye');
+  assert.equal(cardsIn(canvas).filter((c) => c.find((n) => n.classList.contains('status') && n.classList.contains('warn'))).length, 0, 'no warning pill in History');
   assert.doesNotMatch(founder(), RAW);
   assert.match(developer(), /RAW_OLD_BLOCKER/);
   assert.equal(canvas.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Restore').length, 1, 'only the dismissed run can be restored');
@@ -1737,7 +1799,7 @@ test('studio UI (real script): honest job rail + badges — dry run, plan review
 
   // Plan review: 3-step rail; verdict and "card saved" are reported separately.
   const pr = (over) => view({ mode: 'plan-review', ...over });
-  assert.deepEqual(steps(pr({ planVerdict: 'APPROVE', planSaved: true })), ['Read Brief', 'Codex Red-Team', 'Plan Card Saved']);
+  assert.deepEqual(steps(pr({ planVerdict: 'APPROVE', planSaved: true })), ['Read Brief', 'Codex Plan Check', 'Plan Card Saved']);
   assert.equal(badge(pr({ planVerdict: 'APPROVE', planSaved: true })), 'Plan Approved (Card Saved)');
   assert.deepEqual([steps(pr({ planVerdict: 'APPROVE', planSaved: false }))[2], badge(pr({ planVerdict: 'APPROVE', planSaved: false }))], ['Not Saved', 'Approved (Not Saved)']);
   assert.equal(badge(pr({ planVerdict: 'REVISE', planSaved: true, status: 'failed', stage: 'failed', exitCode: 1 })), 'Revise Requested (Card Saved)');
@@ -1850,24 +1912,24 @@ test('studio UI (real script): upgrade buttons confirm with the 5-file list befo
 
   // A12-5: the branch box follows the brief until the user types; the badge follows the EFFECTIVE branch live.
   app.goTab('board');
-  const branchInput = () => canvas.find((n) => n.tagName === 'INPUT' && n.getAttribute('aria-label') === 'Branch name');
+  const branchInput = () => canvas.find((n) => n.tagName === 'INPUT' && n.getAttribute('aria-label') === 'Gear 1 branch name');
   const planText = () => canvas.find((n) => n.id === 'planbox').visibleText(false);
-  assert.equal(app.S.launch.branch, 'feat/p1-brief');
+  assert.equal(app.S.launch.singleBranch, 'feat/p1-brief');
   assert.equal(branchInput().value, 'feat/p1-brief');
   assert.match(planText(), /Plan Rubric Ready/);
   assert.match(planText(), /3 acceptance checks locked in/);
   const type = (v) => { const el = branchInput(); el.value = v; el.dispatch('input'); };
   type('feat/something-else');
-  assert.equal(app.S.launch.branchEdited, true);
+  assert.equal(app.S.launch.singleBranchEdited, true);
   assert.match(planText(), /Different branch/);
   assert.doesNotMatch(planText(), /Plan Rubric Ready/);
   await app.loadState();
-  assert.equal(app.S.launch.branch, 'feat/something-else', 'a reload never overwrites a branch the user typed');
+  assert.equal(app.S.launch.singleBranch, 'feat/something-else', 'a reload never overwrites a branch the user typed');
   assert.match(planText(), /Different branch/);
   type('  feat/p1-brief  ');
   assert.match(planText(), /Plan Rubric Ready/, 'typing the approved branch back is eligible again');
   type('');
-  assert.equal(app.S.launch.branchEdited, false);
+  assert.equal(app.S.launch.singleBranchEdited, false);
   assert.match(planText(), /Plan Rubric Ready/, 'empty box falls back to the brief branch');
   const badgeFor = (planReview) => { app.S.state.planReview = planReview; return app.planBadge(app.S.state).t; };
   assert.equal(badgeFor({ ...approved, briefHashMatches: false, rubricEligibleBase: false }), 'Brief changed');
@@ -1878,9 +1940,16 @@ test('studio UI (real script): upgrade buttons confirm with the 5-file list befo
   assert.equal(badgeFor(null), 'No Plan Review Yet');
   assert.equal(badgeFor(approved), 'Plan Rubric Ready');
 
-  // Red-Team Plan posts to /plan-review.
+  // Check Plan First posts to /plan-review; its plain-English purpose is on the button and in a caption.
   app.renderCanvas();
-  canvas.byText('button', 'Red-Team Plan').click();
+  const planBtn = canvas.byText('button', 'Check Plan First');
+  assert.equal(planBtn.getAttribute('title'), 'Ask Codex to check the brief for traps and broken seams before coding');
+  const hintText = canvas.find((n) => n.classList.contains('hints')).visibleText(false);
+  for (const s of ['Push branch and open a GitHub PR automatically after Codex approves', 'Preview exact commands and checks without editing files or calling AI models',
+    'Ask Codex to check the brief for traps and broken seams before coding']) assert.ok(hintText.includes(s), s);
+  for (const label of ['Open PR on PASS', 'Dry Run']) assert.ok(canvas.find((n) => n.tagName === 'LABEL' && n.textContent === label && n.getAttribute('title')), label);
+  assert.equal(canvas.byText('button', 'Red-Team Plan') ?? null, null);
+  planBtn.click();
   await ui.settle();
   assert.deepEqual(fx.calls.filter((c) => c.key === 'POST /api/projects/p1/plan-review').map((c) => c.body), [{ dryRun: false }]);
   assert.equal(app.S.job.mode, 'plan-review');
@@ -1937,14 +2006,15 @@ test('studio UI (real script): setActiveProject is the one switch — it resets 
   assert.equal(ui.store.get('p000-project'), 'p2');
 
   // Per-project UI state is reset by the switch (branch box, board view, Kaizen window + data).
-  assert.equal(app.S.launch.branch, 'feat/p2-brief', 'branch re-filled from the new project brief');
-  app.S.launch.branch = 'feat/typed-on-p2';
-  app.S.launch.branchEdited = true;
+  assert.equal(app.S.launch.singleBranch, 'feat/p2-brief', 'branch filled from the new project brief');
+  app.S.launch.singleBranch = 'feat/typed-on-p2';
+  app.S.launch.singleBranchEdited = true;
   app.S.boardView = 'history';
   const slow30 = app.loadKaizen('30d');
   assert.equal(app.S.kaizenWindow, '30d');
   await app.selectProject('p1');
-  assert.deepEqual([app.S.launch.branch, app.S.launch.branchEdited, app.S.boardView, app.S.kaizenWindow], ['feat/p1-brief', false, 'active', '7d']);
+  assert.deepEqual([app.S.launch.singleBranch, app.S.launch.singleBranchEdited, app.S.boardView, app.S.kaizenWindow], ['feat/p1-brief', false, 'active', '7d']);
+  assert.equal(app.S.launchByProject.p2.singleBranch, 'feat/typed-on-p2', "p2's typed branch stays with p2 — it never shows up on p1");
   assert.equal(app.S.kaizenData.tag, 'p1-7d');
   p2Kaizen30.resolve(jsonRes(200, { ok: true, kaizen: { tag: 'p2-30d', window: '30d' } }));
   await slow30;
@@ -1973,13 +2043,13 @@ test('studio UI (real script): setActiveProject is the one switch — it resets 
   assert.deepEqual([app.S.kaizenData.tag, app.S.kaizenWindow], ['p2-all', 'all'], 'the slower, older window request is dropped');
 
   // The registry reload path uses the same switch: when the active project disappears, everything resets too.
-  app.S.launch.branch = 'feat/typed-on-p2';
-  app.S.launch.branchEdited = true;
+  app.S.launch.singleBranch = 'feat/typed-on-p2';
+  app.S.launch.singleBranchEdited = true;
   app.S.boardView = 'history';
   list = stubProjects('p1'); // p2 was unregistered from the CLI
   await app.refresh();
   assert.equal(app.S.activeId, 'p1');
-  assert.deepEqual([app.S.launch.branch, app.S.launch.branchEdited, app.S.boardView, app.S.kaizenWindow], ['feat/p1-brief', false, 'active', '7d']);
+  assert.deepEqual([app.S.launch.singleBranch, app.S.launch.singleBranchEdited, app.S.boardView, app.S.kaizenWindow], ['feat/p1-brief', false, 'active', '7d']);
   assert.equal(app.S.state.project.id, 'p1');
   assert.equal(app.setActiveProject('p1'), false, 'same project: nothing is reset');
   assert.deepEqual(ui.errors, []);
@@ -2000,8 +2070,8 @@ test('studio UI (real script): cycle saves are serialized per project, carry the
   }, { storage: { 'p000-project': 'p1' } });
   const { app } = ui;
   app.goTab('cycles');
-  const addItem = (title) => app.mutate((c) => { c.weeks[0].items.push({ id: title, title, done: false }); });
-  const titles = (c) => Array.from(c.weeks[0].items, (i) => i.title);
+  const addItem = (title) => app.mutate((c) => { week0(c).items.push({ id: title, title, done: false }); });
+  const titles = (c) => Array.from(week0(c).items, (i) => i.title);
 
   // Three rapid edits: ONE request in flight; when it lands, only the newest edit is sent, with the new version.
   addItem('A');
@@ -2034,6 +2104,13 @@ test('studio UI (real script): cycle saves are serialized per project, carry the
   assert.match(ui.toastEl.textContent, /Cycle changed in another tab/);
   assert.match(ui.canvas.textContent, /From other tab/);
   assert.equal(puts.length, 3);
+  // While the 409 conflict is unresolved, further mutations are blocked so a 2nd conflict can never destroy the 1st edit.
+  addItem('BlockedWhileConflicted');
+  await ui.settle();
+  assert.equal(puts.length, 3, 'further mutations are held until the user chooses Retry or Discard');
+  // After resolving via Discard local draft, the next save builds on the adopted version.
+  ui.canvas.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Discard local draft').click();
+  await ui.settle();
   addItem('E');
   await ui.settle();
   assert.equal(puts[3].expectedVersion, 'v9', 'the next save builds on the adopted version');
@@ -2080,8 +2157,8 @@ test('studio UI (real script): a refresh during an outstanding cycle save never 
   stateReplies[0].resolve(jsonRes(200, stubState('p1')));
   const ui = await boot;
   const { app } = ui;
-  const addItem = (title) => app.mutate((c) => { c.weeks[0].items.push({ id: title, title, done: false }); });
-  const titles = (c) => Array.from(c.weeks[0].items, (i) => i.title);
+  const addItem = (title) => app.mutate((c) => { week0(c).items.push({ id: title, title, done: false }); });
+  const titles = (c) => Array.from(week0(c).items, (i) => i.title);
   const ok = (i, version) => pending[i].resolve(jsonRes(200, { ok: true, cycles: puts[i], cyclesVersion: version, cyclesStatus: 'ok' }));
 
   // The Reviewer's case: edit-1 is in flight, a Refresh answers with the OLD server copy, then the user makes edit-2.
@@ -2133,7 +2210,7 @@ test('studio UI (real script): a refresh during an outstanding cycle save never 
   await ui.settle();
   const theirs = () => { // a fresh object per reply: the app mutates the state it is given
     const s = stubState('p1', { cyclesVersion: 'v9' });
-    s.cycles.weeks[0].items = [{ id: 'z', title: 'From other tab', done: false }];
+    week0(s.cycles).items = [{ id: 'z', title: 'From other tab', done: false }];
     return s;
   };
   stateReplies[4].resolve(jsonRes(200, theirs()));
@@ -2167,7 +2244,7 @@ test('studio UI (real script): when the active project disappears, its canvas an
   const { app, canvas } = ui;
   const buttons = (el) => el.findAll((n) => n.tagName === 'BUTTON' || n.tagName === 'A');
   assert.equal(ui.$('ptitle').textContent, 'Project a');
-  const staleBtn = canvas.byText('button', 'Red-Team Plan');
+  const staleBtn = canvas.byText('button', 'Check Plan First');
   assert.ok(staleBtn && buttons(ui.$('insp')).length >= 1);
 
   // Project A is unregistered from the CLI; the refresh switches to B, whose state is still loading.
@@ -2177,7 +2254,7 @@ test('studio UI (real script): when the active project disappears, its canvas an
   assert.equal(app.S.activeId, 'b');
   assert.equal(app.S.state, null);
   assert.notEqual(ui.$('ptitle').textContent, 'Project a', 'the old project name is gone');
-  assert.equal(canvas.byText('button', 'Red-Team Plan') ?? null, null, 'no launch controls from project A remain');
+  assert.equal(canvas.byText('button', 'Check Plan First') ?? null, null, 'no launch controls from project A remain');
   assert.deepEqual([buttons(canvas).length, buttons(ui.$('insp')).length], [0, 0], 'canvas + inspector hold no controls while B loads');
   assert.match(canvas.textContent, /Loading…/);
   assert.equal(fx.calls.filter((c) => /plan-review/.test(c.key)).length, 0);
@@ -2185,7 +2262,7 @@ test('studio UI (real script): when the active project disappears, its canvas an
   p1State.resolve(jsonRes(200, stubState('b')));
   await refreshing;
   assert.equal(ui.$('ptitle').textContent, 'Project b');
-  canvas.byText('button', 'Red-Team Plan').click();
+  canvas.byText('button', 'Check Plan First').click();
   await ui.settle();
   assert.deepEqual(fx.calls.filter((c) => /plan-review/.test(c.key)).map((c) => c.key), ['POST /api/projects/b/plan-review'], 'the visible button belongs to the project named on screen');
   assert.deepEqual(ui.errors, []);
@@ -2264,6 +2341,11 @@ test('studio UI (real script): the Founder digest honours queue failures — an 
   assert.match(t, /0 passed review, 1 passed review but could not be filed as finished/);
   assert.match(t, /still in the queue, so the next queue run would do it again/);
   assert.doesNotMatch(t, /EACCES/, 'still no raw text in Founder View');
+  // Once that brief is no longer waiting (Waiting: 0), the historical row never claims it is still queued.
+  const gone = text(unfiled, { pending: [] });
+  assert.match(gone, /1 passed review but could not be filed as finished/);
+  assert.doesNotMatch(gone, /still in the queue|would do it again/);
+  assert.doesNotMatch(text(unfiled, { pending: [{ file: '09-other.md', title: 'Other' }] }), /still in the queue/, 'only the SAME brief counts');
 
   // Skipped tasks, a failed combined PR, and parked work all need attention.
   const skipped = digest('PASS 1 · FAIL/NEEDS_HUMAN 0 · SKIPPED 1', ['| 01-a.md | feat/a | PASS | 1/2 | local PASS |', '| 02-b.md | feat/b | SKIPPED | - | SKIPPED: previous PASS left uncommitted local changes |']);
@@ -2282,8 +2364,16 @@ test('studio UI (real script): the Founder digest honours queue failures — an 
   const clean = digest('PASS 2 · FAIL/NEEDS_HUMAN 0 · SKIPPED 0', ['| 01-a.md | feat/a | PASS | 1/2 | https://x.test/pr/1 |', '| 02-b.md | feat/b | PASS | 1/2 | https://x.test/pr/2 |']);
   assert.doesNotMatch(text(clean, { failedCount: 1 }), /Nothing needs you/);
   assert.match(text(clean), /Last queue run handled 2 tasks: 2 passed review\./);
-  assert.match(text(clean), /Nothing needs you right now\./, 'only a fully clean queue run is calm');
-  assert.match(text(clean, { pending: [{ file: '03-c.md', title: 'C' }] }), /Nothing went wrong\. 1 brief is still waiting/);
+  assert.match(text(clean), /Nothing went wrong in that run\./, 'only a fully clean queue run is calm');
+  // Past tense only: the Last Queue Run section never talks about what is waiting NOW (Queue Now owns that), so a
+  // historical skipped count can never contradict "Waiting: 0".
+  assert.match(text(clean), /2 passed · 0 needed review · 0 skipped at the time/);
+  assert.doesNotMatch(text(clean, { pending: [{ file: '03-c.md', title: 'C' }] }), /still waiting|Waiting/);
+  assert.match(text(skipped), /1 passed · 0 needed review · 1 skipped at the time/);
+  assert.doesNotMatch(text(skipped), /still waiting/, 'nothing is waiting now, so a skipped count from the last run is not "waiting"');
+  const stamped = digest('PASS 2 · FAIL/NEEDS_HUMAN 0 · SKIPPED 0', ['| 01-a.md | feat/a | PASS | 1/2 | x |'], []);
+  assert.match(text(stamped, { lastDigestMeta: { finishedAt: '2026-12-01T09:30:00.000Z' } }), /^Last run · \S/, 'timestamped header');
+  assert.equal(boxOf(ui, [app.digestPanel({ pending: [], doneCount: 3, failedCount: 1, lastDigest: clean })]).findAll((n) => n.classList.contains('metric')).length, 0, 'no duplicate metric boxes');
   assert.deepEqual(ui.errors, []);
 });
 
@@ -2332,8 +2422,8 @@ test('studio UI (real script): a failed upgrade says exactly what was changed �
 
 test('studio UI v2.4.0 markup: Kaizen tab, pinned grid tracks (A12-1), upgrade banner, zero external resources', () => {
   const html = renderStudioHtml();
-  assert.match(html, /<li class="tab" data-tab="kaizen">Kaizen<\/li>/);
-  assert.match(html, /const TABS = \['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup'\];/);
+  assert.match(html, /<li><button type="button" class="tab" data-tab="kaizen">Kaizen<\/button><\/li>/);
+  assert.match(html, /const TABS = \['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'\];/);
   assert.match(html, /kaizen: \['M3 3v18h18'/, 'ICONS.kaizen');
   assert.match(html, /h\('h2', \{ text: 'Weekly Kaizen' \}\)/);
   for (const label of ['Last 7 days', 'Last 30 days', 'All time', 'Crew Pairing Scorecard', 'Pre-Build Plan Reviews', 'Drift Alerts', 'Repeated Mistakes (2+×)', 'Rule Hygiene', 'Tier 3 Milestone Audit', 'Tony Bui renewal rule']) {
@@ -2409,7 +2499,10 @@ test('studio event loop: slow git, Doctor (gh/claude), Kaizen, sync, and upgrade
   const st = await timed('GET /state (git + Doctor + Kaizen)', () => call('GET', `/api/projects/${id}/state`));
   assert.equal(st.status, 200);
   assert.equal(st.json.project.branch, 'main', 'slow git still answered');
-  assert.equal(st.json.doctor.checks.find((c) => c.id === 'gh').status, 'PASS');
+  // The slow gh probe never holds the state request: the first answer says it is still checking, a later one has it.
+  const ghRow = st.json.doctor.checks.find((c) => c.id === 'gh');
+  assert.deepEqual([ghRow.status, ghRow.pending, ghRow.required], ['WARN', true, false]);
+  await until(async () => (await call('GET', `/api/projects/${id}/state`)).json.doctor.checks.find((c) => c.id === 'gh').status === 'PASS', 'background gh doctor check');
   assert.equal(st.json.kaizen.window, '7d');
   assert.equal(st.json.kaizen.total_runs, 2);
   const list = await timed('GET /api/projects', () => call('GET', '/api/projects'));
@@ -2588,4 +2681,2349 @@ process.exit(r.status ?? 1);`);
   await studio.close();
   const launchClosing = await launchClosingP;
   assert.equal(launchClosing.status, 503, `expected 503 during shutdown, got ${launchClosing.status}: ${JSON.stringify(launchClosing.json)}`);
+});
+
+// ───────── v2.5 Reality Polish: the Board, Launch Engine, crew, and Kaizen follow real Git + repo state ─────────
+test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashed FAIL at base HEAD stays Active; History never says "Needs Your Eye"', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/merged']);
+  fs.writeFileSync(path.join(repo, 'merged.txt'), 'm\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'merged work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/merged', '-m', 'Merge pull request #1']);
+  const mergedSha = g(['rev-parse', 'feat/merged']);
+  // Merged by Git too, but its PASS receipt never recorded the commit it made (legacy): no merge PROOF.
+  g(['checkout', '-q', '-b', 'feat/unproven']);
+  fs.writeFileSync(path.join(repo, 'unproven.txt'), 'u\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'unproven work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/unproven', '-m', 'Merge feat/unproven']);
+  g(['branch', '-q', 'feat/stashed', 'main']); // failed run whose work was stashed: tip == base HEAD, never merged work
+  g(['tag', 'feat/stashed']); // a tag sharing a branch name must never turn it into `heads/feat/stashed`
+  const runs = [
+    { timestamp: hoursAgo(9), branch: 'feat/pruned', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Pruned failure', issue: 'reviewer FAIL: RAW_PRUNED trace' },
+    { timestamp: hoursAgo(8), branch: 'feat/local-pass', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Local pass then deleted', pr_url: null },
+    { timestamp: hoursAgo(7), branch: 'feat/merged', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Merged feature', pr_url: 'https://github.com/example/repo/pull/1', commit_sha: mergedSha },
+    { timestamp: hoursAgo(7), branch: 'feat/unproven', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Unproven merge', pr_url: 'https://github.com/example/repo/pull/5' },
+    { timestamp: hoursAgo(6), branch: 'feat/stashed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Stashed failure', issue: 'reviewer FAIL: RAW_STASHED trace' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+
+  // The state API carries the exact Git facts the Board uses; existing project fields are unchanged.
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.branch, 'main');
+  assert.equal(st.git.branch, 'main');
+  assert.equal(st.git.baseBranch, 'main');
+  assert.deepEqual([...st.git.localBranches].sort(), ['feat/merged', 'feat/stashed', 'feat/unproven', 'main']);
+  assert.deepEqual([...st.git.mergedBranches].sort(), ['feat/merged', 'feat/stashed', 'feat/unproven']);
+  assert.deepEqual(st.git.atBaseBranches, ['feat/stashed']);
+  for (const k of ['id', 'name', 'path', 'branch', 'headSha', 'dirtyCount', 'runCount', 'hasBuilderBrief']) assert.ok(k in st.project, k);
+  const merged = st.historyRuns.find((r) => r.branch === 'feat/merged');
+  const unproven = st.historyRuns.find((r) => r.branch === 'feat/unproven');
+  assert.deepEqual([merged.board.closedReason, merged.board.verifiedMerge], ['merged', true], 'its own commit is on main: proof');
+  assert.deepEqual([unproven.board.closedReason, unproven.board.verifiedMerge], ['merged', false], 'PASS + PR link + merged branch without commit proof is not a verified merge');
+  assert.equal(st.reviews.weekly[0].verifiedMerges, 1);
+  assert.equal(st.reviews.weekly[0].uniqueBranchesPassed, 3);
+
+  const ui = await bootUi(fetchVia(call));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const founder = () => canvas.visibleText(false);
+  const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
+  assert.ok(canvas.byText('button', 'Active (1)'), founder());
+  assert.ok(canvas.byText('button', 'History & Archive (4)'));
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye1', 'only the unresolved stashed failure needs the founder');
+  assert.match(founder(), /Stashed failure/);
+  assert.doesNotMatch(founder(), /Merged feature|Pruned failure/);
+
+  canvas.byText('button', 'History & Archive (4)').click();
+  const cards = cardsIn(canvas);
+  assert.equal(cards.length, 4);
+  const cardOf = (title) => cards.find((c) => c.textContent.includes(title));
+  // The status pill, plus the PR pill (when the card has a PR) and the branch pill — in Founder View too.
+  const badges = (c) => c.findAll((n) => n.classList.contains('badge') && !n.classList.contains('dev-only')).map((n) => n.textContent);
+  const statusOf = (c) => c.find((n) => n.classList.contains('status')).textContent;
+  assert.deepEqual(badges(cardOf('Merged feature')), ['Merged (PR #1)', 'PR #1', 'feat/merged']);
+  assert.match(cardOf('Merged feature').textContent, /Merged into main/);
+  assert.equal(statusOf(cardOf('Unproven merge')), 'Closed · Merge not verified', 'never "Shipped" / "Merged" without proof');
+  assert.match(cardOf('Unproven merge').textContent, /Branch merged into main/);
+  assert.ok(cards.every((c) => !c.textContent.includes('Shipped')));
+  assert.equal(statusOf(cardOf('Local pass then deleted')), 'Branch no longer local', 'a PASS with no PR link is never called shipped');
+  assert.doesNotMatch(cardOf('Local pass then deleted').textContent, /Merged into/, 'absence alone never claims a merge');
+  assert.equal(statusOf(cardOf('Pruned failure')), 'Branch no longer local');
+  assert.equal(cards.reduce((n, c) => n + c.findAll((x) => x.classList.contains('badge') && x.classList.contains('warn')).length, 0), 0, 'zero warn badges in History');
+  assert.equal(cards.filter((c) => c.classList.contains('warn')).length, 0, 'zero warn cards in History');
+  assert.ok(cards.every((c) => !c.textContent.includes('Needs Your Eye')));
+  assert.doesNotMatch(founder(), /RAW_/);
+
+  // Clean main: once the stashed branch is resolved (deleted), the Board is genuinely clear.
+  g(['tag', '-d', 'feat/stashed']);
+  g(['branch', '-q', '-D', 'feat/stashed']);
+  await app.loadState();
+  canvas.byText('button', 'Active (0)').click();
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye0');
+  assert.match(founder(), /Board is clear/);
+
+  // Fail open: when Git cannot list branches, nothing is silently archived.
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: null, mergedBranches: null, atBaseBranches: null, baseBranch: null, branch: null }).activeRuns.length, 5);
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: [], branch: 'main', baseBranch: 'main' }).activeRuns.length, 5);
+  // The checked-out feature branch is never closed, even when a stale list does not include it.
+  assert.equal(app.splitRuns(app.S.state.runs, new Set(), { localBranches: ['main'], branch: 'feat/pruned', baseBranch: 'main' }).activeRuns.map((r) => r.branch).join(), 'feat/pruned');
+  // Unknown at-base comparison (base tip unreadable): a merged-listed branch is never closed as "merged".
+  const noTip = { localBranches: ['main', 'feat/stashed'], mergedBranches: ['feat/stashed'], atBaseBranches: null, baseBranch: 'main', branch: 'main' };
+  const stashedRun = app.S.state.runs.find((r) => r.branch === 'feat/stashed');
+  assert.ok(app.splitRuns([stashedRun], new Set(), noTip).activeRuns.length === 1, 'stays Active when the comparison is unavailable');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 (real git): a closed prior brief shows "Merged / Archived"; a fresh unrun brief keeps its real REVISE blockers; an edited brief says "Brief changed"', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const briefFile = path.join(repo, '.handoff', 'builder.md');
+  const writeCard = (branch, hash) => fs.writeFileSync(path.join(repo, '.handoff', 'plan-review.md'),
+    `# 15-Second Plan Check Card\n\n- **Verdict:** REVISE\n- **Branch:** ${branch}\n- **Brief SHA-256:** ${hash}\n\n## Blockers\n1. Missing seam check\n2. Missing guard\n`);
+  // feat/alpha already ran THIS exact brief (receipt carries its SHA-256) and its branch is gone locally → closed prior brief.
+  fs.writeFileSync(briefFile, '---\nbranch: feat/alpha\nmodel_build: fable\n---\n# Alpha Brief\nDo it.\n');
+  writeCard('feat/alpha', sha(briefFile));
+  const logFile = path.join(repo, '.handoff', 'runs.jsonl');
+  const logBefore = fs.readFileSync(logFile, 'utf8');
+  // [S1-01] First: the only receipt on feat/alpha (RUNS[0]) ran a DIFFERENT brief file → a re-used branch name is never closed.
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.briefClosedReason, null, 'branch-name reuse is not closure evidence');
+  fs.writeFileSync(logFile, `${logBefore}${JSON.stringify({ ...RUNS[0], timestamp: new Date().toISOString(), brief: 'builder.md', brief_sha256: sha(briefFile) })}\n`);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.briefClosedReason, 'closed_local');
+  // Crew: brief frontmatter beats env for the Builder; the Reviewer follows env (studioEnv sets both).
+  assert.deepEqual(st.crew, { builderSlug: 'fable', builderLabel: 'Claude Fable 5.2', builderSource: 'brief', reviewerSlug: 'review-model-y', reviewerLabel: 'review-model-y', reviewerSource: 'env' });
+  assert.deepEqual(st.doctor.env, { model_build: 'build-model-x', model_review: 'review-model-y' }, 'doctor env is untouched');
+
+  const ui = await bootUi(fetchVia(call));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const planText = () => canvas.find((n) => n.id === 'planbox').visibleText(false);
+  assert.match(planText(), /Merged \/ Archived/);
+  assert.doesNotMatch(planText(), /Revise requested|to fix/, 'stale revision blockers of a closed brief are hidden');
+  const crewText = (dev) => ui.$('insp').visibleText(dev);
+  assert.match(crewText(false), /Claude Code · Claude Fable 5\.2 · brief/);
+  assert.match(crewText(false), /Codex · review-model-y · env \(Single-Pass Review · Max 2 Attempts\)/);
+  assert.match(crewText(false), /Antigravity Gemini · Gemini 4 Neon \(High\)/);
+  assert.match(crewText(true), /fable \(brief\) \/ review-model-y \(env\)/);
+
+  // A fresh, never-run brief (its branch does not exist yet) is NEVER treated as closed: its real blockers stay visible.
+  fs.writeFileSync(briefFile, '---\nbranch: feat/fresh-idea\nmodel_build: auto\n---\n# Fresh Brief\nDo it.\n');
+  writeCard('feat/fresh-idea', sha(briefFile));
+  await app.loadState();
+  assert.equal(app.S.state.project.briefClosedReason, null);
+  assert.match(planText(), /Revise requested/);
+  assert.match(planText(), /2 to fix/);
+  assert.match(crewText(false), /Claude Code · Claude \(auto\)/);
+  assert.doesNotMatch(crewText(false), /Claude Code · Codex/, 'a Builder `auto` is never labelled Codex');
+
+  // Edited after its review: the old verdict (even REVISE) no longer applies → "Brief changed".
+  fs.appendFileSync(briefFile, '\nOne more line.\n');
+  await app.loadState();
+  assert.match(planText(), /Brief changed/);
+  assert.doesNotMatch(planText(), /Revise requested/);
+  assert.equal(g(['status', '--porcelain']), '', 'nothing above dirtied Git');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 gitInfoAsync (real git + one simulated failure): an unreadable base tip leaves merged/at-base unknown, so a stashed FAIL stays Active', async () => {
+  const { gitInfoAsync, branchClosedReason } = await import('../lib/studio.mjs');
+  const { gitAsync } = await import('../lib/runner.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['branch', '-q', 'feat/stashed', 'main']);
+  const root = fs.realpathSync(repo);
+  const real = await gitInfoAsync(root, env);
+  assert.deepEqual(real.atBaseBranches, ['feat/stashed']);
+  const failTip = (cwd, args, opts) => (args[0] === 'rev-parse' && args.includes('--verify')
+    ? Promise.resolve({ status: 128, stdout: '', stderr: 'fatal: simulated' })
+    : gitAsync(cwd, args, opts));
+  const info = await gitInfoAsync(root, env, failTip);
+  assert.deepEqual(info.localBranches.sort(), ['feat/stashed', 'main']);
+  assert.equal(info.baseHeadSha, null);
+  assert.equal(info.mergedBranches, null, 'merged list withheld without the base tip to compare against');
+  assert.equal(info.atBaseBranches, null);
+  const failed = { branch: 'feat/stashed', verdict: 'NEEDS_HUMAN' };
+  assert.equal(branchClosedReason(failed, info), null, 'unknown comparison: stays Active');
+  // Even if a caller had a merged list but no at-base list, the server helper fails open.
+  assert.equal(branchClosedReason(failed, { ...info, mergedBranches: ['feat/stashed'], atBaseBranches: null }), null);
+  assert.equal(branchClosedReason(failed, real), null, 'real comparison: at base HEAD + non-PASS is unresolved');
+});
+
+test('studio v2.5 (real git): a checked-out merged feature branch that shares its name with a tag is the current branch — never closed', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/example']);
+  fs.writeFileSync(path.join(repo, 'ex.txt'), 'x\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'example work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/example', '-m', 'Merge feat/example']);
+  g(['tag', 'feat/example']); // `symbolic-ref --short` would now print heads/feat/example
+  g(['checkout', '-q', 'feat/example']);
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify({ timestamp: hoursAgo(1), branch: 'feat/example', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Example failure' })}\n`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.equal(st.git.branch, 'feat/example', 'exact branch name, never heads/feat/example');
+  assert.ok(st.git.mergedBranches.includes('feat/example'));
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.ok(ui.canvas.byText('button', 'Active (1)'), 'the checked-out branch stays Active even though it is merged');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 (real git): Sync keeps an unresolved stashed branch at base HEAD, and the refreshed Board still shows it Active', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/done']);
+  fs.writeFileSync(path.join(repo, 'done.txt'), 'd\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'done work']);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/done', '-m', 'Merge feat/done']);
+  g(['branch', '-q', 'feat/stashed', 'main']); // `queue --on-fail stash` left the tip at base HEAD
+  const runs = [
+    { timestamp: hoursAgo(3), branch: 'feat/done', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Done feature', pr_url: 'https://github.com/example/repo/pull/2' },
+    { timestamp: hoursAgo(2), branch: 'feat/stashed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Stashed failure', issue: 'reviewer FAIL: RAW_TRACE (work stashed)' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/stashed\n---\n# Stashed Brief\nDo it.\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const sync = await call('POST', `/api/projects/${id}/sync`, { headers: MUT });
+  assert.equal(sync.status, 200);
+  assert.equal(sync.json.exitCode, 0, JSON.stringify(sync.json));
+  const branches = g(['for-each-ref', '--format=%(refname:strip=2)', 'refs/heads/']).split('\n').sort();
+  assert.deepEqual(branches, ['feat/stashed', 'main'], 'merged feat/done pruned; unresolved feat/stashed kept');
+  assert.ok(fs.existsSync(path.join(repo, '.handoff', 'builder.md')), 'the unresolved brief is not archived');
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.briefClosedReason, null);
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.ok(ui.canvas.byText('button', 'Active (1)'), ui.canvas.visibleText(false));
+  assert.match(ui.canvas.visibleText(false), /Stashed failure/);
+  assert.equal(g(['status', '--porcelain']), '');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 crewModels: brief > env > default precedence, separate Builder / Reviewer labels', async () => {
+  const { crewModels, formatBuilderModel, formatReviewerModel } = await import('../lib/studio.mjs');
+  assert.deepEqual(crewModels({}, {}), { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'default', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'default' });
+  const env = { PROJECT000_MODEL_BUILD: 'sonnet', PROJECT000_MODEL_REVIEW: 'gpt-6.2-astra' };
+  assert.deepEqual(crewModels({}, env), { builderSlug: 'sonnet', builderLabel: 'Claude Sonnet', builderSource: 'env', reviewerSlug: 'gpt-6.2-astra', reviewerLabel: 'GPT-6.2 Astra', reviewerSource: 'env' });
+  assert.deepEqual(crewModels({ modelBuild: 'opus' }, env).builderSource, 'brief');
+  const auto = crewModels({ modelBuild: 'auto', modelReview: 'AUTO' }, env);
+  assert.deepEqual([auto.builderLabel, auto.builderSource, auto.reviewerLabel, auto.reviewerSource], ['Claude (auto)', 'auto', 'Codex (auto)', 'auto']);
+  assert.equal(formatBuilderModel(null), 'Claude (auto)');
+  assert.equal(formatReviewerModel(null), 'Codex (auto)');
+  assert.equal(formatBuilderModel('custom-x'), 'custom-x');
+});
+
+test('studio v2.5 UI: Developer View model overrides are shown in 3-LLM CREW as the launch override — and exactly those models are launched', async () => {
+  const crew = { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'default', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'default' };
+  const st = stubState('p1', { crew });
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': jsonRes(200, st),
+    'GET /api/projects/p1/job': jsonRes(200, { job: null }),
+    'POST /api/projects/p1/launch': jsonRes(202, { ok: true, job: null }),
+  });
+  const ui = await bootUi(fx.impl, { dev: true });
+  const { app, canvas } = ui;
+  const crewText = (dev) => ui.$('insp').visibleText(dev);
+  const launches = () => fx.calls.filter((c) => c.key === 'POST /api/projects/p1/launch').map((c) => c.body);
+  const typeInto = (label, v) => { const el = canvas.find((n) => n.getAttribute('aria-label') === label); el.value = v; el.dispatch('input'); };
+
+  // No override: the server-resolved crew, and the launch sends no model flags (so the run resolves the same models).
+  assert.match(crewText(false), /Claude Code · Claude Opus 5\.5(?! · launch override)/);
+  assert.match(crewText(true), /opus \(default\) \/ gpt-6\.3-astra \(default\)/);
+  await app.doLaunch();
+  assert.equal(launches().at(-1).modelBuild, undefined);
+  assert.equal(launches().at(-1).modelReview, undefined);
+
+  // Overrides typed in Developer View win at launch (flag > brief > env > default) — the crew says so before launch.
+  typeInto('Build model override', 'sonnet');
+  typeInto('Review model override', 'gpt-6.2-astra');
+  assert.match(crewText(false), /Claude Code · Claude Sonnet · launch override/);
+  assert.match(crewText(false), /Codex · GPT-6\.2 Astra · launch override \(Single-Pass Review · Max 2 Attempts\)/);
+  assert.match(crewText(true), /sonnet \(launch override\) \/ gpt-6\.2-astra \(launch override\)/);
+  app.S.job = null;
+  await app.doLaunch();
+  assert.equal(launches().at(-1).modelBuild, 'sonnet', 'the launched Builder is the one displayed');
+  assert.equal(launches().at(-1).modelReview, 'gpt-6.2-astra', 'the launched Reviewer is the one displayed');
+
+  // `auto` override: Builder stays a Claude label (never Codex).
+  typeInto('Build model override', 'auto');
+  assert.match(crewText(false), /Claude Code · Claude \(auto\) · launch override/);
+  assert.doesNotMatch(crewText(false), /Claude Code · Codex/);
+  // Clearing the override returns to the server-resolved crew.
+  typeInto('Build model override', '');
+  typeInto('Review model override', '');
+  assert.match(crewText(true), /opus \(default\) \/ gpt-6\.3-astra \(default\)/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('studio v2.5 UI: Coffee Brief clamp + toggle, backtick-free Cycles copy with a North Star textarea, and default cycle trimming', async () => {
+  const long = 'Studio ships the `[S0]`/`[S1]` lanes with **bold** claims. ' + 'Every sentence here keeps going for a while. '.repeat(6);
+  const st = stubState('p1', {
+    coffeeBrief: long,
+    cycles: { cycleTitle: 'Cycle `v2.5`', northStar: 'Win the **morning** with `zero` noise', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'Ship `lib/studio.mjs` **polish**', done: false }] }] },
+  });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, st) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  const insp = ui.$('insp');
+  const para = () => insp.find((n) => n.classList.contains('cbrief'));
+  assert.ok(para().classList.contains('clamped'), 'a long brief starts clamped to 3 lines');
+  assert.doesNotMatch(para().textContent, /`|\*\*/);
+  insp.byText('button', 'Show more').click();
+  assert.equal(app.S.briefExpanded, true);
+  assert.ok(!para().classList.contains('clamped'));
+  insp.byText('button', 'Show less').click();
+  assert.ok(para().classList.contains('clamped'));
+
+  app.goTab('cycles');
+  const text = canvas.visibleText(false);
+  assert.doesNotMatch(text, /`|\*\*/, 'no raw Markdown ticks or bold markers');
+  assert.match(text, /Cycle v2\.5/);
+  assert.match(text, /Ship lib\/studio\.mjs polish/);
+  const ns = canvas.find((n) => n.getAttribute('aria-label') === 'North Star');
+  assert.equal(ns.tagName, 'TEXTAREA');
+  assert.equal(ns.getAttribute('rows'), '2');
+  assert.equal(ns.getAttribute('maxlength'), '300');
+  assert.equal(ns.value, 'Win the morning with zero noise');
+  assert.deepEqual(ui.errors, []);
+
+  // Short briefs never get a toggle.
+  const short = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) }).impl);
+  assert.equal(short.$('insp').byText('button', 'Show more') ?? null, null);
+  assert.ok(!short.$('insp').find((n) => n.classList.contains('cbrief')).classList.contains('clamped'));
+
+  // Server default cycle: the North Star is clipped at a word / sentence boundary, never mid-token, ≤ 300 chars.
+  const { clipAtBoundary } = await import('../lib/studio.mjs');
+  const clipped = clipAtBoundary('Ship `[S0]`/`[S1]` lanes ' + 'alpha '.repeat(80), 300);
+  assert.ok(clipped.length <= 300);
+  assert.doesNotMatch(clipped, /`|\*\*/);
+  assert.match(clipped, /alpha…$/);
+  assert.equal(clipAtBoundary('One. Two three four five six seven eight nine.' + ' ten'.repeat(5), 48), 'One. Two three four five six seven eight nine.');
+  // Punctuation exactly at the cut is a sentence end ONLY when whitespace follows: `file.mjs` never becomes `file.`.
+  const pre = 'Word '.repeat(59); // 295 chars
+  const dotted = clipAtBoundary(pre + 'file.mjs goes on and on', 300);
+  assert.ok(!dotted.endsWith('file.'), dotted);
+  assert.ok(dotted.endsWith('Word…'), dotted);
+  assert.ok(dotted.length <= 300);
+  assert.equal(clipAtBoundary(pre + 'done. More words follow here', 300), pre + 'done.', 'a genuine sentence end at the cut is kept');
+  // One giant token: no genuine boundary → '' (never a cut through the token); the default cycle falls back.
+  assert.equal(clipAtBoundary('x'.repeat(400), 300), '');
+  assert.equal(clipAtBoundary('`' + 'a/b.c'.repeat(80) + '`', 300), '');
+  // Every clipped result is a whole-word prefix of the plain text.
+  for (const src of [pre + 'file.mjs goes on', 'Ship `[S0]`/`[S1]` lanes ' + 'alpha '.repeat(80), 'aa bb.cc '.repeat(60)]) {
+    const out = clipAtBoundary(src, 300).replace(/…$/, '');
+    const plainSrc = src.replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim();
+    assert.ok(plainSrc.startsWith(out) && /\s/.test(plainSrc[out.length] ?? ' '), `"${out.slice(-20)}" ends on a whole word`);
+  }
+  const base = tmp();
+  const { repo } = makeProject(base, studioEnv(base));
+  fs.writeFileSync(path.join(repo, 'STATUS.md'), `# Alpha\n\n## 2-Sentence Coffee Brief\n${'Lanes `[S0]`/`[S1]` keep **going** forward. '.repeat(12)}\n`);
+  const { cycles: doc } = readCyclesWithVersion(repo);
+  const cycles = doc.cycles[0];
+  assert.ok(cycles.northStar.length <= 300);
+  assert.doesNotMatch(cycles.northStar, /`|\*\*/);
+  assert.match(cycles.northStar, /forward\.$/);
+});
+
+test('studio v2.5 UI: Kaizen repeated mistakes expand to their runs (raw cause Developer View only), legacy pairings dimmed, honest HEAD audit text', async () => {
+  const kz = {
+    ...kaizenStub('7d', 4),
+    pairings: [
+      { model: 'opus → gpt-6.3-astra', runs: 3, pass: 2, round1_rate: 67, hard_stops: 1, median_duration_ms: 60000 },
+      { model: '(not recorded) → (not recorded)', runs: 9, pass: 4, round1_rate: 40, hard_stops: 5, median_duration_ms: null },
+    ],
+    repeated_patterns: [{ key: 'reviewer_fail:missing guard', label: 'Reviewer FAIL: RAW_LABEL missing guard', count: 2, suggestion: 's', runs: [
+      { timestamp: '2026-12-09T10:00:00.000Z', branch: 'feat/r2', title: 'T2', verdict: 'NEEDS_HUMAN', summary: 'reviewer FAIL: RAW_SUMMARY_TWO' },
+      { timestamp: '2026-12-08T10:00:00.000Z', branch: 'feat/r1', title: 'T1', verdict: 'NEEDS_HUMAN', summary: 'reviewer FAIL: RAW_SUMMARY_ONE' },
+    ] }],
+    milestone_audit: { commits: 15, threshold: 15, due: true, last_audit: { source: 'commit', sha: 'abc1234', subject: 'docs: Milestone Audit sweep', date: '2026-12-01T00:00:00.000Z' } },
+  };
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { kaizen: kz })) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  app.goTab('kaizen');
+  const details = canvas.findAll((n) => n.tagName === 'DETAILS' && n.classList.contains('krow-details'));
+  assert.equal(details.length, 1);
+  const founder = details[0].visibleText(false);
+  assert.match(founder, /feat\/r2/);
+  assert.match(founder, /feat\/r1/);
+  assert.match(founder, /The Reviewer flagged the same kind of problem/);
+  assert.doesNotMatch(founder, /RAW_|reviewer FAIL/i, 'Founder View never shows raw failure text, even expanded');
+  assert.doesNotMatch(canvas.visibleText(false), /RAW_/);
+  const dev = details[0].visibleText(true);
+  assert.match(dev, /RAW_SUMMARY_TWO/);
+  assert.match(dev, /RAW_SUMMARY_ONE/);
+  assert.ok(dev.indexOf('feat/r2') < dev.indexOf('feat/r1'), 'newest first');
+
+  // Recorded pairings come first; legacy "(not recorded)" rows sit in a dimmed group, collapsed by default.
+  const legacy = canvas.find((n) => n.tagName === 'DETAILS' && n.classList.contains('legacy-pairings'));
+  assert.ok(legacy, 'legacy group exists');
+  assert.equal(legacy.getAttribute('open'), null, 'collapsed by default');
+  assert.match(legacy.textContent, /Legacy pre-logging runs \(9\)/);
+  const all = canvas.textContent;
+  assert.ok(all.indexOf('opus → gpt-6.3-astra') < all.indexOf('(not recorded) → (not recorded)'));
+
+  // Tier 3: counts HEAD (never claims "on main"), names the anchor, and states the trigger.
+  assert.match(all, /15 \/ 15 commits on HEAD since last dual-vendor sweep \(commit abc1234 "docs: Milestone Audit sweep"/);
+  assert.match(all, /triggers every 15 commits/);
+  assert.doesNotMatch(all, /on main/);
+
+  // Only legacy rows: shown dimmed without a collapse; no prior sweep logged → an honest "none yet" line.
+  app.S.kaizenData = { ...kz, pairings: [kz.pairings[1]], milestone_audit: { commits: 3, threshold: 15, due: false, last_audit: null } };
+  app.renderCanvas();
+  assert.equal(canvas.find((n) => n.classList.contains('legacy-pairings')) ?? null, null);
+  assert.ok(canvas.find((n) => n.classList.contains('legacy-only')));
+  assert.match(canvas.textContent, /No prior dual-vendor sweep logged yet — 3 \/ 15 commits on HEAD; triggers every 15 commits on HEAD/);
+  assert.deepEqual(ui.errors, []);
+});
+
+// ───────── v2.5 Multi-Cycle Manager (4-week cycles) + Weekly | Monthly reviews ─────────
+
+const v1File = (weeks) => ({
+  cycleTitle: `Legacy ${weeks}-week`,
+  northStar: 'Keep every outcome',
+  weeks: Array.from({ length: weeks }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: [{ id: `i${w}`, title: `Outcome ${w + 1}`, done: w % 2 === 0 }] })),
+});
+const v2History = () => ({
+  schemaVersion: 2,
+  activeCycleId: 'c-2',
+  cycles: [
+    { id: 'c-1', cycleTitle: 'Cycle 1', northStar: 'Old star', status: 'archived', startedAt: '2026-10-18', endedAt: '2026-11-14', reflection: 'Old lessons learned', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'Archived win', done: true }] }] },
+    { id: 'c-2', cycleTitle: 'Cycle 2', northStar: 'Now star', status: 'active', startedAt: '2026-11-15', endedAt: null, reflection: 'Current notes', weeks: [{ id: 'w1', label: 'Week 1', items: [] }, { id: 'w2', label: 'Week 2', items: [] }] },
+    { id: 'c-3', cycleTitle: 'Side cycle', northStar: '', status: 'archived', startedAt: null, endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+  ],
+});
+
+test('v2.5 cycles: legacy 1-, 3-, and 6-week v1 files load as ok without touching disk bytes or their sha256 version, and keep every outcome after editing', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  for (const n of [1, 3, 6]) {
+    const legacy = v1File(n);
+    const raw = `${JSON.stringify(legacy, null, 2)}\n`;
+    fs.writeFileSync(file, raw);
+    const mtime = fs.statSync(file).mtimeMs;
+    const direct = readCyclesWithVersion(repo);
+    assert.deepEqual([direct.status, direct.version], ['ok', sha256(Buffer.from(raw))], `${n} weeks`);
+    assert.equal(isLegacyV1Cycles(legacy), true);
+    const st = (await call('GET', `/api/projects/${id}/state`)).json;
+    assert.deepEqual([st.cyclesStatus, st.cyclesVersion], ['ok', sha256(Buffer.from(raw))]);
+    assert.equal(fs.readFileSync(file, 'utf8'), raw, `${n} weeks: reading never rewrites the file`);
+    assert.equal(fs.statSync(file).mtimeMs, mtime);
+    assert.deepEqual(st.cycles, { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', cycleTitle: legacy.cycleTitle, northStar: legacy.northStar, status: 'active', startedAt: null, endedAt: null, weeks: legacy.weeks }] });
+    // Edit as the new UI does (v2 document + version): every existing outcome survives, even with 6 weeks.
+    const edited = structuredClone(st.cycles);
+    edited.cycles[0].weeks[0].items.push({ id: 'new', title: 'New outcome', done: false });
+    edited.cycles[0].reflection = 'Migrated cleanly';
+    const put = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...edited, expectedVersion: st.cyclesVersion }, headers: MUT });
+    assert.equal(put.status, 200, JSON.stringify(put.json));
+    const again = (await call('GET', `/api/projects/${id}/state`)).json.cycles;
+    assert.equal(again.cycles[0].weeks.length, n);
+    const want = [legacy.weeks[0].items[0].title, 'New outcome', ...legacy.weeks.slice(1).flatMap((w) => w.items.map((i) => i.title))];
+    assert.deepEqual(again.cycles[0].weeks.flatMap((w) => w.items.map((i) => i.title)), want, 'every legacy outcome kept, plus the new one');
+    assert.equal(again.cycles[0].reflection, 'Migrated cleanly');
+  }
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('v2.5 cycles [S0]: a legacy v1 PUT (with AND without expectedVersion) edits only the active cycle and never erases archived cycles or reflections', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const history = v2History();
+  fs.writeFileSync(file, `${JSON.stringify(history, null, 2)}\n`);
+  const legacyBody = (title) => ({ cycleTitle: title, northStar: 'Legacy star', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'l', title: 'From an old client', done: false }] }] });
+  const expectAfter = (title) => {
+    const want = v2History();
+    want.cycles[1] = { ...want.cycles[1], cycleTitle: title, northStar: 'Legacy star', weeks: legacyBody(title).weeks };
+    return want;
+  };
+
+  const noVersion = await call('PUT', `/api/projects/${id}/cycles`, { body: legacyBody('Old client, no version'), headers: MUT });
+  assert.equal(noVersion.status, 200, JSON.stringify(noVersion.json));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), expectAfter('Old client, no version'), 'archived cycles, ids, dates and reflections all kept');
+  assert.deepEqual(noVersion.json.cycles, expectAfter('Old client, no version'));
+
+  const v = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const withVersion = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...legacyBody('Old client, versioned'), expectedVersion: v }, headers: MUT });
+  assert.equal(withVersion.status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), expectAfter('Old client, versioned'));
+  // A stale legacy save is still a 409 and writes nothing.
+  const before = fs.readFileSync(file, 'utf8');
+  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: { ...legacyBody('Stale'), expectedVersion: v }, headers: MUT })).status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  // The active cycle pointer is what a legacy body edits — never an archived one.
+  const disk = JSON.parse(before);
+  assert.equal(disk.cycles[0].cycleTitle, 'Cycle 1');
+  assert.equal(disk.cycles[0].reflection, 'Old lessons learned');
+  assert.equal(disk.cycles[1].reflection, 'Current notes');
+  assert.equal(disk.cycles[1].startedAt, '2026-11-15');
+  // The active cycle was archived (no new cycle started): a legacy body must be refused, never overwrite its history —
+  // both with and without expectedVersion.
+  const archivedAll = v2History();
+  archivedAll.cycles[1] = { ...archivedAll.cycles[1], status: 'archived', endedAt: '2026-12-13', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'kept', title: 'Shipped and done', done: true }] }] };
+  assert.ok(validateCycles(archivedAll));
+  const archivedRaw = `${JSON.stringify(archivedAll, null, 2)}\n`;
+  fs.writeFileSync(file, archivedRaw);
+  const refusedNoVersion = await call('PUT', `/api/projects/${id}/cycles`, { body: legacyBody('Old client over archive'), headers: MUT });
+  assert.equal(refusedNoVersion.status, 409, JSON.stringify(refusedNoVersion.json));
+  assert.deepEqual(refusedNoVersion.json.cycles, archivedAll);
+  assert.equal(fs.readFileSync(file, 'utf8'), archivedRaw, 'archived outcomes untouched (no expectedVersion)');
+  const av = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const refusedVersioned = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...legacyBody('Old client over archive'), expectedVersion: av }, headers: MUT });
+  assert.equal(refusedVersioned.status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), archivedRaw, 'archived outcomes untouched (with expectedVersion)');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).cycles[1].weeks[0].items[0].title, 'Shipped and done');
+});
+
+test('v2.5 cycles [S1]: a valid multi-cycle PUT over 64 KB saves and reloads intact; over 280 KiB is 413; other routes keep the 64 KB cap', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const title = 't'.repeat(100);
+  const doc = {
+    schemaVersion: 2,
+    activeCycleId: 'c-6',
+    cycles: Array.from({ length: 6 }, (_, c) => ({
+      id: `c-${c + 1}`, cycleTitle: `Cycle ${c + 1}`, northStar: 'Big history', status: c === 5 ? 'active' : 'archived',
+      startedAt: '2026-01-01', endedAt: c === 5 ? null : '2026-01-28', reflection: 'r'.repeat(400),
+      weeks: Array.from({ length: 4 }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: Array.from({ length: 30 }, (_, i) => ({ id: `${c}-${w}-${i}`, title, done: i % 2 === 0 })) })),
+    })),
+  };
+  const compact = Buffer.byteLength(JSON.stringify(doc));
+  const pretty = Buffer.byteLength(`${JSON.stringify(doc, null, 2)}\n`);
+  assert.ok(compact > 80 * 1024 && compact < 200 * 1024, `compact body ${compact} is between 80 KB and MAX_CYCLES_BODY`);
+  assert.ok(pretty <= 256 * 1024, `pretty file ${pretty} fits MAX_CYCLES_FILE`);
+  const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: doc, headers: MUT });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(fs.statSync(file).size, pretty);
+  assert.deepEqual((await call('GET', `/api/projects/${id}/state`)).json.cycles, doc, 'reloaded intact');
+
+  // Compact-fallback regression: a schema-valid 18-cycle document whose compact JSON fits MAX_CYCLES_BODY (< 200 KB)
+  // but whose pretty-printed form exceeds MAX_CYCLES_FILE (> 256 KB) falls back to compact serialization on disk.
+  const dense = {
+    schemaVersion: 2,
+    activeCycleId: 'c-18',
+    cycles: Array.from({ length: 18 }, (_, c) => ({
+      id: `c-${c + 1}`, cycleTitle: `Cycle ${c + 1}`, northStar: 'Dense multi-cycle history', status: c === 17 ? 'active' : 'archived',
+      startedAt: '2026-01-01', endedAt: c === 17 ? null : '2026-01-28', reflection: 'r'.repeat(60),
+      weeks: Array.from({ length: 4 }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: Array.from({ length: 28 }, (_, i) => ({ id: `i${i}`, title: 'k'.repeat(24), done: i % 2 === 0 })) })),
+    })),
+  };
+  const denseCompact = Buffer.byteLength(`${JSON.stringify(dense)}\n`);
+  const densePretty = Buffer.byteLength(`${JSON.stringify(dense, null, 2)}\n`);
+  assert.ok(denseCompact < 256 * 1024, `compact dense body ${denseCompact} fits MAX_CYCLES_FILE`);
+  assert.ok(densePretty > 256 * 1024, `pretty dense body ${densePretty} exceeds MAX_CYCLES_FILE`);
+  const v1 = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const denseRes = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...dense, expectedVersion: v1 }, headers: MUT });
+  assert.equal(denseRes.status, 200, JSON.stringify(denseRes.json));
+  assert.equal(fs.statSync(file).size, denseCompact, 'saved compact within the 256 KB disk cap');
+  assert.ok(fs.statSync(file).size <= 256 * 1024);
+  assert.deepEqual((await call('GET', `/api/projects/${id}/state`)).json.cycles, dense, 'dense 18-cycle history reloads intact');
+  const savedBytes = fs.readFileSync(file);
+
+  // The cycles route accepts up to 280 KiB (strictly above the 256 KiB file cap); one byte more is a 413.
+  const tooBig = await call('PUT', `/api/projects/${id}/cycles`, { body: JSON.stringify({ ...doc, pad: 'y'.repeat(281 * 1024) }), headers: MUT });
+  assert.equal(tooBig.status, 413);
+  assert.match(tooBig.json.error, /exceeds 286720 bytes/);
+  assert.deepEqual(fs.readFileSync(file), savedBytes, 'a 413 writes nothing');
+  const underBody = JSON.stringify({ ...doc, pad: 'y'.repeat(270 * 1024 - Buffer.byteLength(JSON.stringify(doc))) });
+  assert.ok(Buffer.byteLength(underBody) > 262144 && Buffer.byteLength(underBody) < 280 * 1024);
+  const under = await call('PUT', `/api/projects/${id}/cycles`, { body: underBody, headers: MUT });
+  assert.notEqual(under.status, 413, 'a ~270 KiB request fits the 280 KiB cycles cap');
+  assert.equal(under.status, 409, 'and is then refused for lacking expectedVersion');
+  assert.deepEqual(fs.readFileSync(file), savedBytes);
+  // Every other route keeps MAX_BODY = 64 KB.
+  const other = await call('POST', '/api/projects', { body: JSON.stringify({ path: 'x'.repeat(70 * 1024) }), headers: MUT });
+  assert.equal(other.status, 413);
+  assert.match(other.json.error, /exceeds 65536 bytes/);
+  assert.equal((await call('POST', `/api/projects/${id}/sync`, { body: JSON.stringify({ pad: 'x'.repeat(70 * 1024) }), headers: MUT })).status, 413);
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('[S0-02] cycles: an unversioned or stale v2 PUT, or one that drops a cycle, leaves a 2-cycle history byte-for-byte unchanged; allowDelete removes on purpose', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  const two = v2History();
+  two.cycles = two.cycles.slice(0, 2);
+  const raw = `${JSON.stringify(two, null, 2)}\n`;
+  fs.writeFileSync(file, raw);
+  // An older / incomplete client resubmits only ONE cycle.
+  const one = { schemaVersion: 2, activeCycleId: 'c-2', cycles: [two.cycles[1]] };
+
+  const unversioned = await call('PUT', `/api/projects/${id}/cycles`, { body: one, headers: MUT });
+  assert.equal(unversioned.status, 409);
+  assert.match(unversioned.json.error, /expectedVersion is required when updating existing cycle history/);
+  assert.deepEqual(unversioned.json.cycles, two, 'the reply carries the live history for reload');
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'unversioned: byte-for-byte unchanged');
+
+  const stale = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...one, expectedVersion: 'f'.repeat(64) }, headers: MUT });
+  assert.equal(stale.status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'stale: byte-for-byte unchanged');
+
+  const v = (await call('GET', `/api/projects/${id}/state`)).json.cyclesVersion;
+  const dropping = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...one, expectedVersion: v }, headers: MUT });
+  assert.equal(dropping.status, 409, 'a current version alone never authorizes erasing a cycle');
+  assert.match(dropping.json.error, /refusing to remove existing cycle\(s\) c-1 — send allowDelete: true/);
+  assert.equal(fs.readFileSync(file, 'utf8'), raw, 'dropping: byte-for-byte unchanged');
+  assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: { ...one, expectedVersion: v, allowDelete: 'yes' }, headers: MUT })).status, 400);
+
+  // Ordinary saves can still add, edit, and archive.
+  const added = structuredClone(two);
+  added.cycles[1].status = 'archived';
+  added.cycles.push({ id: 'c-3', cycleTitle: 'Cycle 3', northStar: '', status: 'active', startedAt: '2026-12-13', endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] });
+  added.activeCycleId = 'c-3';
+  const ok = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...added, expectedVersion: v }, headers: MUT });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).cycles.map((c) => c.id), ['c-1', 'c-2', 'c-3']);
+
+  // Explicit, intentional removal.
+  const v2 = ok.json.cyclesVersion;
+  const removed = await call('PUT', `/api/projects/${id}/cycles`, { body: { ...added, cycles: added.cycles.slice(1), expectedVersion: v2, allowDelete: true }, headers: MUT });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).cycles.map((c) => c.id), ['c-2', 'c-3']);
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('[S0-02] validateCycles enforces a single active cycle that activeCycleId must name', () => {
+  const good = v2History();
+  assert.ok(validateCycles(good));
+  const twoActive = structuredClone(good);
+  twoActive.cycles[0].status = 'active';
+  assert.equal(validateCycles(twoActive), null, 'two active cycles');
+  const dangling = { ...structuredClone(good), activeCycleId: 'c-1' }; // c-1 archived while c-2 is active
+  assert.equal(validateCycles(dangling), null, 'pointer at an archived cycle while another is active');
+  const noneActive = structuredClone(good);
+  noneActive.cycles[1].status = 'archived';
+  assert.ok(validateCycles(noneActive), 'every cycle archived: the pointer may rest on the last one');
+});
+
+// Schema-valid 24-cycle document whose compact JSON is EXACTLY `target` bytes (reflections pad the remainder).
+// omitFrom: cycles at index >= omitFrom have NO `reflection` field at all (it is optional).
+function exactCompactCycles(target, { omitFrom = 24 } = {}) {
+  for (let t = 160; t >= 1; t--) {
+    const doc = {
+      schemaVersion: 2,
+      activeCycleId: 'c-24',
+      cycles: Array.from({ length: 24 }, (_, c) => ({
+        id: `c-${c + 1}`, cycleTitle: `Cycle ${c + 1}`, northStar: 'n', status: c === 23 ? 'active' : 'archived',
+        startedAt: '2026-01-01', endedAt: c === 23 ? null : '2026-01-28', ...(c < omitFrom ? { reflection: '' } : {}),
+        weeks: Array.from({ length: 4 }, (_, w) => ({ id: `w${w + 1}`, label: `Week ${w + 1}`, items: Array.from({ length: 30 }, (_, i) => ({ id: `i${i}`, title: 'k'.repeat(t), done: false })) })),
+      })),
+    };
+    let gap = target - Buffer.byteLength(JSON.stringify(doc));
+    if (gap < 0 || gap > omitFrom * 500) continue;
+    for (const c of doc.cycles.slice(0, omitFrom)) {
+      const n = Math.min(500, gap);
+      c.reflection = 'r'.repeat(n);
+      gap -= n;
+    }
+    return doc;
+  }
+  throw new Error('no fit');
+}
+
+test('[S1-04] an exact 262,144-byte compact cycles.json loads, edits, saves back at ≤ 262,144 bytes, and reloads intact', async () => {
+  const doc = exactCompactCycles(MAX_CYCLES_FILE);
+  assert.equal(Buffer.byteLength(JSON.stringify(doc)), 262144);
+  assert.ok(validateCycles(doc));
+  assert.equal(serializeCycles(doc), JSON.stringify(doc), 'compact + "\\n" would be 262,145 bytes → the newline is omitted');
+  const over = exactCompactCycles(MAX_CYCLES_FILE + 1);
+  assert.throws(() => serializeCycles(over), /cycles\.json would exceed 262144 bytes/);
+
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.cyclesStatus, 'ok');
+  assert.deepEqual(st.cycles, doc);
+  const edited = structuredClone(st.cycles);
+  edited.cycles[0].reflection = `s${edited.cycles[0].reflection.slice(1)}`; // same size edit
+  edited.cycles[23].weeks[0].items[0].title = `x${edited.cycles[23].weeks[0].items[0].title.slice(1)}`;
+  const body = JSON.stringify({ ...edited, expectedVersion: st.cyclesVersion });
+  assert.ok(Buffer.byteLength(body) > 262144 && Buffer.byteLength(body) <= 280 * 1024, 'the save request itself exceeds the file cap but fits the 280 KiB route cap');
+  const put = await call('PUT', `/api/projects/${id}/cycles`, { body, headers: MUT });
+  assert.equal(put.status, 200, JSON.stringify(put.json)?.slice(0, 300));
+  const bytes = fs.readFileSync(file);
+  assert.equal(bytes.length, 262144, 'saved at exactly the boundary');
+  assert.notEqual(bytes[bytes.length - 1], 0x0a, 'no trailing newline at the boundary');
+  const again = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(again.cyclesStatus, 'ok');
+  assert.deepEqual(again.cycles, edited, 'reloads intact');
+  assert.equal(g(['status', '--porcelain']), '');
+});
+
+test('[S1-04] a valid exact-262,144-byte document that OMITS optional reflections loads and saves back without growing', async () => {
+  const doc = exactCompactCycles(MAX_CYCLES_FILE, { omitFrom: 12 });
+  assert.equal(Buffer.byteLength(JSON.stringify(doc)), 262144);
+  assert.equal('reflection' in doc.cycles[20], false);
+  const norm = validateCycles(doc);
+  assert.deepEqual(norm, doc, 'normalization inserts nothing');
+  assert.equal(serializeCycles(norm), JSON.stringify(doc));
+
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const file = path.join(repo, '.handoff', 'cycles.json');
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.cyclesStatus, 'ok');
+  const put = await call('PUT', `/api/projects/${id}/cycles`, { body: JSON.stringify({ ...st.cycles, expectedVersion: st.cyclesVersion }), headers: MUT });
+  assert.equal(put.status, 200, JSON.stringify(put.json)?.slice(0, 300));
+  assert.equal(fs.readFileSync(file).length, 262144);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), doc);
+});
+
+test('v2.5 cycles: new repo default is one active 4-week cycle with a backtick-free North Star and Week 1 task', () => {
+  const base = tmp();
+  const { repo } = makeProject(base, studioEnv(base));
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), '# Tasks\n\n## Ship `lib/studio.mjs` **cycles**\n- todo\n');
+  fs.writeFileSync(path.join(repo, 'STATUS.md'), '# A\n\n## 2-Sentence Coffee Brief\nWe ship `v2.5` with **calm** cycles.\n');
+  const { cycles, status, version } = readCyclesWithVersion(repo);
+  assert.deepEqual([status, version], ['missing', 'missing']);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'cycles.json')), false, 'never written on read');
+  const c = cycles.cycles[0];
+  assert.deepEqual([cycles.schemaVersion, cycles.activeCycleId, c.id, c.cycleTitle, c.status, c.endedAt, c.reflection], [2, 'c-1', 'c-1', 'Cycle 1', 'active', null, '']);
+  assert.equal(c.startedAt, localToday());
+  assert.deepEqual(c.weeks.map((w) => [w.id, w.label]), [['w1', 'Week 1'], ['w2', 'Week 2'], ['w3', 'Week 3'], ['w4', 'Week 4']]);
+  assert.deepEqual(c.weeks[0].items, [{ id: 't-1', title: 'Ship lib/studio.mjs cycles', done: false }]);
+  assert.equal(c.northStar, 'We ship v2.5 with calm cycles.');
+  assert.deepEqual(validateCycles(cycles), cycles, 'the default is itself a valid v2 document');
+});
+
+test('v2.5 cycles: validation rejects invalid v2 documents (and the server answers 400)', async () => {
+  const good = v2History();
+  assert.deepEqual(validateCycles(good), good);
+  const noReflection = validateCycles({ ...good, cycles: [{ ...good.cycles[0], reflection: undefined }], activeCycleId: 'c-1' }).cycles[0];
+  assert.equal('reflection' in noReflection, false, 'an omitted optional reflection stays omitted (never inserted)');
+  const cyc = (over) => ({ ...good, cycles: [{ ...good.cycles[1], ...over }], activeCycleId: 'c-2' });
+  const bad = {
+    'cycles: []': { ...good, cycles: [] },
+    'cycles > 24': { ...good, cycles: Array.from({ length: 25 }, (_, i) => ({ ...good.cycles[1], id: `c-${i}` })), activeCycleId: 'c-1' },
+    'duplicate ids': { ...good, cycles: [good.cycles[1], good.cycles[1]] },
+    'dangling activeCycleId': { ...good, activeCycleId: 'c-99' },
+    'missing activeCycleId': { ...good, activeCycleId: undefined },
+    'invalid status': cyc({ status: 'paused' }),
+    'northStar > 300': cyc({ northStar: 'x'.repeat(301) }),
+    'reflection > 500': cyc({ reflection: 'x'.repeat(501) }),
+    'weeks: []': cyc({ weeks: [] }),
+    'weeks > 6': cyc({ weeks: Array.from({ length: 7 }, (_, i) => ({ id: `w${i}`, label: `W${i}`, items: [] })) }),
+    'bad startedAt': cyc({ startedAt: '2026-13-40' }),
+    'bad endedAt': cyc({ endedAt: 'yesterday' }),
+    'missing startedAt': (() => { const d = cyc({}); delete d.cycles[0].startedAt; return d; })(),
+    'missing endedAt': (() => { const d = cyc({}); delete d.cycles[0].endedAt; return d; })(),
+    'empty cycle id': cyc({ id: ' ' }),
+    'wrong schemaVersion': { ...good, schemaVersion: 3 },
+    'cycleTitle too long': cyc({ cycleTitle: 'x'.repeat(121) }),
+  };
+  for (const [label, b] of Object.entries(bad)) assert.equal(validateCycles(b), null, label);
+  assert.equal(isLegacyV1Cycles(good), false);
+  assert.equal(isLegacyV1Cycles({ cycleTitle: 'C', northStar: '', weeks: [] }), true);
+
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  for (const [label, b] of Object.entries(bad)) assert.equal((await call('PUT', `/api/projects/${id}/cycles`, { body: b, headers: MUT })).status, 400, label);
+  assert.equal(fs.existsSync(path.join(repo, '.handoff', 'cycles.json')), false, 'nothing persisted by rejected requests');
+});
+
+// 60 receipts, one per day (newest first), 1 h before each day mark: k = 0..59.
+const NOW_FIXED = Date.parse('2026-12-13T12:00:00Z');
+const dailyRuns = (now, n = 60) => Array.from({ length: n }, (_, k) => ({
+  timestamp: new Date(now - k * 86400000 - 3600000).toISOString(),
+  branch: `feat/b${k % 3}`,
+  verdict: k % 2 === 0 ? 'PASS' : 'NEEDS_HUMAN',
+  rounds: k % 4 === 0 ? 1 : 2,
+  ...(k % 2 === 0 ? { learning: { what: `Win ${Math.floor(k / 4)}` } } : {}),
+}));
+
+test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping buckets from the FULL (> 50) receipt history, distinct branches, deduped wins, honest all-time labels', () => {
+  const runs = dailyRuns(NOW_FIXED);
+  assert.ok(runs.length > 50);
+  const { weekly, monthly } = buildReviews(runs, NOW_FIXED);
+  assert.equal(weekly.length, 8);
+  assert.equal(monthly.length, 6);
+  assert.deepEqual(weekly.map((b) => b.totalRuns), [7, 7, 7, 7, 7, 7, 7, 7], 'each 7-day bucket holds exactly its 7 daily runs');
+  assert.deepEqual(monthly.map((b) => b.totalRuns), [28, 28, 4, 0, 0, 0], 'runs 56–59 land in the third 28-day bucket — the full history is read');
+  assert.deepEqual(weekly.map((b) => b.label), ['Last 7 days', 'Nov 30 – Dec 6', 'Nov 23 – Nov 29', 'Nov 16 – Nov 22', 'Nov 9 – Nov 15', 'Nov 2 – Nov 8', 'Oct 26 – Nov 1', 'Oct 19 – Oct 25']);
+  assert.deepEqual(monthly.map((b) => b.label), ['Last 4 Weeks (28d)', 'Oct 19 – Nov 15', 'Sep 21 – Oct 18', 'Aug 24 – Sep 20', 'Jul 27 – Aug 23', 'Jun 29 – Jul 26']);
+  assert.equal(weekly[0].rangeLabel, 'Dec 7 – Dec 13');
+  assert.equal(monthly[0].rangeLabel, 'Nov 16 – Dec 13');
+  assert.deepEqual(weekly[0], {
+    offset: 0, label: 'Last 7 days', rangeLabel: 'Dec 7 – Dec 13', windowDays: 7, scope: 'window', totalRuns: 7,
+    // Local PASS receipts with no merge proof: 3 branches passed, 0 verified merges (never "shipped").
+    passCount: 4, uniqueBranchesPassed: 3, verifiedMerges: 0, failCount: 3, attempt1PassRate: 29, recentWins: ['Win 0', 'Win 1'],
+  });
+  assert.deepEqual(monthly[0].recentWins, ['Win 0', 'Win 1', 'Win 2', 'Win 3', 'Win 4'], 'deduped, capped at 5, receipt order');
+  assert.equal(monthly[0].uniqueBranchesPassed, 3);
+  assert.equal(monthly[0].verifiedMerges, 0);
+  assert.ok(weekly.every((b) => b.scope === 'window') && monthly.every((b) => b.scope === 'window'));
+  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0, verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+
+  // Half-open (start, end]: a run exactly on a boundary is counted once, in the OLDER bucket; skew only on the newest.
+  const at = (ms, verdict = 'PASS') => ({ timestamp: new Date(ms).toISOString(), verdict, rounds: 1, branch: 'feat/edge' });
+  const edge = buildReviews([at(NOW_FIXED + 30000), at(NOW_FIXED + 120000), at(NOW_FIXED - 7 * 86400000), at(NOW_FIXED - 28 * 86400000)], NOW_FIXED);
+  assert.deepEqual(edge.weekly.slice(0, 5).map((b) => b.totalRuns), [1, 1, 0, 0, 1], 'now+30s → newest; now+2min → nowhere; exact 7d mark → week 2 only');
+  assert.equal(edge.weekly.reduce((n, b) => n + b.totalRuns, 0), 3);
+  assert.deepEqual(edge.monthly.slice(0, 2).map((b) => b.totalRuns), [2, 1], 'the exact 28d mark belongs to the older month only');
+
+  // Honest empty windows: an empty newest week/month shows 0 runs (never all-time substituted into a consecutive
+  // bucket, which would count the same run twice); all-time is its own separate bucket.
+  const later = buildReviews(runs, NOW_FIXED + 400 * 86400000);
+  assert.deepEqual([later.weekly[0].scope, later.weekly[0].label, later.weekly[0].totalRuns], ['window', 'Last 7 days', 0]);
+  assert.deepEqual([later.monthly[0].scope, later.monthly[0].label, later.monthly[0].totalRuns], ['window', 'Last 4 Weeks (28d)', 0]);
+  assert.ok(later.weekly.every((b) => b.scope === 'window' && b.totalRuns === 0));
+  assert.deepEqual([later.allTime.scope, later.allTime.label, later.allTime.totalRuns, later.allTime.passCount], ['all_time', 'All time', 60, 30]);
+  // The audit's case: one run 8 days ago lands in exactly ONE consecutive bucket.
+  const eight = buildReviews([at(NOW_FIXED - 8 * 86400000)], NOW_FIXED);
+  assert.deepEqual(eight.weekly.slice(0, 3).map((b) => b.totalRuns), [0, 1, 0]);
+  // Calendar alignment (audit 5.5): at noon Dec 14 a receipt 167 h old falls on Dec 7, so it belongs to the bucket whose
+  // printed range includes Dec 7 — never to a "Dec 8 – Dec 14" week.
+  const noon14 = Date.parse('2026-12-14T12:00:00Z');
+  const r167 = buildReviews([at(noon14 - 167 * 3600000)], noon14);
+  assert.equal(r167.weekly[0].rangeLabel, 'Dec 8 – Dec 14');
+  assert.deepEqual(r167.weekly.slice(0, 2).map((b) => [b.rangeLabel, b.totalRuns]), [['Dec 8 – Dec 14', 0], ['Dec 1 – Dec 7', 1]]);
+  // weeklyReview counts the same window as weekly[0] (no boundary disagreement).
+  const boundary = [at(NOW_FIXED - 1000), at(NOW_FIXED - 7 * 86400000)];
+  assert.equal(weeklyReview(boundary, NOW_FIXED).totalRuns, buildReviews(boundary, NOW_FIXED).weekly[0].totalRuns);
+
+  // verifiedMerges needs PROOF: a PASS whose commit reached base, or a MERGED PR merged after the run.
+  const mk = (branch, extra = {}) => ({ timestamp: new Date(NOW_FIXED - 3600000).toISOString(), verdict: 'PASS', rounds: 1, branch, ...extra });
+  const proofRuns = [mk('feat/on-main', { commit_sha: 'a'.repeat(40) }), mk('feat/pr-merged'), mk('feat/local-only', { commit_sha: 'c'.repeat(40) })];
+  const proof = buildReviews(proofRuns, NOW_FIXED, {
+    git: { baseCommits: new Set(['a'.repeat(40)]) },
+    github: { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/pr-merged', state: 'MERGED', mergedAt: new Date(NOW_FIXED - 60000).toISOString() }] },
+  });
+  assert.deepEqual([proof.weekly[0].uniqueBranchesPassed, proof.weekly[0].verifiedMerges, proof.allTime.verifiedMerges], [3, 2, 2]);
+
+  // byCycle: each dated cycle's own window; an undated legacy cycle gets null (never invented numbers).
+  const cyc = buildReviews(runs, NOW_FIXED, { cycles: { cycles: [
+    { id: 'c-1', cycleTitle: 'C1', startedAt: '2026-12-01', endedAt: '2026-12-07' },
+    { id: 'c-2', cycleTitle: 'C2', startedAt: '2026-11-16', endedAt: null },
+    { id: 'c-3', cycleTitle: 'Legacy', startedAt: null, endedAt: null },
+  ] } });
+  assert.deepEqual([cyc.byCycle['c-1'].totalRuns, cyc.byCycle['c-1'].rangeLabel, cyc.byCycle['c-1'].scope], [7, 'Dec 1 – Dec 7', 'cycle']);
+  assert.deepEqual([cyc.byCycle['c-2'].totalRuns, cyc.byCycle['c-2'].rangeLabel], [28, 'Nov 16 – Dec 13']);
+  assert.equal(cyc.byCycle['c-3'], null);
+  const empty = buildReviews([], NOW_FIXED);
+  assert.deepEqual([empty.weekly[0].scope, empty.weekly[0].totalRuns, empty.weekly[0].attempt1PassRate, empty.monthly[0].label], ['window', 0, null, 'Last 4 Weeks (28d)']);
+
+  // weeklyReview keeps its exact shape and now dedupes wins too.
+  const dup = [at(NOW_FIXED - 1000), at(NOW_FIXED - 2000), at(NOW_FIXED - 3000)].map((r, i) => ({ ...r, learning: { what: i < 2 ? 'Same win' : 'Other win' } }));
+  assert.deepEqual(weeklyReview(dup, NOW_FIXED), { windowDays: 7, scope: 'last_7_days', totalRuns: 3, passCount: 3, failCount: 0, attempt1PassRate: 100, recentWins: ['Same win', 'Other win'] });
+});
+
+test('v2.5 state: reviews come from the full receipt log, not the 50 runs sent for the cards', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const runs = dailyRuns(Date.now(), 60).reverse(); // runs.jsonl is oldest first
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.equal(st.runs.length, 50, 'cards still get the MAX_RUNS slice');
+  assert.equal(st.reviews.monthly.reduce((n, b) => n + b.totalRuns, 0), 60, 'all 60 receipts are counted, each exactly once');
+  assert.equal(st.reviews.weekly.reduce((n, b) => n + b.totalRuns, 0), 56);
+  assert.equal(st.weeklyReview.windowDays, 7);
+});
+
+test('v2.5 UI (real script): multi-cycle manager — title edit, + New Cycle (4 weeks, archives prior), Prev/select/Next, archive + Make Active, reflection, outcome controls, + Add Week capped at 4', async () => {
+  const puts = [];
+  let saved = v2Doc({ cycleTitle: 'Legacy 3', northStar: 'Carry **this** star', weeks: [
+    { id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'One', done: false }] }, { id: 'w2', label: 'Week 2', items: [] }, { id: 'w3', label: 'Week 3', items: [] }] });
+  let ver = 1;
+  const reviews = buildReviews(dailyRuns(NOW_FIXED), NOW_FIXED);
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { cycles: structuredClone(saved), cyclesVersion: `v${ver}`, reviews })),
+    // p2 shares cycle ids with p1 (c-1, c-2) but its active cycle is c-2: a missing reset would keep showing c-1.
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2', { cycles: {
+      schemaVersion: 2, activeCycleId: 'c-2', cycles: [
+        { id: 'c-1', cycleTitle: 'P2 old cycle', northStar: 'P2 star', status: 'archived', startedAt: '2026-11-01', endedAt: '2026-11-28', reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+        { id: 'c-2', cycleTitle: 'P2 current cycle', northStar: 'P2 star', status: 'active', startedAt: '2026-11-29', endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+      ] } })),
+  });
+  const ui = await bootUi(async (url, opts = {}) => {
+    if (opts.method === 'PUT' && url === '/api/projects/p1/cycles') {
+      const body = JSON.parse(opts.body);
+      puts.push(body);
+      assert.equal(body.expectedVersion, `v${ver}`, 'every save carries the last confirmed version');
+      const { expectedVersion, ...doc } = body;
+      saved = doc;
+      ver++;
+      return jsonRes(200, { ok: true, cycles: structuredClone(doc), cyclesVersion: `v${ver}`, cyclesStatus: 'ok' });
+    }
+    return fx.impl(url, opts);
+  }, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  app.goTab('cycles');
+  const byLabel = (l) => canvas.find((n) => n.getAttribute('aria-label') === l);
+  const btn = (t) => canvas.byText('button', t);
+  const last = () => puts.at(-1);
+  const weeksShown = () => canvas.findAll((n) => n.classList.contains('week')).length;
+  assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, 'Cycles & Weeks');
+  assert.equal(weeksShown(), 3);
+  assert.equal(byLabel('Cycle title').value, 'Legacy 3');
+  assert.equal(byLabel('Previous cycle').disabled, true);
+  assert.equal(byLabel('Next cycle').disabled, true);
+
+  // Title edit (an empty title is refused with a toast, nothing saved).
+  byLabel('Cycle title').value = '   ';
+  byLabel('Cycle title').dispatch('change');
+  assert.equal(puts.length, 0);
+  assert.match(ui.toastEl.textContent, /A cycle needs a title/);
+  byLabel('Cycle title').value = '  Renamed cycle ';
+  byLabel('Cycle title').dispatch('change');
+  await ui.settle();
+  assert.equal(last().cycles[0].cycleTitle, 'Renamed cycle');
+
+  // + Add Week tops a migrated 3-week cycle up to 4 — and then disappears (never a 5th week from the UI).
+  btn('+ Add Week').click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks.map((w) => [w.id, w.label]), [['w1', 'Week 1'], ['w2', 'Week 2'], ['w3', 'Week 3'], ['w4', 'Week 4']]);
+  assert.equal(weeksShown(), 4);
+  assert.equal(btn('+ Add Week') ?? null, null, 'capped at 4 weeks');
+
+  // Outcome controls on the viewed cycle: add, check, roll, pull, delete.
+  const input = canvas.find((n) => n.id === 'add-w1');
+  input.value = 'Fresh outcome';
+  input.parent.dispatch('submit');
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[0].items.map((i) => i.title), ['One', 'Fresh outcome']);
+  byLabel('Done: Fresh outcome').dispatch('change');
+  await ui.settle();
+  assert.equal(last().cycles[0].weeks[0].items[1].done, true);
+  canvas.findAll((n) => n.tagName === 'BUTTON' && n.getAttribute('title') === 'Roll to Week 2')[1].click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[1].items.map((i) => i.title), ['Fresh outcome']);
+  canvas.find((n) => n.tagName === 'BUTTON' && n.getAttribute('title') === 'Pull forward to Week 1').click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[0].items.map((i) => i.title), ['One', 'Fresh outcome']);
+  byLabel('Delete Fresh outcome').click();
+  await ui.settle();
+  assert.deepEqual(last().cycles[0].weeks[0].items.map((i) => i.title), ['One']);
+
+  // Reflection note persists on the viewed cycle across a refresh.
+  byLabel('Cycle reflection').value = '  Shipped well; tighten briefs next. ';
+  byLabel('Cycle reflection').dispatch('change');
+  await ui.settle();
+  assert.equal(last().cycles[0].reflection, 'Shipped well; tighten briefs next.');
+  assert.equal(byLabel('Cycle reflection').getAttribute('maxlength'), '500');
+  await app.refresh();
+  assert.equal(byLabel('Cycle reflection').value, 'Shipped well; tighten briefs next.');
+
+  // + New Cycle: a fresh 4-week active cycle, the prior one archived today, North Star carried over (plain).
+  btn('+ New Cycle').click();
+  await ui.settle();
+  const today = localToday();
+  assert.equal(last().cycles.length, 2);
+  assert.deepEqual([last().cycles[0].status, last().cycles[0].endedAt, last().cycles[0].reflection], ['archived', today, 'Shipped well; tighten briefs next.']);
+  const fresh = last().cycles[1];
+  assert.deepEqual([fresh.id, fresh.cycleTitle, fresh.status, fresh.startedAt, fresh.endedAt, fresh.reflection, fresh.northStar], ['c-2', 'Cycle 2', 'active', today, null, '', 'Carry this star']);
+  assert.deepEqual(fresh.weeks, [1, 2, 3, 4].map((n) => ({ id: `w${n}`, label: `Week ${n}`, items: [] })));
+  assert.deepEqual([last().activeCycleId, app.S.viewCycleId], ['c-2', 'c-2']);
+  assert.equal(validateCycles(last()) !== null, true, 'the UI only ever sends a valid v2 document');
+  assert.equal(byLabel('Cycle title').value, 'Cycle 2');
+  assert.equal(weeksShown(), 4);
+  const options = byLabel('Select cycle').findAll((n) => n.tagName === 'OPTION').map((o) => o.textContent);
+  assert.deepEqual(options, ['Renamed cycle (Archived)', `Cycle 2 · ${today}`]);
+
+  // Navigation: < Prev, Next >, and the <select>.
+  byLabel('Previous cycle').click();
+  assert.equal(app.S.viewCycleId, 'c-1');
+  assert.equal(byLabel('Cycle title').value, 'Renamed cycle');
+  assert.ok(canvas.find((n) => n.classList.contains('badge') && n.textContent === 'Archived'));
+  assert.equal(canvas.find((n) => n.classList.contains('badge') && n.textContent === 'This Week') ?? null, null, 'an archived cycle has no "This Week"');
+  assert.equal(byLabel('Previous cycle').disabled, true);
+  byLabel('Next cycle').click();
+  assert.equal(app.S.viewCycleId, 'c-2');
+  byLabel('Select cycle').value = 'c-1';
+  byLabel('Select cycle').dispatch('change');
+  assert.equal(app.S.viewCycleId, 'c-1');
+  assert.equal(puts.length, 9, 'browsing cycles never saves');
+
+  // Make Active on the archived cycle: it becomes the one active cycle, the other is archived.
+  btn('Make Active').click();
+  await ui.settle();
+  assert.deepEqual([last().activeCycleId, last().cycles[0].status, last().cycles[0].endedAt, last().cycles[1].status, last().cycles[1].endedAt], ['c-1', 'active', null, 'archived', today]);
+  // Archive Cycle: archived today, activeCycleId still points at a real cycle.
+  btn('Archive Cycle').click();
+  await ui.settle();
+  assert.deepEqual([last().cycles[0].status, last().cycles[0].endedAt], ['archived', today]);
+  assert.ok(last().cycles.some((c) => c.id === last().activeCycleId));
+  assert.ok(validateCycles(last()));
+
+  // Hard cap: 24 cycles → a clear toast and no save.
+  const before = puts.length;
+  app.S.state.cycles = { schemaVersion: 2, activeCycleId: 'c-1', cycles: Array.from({ length: 24 }, (_, i) => ({ ...fresh, id: `c-${i + 1}`, status: i ? 'archived' : 'active' })) };
+  app.renderCanvas();
+  assert.equal(btn('+ New Cycle').getAttribute('aria-disabled'), 'true');
+  btn('+ New Cycle').click();
+  await ui.settle();
+  assert.equal(puts.length, before);
+  assert.match(ui.toastEl.textContent, /Cycle limit reached/);
+
+  // Project switch resets the viewed cycle to the destination project's own active cycle (ids overlap across projects).
+  app.S.viewCycleId = 'c-1';
+  await app.selectProject('p2');
+  app.goTab('cycles');
+  assert.equal(app.S.viewCycleId, 'c-2', 'p2 shows its own active cycle, not the c-1 viewed in p1');
+  assert.equal(byLabel('Cycle title').value, 'P2 current cycle');
+  assert.equal(byLabel('Select cycle').value, 'c-2');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next > navigation across refreshes and project switches', async () => {
+  const reviews = buildReviews(dailyRuns(NOW_FIXED), NOW_FIXED);
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { reviews, cycles: v2Doc({ cycleTitle: 'C', northStar: 'N', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'A', done: true }, { id: 'b', title: 'B', done: false }] }] }) })),
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2', { reviews })),
+  });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  app.goTab('cycles');
+  const byLabel = (l) => canvas.find((n) => n.getAttribute('aria-label') === l);
+  const mode = (m) => canvas.find((n) => n.dataset['review-mode'] === m);
+  const heading = () => canvas.findAll((n) => n.tagName === 'STRONG').map((n) => n.textContent).find((t) => /Review$/.test(t));
+  const metricKeys = () => canvas.findAll((n) => n.classList.contains('metric')).map((m) => m.children[0].textContent);
+
+  assert.equal(heading(), 'Weekly Review');
+  assert.match(canvas.textContent, /Auto-Built from Receipts/);
+  assert.equal(mode('weekly').getAttribute('aria-pressed'), 'true');
+  assert.match(canvas.textContent, /Last 7 days · 7 runs/);
+  assert.equal(byLabel('Newer period').disabled, true, 'Next > is disabled on the newest period');
+  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Unsuccessful runs']);
+  // Independent expectation: 3 distinct branches passed review, but none has merge proof — nothing is called "shipped".
+  assert.match(canvas.textContent, /3 branches passed/);
+  assert.doesNotMatch(canvas.textContent, /verified merge/);
+  const unsuccessful = canvas.findAll((n) => n.classList.contains('metric')).find((m) => m.children[0].textContent === 'Unsuccessful runs');
+  assert.ok(unsuccessful.classList.contains('info') && !unsuccessful.classList.contains('warn'), 'unsuccessful runs are a calm neutral figure, never a yellow alarm');
+  assert.doesNotMatch(canvas.textContent, /Needs Attention/);
+  assert.match(canvas.textContent, /Recorded improvements/);
+  assert.doesNotMatch(canvas.textContent, /shipped/i);
+  assert.match(canvas.textContent, /Win 0/);
+
+  byLabel('Older period').click();
+  assert.equal(app.S.reviewOffset, 1);
+  assert.match(canvas.textContent, /Nov 30 – Dec 6 · 7 runs/);
+  assert.equal(byLabel('Newer period').disabled, false);
+  for (let i = 0; i < 6; i++) byLabel('Older period').click();
+  assert.equal(app.S.reviewOffset, 7);
+  assert.equal(byLabel('Older period').disabled, true, '< Prev is disabled on the oldest bucket');
+  assert.match(canvas.textContent, /Oct 19 – Oct 25 · 7 runs/);
+
+  mode('monthly').click();
+  assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['monthly', 0], 'switching mode returns to the newest period');
+  assert.equal(heading(), 'Monthly Review');
+  assert.match(canvas.textContent, /Last 4 Weeks \(28d\) · 28 runs/);
+  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Unsuccessful runs'], 'cycle outcomes never mix into a 28-day receipt window');
+  byLabel('Older period').click();
+  byLabel('Older period').click();
+  assert.match(canvas.textContent, /Sep 21 – Oct 18 · 4 runs/);
+
+  // A refresh keeps the selected mode + period.
+  await app.refresh();
+  assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['monthly', 2]);
+  assert.match(canvas.textContent, /Sep 21 – Oct 18 · 4 runs/);
+  byLabel('Newer period').click();
+  assert.equal(app.S.reviewOffset, 1);
+
+  // Selected Cycle: an undated (legacy) cycle gets an honest message, never invented figures; no < Prev / Next >.
+  mode('cycle').click();
+  assert.equal(heading(), 'Cycle Review');
+  assert.match(canvas.textContent, /Cycle has no dates yet/);
+  assert.deepEqual(metricKeys(), []);
+  assert.equal(byLabel('Older period'), null);
+  // All time: the full-history bucket.
+  mode('all').click();
+  assert.equal(heading(), 'All-Time Review');
+  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Unsuccessful runs']);
+  assert.match(canvas.textContent, new RegExp('All time · .* · ' + reviews.allTime.totalRuns + ' runs'));
+  for (const [m, label] of [['weekly', 'Last 7 days'], ['monthly', 'Last 28 days'], ['cycle', 'Selected Cycle'], ['all', 'All time']]) assert.equal(mode(m).textContent, label);
+
+  // A project switch resets to Weekly, newest period.
+  await app.selectProject('p2');
+  assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['weekly', 0]);
+  assert.equal(heading(), 'Weekly Review');
+  mode('weekly').click();
+  assert.equal(app.S.reviewOffset, 0);
+  assert.deepEqual(ui.errors, []);
+});
+
+// ───────── PR #55 Brick A: truthful full-history Board, GitHub reconciliation, queue crew parity, scoped Stop ─────────
+const commitOn = (repo, env, branch, iso, file) => {
+  const g = gitIn(repo, env);
+  g(['checkout', '-q', '-B', branch, 'main']);
+  fs.writeFileSync(path.join(repo, file), `${branch}\n`);
+  g(['add', '-A']);
+  const r = spawnSync('git', ['commit', '-q', '-m', `work on ${branch}`], { cwd: repo, encoding: 'utf8', env: { ...env, GIT_COMMITTER_DATE: iso, GIT_AUTHOR_DATE: iso } });
+  assert.equal(r.status, 0, r.stderr);
+  const sha = g(['rev-parse', 'HEAD']);
+  g(['checkout', '-q', 'main']);
+  return sha;
+};
+
+test('[S1] an unresolved branch beyond receipt #50 stays Active on the Board and in BOTH project summaries', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['branch', '-q', 'feat/old-failure', 'main']);
+  g(['checkout', '-q', 'feat/old-failure']);
+  g(['commit', '-q', '--allow-empty', '-m', 'unfinished']);
+  g(['checkout', '-q', 'main']);
+  // Oldest receipt: an unresolved failure on a branch that still exists. Then 60 newer PASS receipts on other,
+  // long-gone branches — the failure is receipt #61 counting from the newest.
+  const runs = [{ timestamp: hoursAgo(100), branch: 'feat/old-failure', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Old failure' }];
+  for (let i = 0; i < 60; i++) runs.push({ timestamp: hoursAgo(90 - i), branch: `feat/gone-${i}`, verdict: 'PASS', rounds: 1, max_rounds: 2, title: `Gone ${i}` });
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.runs.length, 50, 'cards slice unchanged');
+  assert.ok(!st.runs.some((r) => r.branch === 'feat/old-failure'), 'the failure is outside the 50-run slice');
+  assert.deepEqual(st.activeRuns.map((r) => [r.branch, r.board.status]), [['feat/old-failure', 'needs_eye']]);
+  assert.equal(st.historyRuns.length, 50, 'history is capped for display');
+  assert.deepEqual({ ...st.boardSummary }, { activeCount: 1, needsEyeCount: 1, readyCount: 0, openPrCount: 0, historyCount: 60 });
+  assert.deepEqual([st.project.activeCount, st.project.needsEyeCount], [1, 1]);
+  const list = (await call('GET', '/api/projects')).json.projects.find((p) => p.id === id);
+  assert.deepEqual([list.activeCount, list.needsEyeCount, list.readyCount, list.openPrCount, list.runningJobId, list.runningMode], [1, 1, 0, 0, null, null]);
+
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.ok(ui.canvas.byText('button', 'Active (1)'), ui.canvas.visibleText(false));
+  assert.match(ui.canvas.visibleText(false), /Old failure/);
+  assert.ok(ui.canvas.byText('button', 'History & Archive (60)'));
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1-03] a failed and a parked (queue-stashed) branch stay Active after main advances; a local PASS with no merged commit is never a merge', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['branch', '-q', 'feat/failed', 'main']);
+  g(['branch', '-q', 'feat/local-pass', 'main']);
+  g(['checkout', '-q', '-b', 'feat/parked']);
+  fs.writeFileSync(path.join(repo, 'wip.txt'), 'parked\n');
+  g(['stash', 'push', '-u', '-q', '-m', 'project000-queue:feat/parked:run-1']);
+  g(['checkout', '-q', 'main']);
+  const runs = [
+    { timestamp: hoursAgo(5), branch: 'feat/failed', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Failed task' },
+    { timestamp: hoursAgo(4), branch: 'feat/parked', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Parked task' },
+    { timestamp: hoursAgo(3), branch: 'feat/local-pass', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Local pass', commit_sha: null },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  // Another task merges: every branch above is now a strict ancestor of main ("merged" only vacuously).
+  commitOn(repo, env, 'feat/other', hoursAgo(2), 'other.txt');
+  g(['merge', '-q', '--no-ff', 'feat/other', '-m', 'Merge feat/other']);
+  g(['branch', '-q', '-D', 'feat/other']);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.deepEqual([...st.git.mergedBranches].sort(), ['feat/failed', 'feat/local-pass', 'feat/parked']);
+  assert.deepEqual(st.git.atBaseBranches, [], 'main advanced past all of them');
+  assert.deepEqual(st.git.stashedBranches, ['feat/parked']);
+  const status = Object.fromEntries(st.activeRuns.map((r) => [r.branch, r.board.status]));
+  assert.deepEqual(status, { 'feat/failed': 'needs_eye', 'feat/parked': 'parked', 'feat/local-pass': 'passed_local' });
+  assert.equal(st.activeRuns.find((r) => r.branch === 'feat/local-pass').board.verifiedMerge, false);
+  assert.equal(st.reviews.weekly[0].verifiedMerges, 0);
+  assert.equal(st.boardSummary.needsEyeCount, 2);
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  const text = ui.canvas.visibleText(false);
+  assert.match(text, /Work Parked · Review Needed/);
+  assert.doesNotMatch(text, /Shipped|Merged into/);
+  assert.equal(g(['status', '--porcelain']), '');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1] GitHub PRs: open PRs found past 40 closed ones, an older MERGED PR never closes a newer failure, code vs title-only edits, merged-after-run is verified', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const bare = path.join(base, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  g(['remote', 'add', 'origin', bare]);
+  const ghDir = path.join(base, 'gh-data');
+  fs.mkdirSync(ghDir);
+  // Every gh command is slow while `delay` says so — the PR lists AND Doctor's `gh --version` / `gh auth status`.
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-prs', `const fs = require('node:fs');
+const dir = ${JSON.stringify(ghDir)};
+const delay = fs.existsSync(dir + '/delay') ? Number(fs.readFileSync(dir + '/delay', 'utf8')) : 0;
+if (args[0] !== 'pr') {
+  setTimeout(() => { console.log('gh version 9.9.9-fake'); process.exit(0); }, delay);
+} else {
+  const state = args[args.indexOf('--state') + 1];
+  fs.appendFileSync(dir + '/calls.log', state + '\\n');
+  setTimeout(() => process.stdout.write(fs.readFileSync(dir + '/' + state + '.json', 'utf8')), delay);
+}`);
+  const titledSha = commitOn(repo, env, 'feat/titled', hoursAgo(5), 'titled.txt');
+  const pushedSha = commitOn(repo, env, 'feat/pushed', hoursAgo(5), 'pushed.txt');
+  commitOn(repo, env, 'feat/reused', hoursAgo(6), 'reused.txt');
+  const runs = [
+    { timestamp: hoursAgo(6), branch: 'feat/merged-later', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Merged on GitHub later', pr_url: 'https://github.com/example/repo/pull/60' },
+    { timestamp: hoursAgo(5), branch: 'feat/reused', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, title: 'Newer failure on a reused branch' },
+    { timestamp: hoursAgo(4), branch: 'feat/titled', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Title edited only', pr_url: 'https://github.com/example/repo/pull/61', commit_sha: titledSha },
+    { timestamp: hoursAgo(4), branch: 'feat/pushed', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'New commits pushed', pr_url: 'https://github.com/example/repo/pull/62', commit_sha: pushedSha },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const pr = (number, headRefName, extra) => ({ number, headRefName, title: `PR ${number}`, url: `https://github.com/example/repo/pull/${number}`, ...extra });
+  const open = [
+    pr(61, 'feat/titled', { state: 'OPEN', isDraft: false, headRefOid: titledSha, updatedAt: hoursAgo(1) }),
+    pr(62, 'feat/pushed', { state: 'OPEN', isDraft: false, headRefOid: 'f'.repeat(40), updatedAt: hoursAgo(1) }),
+    pr(99, 'feat/no-receipt', { state: 'OPEN', isDraft: true, headRefOid: 'e'.repeat(40), updatedAt: hoursAgo(2) }),
+  ];
+  const closed = [
+    ...Array.from({ length: 40 }, (_, i) => pr(i + 1, `feat/old-${i}`, { state: 'MERGED', headRefOid: 'a'.repeat(40), mergedAt: hoursAgo(50 + i), updatedAt: hoursAgo(50 + i) })),
+    pr(50, 'feat/reused', { state: 'MERGED', headRefOid: 'b'.repeat(40), mergedAt: hoursAgo(10), updatedAt: hoursAgo(10) }),
+    pr(60, 'feat/merged-later', { state: 'MERGED', headRefOid: 'c'.repeat(40), mergedAt: hoursAgo(3), updatedAt: hoursAgo(3) }),
+  ];
+  fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify(open));
+  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify(closed));
+  fs.writeFileSync(path.join(ghDir, 'delay'), '2500'); // a slow gh must never block startup
+
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  let t0 = Date.now();
+  const list = (await call('GET', '/api/projects')).json.projects.find((p) => p.id === id);
+  assert.ok(Date.now() - t0 < 2000, `GET /api/projects returned in ${Date.now() - t0} ms while gh sleeps 2.5 s`);
+  assert.equal(list.githubStatus, 'loading');
+  t0 = Date.now();
+  const cold = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.ok(Date.now() - t0 < 2000, `cold GET /state returned in ${Date.now() - t0} ms while every gh command (incl. Doctor's auth probe) sleeps 2.5 s`);
+  assert.equal(cold.github.status, 'loading', 'cold state answered before gh finished (never awaited)');
+  assert.equal(cold.doctor.checks.find((c) => c.id === 'gh').pending, true, "Doctor's gh probe runs in the background too");
+  assert.deepEqual(cold.activeRuns.map((r) => r.branch).sort(), ['feat/pushed', 'feat/reused', 'feat/titled'], 'without GitHub: local evidence only');
+
+  fs.writeFileSync(path.join(ghDir, 'delay'), '0');
+  const st = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
+  assert.equal(st.github.status, 'ok', JSON.stringify(st.github.error));
+  assert.equal(st.github.openPrs.length, 3);
+  const by = Object.fromEntries([...st.activeRuns, ...st.historyRuns].map((r) => [r.branch, r]));
+  assert.equal(by['feat/no-receipt'].board.status, 'pr_draft', 'an open PR with no receipt is live work (found despite 40+ closed PRs)');
+  assert.equal(by['feat/no-receipt'].board.kind, 'pr');
+  assert.deepEqual([by['feat/reused'].board.mode, by['feat/reused'].board.status, by['feat/reused'].board.verifiedMerge], ['active', 'needs_eye', false], 'older MERGED PR never closes a newer failure');
+  assert.deepEqual([by['feat/titled'].board.status, by['feat/titled'].board.codeUpdatedSinceRun, by['feat/titled'].board.metadataUpdatedSinceRun], ['ready', false, true]);
+  assert.deepEqual([by['feat/pushed'].board.status, by['feat/pushed'].board.codeUpdatedSinceRun], ['changes_since_review', true]);
+  assert.deepEqual([by['feat/merged-later'].board.mode, by['feat/merged-later'].board.closedReason, by['feat/merged-later'].board.verifiedMerge], ['closed', 'merged', true]);
+  assert.deepEqual({ ...st.boardSummary }, { activeCount: 4, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 1 });
+  const calls = () => fs.readFileSync(path.join(ghDir, 'calls.log'), 'utf8').trim().split('\n');
+  assert.deepEqual([...new Set(calls())].sort(), ['closed', 'open'], 'open and closed PRs are separate queries');
+
+  // Cached for 60 s: a new PR is not seen until a forced refresh (?refresh=1, which the Refresh button sends).
+  const n = calls().length;
+  fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify([...open, pr(100, 'feat/brand-new', { state: 'OPEN', isDraft: false, headRefOid: 'd'.repeat(40), updatedAt: hoursAgo(0) })]));
+  const cached = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
+  assert.equal(cached.github.openPrs.length, 3);
+  assert.equal(calls().length, n, 'no gh call inside the cache window');
+  const fresh = (await call('GET', `/api/projects/${id}/state?refresh=1&awaitGh=1`)).json;
+  assert.equal(fresh.github.openPrs.length, 4);
+  assert.ok(fresh.activeRuns.some((r) => r.branch === 'feat/brand-new' && r.board.status === 'pr_open'));
+
+  // UI: a title-only PR edit is never presented as new code.
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state?.github?.status === 'ok', 'gh state');
+  const text = ui.canvas.visibleText(false);
+  assert.match(text, /PR details edited since the run \(no new code\)/);
+  // New commits pushed to an open PR after the run: calm "Updated Since Last Run", with the real PR number.
+  assert.match(text, /PR #62 Open · Updated Since Last Run/);
+  assert.match(text, /PR #61 Ready for Decision/);
+  assert.match(text, /PR #99 Draft/);
+  assert.doesNotMatch(text, /Changes Since Review/);
+  const metricOf = (label) => ui.canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
+  assert.match(metricOf('Open PRs / Ready'), /^Open PRs \/ Ready4 \/ 1/);
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye1', 'only the reused-branch failure needs the founder');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1-06] crewByGear: Gear 1 reads builder.md; Gears 2/3 resolve ONLY the selected 5-brief batch with the queue rules; queue parity warnings', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const q = path.join(repo, '.handoff', 'queue');
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/single\nmodel_build: fable\nmodel_review: gpt-6.2-astra\n---\n# Single\n');
+  fs.writeFileSync(path.join(q, '01-first.md'), '---\nbranch: feat/first-thing\nmodel_build: sonnet\n---\n# First Thing\n');
+  for (const n of ['03', '04', '05']) fs.writeFileSync(path.join(q, `${n}-x.md`), `# Brief ${n}\n`);
+  fs.writeFileSync(path.join(q, '06-beyond.md'), '---\nmodel_review: never-used\n---\n# Beyond the batch\n');
+  fs.writeFileSync(path.join(q, '.hidden.md'), '---\nmodel_build: hidden-model\n---\n# Hidden\n');
+  fs.writeFileSync(path.join(base, 'outside.md'), '# Outside\n');
+  fs.symlinkSync(path.join(base, 'outside.md'), path.join(q, '07-link.md'));
+  fs.writeFileSync(path.join(q, '08-bad.md'), '---\nthis line has no colon\n---\n# Bad\n');
+  fs.writeFileSync(path.join(repo, '.handoff', 'queue-last.md'), '# Morning Coffee Digest\n\n- **Queue ID:** `q-77`\n- **Finished:** 2026-12-13T23:42:00.000Z\n- **Counts:** PASS 4 · FAIL/NEEDS_HUMAN 1 · SKIPPED 0 · remaining unqueued 3\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  assert.deepEqual([st.crewByGear.single.builderSlug, st.crewByGear.single.builderSource, st.crewByGear.single.reviewerSlug], ['fable', 'brief', 'gpt-6.2-astra']);
+  const qc = st.crewByGear.queue;
+  assert.deepEqual(qc.items.map((i) => i.file), ['01-first.md', '02-second.md', '03-x.md', '04-x.md', '05-x.md'], 'first 5 eligible, never the hidden file');
+  assert.deepEqual(qc.items.map((i) => `${i.builderSlug}:${i.builderSource}`), ['sonnet:brief', 'build-model-x:env', 'build-model-x:env', 'build-model-x:env', 'build-model-x:env']);
+  assert.deepEqual([qc.mixed, qc.builderLabel, qc.reviewerSlug, qc.reviewerSource, qc.batchSize, qc.maxItems], [true, 'Varies per brief', 'review-model-y', 'env', 5, 5]);
+  assert.ok(!qc.items.some((i) => i.reviewerSlug === 'never-used' || i.builderSlug === 'hidden-model' || i.builderSlug === 'fable'), 'builder.md and out-of-batch briefs never leak into Gear 2/3');
+  assert.deepEqual(st.crewByGear.mission, qc);
+  assert.ok(st.queue.warnings.some((w) => /^07-link\.md: symlinked brief — the queue will refuse to start$/.test(w)), JSON.stringify(st.queue.warnings));
+  assert.ok(st.queue.warnings.some((w) => /^08-bad\.md: .*the queue preflight will fail$/.test(w)));
+  assert.ok(!st.queue.pending.some((p) => p.file.startsWith('.') || p.file === '07-link.md'));
+  assert.deepEqual({ ...st.queue.lastDigestMeta }, { finishedAt: '2026-12-13T23:42:00.000Z', queueId: 'q-77', mode: 'queue', remainingUnqueued: 3 });
+  assert.equal(parseDigestMeta('- **Mode:** linked mission (`feat/m`)\n').mode, 'mission');
+
+  // Inspector shows the crew of the SELECTED gear.
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.match(ui.$('insp').visibleText(false), /Claude Code · Claude Fable 5\.2 · brief/);
+  ui.canvas.find((n) => n.tagName === 'BUTTON' && n.classList.contains('gear') && n.textContent.startsWith('Gear 2')).click();
+  assert.match(ui.$('insp').visibleText(false), /Claude Code · Varies per brief/);
+  assert.match(ui.$('insp').visibleText(false), /Codex · review-model-y · env/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('job-scoped Stop: a mismatched jobId is a 409 that stops nothing; the matching jobId stops it. Gear 1 carries expectedBriefSha256 and fails closed on an edited brief', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const pidFile = path.join(base, 'builder.pid');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(143));
+setTimeout(() => {}, 60000);`);
+  const briefFile = path.join(repo, '.handoff', 'builder.md');
+  fs.writeFileSync(briefFile, '---\nbranch: feat/scoped-stop\n---\n# Scoped Stop\nWait.\n');
+  const shown = crypto.createHash('sha256').update(fs.readFileSync(briefFile)).digest('hex');
+  const plan = buildLaunchArgv(repo, { mode: 'single', branch: 'feat/x', expectedBriefSha256: shown.toUpperCase() }, { branchError: () => null });
+  assert.deepEqual(plan.argv.slice(plan.argv.indexOf('--expected-brief-sha256'), plan.argv.indexOf('--expected-brief-sha256') + 2), ['--expected-brief-sha256', shown]);
+  assert.match(buildLaunchArgv(repo, { mode: 'single', branch: 'feat/x', expectedBriefSha256: 'nope' }, { branchError: () => null }).error, /expectedBriefSha256 must be a 64-character hex/);
+
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.builderBriefSha256, shown);
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/scoped-stop', expectedBriefSha256: shown }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  const jobId = started.json.job.jobId;
+  const ready = Date.now() + 15000;
+  while (Date.now() < ready && !fs.existsSync(pidFile)) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(fs.existsSync(pidFile), 'the matching fingerprint let the Builder start');
+  const wrong = await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: 'not-this-job' }, headers: MUT });
+  assert.equal(wrong.status, 409);
+  assert.match(wrong.json.error, /a different job is running now — nothing was stopped/);
+  assert.equal((await call('GET', `/api/projects/${id}/job`)).json.job.status, 'running');
+  assert.equal((await call('GET', `/api/projects/${id}/job`)).json.job.cancelled, false);
+  assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: 42 }, headers: MUT })).status, 400);
+  const right = await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId }, headers: MUT });
+  assert.equal(right.status, 200);
+  let job = right.json.job;
+  const gone = Date.now() + 15000;
+  while (Date.now() < gone && job.status === 'running') {
+    await new Promise((r) => setTimeout(r, 50));
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  assert.notEqual(job.status, 'running');
+  assert.equal(job.cancelled, true);
+  assert.ok(job.stepStatus && typeof job.stepStatus === 'object', 'per-step evidence is exposed');
+
+  // The brief changes after it was shown: the Gear 1 launch fails closed before anything is built.
+  spawnSync('git', ['checkout', '-q', 'main'], { cwd: repo, env });
+  spawnSync('git', ['branch', '-q', '-D', 'feat/scoped-stop'], { cwd: repo, env });
+  fs.appendFileSync(briefFile, 'Edited after it was displayed.\n');
+  fs.rmSync(pidFile, { force: true });
+  const again = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/scoped-stop', expectedBriefSha256: shown }, headers: MUT });
+  assert.equal(again.status, 202, JSON.stringify(again.json));
+  job = again.json.job;
+  const done = Date.now() + 15000;
+  while (Date.now() < done && job.status === 'running') {
+    await new Promise((r) => setTimeout(r, 50));
+    job = (await call('GET', `/api/projects/${id}/job`)).json.job;
+  }
+  assert.equal(job.status, 'failed');
+  assert.ok(job.logTail.some((l) => /brief changed since it was shown for launch \(SHA-256 mismatch\)/.test(l)), job.logTail.join('\n'));
+  assert.equal(fs.existsSync(pidFile), false, 'the Builder never started');
+  const last = fs.readFileSync(path.join(repo, '.handoff', 'runs.jsonl'), 'utf8').trim().split('\n').pop();
+  assert.equal(JSON.parse(last).verdict, 'QUEUE_BRIEF_CHANGED');
+});
+
+test('per-step job evidence: steps become done only when the CLI prints them; unseen steps are skipped, never ticked', () => {
+  const job = { mode: 'single', pr: true, dryRun: false, status: 'running', logLines: [], stepStatus: initialStepStatus({ mode: 'single', pr: true, dryRun: false }) };
+  for (const l of ['BUILD   claude -p (round 1)', 'PASS    project000 check (none)', 'REVIEW  codex exec -s read-only (round 1)', 'PASS    VERDICT: PASS']) noteJobLine(job, l);
+  assert.deepEqual({ ...job.stepStatus }, { sync: 'skipped', check: 'done', build: 'done', test: 'skipped', review: 'done', pr: 'pending' });
+  closeJob(job, 0);
+  assert.equal(job.stepStatus.pr, 'unknown', 'a PR is "done" only with a confirmed link');
+  const fail = { mode: 'single', pr: false, dryRun: false, status: 'running', logLines: [], stepStatus: initialStepStatus({ mode: 'single', pr: false, dryRun: false }) };
+  for (const l of ['SYNC    fast-forwarded main from origin/main', 'BUILD   claude -p (round 1)', 'FAIL    project000 check (none)', 'NOW    NEEDS_HUMAN after 1/2 round(s) · sandbox none · 1 file(s) changed']) noteJobLine(fail, l);
+  closeJob(fail, 1);
+  assert.deepEqual({ ...fail.stepStatus }, { sync: 'done', check: 'failed', build: 'done', test: 'skipped', review: 'skipped', pr: 'skipped' });
+  assert.equal(initialStepStatus({ mode: 'plan-review' }), null);
+  assert.equal(sanitizeJob(fail).stepStatus.check, 'failed');
+});
+
+test('classifyBoardRuns (pure): unknown Git fails open; GitHub-closed-unmerged after the run is closed, never merged', () => {
+  const runs = [{ timestamp: '2026-12-10T10:00:00Z', branch: 'feat/a', verdict: 'PASS', pr_url: 'https://github.com/x/y/pull/1' }];
+  assert.equal(classifyBoardRuns(runs, {}, {}).activeRuns[0].board.status, 'pr_unverified');
+  const gh = { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/a', url: 'https://github.com/x/y/pull/1', state: 'CLOSED', updatedAt: '2026-12-11T10:00:00Z' }] };
+  const r = classifyBoardRuns(runs, { localBranches: ['main'], baseBranch: 'main', branch: 'main', stashedBranches: [] }, gh);
+  assert.deepEqual([r.historyRuns[0].board.closedReason, r.historyRuns[0].board.verifiedMerge], ['pr_closed', false]);
+  // Stash list unknown: a failure whose branch is gone may still be parked → stays Active.
+  const unknown = classifyBoardRuns([{ ...runs[0], verdict: 'NEEDS_HUMAN' }], { localBranches: ['main'], baseBranch: 'main', branch: 'main', stashedBranches: null }, {});
+  assert.equal(unknown.activeRuns.length, 1);
+});
+
+test('[S1] an idle Board picks up background GitHub results on its own (cold load AND the real Refresh button); a replacement PR never inherits an old PASS or its link', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const bare = path.join(base, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  g(['remote', 'add', 'origin', bare]);
+  const ghDir = path.join(base, 'gh-data');
+  fs.mkdirSync(ghDir);
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-slow', `const fs = require('node:fs');
+const dir = ${JSON.stringify(ghDir)};
+if (args[0] !== 'pr') {
+  setTimeout(() => { console.log('gh version 9.9.9-fake'); process.exit(0); }, 600);
+} else {
+  const state = args[args.indexOf('--state') + 1];
+  setTimeout(() => process.stdout.write(fs.readFileSync(dir + '/' + state + '.json', 'utf8')), 600);
+}`);
+  // The receipt reviewed PR #1 (nothing committed); PR #2 replaced it on the same branch.
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify({ timestamp: hoursAgo(3), branch: 'feat/a', verdict: 'PASS', rounds: 1, max_rounds: 2, title: 'Reviewed once', pr_url: 'https://github.com/example/repo/pull/1', commit_sha: null })}\n`);
+  const pr = (number, headRefName, extra) => ({ number, headRefName, title: `PR ${number}`, url: `https://github.com/example/repo/pull/${number}`, state: 'OPEN', isDraft: false, headRefOid: 'e'.repeat(40), updatedAt: hoursAgo(1), ...extra });
+  fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify([pr(2, 'feat/a')]));
+  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify([pr(1, 'feat/a', { state: 'CLOSED', updatedAt: hoursAgo(2) })]));
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const urls = [];
+  const ghStatuses = [];
+  const via = fetchVia(call);
+  const ui = await bootUi(async (url, opts) => {
+    urls.push(url);
+    const res = await via(url, opts);
+    if (/\/state/.test(url)) ghStatuses.push((await res.json()).github?.status);
+    return res;
+  }, { realTimers: true });
+  try {
+    await until(() => ghStatuses.length, 'first state');
+    assert.equal(ghStatuses[0], 'loading', 'first paint does not wait for gh');
+    await until(() => ui.app.S.state?.github?.status === 'ok', 'automatic follow-up after a cold load');
+    const a = ui.app.S.state.activeRuns.find((r) => r.branch === 'feat/a');
+    assert.deepEqual([a.board.status, a.board.reviewMatchesPr, a.board.pr.number], ['pr_unreviewed', false, 2], 'replacement PR is never "Ready" on old evidence');
+    assert.match(ui.canvas.visibleText(false), /PR #2 Open · Not the Reviewed Code/);
+    assert.doesNotMatch(ui.canvas.visibleText(false), /Ready to Merge|Ready for Decision/);
+    const links = ui.canvas.findAll((n) => n.tagName === 'A' && /pull\//.test(n.getAttribute('href') ?? ''));
+    // The PR pill and the "Open PR ↗" button both point at the reconciled PR.
+    assert.deepEqual([...new Set(links.map((n) => n.getAttribute('href')))], ['https://github.com/example/repo/pull/2'], 'links the reconciled PR, never the stale receipt link');
+    assert.deepEqual(links.map((n) => n.textContent), ['PR #2', 'Open PR ↗']);
+    await until(() => !ui.app.S.state.doctor.checks.find((c) => c.id === 'gh').pending, 'background gh doctor check');
+
+    // A new PR appears; the founder presses the real Refresh button and does nothing else.
+    fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify([pr(2, 'feat/a'), pr(3, 'feat/new')]));
+    ui.$('refresh').click();
+    await until(() => ui.app.S.state?.activeRuns?.some((r) => r.branch === 'feat/new'), 'Refresh result arrives without another click');
+    assert.ok(urls.some((u) => /\/state\?refresh=1$/.test(u)), 'Refresh forces a background GitHub refresh');
+    assert.deepEqual(ui.errors, []);
+  } finally {
+    ui.app.S.ghFollows = 99;
+    ui.stopTimers();
+  }
+});
+
+test('[S1] unresolved work never disappears: a stash-only branch is Active, and a closed PR edit never resolves a failure', () => {
+  const git = { localBranches: ['main', 'feat/s', 'feat/f'], baseBranch: 'main', branch: 'main', stashedBranches: ['feat/s'], mergedBranches: [], atBaseBranches: [] };
+  const fail = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/f', verdict: 'NEEDS_HUMAN', pr_url: 'https://github.com/x/y/pull/7' };
+  const gh = { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/f', url: 'https://github.com/x/y/pull/7', state: 'CLOSED', updatedAt: '2026-12-12T10:00:00Z' }] };
+  const r = classifyBoardRuns([fail], git, gh);
+  const by = Object.fromEntries(r.activeRuns.map((x) => [x.branch, x.board]));
+  assert.deepEqual([by['feat/s']?.status, by['feat/s']?.kind, by['feat/s']?.stashed], ['parked', 'stash', true], 'no receipt, still unresolved');
+  assert.equal(by['feat/f']?.status, 'needs_eye', 'a closed PR (even its own) never resolves a failure');
+  assert.equal(r.historyRuns.length, 0);
+  assert.equal(r.boardSummary.needsEyeCount, 2);
+  // An unrelated closed PR on the branch never closes a PASS either.
+  const pass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/f', verdict: 'PASS', pr_url: 'https://github.com/x/y/pull/8', commit_sha: null };
+  assert.equal(classifyBoardRuns([pass], git, gh).activeRuns.find((x) => x.branch === 'feat/f').board.status, 'pr_not_open');
+});
+
+test('[S1] Board and reviews share ONE merge-proof rule: a parked branch is never a verified merge in either; chronology bounds each run', () => {
+  const sha = 'a'.repeat(40);
+  const run = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/p', verdict: 'PASS', rounds: 1, commit_sha: sha };
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const git = { localBranches: ['main', 'feat/p'], baseBranch: 'main', branch: 'main', baseCommits: new Set([sha]), stashedBranches: ['feat/p'], mergedBranches: [], atBaseBranches: [] };
+  const parked = classifyBoardRuns([run], git, {});
+  assert.equal(parked.activeRuns[0].board.verifiedMerge, false);
+  assert.equal(buildReviews([run], now, { git }).allTime.verifiedMerges, 0, 'reviews agree with the Board');
+  const free = { ...git, stashedBranches: [] };
+  assert.equal(classifyBoardRuns([run], free, {}).historyRuns[0].board.verifiedMerge, true);
+  assert.equal(buildReviews([run], now, { git: free }).allTime.verifiedMerges, 1);
+
+  // GitHub path: a PASS merged in its own window counts; a later failure on the re-used branch stays unresolved.
+  const p1 = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/r', verdict: 'PASS', rounds: 1, pr_url: 'https://github.com/x/y/pull/1' };
+  const f2 = { timestamp: '2026-12-12T10:00:00Z', branch: 'feat/r', verdict: 'NEEDS_HUMAN', rounds: 2 };
+  const gh = { status: 'ok', openPrs: [], closedPrs: [{ headRefName: 'feat/r', url: 'https://github.com/x/y/pull/1', state: 'MERGED', mergedAt: '2026-12-11T10:00:00Z', headRefOid: 'b'.repeat(40) }] };
+  const g2 = { localBranches: ['main', 'feat/r'], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [] };
+  const runs = [f2, p1]; // newest first
+  assert.equal(isVerifiedMerge(f2, g2, gh), false);
+  assert.equal(isVerifiedMerge(p1, g2, gh, { nextRunTs: Date.parse(f2.timestamp) }), true);
+  assert.equal(classifyBoardRuns(runs, g2, gh).activeRuns[0].board.status, 'needs_eye');
+  assert.equal(buildReviews(runs, now, { git: g2, github: gh }).allTime.verifiedMerges, 1);
+  // A merge that happened only AFTER the newer failure belongs to that newer attempt, never to the old PASS.
+  const late = { ...gh, closedPrs: [{ ...gh.closedPrs[0], mergedAt: '2026-12-13T10:00:00Z' }] };
+  assert.equal(buildReviews(runs, now, { git: g2, github: late }).allTime.verifiedMerges, 0);
+  assert.equal(classifyBoardRuns(runs, g2, late).historyRuns.find((x) => x.board.mode === 'closed').board.verifiedMerge, true);
+});
+
+test('[S1] calendar windows never include a receipt stamped after their last displayed day (clock-skew allowance included)', () => {
+  const now = Date.parse('2026-12-14T23:59:50Z');
+  const nextDay = { timestamp: '2026-12-15T00:00:30Z', branch: 'feat/skew', verdict: 'PASS', rounds: 1 };
+  const today = { timestamp: '2026-12-14T23:59:40Z', branch: 'feat/today', verdict: 'PASS', rounds: 1 };
+  const r = buildReviews([nextDay, today], now);
+  assert.equal(r.weekly[0].rangeLabel, 'Dec 8 – Dec 14');
+  assert.equal(r.weekly[0].totalRuns, 1, 'only the Dec 14 receipt');
+  assert.equal(r.monthly[0].totalRuns, 1);
+  assert.equal(weeklyReview([nextDay, today], now).totalRuns, 1, 'weeklyReview agrees');
+});
+
+test('[S1] briefs too large for Studio to verify are never launched unbound or shown with guessed models', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const big = `---\nbranch: feat/big\nmodel_build: fable\n---\n# Big\n${'x'.repeat(2 * 1024 * 1024)}\n`;
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), big);
+  const q = path.join(repo, '.handoff', 'queue');
+  fs.writeFileSync(path.join(q, '00-big.md'), `---\nbranch: feat/qbig\nmodel_review: special-reviewer\n---\n# Q big\n${'y'.repeat(2 * 1024 * 1024)}\n`);
+  // Larger than the old 256 KB preview cap but verifiable now: its real models are shown.
+  fs.writeFileSync(path.join(q, '00-mid.md'), `---\nbranch: feat/mid\nmodel_build: sonnet\n---\n# Mid\n${'z'.repeat(300 * 1024)}\n`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.deepEqual([st.project.hasBuilderBrief, st.project.builderBriefUnverifiable, st.project.builderBriefSha256], [true, true, null]);
+  const qc = st.crewByGear.queue;
+  assert.deepEqual([qc.unverified, qc.builderSlug, qc.builderSource, qc.reviewerSource], [true, null, 'unverified', 'unverified']);
+  assert.deepEqual(qc.items.map((i) => [i.file, i.verified, i.builderSlug]).slice(0, 2), [['00-big.md', false, null], ['00-mid.md', true, 'sonnet']]);
+  assert.ok(st.queue.warnings.some((w) => /^00-big\.md: larger than 2 MB/.test(w)));
+
+  const single = await call('POST', `/api/projects/${id}/launch`, { body: JSON.stringify({ mode: 'single', branch: 'feat/big' }), headers: MUT });
+  assert.equal(single.status, 400);
+  assert.match(single.json.error, /too large .* for Studio to verify/);
+  const queue = await call('POST', `/api/projects/${id}/launch`, { body: JSON.stringify({ mode: 'queue' }), headers: MUT });
+  assert.equal(queue.status, 400);
+  assert.match(queue.json.error, /too large .* to verify its models/);
+  assert.equal(buildLaunchArgv(repo, { mode: 'queue', modelBuild: 'opus', modelReview: 'gpt-6.3-astra' }).error, undefined, 'both models named: nothing is guessed');
+
+  const ui = await bootUi(fetchVia(call));
+  await until(() => ui.app.S.state, 'state');
+  assert.equal(ui.$('runbtn').disabled, true, 'Gear 1 run disabled');
+  assert.match(ui.canvas.visibleText(false), /too large for Studio to verify/);
+  ui.canvas.find((n) => n.tagName === 'BUTTON' && n.classList.contains('gear') && n.textContent.startsWith('Gear 2')).click();
+  assert.equal(ui.$('runbtn').disabled, true, 'Gear 2 run disabled');
+  assert.match(ui.$('insp').visibleText(false), /Unknown \(brief too large to verify\)/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[S1] Brick A Round-2 closes: QUEUE_BRIEF_CHANGED never merges, mismatched pr_url never credits replacement PR, briefClosedReason matches baseCommits merge, and open PRs never hide parked stashes or sibling PRs', async () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const git = { localBranches: ['main', 'feat/q', 'feat/m'], baseBranch: 'main', branch: 'main', stashedBranches: ['feat/parked-pr'], mergedBranches: [], atBaseBranches: [] };
+  const gh = {
+    status: 'ok',
+    openPrs: [
+      { number: 20, headRefName: 'feat/parked-pr', title: 'PR 20', url: 'https://github.com/x/y/pull/20', state: 'OPEN', isDraft: false, headRefOid: 'c'.repeat(40), updatedAt: '2026-12-14T10:00:00Z' },
+      { number: 21, headRefName: 'feat/parked-pr', title: 'PR 21 (2nd base)', url: 'https://github.com/x/y/pull/21', state: 'OPEN', isDraft: false, headRefOid: 'c'.repeat(40), updatedAt: '2026-12-14T11:00:00Z' },
+    ],
+    closedPrs: [
+      { number: 10, headRefName: 'feat/q', url: 'https://github.com/x/y/pull/10', state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z', headRefOid: 'a'.repeat(40) },
+      { number: 2, headRefName: 'feat/m', url: 'https://github.com/x/y/pull/2', state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z', headRefOid: 'b'.repeat(40) },
+    ],
+  };
+  // 1. QUEUE_BRIEF_CHANGED is never a verified merge and cannot close via GitHub merge evidence.
+  const qReject = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/q', verdict: 'QUEUE_BRIEF_CHANGED', commit_sha: null };
+  assert.equal(isVerifiedMerge(qReject, git, gh), false);
+  // 2. Receipt explicitly linked to PR #1 cannot receive merge credit when unrelated PR #2 merges on the same branch.
+  const pr1Pass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/m', verdict: 'PASS', rounds: 1, pr_url: 'https://github.com/x/y/pull/1', commit_sha: null };
+  assert.equal(isVerifiedMerge(pr1Pass, git, gh), false);
+  assert.equal(buildReviews([pr1Pass, qReject], now, { git, github: gh }).allTime.verifiedMerges, 0);
+  // 3. Receipt-free open PR on a stashed branch preserves parked status, and sibling open PRs on the same head branch are both shown.
+  const res = classifyBoardRuns([qReject, pr1Pass], git, gh);
+  assert.equal(res.activeRuns.find((r) => r.branch === 'feat/q')?.board.status, 'needs_eye');
+  const openCards = res.activeRuns.filter((r) => r.branch === 'feat/parked-pr');
+  assert.equal(openCards.length, 2, 'both sibling open PRs on the same head branch appear');
+  assert.ok(openCards.every((r) => r.board.stashed === true && r.board.status === 'parked'), 'parked stash is never hidden by an open PR');
+
+  // 4. Studio briefClosedReason agrees with baseCommits verified merge on an existing local branch when commit_sha is present.
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['checkout', '-q', '-b', 'feat/merged-local']);
+  fs.writeFileSync(path.join(repo, 'shipped.txt'), 'done\n');
+  g(['add', 'shipped.txt']);
+  g(['commit', '-q', '-m', 'ship feat']);
+  const commitSha = g(['rev-parse', 'HEAD']).trim();
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', 'feat/merged-local', '-m', 'Merge feat/merged-local']);
+  const briefText = '---\nbranch: feat/merged-local\n---\n# Shipped\n';
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), briefText);
+  const briefSha = crypto.createHash('sha256').update(briefText).digest('hex');
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify({ timestamp: new Date().toISOString(), branch: 'feat/merged-local', verdict: 'PASS', rounds: 1, commit_sha: commitSha, brief_sha256: briefSha })}\n`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const st = (await call('GET', `/api/projects/${id}/state`)).json;
+  assert.equal(st.project.briefClosedReason, 'merged', 'briefClosedReason matches Board verified merge on existing local branch');
+  assert.equal(st.activeRuns.length, 0);
+  assert.equal(st.historyRuns[0].board.verifiedMerge, true);
+
+  // 5. Sibling PRs sharing a head commit match the receipt's own pr_url first (PR #1 gets PASS, PR #2 stays pr_open).
+  const sibSha = 'd'.repeat(40);
+  const sibPass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/sib', verdict: 'PASS', rounds: 1, pr_url: 'https://github.com/x/y/pull/1', commit_sha: sibSha };
+  const sibGh = {
+    status: 'ok',
+    openPrs: [
+      { number: 1, headRefName: 'feat/sib', title: 'PR 1', url: 'https://github.com/x/y/pull/1', state: 'OPEN', isDraft: false, headRefOid: sibSha, updatedAt: '2026-12-10T11:00:00Z' },
+      { number: 2, headRefName: 'feat/sib', title: 'PR 2', url: 'https://github.com/x/y/pull/2', state: 'OPEN', isDraft: false, headRefOid: sibSha, updatedAt: '2026-12-12T11:00:00Z' },
+    ],
+    closedPrs: [],
+  };
+  const sibRes = classifyBoardRuns([sibPass], { localBranches: ['main', 'feat/sib'], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [] }, sibGh);
+  const byPr = Object.fromEntries(sibRes.activeRuns.map((x) => [x.board.pr.number, x.board.status]));
+  assert.deepEqual(byPr, { 1: 'ready', 2: 'pr_open' }, 'PR #1 binds its own PASS; newer sibling PR #2 does not steal it');
+});
+
+// ───────── PR #55 Brick B: decision-first Mission Studio UI, icons, accessibility & built-in Guide ─────────
+test('[Brick B] markup: inline SVG brand emblem, readable native controls in Day + Dark, WCAG tokens, button nav, #ptitle kept at narrow widths', () => {
+  const html = renderStudioHtml();
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  // Brand: a real inline vector inside the 22×22 badge — never an empty square, never an external image.
+  assert.match(html, /<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"[^>]*>(<circle [^>]+\/>){3}<path [^>]+\/><\/svg><\/span>/);
+  assert.match(css, /\.brand \.mark \{ width: 22px; height: 22px;/);
+  assert.doesNotMatch(html, /<img|xlink:href|<image/i);
+  assert.match(html, /book: \['M4 19\.5A2\.5/, 'Encyclopedia book emblem');
+  // Native controls inherit the theme text color, and the browser is told which scheme is active.
+  assert.match(css, /button, a\.btn, input, select, textarea \{ font: inherit; color: var\(--text\); \}/);
+  assert.match(css, /:root, \[data-theme="light"\] \{\s*color-scheme: light;/);
+  assert.match(css, /\[data-theme="dark"\] \{\s*color-scheme: dark;/);
+  assert.match(css, /::placeholder \{ color: var\(--muted\); opacity: 0\.85; \}/);
+  assert.match(css, /select option \{ background: var\(--surface\); color: var\(--text\); \}/);
+  for (const t of ['--muted: #4B5563', '--border: #CBD5E1', '--ok: #065F46', '--warn: #92400E', '--err: #991B1B', '--border: rgba(255,255,255,0.18)', '--muted: #9CA3AF', '--ok: #34D399', '--warn: #FBBF24', '--err: #F87171']) {
+    assert.ok(css.includes(t), t);
+  }
+  // Disabled controls and legacy rows stay readable: explicit colors, never an opacity fade.
+  assert.doesNotMatch(css, /opacity: 0\.(45|62)/);
+  assert.match(css, /button:disabled[^{]*\{\s*background: var\(--elevated\); color: var\(--muted\); border-color: var\(--border\); opacity: 1;/);
+  assert.match(css, /\.legacy-pairings, \.legacy-only \{ color: var\(--muted\); \}/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{ \.step\.active \.n/);
+  assert.match(css, /\.metric \.k \{[^}]*white-space: normal;/);
+  assert.match(css, /\.item \.grow \{ overflow-wrap: anywhere; \}/);
+  // The active project's name is never hidden below 760px (only the brand text gives way).
+  const narrow = css.split('@media (max-width: 760px)')[1];
+  assert.doesNotMatch(narrow, /\.top \.title[^{}]*\{\s*display: none/);
+  assert.match(narrow, /\.top \.brand \.sub, \.top \.brand \.bname, #toggle-rail, #osupd \{ display: none; \}/);
+  assert.match(css, /\.top \.title #ptitle \{ overflow: hidden; text-overflow: ellipsis;/);
+  // Every nav item is a keyboard-reachable native button (inside an <li>), with a visible focus ring.
+  for (const t of ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide']) assert.match(html, new RegExp(`<li><button type="button" class="tab" data-tab="${t}">`), t);
+  assert.doesNotMatch(html, /<li class="(tab|pitem)"/);
+  assert.match(css, /button:focus-visible[^{]*\{\s*outline: 2px solid var\(--accent\)/);
+  assert.match(css, /\.plist li:hover \.rm, \.plist \.rm:focus-visible \{ opacity: 1; \}/);
+  assert.doesNotMatch(html, /innerHTML|outerHTML|insertAdjacentHTML/);
+});
+
+test('[Brick B] rail: button items with aria-current, open-decision badge (never lifetime runs), truthful dot, running indicator; Guide works with zero projects', async () => {
+  // Zero projects: the Guide still renders all 6 sections.
+  const empty = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, { projects: [] }) }).impl);
+  empty.app.goTab('guide');
+  assert.equal(empty.canvas.find((n) => n.tagName === 'H2').textContent, 'Mission Studio Guide');
+  const sections = empty.canvas.findAll((n) => n.classList.contains('guide-card'));
+  assert.deepEqual(sections.map((s) => s.id), ['guide-start', 'guide-crew', 'guide-board', 'guide-launch', 'guide-cycles', 'guide-sync']);
+  for (const s of sections) for (const k of ['What it is', 'When to use it', 'What changes', 'If something goes wrong']) assert.match(s.textContent, new RegExp(k));
+  assert.match(empty.canvas.textContent, /1\. Start Here.*2\. Your 3-LLM Crew.*3\. Mission Board & PR Status.*4\. Launch Engine & 3 Gears.*5\. Cycles, Reviews & Kaizen.*6\. Sync, Archives & Recovery/s);
+  const guideTab = empty.root.find((n) => n.classList.contains('tab') && n.dataset.tab === 'guide');
+  assert.equal(guideTab.getAttribute('aria-current'), 'page');
+  assert.equal(empty.root.find((n) => n.classList.contains('tab') && n.dataset.tab === 'board').getAttribute('aria-current'), null);
+  assert.deepEqual(empty.errors, []);
+
+  const projects = [
+    { ...stubState('p1').project, runCount: 55, activeCount: 3, needsEyeCount: 0, runningJobId: null },
+    { ...stubState('p2').project, runCount: 9, activeCount: 2, needsEyeCount: 2, runningJobId: null },
+    { ...stubState('p3').project, runCount: 4, activeCount: 0, needsEyeCount: 0, runningJobId: 'job-9', runningMode: 'queue' },
+  ];
+  const fx = stubFetch({
+    'GET /api/projects': () => jsonRes(200, { projects }),
+    'GET /api/projects/p1/state': jsonRes(200, stubState('p1', { project: { hasWorkbook: true } })),
+  });
+  const ui = await bootUi(fx.impl);
+  const items = ui.$('plist').findAll((n) => n.classList.contains('pitem'));
+  assert.deepEqual(items.map((n) => n.tagName), ['BUTTON', 'BUTTON', 'BUTTON']);
+  assert.deepEqual(items.map((n) => n.getAttribute('aria-current')), ['page', null, null]);
+  const badgeTexts = (n) => n.findAll((x) => x.classList.contains('badge')).map((x) => x.textContent);
+  assert.deepEqual(badgeTexts(items[0]), ['3'], 'open decisions — never the lifetime receipt count 55');
+  assert.ok(!ui.$('plist').textContent.includes('55'));
+  const dot = (n) => n.find((x) => x.classList.contains('dot')).className;
+  assert.equal(dot(items[0]), 'dot green', 'nothing blocking → green');
+  assert.equal(dot(items[1]), 'dot amber', 'amber only when something needs the founder');
+  assert.equal(dot(items[2]), 'dot run', 'a running job pulses, even on an inactive project');
+  assert.deepEqual(badgeTexts(items[2]), ['Running']);
+  // The remove (×) control is a sibling button (never nested inside the project button).
+  assert.equal(items[0].find((n) => n.classList.contains('rm')), null);
+  assert.equal(items[0].parent.children.filter((n) => n.classList.contains('rm')).length, 1);
+  // Encyclopedia: a crisp inline SVG book, never an empty grey box.
+  ui.app.goTab('workbooks');
+  const icon = ui.canvas.find((n) => n.classList.contains('icon'));
+  assert.equal(icon.children[0].tagName, 'SVG');
+  assert.ok(icon.children[0].children.length >= 3);
+  // A contextual "?" jumps to the matching Guide section.
+  ui.app.goTab('board');
+  const help = ui.canvas.find((n) => n.tagName === 'BUTTON' && n.dataset.guide === 'board');
+  assert.equal(help.textContent, '?');
+  help.click();
+  assert.equal(ui.app.S.tab, 'guide');
+  assert.ok(ui.canvas.find((n) => n.id === 'guide-board'));
+  for (const [tab, section] of [['cycles', 'cycles'], ['queue', 'launch'], ['kaizen', 'cycles']]) {
+    ui.app.goTab(tab);
+    if (tab === 'kaizen') continue; // Kaizen's "?" sits in its header, shown once the report loads
+    assert.ok(ui.canvas.find((n) => n.tagName === 'BUTTON' && n.dataset.guide === section), `${tab} has a ? link to ${section}`);
+  }
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] board: decisions above a collapsible Launch Engine, live PR pills + calm "Updated Since Last Run", honest History labels', async () => {
+  const prUrl = 'https://github.com/acme/app/pull/55';
+  const active = [
+    { timestamp: hoursAgo(3), branch: 'feat/v2-5-studio-reality-polish', verdict: 'NEEDS_HUMAN', title: 'Reality polish', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: RAW',
+      board: { mode: 'active', status: 'needs_eye', pr: { number: 55, url: prUrl, state: 'OPEN', isDraft: false }, codeUpdatedSinceRun: true, metadataUpdatedSinceRun: false } },
+    { timestamp: hoursAgo(4), branch: 'feat/ready', verdict: 'PASS', title: 'Ready one', pr_url: 'https://github.com/acme/app/pull/7',
+      board: { mode: 'active', status: 'ready', pr: { number: 7, url: 'https://github.com/acme/app/pull/7', state: 'OPEN' } } },
+    { timestamp: hoursAgo(5), branch: 'feat/draft', verdict: 'PASS', title: 'Draft one', board: { mode: 'active', status: 'pr_draft', pr: { number: 8, url: 'https://github.com/acme/app/pull/8', state: 'OPEN', isDraft: true } } },
+    { timestamp: hoursAgo(6), branch: 'feat/broken', verdict: 'NEEDS_HUMAN', title: 'Still broken', board: { mode: 'active', status: 'needs_eye', pr: null } },
+  ];
+  const history = [
+    { timestamp: hoursAgo(30), branch: 'feat/closed-pr', verdict: 'PASS', title: 'Closed PR', board: { mode: 'closed', closedReason: 'pr_closed', verifiedMerge: false, pr: { number: 3, url: 'https://github.com/acme/app/pull/3', state: 'CLOSED' } } },
+    { timestamp: hoursAgo(31), branch: 'feat/gone', verdict: 'PASS', title: 'Gone', board: { mode: 'closed', closedReason: 'closed_local', verifiedMerge: false } },
+    { timestamp: hoursAgo(32), branch: 'feat/merged', verdict: 'PASS', title: 'Merged one', board: { mode: 'closed', closedReason: 'merged', verifiedMerge: true, pr: { number: 2, url: 'https://github.com/acme/app/pull/2', state: 'MERGED' } } },
+  ];
+  // Closed brief, nothing queued, nothing running: the Launcher rests as one slim bar.
+  const st = stubState('p1', {
+    project: { briefClosedReason: 'merged', builderBriefBranch: 'feat/old-dead-branch' },
+    activeRuns: active, historyRuns: history, boardSummary: { activeCount: 4, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 3 },
+    github: { status: 'ok' }, runs: [...active, ...history],
+  });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  const founder = () => canvas.visibleText(false);
+  const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
+  assert.equal(metricOf('Open PRs / Ready'), 'Open PRs / Ready3 / 11 ready for your decision');
+  assert.equal(metricOf('Needs Your Eye'), 'Needs Your Eye1', 'PR #55 updated since the run is calm, so only the broken run counts');
+  const order = canvas.children.map((n) => (n.classList.contains('seg') ? 'tabs' : n.classList.contains('cards') ? 'cards' : n.classList.contains('launcher-panel') ? 'launcher' : null)).filter(Boolean);
+  assert.deepEqual(order, ['tabs', 'cards', 'launcher'], 'Active / History FIRST, then the Launch Engine');
+  const card = (t) => cardsIn(canvas).find((c) => c.textContent.includes(t));
+  const status = (c) => c.find((n) => n.classList.contains('status'));
+  assert.equal(status(card('Reality polish')).textContent, 'PR #55 Open · Updated Since Last Run');
+  assert.ok(status(card('Reality polish')).classList.contains('info'));
+  assert.doesNotMatch(card('Reality polish').visibleText(false), /Needs Your Eye/);
+  const pill = card('Reality polish').find((n) => n.classList.contains('prpill'));
+  assert.deepEqual([pill.tagName, pill.textContent, pill.getAttribute('href'), pill.getAttribute('rel')], ['A', 'PR #55', prUrl, 'noopener noreferrer']);
+  assert.equal(card('Reality polish').find((n) => n.classList.contains('branchpill')).textContent, 'feat/v2-5-studio-reality-polish');
+  assert.match(card('Reality polish').visibleText(false), /feat\/v2-5-studio-reality-polish/, 'branch pill in Founder View');
+  assert.equal(status(card('Ready one')).textContent, 'PR #7 Ready for Decision');
+  assert.equal(status(card('Draft one')).textContent, 'PR #8 Draft');
+  assert.equal(status(card('Still broken')).textContent, 'Needs Your Eye');
+  assert.ok(card('Still broken').byText('button', 'Hide from board'));
+  // Collapsed idle Launcher: one slim bar, no gears, no dead-branch prefill anywhere.
+  const bar = canvas.find((n) => n.dataset.launcher === 'collapsed');
+  assert.match(bar.textContent, /Manual Launch Engine.*No fresh brief waiting/);
+  assert.equal(canvas.findAll((n) => n.classList.contains('gear')).length, 0);
+  canvas.find((n) => n.id === 'launcher-toggle').click();
+  assert.equal(canvas.findAll((n) => n.classList.contains('gear')).length, 3);
+  assert.match(founder(), /Antigravity runs this automatically after GO — use this panel to launch or stop briefs manually\./);
+  const branch = canvas.find((n) => n.getAttribute('aria-label') === 'Gear 1 branch name');
+  assert.deepEqual([branch.value, branch.getAttribute('placeholder')], ['', 'feat/my-next-task'], 'a closed brief never pre-fills its dead branch');
+  assert.equal(canvas.find((n) => n.id === 'runbtn').disabled, true);
+  assert.equal(canvas.find((n) => n.id === 'planbtn').disabled, true);
+  await app.doLaunch();
+  await app.doPlanReview();
+  assert.equal(fx.calls.filter((c) => c.key.startsWith('POST ')).length, 0, 'nothing launches from a closed brief');
+  assert.equal(app.effectiveBranch(app.S.state), '');
+  for (const [name, desc] of [['Gear 1 · Single Run', '1 focused task → 1 branch → 1 reviewed PR'], ['Gear 2 · Independent Queue', 'Unrelated tasks off main (up to 5 per batch · tick Open PR on PASS to chain)'], ['Gear 3 · Linked Mission', 'Dependent tasks stacked in order on 1 shared branch (up to 5 per batch)']]) {
+    assert.ok(canvas.find((n) => n.classList.contains('gear') && n.textContent === name + desc), name);
+  }
+  canvas.find((n) => n.id === 'launcher-toggle').click();
+  assert.equal(canvas.find((n) => n.dataset.launcher === 'collapsed') !== null, true, 'Collapse returns to the slim bar');
+  // History: calm, honest labels only.
+  canvas.byText('button', 'History & Archive (3)').click();
+  assert.deepEqual(cardsIn(canvas).map((c) => status(c).textContent), ['Closed without merge', 'Branch no longer local', 'Merged (PR #2)']);
+  assert.equal(cardsIn(canvas).filter((c) => status(c).classList.contains('warn')).length, 0);
+  assert.doesNotMatch(cardsIn(canvas).map((c) => c.visibleText(false)).join(' '), /Needs Your Eye|Shipped/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] launch settings are isolated per project; Gear 1 and Gear 3 keep separate branches; job-scoped Stop; plain-English launch errors', async () => {
+  let projectCalls = 0;
+  const job = { jobId: 'j-42', mode: 'mission', branch: 'feat/mission-x', dryRun: false, pr: true, status: 'running', stage: 'sync', startedAt: hoursAgo(0), cancelled: false, logTail: [] };
+  let launchReply = jsonRes(200, { job });
+  const fx = stubFetch({
+    'GET /api/projects': () => { projectCalls++; return jsonRes(200, stubProjects('p1', 'p2')); },
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1')),
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2')),
+    'POST /api/projects/p1/launch': () => launchReply,
+    'POST /api/projects/p2/launch': () => jsonRes(200, { job: { ...job, mode: 'single' } }),
+    'POST /api/projects/p1/job/cancel': () => jsonRes(200, { job: { ...job, cancelled: true } }),
+    'GET /api/projects/p1/job': () => jsonRes(200, { job: { ...job, status: 'done', stage: 'done', exitCode: 0 } }),
+  });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  // p1: Open PR on PASS + Dry Run + model overrides + Gear 3 with its own mission branch.
+  Object.assign(app.S.launch, { pr: true, dryRun: true, modelBuild: 'opus', modelReview: 'gpt-6.3-astra' });
+  app.S.gear = 'mission';
+  app.renderCanvas();
+  const g3 = canvas.find((n) => n.getAttribute('aria-label') === 'Gear 3 mission branch name');
+  assert.equal(g3.value, '', 'Gear 3 never inherits the Gear 1 brief branch');
+  g3.value = 'feat/mission-x';
+  g3.dispatch('input');
+  app.S.gear = 'single';
+  app.renderCanvas();
+  assert.equal(canvas.find((n) => n.getAttribute('aria-label') === 'Gear 1 branch name').value, 'feat/p1-brief', 'and Gear 1 keeps its own');
+  // Switch to p2: nothing carries over.
+  await app.selectProject('p2');
+  assert.deepEqual([app.S.launch.pr, app.S.launch.dryRun, app.S.launch.modelBuild, app.S.launch.modelReview, app.S.gear, app.S.launch.missionBranch], [false, false, '', '', 'single', '']);
+  await app.doLaunch();
+  const p2Body = fx.calls.find((c) => c.key === 'POST /api/projects/p2/launch').body;
+  assert.deepEqual([p2Body.pr, p2Body.dryRun, 'modelBuild' in p2Body, 'modelReview' in p2Body, p2Body.branch], [false, false, false, false, 'feat/p2-brief']);
+  // Back on p1, its own settings are exactly as left; a Gear 3 launch uses the mission branch.
+  await app.selectProject('p1');
+  assert.deepEqual([app.S.launch.pr, app.S.launch.dryRun, app.S.launch.modelBuild, app.S.launch.missionBranch], [true, true, 'opus', 'feat/mission-x']);
+  app.S.gear = 'mission';
+  await app.doLaunch();
+  const p1Body = fx.calls.find((c) => c.key === 'POST /api/projects/p1/launch').body;
+  assert.deepEqual([p1Body.mode, p1Body.branch, p1Body.pr, p1Body.modelBuild], ['mission', 'feat/mission-x', true, 'opus']);
+  // Stop names the exact job (sanitizeJob's jobId).
+  await app.doStop();
+  assert.deepEqual(fx.calls.find((c) => c.key === 'POST /api/projects/p1/job/cancel').body, { jobId: 'j-42' });
+  // A finishing job refreshes the left rail by itself.
+  app.S.job = { ...job, status: 'running' };
+  const before = projectCalls;
+  await app.pollJob();
+  assert.ok(projectCalls > before, 'the rail re-reads /api/projects when a job completes');
+  // A refused launch: plain English for the founder, the raw server text only in Developer View.
+  launchReply = jsonRes(409, { error: 'RAW_SERVER_TEXT: a job is already running (pid 123)' });
+  app.S.job = null;
+  await app.doLaunch();
+  assert.match(ui.toastEl.textContent, /Could not launch.*already in progress/);
+  assert.doesNotMatch(ui.toastEl.textContent, /RAW_SERVER_TEXT/);
+  ui.setDev(true);
+  await app.doLaunch();
+  assert.match(ui.toastEl.textContent, /RAW_SERVER_TEXT/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] job progress strip shows real per-step evidence: skipped steps are never ticked', async () => {
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) });
+  const ui = await bootUi(fx.impl);
+  const job = (over) => ({ jobId: 'j', mode: 'single', branch: 'feat/x', dryRun: false, pr: false, status: 'running', stage: 'review', startedAt: hoursAgo(0), cancelled: false, logTail: [], ...over });
+  const rows = (j) => boxOf(ui, ui.app.jobView(j)).findAll((n) => n.classList.contains('step')).map((s) => [s.className.replace('step ', '').trim(), s.children[0].textContent, s.children[1].textContent]);
+  assert.deepEqual(rows(job({ stepStatus: { sync: 'skipped', check: 'done', build: 'done', test: 'skipped', review: 'running', pr: 'skipped' } })), [
+    ['skipped', '–', 'Sync main · skipped'], ['done', '✓', 'Claude Build'], ['done', '✓', 'Project Checks'], ['skipped', '–', 'Tests · skipped'], ['active', '5', 'Codex Review'], ['', '6', 'Passed Locally'],
+  ], 'a passed check never ticks a skipped test run');
+  assert.ok(!rows(job({ stepStatus: { sync: 'done', check: 'done', build: 'done', test: 'skipped', review: 'done', pr: 'skipped' } })).some(([cls, n, label]) => /Tests/.test(label) && (cls === 'done' || n === '✓')));
+  assert.deepEqual(rows(job({ pr: true, status: 'failed', stepStatus: { sync: 'done', check: 'failed', build: 'done', test: 'unknown', review: 'skipped', pr: 'skipped' } })).map((r) => r[0]), ['done', 'done', 'failed', 'unknown', 'skipped', 'skipped']);
+  assert.deepEqual(rows(job({ pr: true, status: 'done', prUrl: 'https://github.com/a/b/pull/1', stepStatus: { sync: 'done', check: 'done', build: 'done', test: 'done', review: 'done', pr: 'done' } })).at(-1), ['done', '✓', 'PR Ready']);
+  assert.deepEqual(rows(job({ pr: true, status: 'done', stepStatus: { sync: 'done', check: 'done', build: 'done', test: 'done', review: 'done', pr: 'unknown' } })).at(-1), ['unknown', '?', 'Finished (No PR Opened) · not confirmed']);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] queue: one Queue Now strip, a disabled Review button at 0 waiting, and a timestamped past-tense Last Queue Run', async () => {
+  const digest = ['# Morning Coffee Digest', '', '- **Finished:** 2026-12-01T09:30:00.000Z', '- **Counts:** PASS 3 · FAIL/NEEDS_HUMAN 1 · SKIPPED 2', '',
+    '| BRIEF | BRANCH | VERDICT | ROUNDS | PR / DETAIL |', '|---|---|---|---|---|', '| 01-a.md | feat/a | PASS | 1 | x |', '| 02-b.md | feat/b | PASS | 1 | x |', '| 03-c.md | feat/c | PASS | 1 | x |',
+    '| 04-d.md | feat/d | NEEDS_HUMAN | 2 | RAW_Q reviewer FAIL |', '| 05-e.md | feat/e | SKIPPED | - | skipped |', '| 06-f.md | feat/f | SKIPPED | - | skipped |', ''].join('\n');
+  const queue = { pending: [], doneCount: 3, failedCount: 1, lastDigest: digest, lastDigestMeta: { finishedAt: '2026-12-01T09:30:00.000Z' }, warnings: [] };
+  let st = stubState('p1', { queue });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  app.goTab('queue');
+  const founder = () => canvas.visibleText(false);
+  const metricKeys = () => canvas.findAll((n) => n.classList.contains('metric')).map((m) => m.children[0].textContent);
+  assert.deepEqual(metricKeys(), ['Waiting', 'Running', 'Set Aside'], 'exactly one metric strip — no duplicate Finished / Set Aside / Waiting boxes');
+  assert.match(founder(), /Nothing is waiting\. Ask your Architect to prepare briefs in \.handoff\/queue\/\./);
+  assert.equal(canvas.byText('button', 'Review Queue Settings').disabled, true);
+  assert.match(founder(), /Last Queue Run/);
+  assert.match(founder(), /Last run · \S/);
+  assert.match(founder(), /3 passed · 1 needed review · 2 skipped at the time/);
+  assert.doesNotMatch(founder(), /still waiting|RAW_Q/, 'a past skipped count never contradicts Waiting: 0');
+  // With a waiting brief, the button opens the Launch Engine with Gear 2 selected and expanded.
+  st = stubState('p1', { queue: { ...queue, pending: [{ file: '07-g.md', title: 'G brief', branch: 'feat/g', eligible: true }], warnings: ['08-bad.md: unparseable frontmatter'] } });
+  await app.loadState();
+  assert.match(founder(), /Preflight: 08-bad\.md: unparseable frontmatter/);
+  const review = canvas.byText('button', 'Review Queue Settings');
+  assert.equal(review.disabled, false);
+  review.click();
+  assert.deepEqual([app.S.tab, app.S.gear, app.S.launch.expanded], ['board', 'queue', true]);
+  assert.ok(canvas.find((n) => n.classList.contains('gear') && n.classList.contains('sel') && /Gear 2/.test(n.textContent)));
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] cycles: archived cycles are read-only until Reopen; drafts survive refreshes + project switches; remote edits are never silently overwritten; a 409 is kept', async () => {
+  const doc = (title, extra = {}) => ({ schemaVersion: 2, activeCycleId: 'c-2', cycles: [
+    { id: 'c-1', cycleTitle: 'Old cycle', northStar: 'Old', status: 'archived', startedAt: '2026-10-01', endedAt: '2026-10-28', reflection: 'Done', weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'i1', title: 'Old outcome', done: true }] }] },
+    { id: 'c-2', cycleTitle: title, northStar: 'Ship it', status: 'active', startedAt: '2026-12-01', endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items: [] }], ...extra },
+  ] });
+  let p1 = { cycles: doc('Cycle Two'), version: 'v1' };
+  const puts = [];
+  let putReply = null; // null → accept; otherwise a promise for the reply
+  const impl = async (url, opts = {}) => {
+    const key = `${opts.method ?? 'GET'} ${url}`;
+    if (key === 'GET /api/projects') return jsonRes(200, stubProjects('p1', 'p2'));
+    if (key === 'GET /api/projects/p1/state') return jsonRes(200, stubState('p1', { cycles: p1.cycles, cyclesVersion: p1.version }));
+    if (key === 'GET /api/projects/p2/state') return jsonRes(200, stubState('p2'));
+    if (key === 'PUT /api/projects/p1/cycles') {
+      const body = JSON.parse(opts.body);
+      puts.push(body);
+      if (putReply) return putReply;
+      const { expectedVersion, ...cycles } = body;
+      p1 = { cycles, version: 'v' + (puts.length + 1) };
+      return jsonRes(200, { cycles: p1.cycles, cyclesVersion: p1.version, cyclesStatus: 'ok' });
+    }
+    return jsonRes(404, { error: 'no stub' });
+  };
+  const ui = await bootUi(impl, { storage: { 'p000-project': 'p1', 'p000-tab': 'cycles' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const byLabel = (l) => canvas.find((n) => n.getAttribute('aria-label') === l);
+
+  // Archived cycle: every editing control is locked, with a calm banner and Reopen Cycle.
+  app.S.viewCycleId = 'c-1';
+  app.renderCanvas();
+  assert.match(canvas.visibleText(false), /Archived \(read-only\)/);
+  for (const l of ['Cycle title', 'North Star', 'Cycle reflection', 'Done: Old outcome']) assert.equal(byLabel(l).disabled, true, l);
+  assert.equal(byLabel('Add outcome to Week 1'), null, 'no add-outcome form on an archived cycle');
+  assert.equal(canvas.findAll((n) => n.classList.contains('mini')).length, 0, 'no move / delete buttons');
+  assert.equal(canvas.byText('button', '+ Add Week').disabled, true);
+  canvas.byText('button', 'Reopen Cycle').click();
+  await until(() => puts.length === 1, 'reopen saved');
+  assert.deepEqual([puts[0].activeCycleId, puts[0].cycles[0].status, puts[0].cycles[1].status], ['c-1', 'active', 'archived']);
+  assert.equal(byLabel('Cycle title').disabled, false, 'reopened: editable on purpose');
+  await until(() => canvas.find((n) => n.id === 'cycle-save')?.textContent === 'Saved', 'save pill');
+
+  // Back on the active cycle: typing is a draft that survives a background reload and a project switch.
+  p1 = { cycles: doc('Cycle Two'), version: 'v9' };
+  app.S.viewCycleId = 'c-2';
+  await app.loadState();
+  const title = () => byLabel('Cycle title');
+  title().value = 'Cycle Two — half typed';
+  title().dispatch('input');
+  await app.loadState();
+  assert.equal(title().value, 'Cycle Two — half typed', 'a background refresh never wipes typing');
+  await app.selectProject('p2');
+  await app.selectProject('p1');
+  app.S.viewCycleId = 'c-2';
+  app.goTab('cycles');
+  assert.equal(title().value, 'Cycle Two — half typed', 'nor does a project switch');
+  // Another tab changes the same field: both versions are shown and the founder chooses.
+  p1 = { cycles: doc('Renamed in another tab'), version: 'v10' };
+  await app.loadState();
+  assert.equal(title().value, 'Cycle Two — half typed');
+  const note = canvas.find((n) => n.dataset.conflict === 'cycleTitle');
+  assert.match(note.textContent, /changed in another tab to “Renamed in another tab”/);
+  note.byText('button', 'Use server version').click();
+  assert.equal(title().value, 'Renamed in another tab');
+  assert.equal(canvas.find((n) => n.dataset.conflict === 'cycleTitle'), null);
+  // Keep my draft saves the draft on top of the latest version.
+  title().value = 'Mine';
+  title().dispatch('input');
+  p1 = { cycles: doc('Third name'), version: 'v11' };
+  await app.loadState();
+  canvas.find((n) => n.dataset.conflict === 'cycleTitle').byText('button', 'Keep my draft').click();
+  await until(() => puts.at(-1)?.cycles?.[1]?.cycleTitle === 'Mine', 'draft kept');
+  assert.equal(puts.at(-1).expectedVersion, 'v11');
+
+  // A 409 that lands while the founder is on another project is kept — never silently discarded.
+  await app.loadState();
+  const gate = defer();
+  putReply = gate.promise;
+  app.mutate((x) => { x.cycles[1].weeks[0].items.push({ id: 'n1', title: 'Kept edit', done: false }); });
+  assert.equal(canvas.find((n) => n.id === 'cycle-save').textContent, 'Saving…');
+  await app.selectProject('p2');
+  gate.resolve(jsonRes(409, { error: 'changed', cycles: doc('Server copy'), cyclesVersion: 'v20', cyclesStatus: 'ok' }));
+  await ui.settle();
+  assert.ok(app.S.cycleConflicts.p1, 'the rejected edit is preserved for p1');
+  assert.equal(app.S.cycleSave.p1, 'conflict');
+  putReply = null;
+  p1 = { cycles: doc('Server copy'), version: 'v20' };
+  await app.selectProject('p1');
+  app.goTab('cycles');
+  const banner = canvas.find((n) => n.dataset['cycle-conflict'] === 'true');
+  assert.match(banner.textContent, /Your last cycle edit was not saved/);
+  assert.equal(canvas.find((n) => n.id === 'cycle-save').textContent, 'Conflict — review');
+  banner.byText('button', 'Retry my changes').click();
+  await until(() => puts.at(-1)?.cycles?.[1]?.weeks?.[0]?.items?.some((i) => i.title === 'Kept edit') && puts.at(-1).expectedVersion === 'v20', 'retried on the latest version');
+  assert.equal(app.S.cycleConflicts.p1, undefined);
+  // Discard drops a kept edit on purpose.
+  app.S.cycleConflicts.p1 = { doc: doc('x'), at: Date.now() };
+  app.renderCanvas();
+  canvas.byText('button', 'Discard local draft').click();
+  assert.equal(app.S.cycleConflicts.p1, undefined);
+  assert.equal(canvas.find((n) => n.dataset['cycle-conflict'] === 'true'), null);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] reviews: Selected Cycle uses its own dated full-history bucket with Cycle outcomes; empty weeks show 0 runs honestly', async () => {
+  const cycles = { schemaVersion: 2, activeCycleId: 'c-1', cycles: [{ id: 'c-1', cycleTitle: 'December', northStar: 'N', status: 'active', startedAt: '2026-12-01', endedAt: null, reflection: '',
+    weeks: [{ id: 'w1', label: 'Week 1', items: [{ id: 'a', title: 'A', done: true }, { id: 'b', title: 'B', done: false }, { id: 'c', title: 'C', done: true }] }] }] };
+  const runs = [
+    { timestamp: '2026-12-02T10:00:00Z', branch: 'feat/a', verdict: 'PASS', rounds: 1, learning: { what: 'Win A' } },
+    { timestamp: '2026-12-03T10:00:00Z', branch: 'feat/b', verdict: 'NEEDS_HUMAN', rounds: 2 },
+    { timestamp: '2026-09-03T10:00:00Z', branch: 'feat/sept', verdict: 'PASS', rounds: 1, learning: { what: 'September win' } },
+  ];
+  const reviews = buildReviews(runs, Date.parse('2026-12-14T12:00:00Z'), { cycles });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1', { reviews, cycles })) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-tab': 'cycles' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const metrics = () => Object.fromEntries(canvas.findAll((n) => n.classList.contains('metric')).map((m) => [m.children[0].textContent, m.children[1].textContent]));
+  // Newest 7 days (Dec 8–14) had no runs: an honest 0, never a fallback to all time.
+  assert.match(canvas.textContent, /Last 7 days · 0 runs/);
+  assert.equal(metrics()['Runs passed'], '0');
+  canvas.find((n) => n.dataset['review-mode'] === 'cycle').click();
+  assert.deepEqual(metrics(), { 'Runs passed': '1', 'Passed on try 1': '50%', 'Unsuccessful runs': '1', 'Cycle outcomes': '2 / 3' });
+  assert.match(canvas.textContent, /December · Dec 1 – Dec 28 · 2 runs/);
+  assert.match(canvas.textContent, /Recorded improvements/);
+  assert.doesNotMatch(canvas.textContent, /September win/, 'September receipts never mix into a December cycle');
+  assert.match(canvas.textContent, /Founder reflection · December/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] Kaizen: plan reviews by reviewer model with honest labels; calm drift text; commit-history audits marked as estimates', async () => {
+  const kaizen = {
+    window: '7d', window_runs: 4, total_runs: 40,
+    funnel: { approved: 3, caught_by_reviewer: 1, approved_try1: 2, stopped_before_review: 0 },
+    planner: { total_reviews: 20, approved: 2, revised: 18, errors: 0, traps_caught: 104, by_model: [
+      { model: 'gpt-6.3-astra', reviews: 18, approved: 0, revised: 18, errors: 0, blockers: 104 },
+      { model: 'gpt-6.2-astra', reviews: 2, approved: 2, revised: 0, errors: 0, blockers: 0 },
+    ] },
+    prune_check: { layer1_lines: 100, layer1_limit: 200, custom_rule_blocks: 0, stale_custom_files: [], stale_days: 90, unverified_custom_files: [], warnings: [] },
+    milestone_audit: { commits: 12, threshold: 50, due: false, last_audit: { source: 'commit', sha: 'abc1234', subject: 'audit sweep', date: '2026-12-01T00:00:00Z' } },
+    pairings: [], drift_alerts: [], repeated_patterns: [],
+  };
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1', { kaizen })) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-tab': 'kaizen' } });
+  await until(() => ui.app.S.state, 'state');
+  const t = ui.canvas.visibleText(false);
+  assert.match(t, /1-pass pre-build check: blockers are fixed before coding begins\./);
+  assert.match(t, /18 changes requested/);
+  assert.match(t, /104 blockers reported/);
+  assert.doesNotMatch(t, /revised|traps caught early/);
+  assert.match(t, /GPT-6\.3 Astra: 18 checked · 18 changes requested · 104 blockers/);
+  assert.match(t, /GPT-6\.2 Astra: 2 checked · 0 changes requested · 0 blockers/);
+  assert.match(t, /No significant change detected \(models need 6\+ dated runs to assess drift\)\./);
+  assert.match(t, /\(estimated from commit history\)/);
+  ui.app.S.state.kaizen.milestone_audit.last_audit.source = 'log';
+  ui.app.S.kaizenData = { ...kaizen, milestone_audit: { ...kaizen.milestone_audit, last_audit: { source: 'log', sha: 'abc1234', date: '2026-12-01T00:00:00Z' } } };
+  ui.app.renderCanvas();
+  assert.doesNotMatch(ui.canvas.visibleText(false), /estimated from commit history/, 'a logged sweep is a real receipt');
+  assert.ok(ui.canvas.find((n) => n.tagName === 'BUTTON' && n.dataset.guide === 'cycles'), 'Kaizen ? link');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] Founder View privacy: Doctor fix commands stay behind Developer View; inspector says Sync & Clean Up, FROM TASKS.MD and the selected gear crew', async () => {
+  const doctor = { ok: false, env: { model_build: null, model_review: null }, checks: [
+    { id: 'srt', status: 'FAIL', required: true, detail: 'srt missing', fix: 'npm install -g RAW_FIX_CMD' },
+    { id: 'gh', status: 'WARN', required: false, detail: 'gh not logged in', fix: 'gh auth login RAW_GH' },
+  ] };
+  const crewByGear = {
+    single: { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'brief', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'default' },
+    queue: { builderSlug: null, builderLabel: 'Varies per brief', builderSource: 'per brief', reviewerSlug: null, reviewerLabel: 'GPT-6.2 Astra', reviewerSource: 'env', batchSize: 3 },
+  };
+  crewByGear.mission = crewByGear.queue;
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': jsonRes(200, stubState('p1', { doctor, crewByGear, project: { osUpdate: { updateAvailable: false, ahead: true, repoVersion: '9.9.9', cliVersion: '2.4.0', pendingReleases: [] } } })) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-tab': 'setup' } });
+  await until(() => ui.app.S.state, 'state');
+  assert.doesNotMatch(ui.canvas.visibleText(false), /RAW_FIX_CMD|RAW_GH|npm install/);
+  assert.match(ui.canvas.visibleText(false), /Needs a one-time setup step on this machine/);
+  assert.match(ui.canvas.visibleText(false), /Optional — turn on Developer View/);
+  assert.match(ui.canvas.visibleText(true), /Fix: npm install -g RAW_FIX_CMD/);
+  const insp = ui.$('insp');
+  assert.ok(insp.byText('button', 'Sync & Clean Up'));
+  assert.match(insp.textContent, /Fetches origin, switches to base branch, fast-forwards, prunes merged PASS branches, and archives confirmed closed briefs\./);
+  assert.match(insp.textContent, /FROM TASKS\.MD/);
+  assert.doesNotMatch(insp.textContent, /ACTIVE TASK|Sync Latest/);
+  assert.match(insp.textContent, /Newer than CLI/);
+  for (const s of ['Antigravity Gemini', 'Single-Pass Review', 'Max 2 Attempts', 'For Gear 1 · Single Run', 'Claude Opus 5.5 · brief']) assert.ok(insp.textContent.includes(s), s);
+  // Selecting Gear 3 shows the crew of the queue batch it would really run.
+  ui.app.S.gear = 'mission';
+  await ui.app.loadState();
+  for (const s of ['For Gear 3 · Linked Mission · next batch of 3', 'Varies per brief · per brief', 'GPT-6.2 Astra · env']) assert.ok(ui.$('insp').textContent.includes(s), s);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B] server: an open PR whose code moved after a failed run is not counted as needing the founder (rail and Board agree)', () => {
+  const runTs = '2026-12-10T10:00:00Z';
+  const git = { localBranches: ['main', 'feat/fix'], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [], branchShas: { 'feat/fix': { sha: 'b'.repeat(40), committedAtMs: Date.parse(runTs) + 3600000 } } };
+  const fail = { timestamp: runTs, branch: 'feat/fix', verdict: 'NEEDS_HUMAN', commit_sha: 'a'.repeat(40) };
+  const gh = { status: 'ok', openPrs: [{ number: 55, headRefName: 'feat/fix', url: 'https://github.com/x/y/pull/55', state: 'OPEN', isDraft: false, headRefOid: 'b'.repeat(40), updatedAt: '2026-12-10T11:00:00Z' }], closedPrs: [] };
+  const r = classifyBoardRuns([fail], git, gh);
+  assert.deepEqual([r.activeRuns[0].board.status, r.activeRuns[0].board.codeUpdatedSinceRun], ['needs_eye', true]);
+  assert.equal(r.boardSummary.needsEyeCount, 0, 'the pushed fix is calm "Updated Since Last Run"');
+  const stale = classifyBoardRuns([fail], { ...git, branchShas: {} }, { ...gh, openPrs: [{ ...gh.openPrs[0], headRefOid: 'a'.repeat(40) }] });
+  assert.equal(stale.boardSummary.needsEyeCount, 1, 'no newer commits: still needs the founder');
+});
+
+// ───────── Brick B round 2: reviewer blockers ─────────
+test('[Brick B r2] server: an unpushed local commit never makes an unchanged PR look "Updated Since Last Run"', () => {
+  const runTs = '2026-12-10T10:00:00Z';
+  const sha = 'a'.repeat(40);
+  const fail = { timestamp: runTs, branch: 'feat/fix', verdict: 'NEEDS_HUMAN', commit_sha: sha };
+  const git = { localBranches: ['main', 'feat/fix'], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [],
+    branchShas: { 'feat/fix': { sha: 'c'.repeat(40), committedAtMs: Date.parse(runTs) + 3600000 } } }; // newer LOCAL commit, never pushed
+  const gh = { status: 'ok', openPrs: [{ number: 55, headRefName: 'feat/fix', url: 'https://github.com/x/y/pull/55', state: 'OPEN', isDraft: false, headRefOid: sha, updatedAt: '2026-12-10T11:00:00Z' }], closedPrs: [] };
+  const r = classifyBoardRuns([fail], git, gh);
+  assert.deepEqual([r.activeRuns[0].board.status, r.activeRuns[0].board.codeUpdatedSinceRun], ['needs_eye', false]);
+  assert.equal(r.boardSummary.needsEyeCount, 1, 'GitHub head unchanged: still needs the founder');
+  // A receipt without a commit sha: only a newer local tip that IS the PR's GitHub head counts.
+  const noSha = { ...fail, commit_sha: undefined };
+  const pushed = classifyBoardRuns([noSha], git, { ...gh, openPrs: [{ ...gh.openPrs[0], headRefOid: 'c'.repeat(40) }] });
+  assert.equal(pushed.activeRuns[0].board.codeUpdatedSinceRun, true);
+  assert.equal(classifyBoardRuns([noSha], git, gh).activeRuns[0].board.codeUpdatedSinceRun, false, 'local tip not on GitHub');
+});
+
+test('[Brick B r2] board: an updated PR card drops the stale failure text; Hide from board works for PR-only cards and Restore brings them back', async () => {
+  const prUrl = 'https://github.com/acme/app/pull/55';
+  const active = [
+    { timestamp: hoursAgo(3), branch: 'feat/fixed', verdict: 'NEEDS_HUMAN', title: 'Fixed by hand', issue: 'reviewer FAIL: RAW',
+      board: { mode: 'active', status: 'needs_eye', pr: { number: 55, url: prUrl, state: 'OPEN' }, codeUpdatedSinceRun: true } },
+    { timestamp: hoursAgo(1), branch: 'feat/no-receipt', verdict: null, title: 'Hand-made PR', pr_url: 'https://github.com/acme/app/pull/60',
+      board: { mode: 'active', status: 'pr_open', kind: 'pr', pr: { number: 60, url: 'https://github.com/acme/app/pull/60', state: 'OPEN' } } },
+  ];
+  const stOf = () => stubState('p1', { activeRuns: active, historyRuns: [], boardSummary: { activeCount: 2, needsEyeCount: 0, readyCount: 0, openPrCount: 2, historyCount: 0 }, github: { status: 'ok' }, runs: active });
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stOf()) }).impl);
+  const { canvas } = ui;
+  const card = (t) => cardsIn(canvas).find((c) => c.textContent.includes(t));
+  assert.doesNotMatch(card('Fixed by hand').visibleText(false), /Nothing was merged|Reviewer found problems/);
+  assert.match(card('Fixed by hand').visibleText(false), /New code was pushed to this pull request/);
+  card('Hand-made PR').byText('button', 'Hide from board').click();
+  assert.equal(card('Hand-made PR'), undefined, 'the PR-only card leaves Active');
+  assert.ok(canvas.byText('button', 'Active (1)'));
+  canvas.byText('button', 'History & Archive (1)').click();
+  assert.equal(card('Hand-made PR').find((n) => n.classList.contains('status')).textContent, 'Hidden');
+  // A later GitHub edit (new updatedAt) does not un-hide it: PR-only cards are keyed by their PR link.
+  active[1] = { ...active[1], timestamp: hoursAgo(0) };
+  await ui.app.loadState();
+  assert.ok(canvas.byText('button', 'History & Archive (1)'));
+  card('Hand-made PR').byText('button', 'Restore').click();
+  canvas.byText('button', 'Active (2)').click();
+  assert.ok(card('Hand-made PR'));
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B r2] rail: a launched job stays visible after switching projects, a failed rail refresh keeps it, and completion updates the badge', async () => {
+  let p1Summary = { runningJobId: null, needsEyeCount: 0, activeCount: 0 };
+  let projectsFail = false;
+  const job = { jobId: 'j-7', mode: 'single', branch: 'feat/p1-brief', dryRun: false, pr: false, status: 'running', stage: 'build', startedAt: hoursAgo(0), cancelled: false, logTail: [] };
+  const fx = stubFetch({
+    'GET /api/projects': () => (projectsFail ? jsonRes(500, { error: 'boom' }) : jsonRes(200, { projects: [{ ...stubState('p1').project, ...p1Summary }, stubState('p2').project] })),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1')),
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2')),
+    'POST /api/projects/p1/launch': () => jsonRes(200, { job }),
+  });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app } = ui;
+  await until(() => app.S.state, 'state');
+  const item = (i) => ui.$('plist').findAll((n) => n.classList.contains('pitem'))[i];
+  const dot = (i) => item(i).find((x) => x.classList.contains('dot')).className;
+  const badges = (i) => item(i).findAll((x) => x.classList.contains('badge')).map((x) => x.textContent);
+  assert.equal(dot(0), 'dot green');
+  await app.doLaunch();
+  assert.equal(dot(0), 'dot run', 'the rail shows the launch at once');
+  await app.selectProject('p2');
+  assert.equal(dot(0), 'dot run', 'switching away keeps the running indicator');
+  assert.deepEqual(badges(0), ['Running']);
+  // A failed /api/projects read keeps the last known indicator (the rail poll re-arms instead of giving up).
+  projectsFail = true;
+  await assert.rejects(app.loadProjects());
+  assert.equal(dot(0), 'dot run');
+  // The server now says the job finished with one card needing the founder: the rail shows exactly that.
+  projectsFail = false;
+  p1Summary = { runningJobId: null, needsEyeCount: 1, activeCount: 1 };
+  await app.loadProjects();
+  assert.equal(dot(0), 'dot amber');
+  assert.deepEqual(badges(0), ['1']);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B r2] launcher reconciles with the brief: fresh work re-opens a hand-collapsed bar; closure drops a typed branch; Review Queue Settings shows the queue crew', async () => {
+  let st = stubState('p1', { project: { hasBuilderBrief: false, builderBriefBranch: null, builderBriefTitle: null } });
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl);
+  const { app, canvas } = ui;
+  const bar = () => canvas.find((n) => n.dataset.launcher === 'collapsed');
+  const toggle = () => canvas.find((n) => n.id === 'launcher-toggle').click();
+  assert.match(bar().textContent, /No fresh brief waiting/);
+  toggle();
+  toggle(); // collapsed by hand
+  assert.equal(app.S.launch.expanded, false);
+  st = stubState('p1', { project: { builderBriefSha256: 'f'.repeat(64), builderBriefTitle: 'New brief', builderBriefBranch: 'feat/new' } });
+  await app.loadState();
+  assert.equal(bar(), null, 'a fresh brief re-opens the Launcher');
+  assert.doesNotMatch(canvas.textContent, /No fresh brief waiting/);
+  const branch = () => canvas.find((n) => n.getAttribute('aria-label') === 'Gear 1 branch name');
+  assert.equal(branch().value, 'feat/new');
+  branch().value = 'feat/typed-by-me';
+  branch().dispatch('input');
+  // Collapsed by hand while a fresh brief is ready: the bar says so, never "No fresh brief waiting".
+  toggle();
+  assert.match(bar().textContent, /Fresh brief ready: New brief/);
+  // The brief runs and closes: the typed branch is dropped; nothing can launch.
+  st = stubState('p1', { project: { builderBriefSha256: 'f'.repeat(64), builderBriefTitle: 'New brief', builderBriefBranch: 'feat/new', briefClosedReason: 'merged' } });
+  await app.loadState();
+  assert.equal(app.S.launch.singleBranch, '');
+  assert.equal(app.effectiveBranch(app.S.state), '');
+  assert.match(bar().textContent, /No fresh brief waiting/);
+  // Review Queue Settings: the inspector switches to the queue batch's real crew.
+  st = stubState('p1', {
+    project: { briefClosedReason: 'merged' },
+    queue: { pending: [{ file: '01-a.md', title: 'A', branch: 'feat/a', eligible: true }], doneCount: 0, failedCount: 0, lastDigest: null },
+    crewByGear: {
+      single: { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'brief', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'brief' },
+      queue: { builderSlug: null, builderLabel: 'Varies per brief', builderSource: 'per brief', reviewerSlug: 'gpt-6.2-astra', reviewerLabel: 'GPT-6.2 Astra', reviewerSource: 'env', batchSize: 1 },
+    },
+  });
+  await app.loadState();
+  assert.match(ui.$('insp').textContent, /For Gear 1 · Single Run/);
+  app.goTab('queue');
+  canvas.byText('button', 'Review Queue Settings').click();
+  const insp = ui.$('insp').textContent;
+  for (const s of ['For Gear 2 · Independent Queue · next batch of 1', 'Varies per brief · per brief', 'GPT-6.2 Astra · env']) assert.ok(insp.includes(s), s);
+  assert.doesNotMatch(insp, /Claude Opus 5\.5/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick B r2] cycles: Retry merges only my edits onto the latest copy; an unreadable-file 409 is kept; archived cycles refuse edits in the handler; reviews refresh after a save', async () => {
+  const doc = (title, items = [], extra = {}) => ({ schemaVersion: 2, activeCycleId: 'c-2', cycles: [
+    { id: 'c-1', cycleTitle: 'Old cycle', northStar: 'Old', status: 'archived', startedAt: '2026-10-01', endedAt: '2026-10-28', reflection: 'Done', weeks: [{ id: 'w1', label: 'Week 1', items: [] }] },
+    { id: 'c-2', cycleTitle: title, northStar: 'Ship it', status: 'active', startedAt: '2026-12-01', endedAt: null, reflection: '', weeks: [{ id: 'w1', label: 'Week 1', items }], ...extra },
+  ] });
+  let p1 = { cycles: doc('Cycle Two'), version: 'v1', status: 'ok', reviews: null };
+  const puts = [];
+  let gets = 0;
+  let putReply = null;
+  const impl = async (url, opts = {}) => {
+    const key = `${opts.method ?? 'GET'} ${url}`;
+    if (key === 'GET /api/projects') return jsonRes(200, stubProjects('p1'));
+    if (key === 'GET /api/projects/p1/state') {
+      gets++;
+      return jsonRes(200, stubState('p1', { cycles: p1.cycles, cyclesVersion: p1.version, cyclesStatus: p1.status, reviews: p1.reviews }));
+    }
+    if (key === 'PUT /api/projects/p1/cycles') {
+      const body = JSON.parse(opts.body);
+      puts.push(body);
+      if (putReply) { const r = putReply; putReply = null; return r; }
+      const { expectedVersion, ...cycles } = body;
+      p1 = { ...p1, cycles, version: 'v' + (puts.length + 1) };
+      return jsonRes(200, { cycles: p1.cycles, cyclesVersion: p1.version, cyclesStatus: 'ok' });
+    }
+    return jsonRes(404, { error: 'no stub' });
+  };
+  const ui = await bootUi(impl, { storage: { 'p000-project': 'p1', 'p000-tab': 'cycles' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+
+  // 1) Another tab renamed the cycle AND added an outcome while my outcome was rejected: Retry keeps all three.
+  const remote = doc('Renamed elsewhere', [{ id: 'theirs', title: 'Their outcome', done: false }]);
+  putReply = jsonRes(409, { error: 'changed', cycles: remote, cyclesVersion: 'v50', cyclesStatus: 'ok' });
+  app.mutate((x) => { x.cycles[1].weeks[0].items.push({ id: 'mine', title: 'My outcome', done: false }); });
+  await until(() => app.S.cycleConflicts.p1, 'conflict kept');
+  p1 = { ...p1, cycles: remote, version: 'v50' };
+  canvas.byText('button', 'Retry my changes').click();
+  await until(() => puts.length === 2, 'retried');
+  assert.equal(puts[1].expectedVersion, 'v50');
+  assert.equal(puts[1].cycles[1].cycleTitle, 'Renamed elsewhere', 'the other tab’s title survives');
+  assert.deepEqual(puts[1].cycles[1].weeks[0].items.map((i) => i.id), ['theirs', 'mine'], 'both outcomes survive');
+  // The pure merge: a field I changed wins, one only they changed stays theirs, my delete removes only that item.
+  const base = doc('T', [{ id: 'a', title: 'A', done: false }, { id: 'b', title: 'B', done: false }]);
+  const mine = doc('T', [{ id: 'a', title: 'A', done: true }], { northStar: 'My star' });
+  const latest = doc('Their title', [{ id: 'a', title: 'A', done: false }, { id: 'b', title: 'B', done: false }, { id: 'c', title: 'C', done: false }]);
+  const merged = app.mergeCyclesDoc(base, mine, latest);
+  assert.equal(merged.skipped, 0);
+  assert.deepEqual([merged.doc.cycles[1].cycleTitle, merged.doc.cycles[1].northStar], ['Their title', 'My star']);
+  assert.equal(JSON.stringify(merged.doc.cycles[1].weeks[0].items.map((i) => [i.id, i.done])), JSON.stringify([['a', true], ['c', false]]));
+  // An edit to a cycle that is archived on the server meanwhile is skipped and counted, never forced in.
+  const archivedNow = doc('T');
+  archivedNow.cycles[1].status = 'archived';
+  assert.equal(app.mergeCyclesDoc(doc('T'), doc('Mine'), archivedNow).skipped, 1);
+
+  // 2) An unreadable cycle file (409) keeps the rejected edit, shows recovery, and Retry keeps it while still unreadable.
+  await until(() => !app.S.cycleConflicts.p1 && app.S.cycleSave.p1 === 'saved', 'retry saved');
+  await app.loadState();
+  putReply = jsonRes(409, { error: 'cycles file is not valid JSON', cycles: null, cyclesVersion: null, cyclesStatus: 'unreadable' });
+  p1 = { ...p1, status: 'unreadable' };
+  app.mutate((x) => { x.cycles[1].weeks[0].items.push({ id: 'kept', title: 'Kept while unreadable', done: false }); });
+  await until(() => app.S.cycleConflicts.p1, 'unreadable 409 kept');
+  assert.ok(app.S.cycleConflicts.p1.doc.cycles[1].weeks[0].items.some((i) => i.id === 'kept'));
+  await ui.settle();
+  const banner = () => canvas.find((n) => n.dataset['cycle-conflict'] === 'true');
+  assert.match(banner().textContent, /could not be read safely/);
+  const putsBefore = puts.length;
+  banner().byText('button', 'Retry my changes').click();
+  await ui.settle();
+  assert.equal(puts.length, putsBefore, 'nothing is written over an unreadable file');
+  assert.ok(app.S.cycleConflicts.p1, 'the edit is still kept');
+  delete app.S.cycleConflicts.p1;
+  p1 = { ...p1, status: 'ok' };
+  await app.loadState();
+
+  // 3) Archived cycle: a reflection conflict's Keep my draft is disabled AND its handler refuses (no PUT).
+  app.S.viewCycleId = 'c-1';
+  app.S.cycleDrafts['p1|c-1|reflection'] = { value: 'Sneaky edit', baseVersion: 'v0', baseValue: 'Something else' };
+  app.renderCanvas();
+  const keep = canvas.find((n) => n.dataset.conflict === 'reflection').byText('button', 'Keep my draft');
+  assert.equal(keep.disabled, true);
+  const n0 = puts.length;
+  keep.click(); // the fake DOM still runs a disabled button's handler, so the handler itself must refuse
+  await ui.settle();
+  assert.equal(puts.length, n0, 'Keep my draft never changes an archived reflection');
+  assert.ok(app.S.cycleDrafts['p1|c-1|reflection'], 'the draft itself is kept, not lost');
+  delete app.S.cycleDrafts['p1|c-1|reflection'];
+
+  // 4) Selected Cycle figures follow a save that changes cycle dates / status (+ New Cycle): state is re-read.
+  app.S.viewCycleId = 'c-2';
+  app.S.reviewMode = 'cycle';
+  p1 = { ...p1, reviews: { byCycle: {} } };
+  await app.loadState();
+  assert.match(canvas.textContent, /Cycle has no dates yet/);
+  const g0 = gets;
+  p1 = { ...p1, reviews: { byCycle: { 'c-3': { totalRuns: 4, passCount: 3, failCount: 1, attempt1PassRate: 75, uniqueBranchesPassed: 3, verifiedMerges: 0, recentWins: [], rangeLabel: 'Dec 14 – Jan 10' } } } };
+  canvas.byText('button', '+ New Cycle').click();
+  await until(() => gets > g0 && app.S.state?.reviews?.byCycle?.['c-3'], 'state re-read after the cycle was created');
+  await ui.settle();
+  assert.doesNotMatch(canvas.textContent, /Cycle has no dates yet/);
+  assert.match(canvas.textContent, /Dec 14 – Jan 10 · 4 runs/);
+  assert.deepEqual(ui.errors, []);
 });

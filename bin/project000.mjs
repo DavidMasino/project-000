@@ -93,7 +93,9 @@ Commands:
           --idle-timeout <sec>    Observable-activity idle watchdog per step (default 10m = 600s; output or workspace
                                   writes reset it — raise for silent compute-bound tests; brief key idle_timeout).
           --lock-tests            Fail closed if Builder or --test-cmd modifies any test file or moves HEAD.
-          --sandbox <mode>        auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd). auto refuses
+          --expected-brief-sha256 <hex>
+                                  Refuse to run (QUEUE_BRIEF_CHANGED) unless the brief's raw bytes still hash to <hex>.
+          --sandbox <mode>       auto | srt | none (default auto; sandboxes Step 2 check + --test-cmd). auto refuses
                                   --test-cmd / test_cmd when srt is unavailable (pass --sandbox none to opt in).
           --model-build <model>   Passed as --model <model> to claude -p (or env PROJECT000_MODEL_BUILD; default opus,
                                   auto falls back to the Claude CLI config default).

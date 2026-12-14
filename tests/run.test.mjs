@@ -17,6 +17,7 @@ import {
   checkDocsSyncDrift, checkMilestoneAuditDue, detectHeavyEngineBrief, resolveReviewModel, DEFAULT_MODEL_REVIEW,
   resolveBuildModel, showBuildModel, heavyBriefNudge, DEFAULT_MODEL_BUILD,
   buildClaudeSettings, clipHead, handoffWriteBlocker, gitMetaHash, isSecurityRulePath, hardenedGitArgs, hardenedGitEnv,
+  archiveClosedBriefWithOps, syncRunLog, queueStashBranches, receiptMatchesBrief,
 } from '../lib/runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -991,6 +992,630 @@ test('sync docs nudge: WORKBOOK.md 15 commits behind → silent; 16 behind → e
   assert.deepEqual(lines, ['INFO   Docs sync: WORKBOOK.md (16 commits behind main) — consider refreshing at your next milestone.']);
   assert.doesNotMatch(nudge.stderr, /WARN|ERROR/);
   assert.deepEqual(['README.md', 'WORKBOOK.md'].map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), docs, 'zero doc writes');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+// A finished feature: its own commit, merged into main with --no-ff, so `sync` prunes the branch.
+function mergedBranch(s, branch) {
+  s.g(['checkout', '-q', '-b', branch]);
+  fs.writeFileSync(path.join(s.repo, `${branch.replace(/\W+/g, '-')}.txt`), 'x\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', `work on ${branch}`]);
+  s.g(['checkout', '-q', 'main']);
+  s.g(['merge', '-q', '--no-ff', branch, '-m', `Merge ${branch}`]);
+}
+const briefFor = (branch) => `---\nbranch: ${branch}\n---\n# Brief for ${branch}\nDo it.\n`;
+const planCardFor = (branch, sha = 'f'.repeat(64)) => `# 15-Second Plan Check Card\n\n- **Verdict:** REVISE\n- **Branch:** ${branch}\n- **Brief SHA-256:** ${sha}\n\n## Blockers\n1. x\n`;
+const shaOf = (text) => crypto.createHash('sha256').update(text).digest('hex');
+// A receipt that genuinely ran briefFor(branch): exact brief fingerprint (+ optional extra fields such as commit_sha).
+const runOfBrief = (branch, verdict, extra = {}) =>
+  JSON.stringify({ timestamp: new Date().toISOString(), branch, verdict, brief: 'builder.md', brief_sha256: shaOf(briefFor(branch)), ...extra });
+
+test('sync stale-brief cleanup: a pruned branch archives builder.md + its plan card; Git stays clean and the logbooks are untouched', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/done');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  const keep = {
+    'runs.jsonl': `${runOfBrief('feat/done', 'PASS', { commit_sha: s.g(['rev-parse', 'feat/done']).trim() })}\n`,
+    'plan-reviews.jsonl': '{"verdict":"REVISE"}\n',
+    'cycles.json': '{"cycleTitle":"C","northStar":"","weeks":[]}\n',
+    'garden.md': '# Garden\n- note\n',
+  };
+  for (const [f, body] of Object.entries(keep)) fs.writeFileSync(path.join(h, f), body);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/done', shaOf(briefFor('feat/done'))));
+  // An existing archive file is never overwritten (unique timestamp + slug names).
+  fs.mkdirSync(path.join(h, 'archive'));
+  fs.writeFileSync(path.join(h, 'archive', 'older-builder.md'), 'older\n');
+
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/done$/m);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → \.handoff\/archive\/\d{8}-\d{6}-feat-done-builder\.md \(feat\/done pruned\)$/m);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/plan-review\.md → \.handoff\/archive\/\d{8}-\d{6}-feat-done-plan-review\.md$/m);
+  assert.equal(fs.existsSync(path.join(h, 'builder.md')), false);
+  assert.equal(fs.existsSync(path.join(h, 'plan-review.md')), false);
+  const archived = fs.readdirSync(path.join(h, 'archive')).sort();
+  assert.equal(archived.length, 3);
+  assert.equal(fs.readFileSync(path.join(h, 'archive', 'older-builder.md'), 'utf8'), 'older\n');
+  assert.equal(fs.readFileSync(path.join(h, 'archive', archived.find((f) => f.endsWith('-feat-done-builder.md'))), 'utf8'), briefFor('feat/done'));
+  for (const [f, body] of Object.entries(keep)) assert.equal(fs.readFileSync(path.join(h, f), 'utf8'), body, `${f} untouched`);
+  assert.equal(s.g(['status', '--porcelain']), '');
+
+  // Positive evidence without pruning: a logged run whose branch is gone locally is also closed (sync --no-prune).
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  const again = s.cli('sync', s.repo, '--no-prune');
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/done no longer local\)$/m);
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync stale-brief cleanup: a fresh unrun brief, an active unmerged branch, and a non-matching plan card are never archived', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/other'); // something IS pruned this sync — just not the brief's branch
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  // Fresh brief: zero runs, its branch simply has not been created yet.
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/brand-new'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/brand-new'));
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/other$/m);
+  assert.doesNotMatch(res.stdout, /ARCHIVE/);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/brand-new'));
+  assert.equal(fs.existsSync(path.join(h, 'archive')), false, 'nothing created');
+
+  // A logged FAIL on a branch that still exists unmerged is active work: kept.
+  s.g(['checkout', '-q', '-b', 'feat/wip']);
+  s.g(['commit', '-q', '--allow-empty', '-m', 'wip']);
+  s.g(['checkout', '-q', 'main']);
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/wip', verdict: 'NEEDS_HUMAN' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/wip'));
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout, /ARCHIVE/);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+
+  // Closed brief, but the plan card belongs to a different brief: only builder.md moves.
+  fs.appendFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/gone', 'NEEDS_HUMAN')}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/gone'));
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/gone no longer local\)$/m);
+  assert.doesNotMatch(res.stdout, /plan-review\.md →/);
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), planCardFor('feat/brand-new'));
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync stale-brief cleanup: refuses to move a tracked brief or into an unignored archive — Git stays clean', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/done');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/done', 'PASS')}\n`);
+  s.g(['add', '-f', '.handoff/builder.md']);
+  s.g(['commit', '-q', '-m', 'oops: tracked brief']);
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(\.handoff\/builder\.md is (?:tracked by Git|not gitignored)\) — nothing was moved$/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.equal(s.g(['status', '--porcelain']), '');
+
+  // Untracked + ignored source, but the archive destination is NOT ignored: refused before anything is created.
+  s.g(['rm', '-q', '--cached', '.handoff/builder.md']);
+  fs.writeFileSync(path.join(s.repo, '.gitignore'), `${fs.readFileSync(path.join(s.repo, '.gitignore'), 'utf8').replace(/^\.handoff\/$/m, '.handoff/*\n!.handoff/archive/')}`);
+  s.g(['add', '.gitignore']);
+  s.g(['commit', '-q', '-m', 'untrack brief; archive not ignored']);
+  mergedBranch(s, 'feat/done-2');
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done-2'));
+  fs.appendFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/done-2', 'PASS')}\n`);
+  assert.equal(s.g(['status', '--porcelain']), '');
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(\.handoff\/archive\/.*-builder\.md is not gitignored\) — nothing was moved$/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.equal(fs.existsSync(path.join(h, 'archive')), false);
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync stale-brief cleanup is all-or-nothing: a tracked matching plan card keeps BOTH files in place', () => {
+  const s = setup();
+  mergedBranch(s, 'feat/done');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/done', 'PASS')}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/done', shaOf(briefFor('feat/done'))));
+  s.g(['add', '-f', '.handoff/plan-review.md']);
+  s.g(['commit', '-q', '-m', 'oops: tracked plan card']);
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/done$/m);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(plan card: \.handoff\/plan-review\.md is (?:tracked by Git|not gitignored)\) — nothing was moved$/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/done'), 'brief left intact');
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), planCardFor('feat/done', shaOf(briefFor('feat/done'))), 'plan card left intact');
+  assert.equal(fs.existsSync(path.join(h, 'archive')), false, 'no archive directory created');
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync protects an unresolved stashed branch at base HEAD (never pruned, brief kept); an empty never-run branch at base is kept with its fresh brief', () => {
+  const s = setup();
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  // A failed run whose work was stashed: the branch tip equals main, so `git branch --merged` lists it vacuously.
+  s.g(['branch', 'feat/stashed', 'main']);
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/stashed', 'NEEDS_HUMAN')}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/stashed'));
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/stashed — unresolved NEEDS_HUMAN run$/m);
+  assert.doesNotMatch(res.stdout, /^PRUNE/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(s.g(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/stashed']).length > 0, true, 'branch still exists');
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.match(res.stdout, /pruned 0 merged branch\(es\)/);
+
+  // A later PASS of the SAME brief that committed nothing (still at base): the branch is tidied away, but a PASS with no
+  // merged commit is not merge proof — the brief closes only because this exact brief ran and its branch is now gone.
+  fs.appendFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/stashed', 'PASS', { commit_sha: null })}\n`);
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/stashed$/m);
+  assert.match(res.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/stashed no longer local\)$/m);
+
+  // An empty branch at base HEAD with ZERO runs may be a branch prepared for upcoming work: kept, brief untouched.
+  s.g(['branch', 'feat/fresh', 'main']);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/fresh'));
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/fresh — never run and nothing merged; its tip equals main$/m);
+  assert.match(res.stdout, /pruned 0 merged branch\(es\)/);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/fresh'));
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('[S1-03] sync keeps a parked failure after main advances through another task: branch, brief, and queue stash all survive', () => {
+  const s = setup();
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  // Task A fails and its WIP is parked exactly the way `queue --on-fail stash` does it.
+  s.g(['checkout', '-q', '-b', 'feat/task-a']);
+  fs.writeFileSync(path.join(s.repo, 'task-a-wip.txt'), 'unfinished\n');
+  s.g(['stash', 'push', '-u', '-q', '-m', 'project000-queue:feat/task-a:2026-12-14T00-00-00Z']);
+  s.g(['checkout', '-q', 'main']);
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/task-a', 'NEEDS_HUMAN')}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/task-a'));
+  // Task B merges into main: task A's branch is now a strict ancestor of main (tip ≠ base) — "merged" only vacuously.
+  mergedBranch(s, 'feat/task-b');
+  fs.appendFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/task-b', 'PASS', { commit_sha: s.g(['rev-parse', 'feat/task-b']).trim() })}\n`);
+  assert.notEqual(s.g(['rev-parse', 'feat/task-a']).trim(), s.g(['rev-parse', 'main']).trim(), 'main advanced past task A');
+  const stashesBefore = s.g(['stash', 'list', '--format=%gs']);
+
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/task-a — parked queue stash \(unresolved work\)$/m);
+  assert.match(res.stdout, /^PRUNE {2}feat\/task-b$/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.ok(s.g(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/task-a']).trim(), 'task A branch survives');
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/task-a'), 'task A brief survives');
+  assert.equal(s.g(['stash', 'list', '--format=%gs']), stashesBefore, 'parked WIP untouched');
+
+  // Even with the stash popped (resolved by hand) the newest run is still NEEDS_HUMAN → still unresolved, still kept.
+  s.g(['stash', 'drop', '-q']);
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/task-a — unresolved NEEDS_HUMAN run$/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.equal(s.g(['status', '--porcelain']), '');
+});
+
+test('sync fails safe on an unreadable or malformed run log: no merged-looking branch is pruned and no brief is archived', () => {
+  const s = setup();
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  mergedBranch(s, 'feat/done');
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/done'));
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/done', 'PASS')}\n{not json\n`);
+  let res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/done — run log has 1 malformed line\(s\)$/m);
+  assert.match(res.stdout, /^INFO {3}Brief archive skipped \(run log has 1 malformed line\(s\)\) — nothing was moved$/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+  assert.deepEqual(syncRunLog(s.repo).malformedCount, 1);
+
+  // Unreadable (a directory where the log should be): never collapsed into "never run".
+  fs.rmSync(path.join(h, 'runs.jsonl'));
+  fs.mkdirSync(path.join(h, 'runs.jsonl'));
+  assert.deepEqual(syncRunLog(s.repo), { ok: false });
+  res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/done — run log unreadable$/m);
+  assert.doesNotMatch(res.stdout, /^(PRUNE|ARCHIVE)/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+});
+
+test('[S1-01] a re-used branch name with DIFFERENT brief bytes is never archived, nor is a plan card whose SHA-256 differs', () => {
+  const s = setup();
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  mergedBranch(s, 'feat/reused');
+  // The old receipt ran an OLD brief on this branch; a NEW brief for the same branch name has just been written.
+  const oldBrief = `${briefFor('feat/reused')}Old scope.\n`;
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ timestamp: new Date().toISOString(), branch: 'feat/reused', verdict: 'PASS', brief: 'builder.md', brief_sha256: shaOf(oldBrief), commit_sha: s.g(['rev-parse', 'feat/reused']).trim() })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/reused'));
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/reused', shaOf(briefFor('feat/reused'))));
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^PRUNE {2}feat\/reused$/m);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/reused'), 'new brief untouched');
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), planCardFor('feat/reused', shaOf(briefFor('feat/reused'))), 'its plan untouched');
+
+  // Matching brief, but a plan card for the same BRANCH with a different fingerprint: only the brief moves.
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/reused', 'NEEDS_HUMAN')}\n`);
+  fs.writeFileSync(path.join(h, 'plan-review.md'), planCardFor('feat/reused', 'a'.repeat(64)));
+  const res2 = s.cli('sync', s.repo);
+  assert.equal(res2.status, 0, res2.stdout + res2.stderr);
+  assert.match(res2.stdout, /^ARCHIVE {2}\.handoff\/builder\.md → .*\(feat\/reused no longer local\)$/m);
+  assert.doesNotMatch(res2.stdout, /plan-review\.md →/);
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), planCardFor('feat/reused', 'a'.repeat(64)));
+});
+
+test('receiptMatchesBrief: exact SHA-256, strict legacy mtime rule (no grace window), QUEUE_BRIEF_CHANGED never closes', () => {
+  const sha = 'b'.repeat(64);
+  const t = Date.parse('2026-12-10T12:00:00Z');
+  assert.equal(receiptMatchesBrief({ verdict: 'PASS', brief_sha256: sha.toUpperCase() }, sha, t), true);
+  assert.equal(receiptMatchesBrief({ verdict: 'PASS', brief_sha256: 'c'.repeat(64) }, sha, t), false);
+  assert.equal(receiptMatchesBrief({ verdict: 'QUEUE_BRIEF_CHANGED', brief_sha256: sha }, sha, t), false);
+  const legacy = { verdict: 'PASS', brief: 'builder.md', timestamp: new Date(t).toISOString() };
+  assert.equal(receiptMatchesBrief(legacy, sha, t), true, 'brief modified at (or before) the receipt');
+  assert.equal(receiptMatchesBrief(legacy, sha, t + 1), false, 'brief newer than the receipt by 1 ms: ambiguous → kept');
+  assert.equal(receiptMatchesBrief({ ...legacy, brief: 'other.md' }, sha, t - 1000), false);
+  assert.equal(receiptMatchesBrief({ verdict: 'PASS', brief: 'builder.md' }, sha, t), false, 'no timestamp → ambiguous');
+  assert.deepEqual([...queueStashBranches('On feat/a: project000-queue:feat/a:2026-12-14T00:00:00Z\nOn main: WIP on main: abc\nOn x: project000-queue:feat/b-2:r1')], ['feat/a', 'feat/b-2']);
+});
+
+// Deterministic archive harness: a merged PASS whose exact brief (+ matching plan card) is closed by `sync`.
+function archiveFixture() {
+  const s = setup();
+  mergedBranch(s, 'feat/arch');
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/arch', 'PASS', { commit_sha: s.g(['rev-parse', 'feat/arch']).trim() })}\n`);
+  const brief = briefFor('feat/arch');
+  const plan = planCardFor('feat/arch', shaOf(brief));
+  fs.writeFileSync(path.join(h, 'builder.md'), brief);
+  fs.writeFileSync(path.join(h, 'plan-review.md'), plan);
+  s.g(['branch', '-D', 'feat/arch']); // closure evidence: branch no longer local
+  const listArchive = () => (fs.existsSync(path.join(h, 'archive')) ? fs.readdirSync(path.join(h, 'archive')).sort() : []);
+  const run = (opts = {}) => {
+    const logs = [];
+    const orig = console.log;
+    console.log = (...a) => logs.push(a.join(' '));
+    try {
+      return { result: archiveClosedBriefWithOps(s.repo, 'main', [], { runLog: syncRunLog(s.repo), stashedBranches: new Set(), ...opts }), out: logs.join('\n') };
+    } finally {
+      console.log = orig;
+    }
+  };
+  return { s, h, brief, plan, listArchive, run };
+}
+
+test('[S0-01] archive: a source replaced after capture is never removed — both the original and the replacement survive', () => {
+  for (const victim of ['builder.md', 'plan-review.md']) {
+    const { h, brief, plan, listArchive, run } = archiveFixture();
+    const replacement = `NEW ${victim} written by the Architect mid-sync\n`;
+    const { result, out } = run({ hooks: { afterCapture: () => fs.writeFileSync(path.join(h, victim), replacement) } });
+    assert.equal(result.archived, false, victim);
+    assert.match(out, /^INFO {3}Brief archive skipped \(source changed concurrently\) — nothing was removed$/m);
+    assert.equal(fs.readFileSync(path.join(h, victim), 'utf8'), replacement, `${victim} replacement survives`);
+    const other = victim === 'builder.md' ? ['plan-review.md', plan] : ['builder.md', brief];
+    assert.equal(fs.readFileSync(path.join(h, other[0]), 'utf8'), other[1], 'the pair is untouched');
+    // The overwritten original's bytes now exist ONLY in the archive copy: it is kept; the pure duplicate is discarded.
+    const kind = victim === 'builder.md' ? 'builder' : 'plan-review';
+    const kept = listArchive();
+    assert.equal(kept.length, 1, victim);
+    assert.ok(kept[0].endsWith(`-${kind}.md`), kept[0]);
+    assert.equal(fs.readFileSync(path.join(h, 'archive', kept[0]), 'utf8'), victim === 'builder.md' ? brief : plan, 'original victim bytes survive');
+    assert.match(out, new RegExp(`^INFO {3}\\.handoff/${victim.replace('.', '\\.')} changed concurrently — its previous bytes are kept at \\.handoff/archive/${kept[0]}$`, 'm'));
+  }
+  // Replacement by rename (new inode) in the last instant before removal: the claimed file is put back, not deleted.
+  const { h, brief, plan, listArchive, run } = archiveFixture();
+  const swapped = 'swapped-in brief\n';
+  const { result, out } = run({
+    hooks: {
+      beforeRemove: (kind) => {
+        if (kind !== 'plan-review') return;
+        fs.writeFileSync(path.join(h, 'plan-review.tmp'), swapped);
+        fs.renameSync(path.join(h, 'plan-review.tmp'), path.join(h, 'plan-review.md'));
+      },
+    },
+  });
+  assert.equal(result.archived, false);
+  assert.equal(result.reason, 'partial', 'the replaced plan card is not back in place, so this is never reported as a full rollback');
+  assert.doesNotMatch(out, /every original is back in place/);
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), swapped, 'swapped-in file preserved');
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), brief, 'removed brief restored');
+  const kept = listArchive();
+  assert.equal(kept.length, 1);
+  assert.equal(fs.readFileSync(path.join(h, 'archive', kept[0]), 'utf8'), plan, 'the replaced plan card bytes survive in the archive');
+  assert.match(out, /^WARN {3}Brief archive partial \(\.handoff\/plan-review\.md changed concurrently\): \.handoff\/plan-review\.md changed concurrently — its previous bytes are kept at \.handoff\/archive\/.*-plan-review\.md$/m);
+  assert.deepEqual(fs.readdirSync(h).filter((n) => n.startsWith('.archive-claim')), [], 'no claim leftovers');
+});
+
+test('[S0-01] archive cleanup never deletes a file another writer put at our archive destination', () => {
+  // Our builder copy is replaced (rename-over) by another writer, then the source changes, forcing cleanup.
+  const { h, brief, plan, listArchive, run } = archiveFixture();
+  let foreign = null;
+  const { result, out } = run({
+    hooks: {
+      afterCapture: () => {
+        const mine = listArchive().find((n) => n.endsWith('-builder.md'));
+        foreign = path.join(h, 'archive', mine);
+        fs.writeFileSync(`${foreign}.tmp`, 'another writer\n');
+        fs.renameSync(`${foreign}.tmp`, foreign);
+        fs.writeFileSync(path.join(h, 'plan-review.md'), 'edited plan\n'); // trigger the abort path
+      },
+    },
+  });
+  assert.equal(result.archived, false);
+  assert.match(out, /source changed concurrently/);
+  assert.equal(fs.readFileSync(foreign, 'utf8'), 'another writer\n', 'the foreign file at our destination survives');
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), brief);
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), 'edited plan\n');
+  const planCopy = listArchive().find((n) => n.endsWith('-plan-review.md'));
+  assert.equal(fs.readFileSync(path.join(h, 'archive', planCopy), 'utf8'), plan, 'the overwritten plan bytes survive');
+  assert.deepEqual(fs.readdirSync(path.join(h, 'archive')).filter((n) => n.startsWith('.archive-claim')), []);
+});
+
+test('[S0-01] destination-only replacement in afterCapture aborts cleanly without removing the original brief or foreign destination', () => {
+  const { h, brief, plan, listArchive, run } = archiveFixture();
+  let foreign = null;
+  const { result, out } = run({
+    hooks: {
+      afterCapture: () => {
+        const mine = listArchive().find((n) => n.endsWith('-builder.md'));
+        foreign = path.join(h, 'archive', mine);
+        fs.writeFileSync(`${foreign}.tmp`, 'foreign destination bytes\n');
+        fs.renameSync(`${foreign}.tmp`, foreign);
+      },
+    },
+  });
+  assert.equal(result.archived, false);
+  assert.equal(result.reason, 'destination changed');
+  assert.match(out, /archive destination changed concurrently/);
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), brief, 'original brief survives untouched');
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), plan, 'original plan card survives untouched');
+  assert.equal(fs.readFileSync(foreign, 'utf8'), 'foreign destination bytes\n', 'foreign destination bytes survive untouched');
+
+  // Same guarantee when the destination is replaced right before removal (`beforeRemove` hook).
+  const fx2 = archiveFixture();
+  let foreign2 = null;
+  const r2 = fx2.run({
+    hooks: {
+      beforeRemove: (kind) => {
+        if (kind !== 'plan-review') return;
+        const mine = fx2.listArchive().find((n) => n.endsWith('-plan-review.md'));
+        foreign2 = path.join(fx2.h, 'archive', mine);
+        fs.writeFileSync(`${foreign2}.tmp`, 'foreign beforeRemove bytes\n');
+        fs.renameSync(`${foreign2}.tmp`, foreign2);
+      },
+    },
+  });
+  assert.equal(r2.result.archived, false);
+  assert.equal(fs.readFileSync(path.join(fx2.h, 'builder.md'), 'utf8'), fx2.brief, 'removed builder brief is restored on beforeRemove destination change');
+  assert.equal(fs.readFileSync(path.join(fx2.h, 'plan-review.md'), 'utf8'), fx2.plan, 'plan card was never removed');
+  assert.equal(fs.readFileSync(foreign2, 'utf8'), 'foreign beforeRemove bytes\n', 'foreign destination survives');
+});
+
+test('[S1-02] archive: a removal that keeps failing is reported as partial with the surviving path, never as a full rollback', () => {
+  const fx = archiveFixture();
+  const realUnlink = fs.unlinkSync;
+  const r = fx.run({
+    ops: {
+      unlinkSync: (p) => {
+        // Every unlink of a claimed plan card fails (e.g. EPERM): it cannot be removed nor its claim name dropped.
+        if (path.basename(p).startsWith('.archive-claim') && path.dirname(p) === fx.h && fs.readFileSync(p, 'utf8') === fx.plan) {
+          throw Object.assign(new Error('EPERM: simulated'), { code: 'EPERM' });
+        }
+        return realUnlink(p);
+      },
+    },
+  });
+  assert.equal(r.result.archived, false);
+  assert.equal(r.result.reason, 'partial');
+  assert.doesNotMatch(r.out, /every original is back in place/);
+  const claims = fs.readdirSync(fx.h).filter((n) => n.startsWith('.archive-claim'));
+  assert.equal(claims.length, 1, 'the extra link is real and reported');
+  assert.match(r.out, new RegExp(`^WARN {3}Brief archive partial \\(\\.handoff/plan-review\\.md: EPERM: simulated\\): \\.handoff/plan-review\\.md is back in place, but an extra link to it remains at \\.handoff/${claims[0].replace(/\./g, '\\.')}$`, 'm'));
+  assert.equal(fs.readFileSync(path.join(fx.h, 'plan-review.md'), 'utf8'), fx.plan);
+  assert.equal(fs.readFileSync(path.join(fx.h, 'builder.md'), 'utf8'), fx.brief);
+
+  // Link-back impossible too (a new plan card appeared): the original stays at the claim path, named in the report.
+  const fx2 = archiveFixture();
+  const r2 = fx2.run({
+    ops: {
+      unlinkSync: (p) => {
+        if (path.basename(p).startsWith('.archive-claim') && path.dirname(p) === fx2.h && fs.readFileSync(p, 'utf8') === fx2.plan) {
+          if (!fs.existsSync(path.join(fx2.h, 'plan-review.md'))) fs.writeFileSync(path.join(fx2.h, 'plan-review.md'), 'new plan\n');
+          throw Object.assign(new Error('EPERM: simulated'), { code: 'EPERM' });
+        }
+        return realUnlink(p);
+      },
+    },
+  });
+  assert.equal(r2.result.reason, 'partial');
+  const claim2 = fs.readdirSync(fx2.h).find((n) => n.startsWith('.archive-claim'));
+  assert.equal(fs.readFileSync(path.join(fx2.h, claim2), 'utf8'), fx2.plan, 'original survives at the claim path');
+  assert.match(r2.out, new RegExp(`\\.handoff/plan-review\\.md could not be returned to its path — the original is preserved at \\.handoff/${claim2.replace(/\./g, '\\.')}$`, 'm'));
+  assert.equal(fs.readFileSync(path.join(fx2.h, 'plan-review.md'), 'utf8'), 'new plan\n', 'new plan never clobbered');
+});
+
+test('[S1-03] run log: non-receipt objects count as malformed; a newer preflight rejection protects a branch an older PASS would prune; null fingerprints never match legacy', () => {
+  const s = setup();
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), '{}\n[]\n{"branch":"feat/x"}\n{"verdict":"PASS","branch":""}\n{"verdict":"QUEUE_BRIEF_CHANGED","branch":null}\n');
+  assert.equal(syncRunLog(s.repo).malformedCount, 4);
+
+  mergedBranch(s, 'feat/rejected');
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/rejected'));
+  const sha = s.g(['rev-parse', 'feat/rejected']).trim();
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${runOfBrief('feat/rejected', 'PASS', { commit_sha: sha })}\n${JSON.stringify({ timestamp: new Date().toISOString(), branch: 'feat/rejected', verdict: 'QUEUE_BRIEF_CHANGED', brief: 'builder.md', brief_sha256: null, commit_sha: null })}\n`);
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /^KEEP {3}feat\/rejected — unresolved QUEUE_BRIEF_CHANGED run$/m);
+  assert.doesNotMatch(res.stdout, /^(PRUNE|ARCHIVE)/m);
+  assert.ok(fs.existsSync(path.join(h, 'builder.md')));
+
+  const t = Date.parse('2026-12-10T12:00:00Z');
+  const nullFp = { verdict: 'PASS', brief: 'builder.md', brief_sha256: null, timestamp: new Date(t).toISOString() };
+  assert.equal(receiptMatchesBrief(nullFp, 'b'.repeat(64), t - 1000), false, 'explicit null is "unknown", never legacy');
+  assert.equal(receiptMatchesBrief({ ...nullFp, brief_sha256: '' }, 'b'.repeat(64), t - 1000), false);
+});
+
+test('run --dry-run --expected-brief-sha256: a changed or missing brief is refused with zero writes', () => {
+  const s = setup();
+  const log = path.join(s.repo, '.handoff', 'runs.jsonl');
+  const before = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : null;
+  const shown = shaOf(fs.readFileSync(s.brief));
+  fs.appendFileSync(s.brief, 'edited\n');
+  const bad = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/fp', '--sandbox', 'none', '--dry-run', '--expected-brief-sha256', shown);
+  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+  assert.match(bad.stdout, /brief changed since it was shown for launch \(SHA-256 mismatch\)/);
+  const gone = s.cli('run', s.repo, '--brief', path.join(path.dirname(s.brief), 'missing.md'), '--branch', 'feat/fp', '--sandbox', 'none', '--dry-run', '--expected-brief-sha256', shown);
+  assert.equal(gone.status, 1);
+  assert.equal(fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : null, before, 'runs.jsonl untouched');
+});
+
+test('[S0-01] archive: an archive destination that appears before capture is never overwritten; nothing is removed', () => {
+  const { h, brief, plan, listArchive, run } = archiveFixture();
+  const realOpen = fs.openSync;
+  let planted = null;
+  const { result, out } = run({
+    ops: {
+      openSync: (file, flags, mode) => {
+        if (typeof file === 'string' && file.includes(`${path.sep}archive${path.sep}`) && file.endsWith('-plan-review.md') && !planted) {
+          planted = file;
+          fs.writeFileSync(file, 'someone else\n'); // collides with the planned destination
+        }
+        return realOpen(file, flags, mode);
+      },
+    },
+  });
+  assert.equal(result.archived, false);
+  assert.match(out, /^INFO {3}Brief archive skipped \(\.handoff\/archive\/.*-plan-review\.md already exists\) — nothing was moved$/m);
+  assert.equal(fs.readFileSync(planted, 'utf8'), 'someone else\n', 'pre-existing destination untouched');
+  assert.deepEqual(listArchive(), [path.basename(planted)], 'our own builder copy was discarded');
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), brief);
+  assert.equal(fs.readFileSync(path.join(h, 'plan-review.md'), 'utf8'), plan);
+});
+
+test('[S1-02] archive: a second-step removal failure rolls back, and a NEW brief written meanwhile is never clobbered', () => {
+  // (a) Clean rollback: both originals back, no archive copies left.
+  let fx = archiveFixture();
+  const realUnlink = fs.unlinkSync;
+  let calls = 0;
+  let r = fx.run({ ops: { unlinkSync: (p) => (++calls === 2 ? (() => { throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' }); })() : realUnlink(p)) } });
+  assert.equal(r.result.archived, false);
+  assert.match(r.out, /^INFO {3}Brief archive rolled back \(\.handoff\/plan-review\.md: EIO: simulated\) — every original is back in place$/m);
+  assert.equal(fs.readFileSync(path.join(fx.h, 'builder.md'), 'utf8'), fx.brief);
+  assert.equal(fs.readFileSync(path.join(fx.h, 'plan-review.md'), 'utf8'), fx.plan);
+  assert.deepEqual(fx.listArchive(), []);
+
+  // (b) A new brief lands at builder.md after it was removed: rollback refuses to clobber it, keeps the archive copy.
+  fx = archiveFixture();
+  const newBrief = 'brand new brief from the Architect\n';
+  calls = 0;
+  r = fx.run({
+    ops: {
+      unlinkSync: (p) => {
+        calls++;
+        if (calls === 2) {
+          fs.writeFileSync(path.join(fx.h, 'builder.md'), newBrief);
+          throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+        }
+        return realUnlink(p);
+      },
+    },
+  });
+  assert.equal(r.result.archived, false);
+  assert.equal(r.result.reason, 'partial');
+  assert.match(r.out, /^WARN {3}Brief archive partial .*\.handoff\/builder\.md could not be restored \(a new file now exists there\) — its previous bytes are kept at \.handoff\/archive\/.*-feat-arch-builder\.md$/m);
+  assert.equal(fs.readFileSync(path.join(fx.h, 'builder.md'), 'utf8'), newBrief, 'new brief never clobbered');
+  assert.equal(fs.readFileSync(path.join(fx.h, 'plan-review.md'), 'utf8'), fx.plan, 'plan card still in place');
+  const kept = fx.listArchive();
+  assert.equal(kept.length, 1);
+  assert.equal(fs.readFileSync(path.join(fx.h, 'archive', kept[0]), 'utf8'), fx.brief, 'old brief bytes preserved in the archive');
+
+  // (c) Happy path through the same harness: both archived, both originals gone.
+  fx = archiveFixture();
+  r = fx.run();
+  assert.equal(r.result.archived, true);
+  assert.equal(fs.existsSync(path.join(fx.h, 'builder.md')), false);
+  assert.equal(fs.existsSync(path.join(fx.h, 'plan-review.md')), false);
+  assert.equal(fx.listArchive().length, 2);
+});
+
+test('run --expected-brief-sha256: a brief edited after it was shown is refused before anything runs; receipts carry brief_sha256 (null when missing)', () => {
+  const s = setup();
+  const lastRun = () => JSON.parse(fs.readFileSync(path.join(s.repo, '.handoff', 'runs.jsonl'), 'utf8').trim().split('\n').pop());
+  const shown = shaOf(fs.readFileSync(s.brief));
+  fs.appendFileSync(s.brief, 'edited after it was displayed\n');
+  const edited = shaOf(fs.readFileSync(s.brief));
+  const bad = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/fp', '--sandbox', 'none', '--expected-brief-sha256', shown);
+  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+  assert.match(bad.stdout, /^FAIL {4}brief changed since it was shown for launch \(SHA-256 mismatch\) — refusing to parse or run it/m);
+  assert.deepEqual([lastRun().verdict, lastRun().brief_sha256, lastRun().commit_sha], ['QUEUE_BRIEF_CHANGED', edited, null]);
+  assert.equal(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/fp'], { cwd: s.repo }).status, 1, 'no branch was created');
+  assert.equal(s.count('claude'), 0, 'Builder never ran');
+
+  const gone = s.cli('run', s.repo, '--brief', path.join(path.dirname(s.brief), 'missing.md'), '--branch', 'feat/fp', '--sandbox', 'none', '--expected-brief-sha256', shown);
+  assert.equal(gone.status, 1);
+  assert.deepEqual([lastRun().verdict, lastRun().brief_sha256], ['QUEUE_BRIEF_CHANGED', null], 'missing brief → brief_sha256: null');
+
+  const invalid = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/fp', '--sandbox', 'none', '--expected-brief-sha256', 'abc');
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /--expected-brief-sha256 must be a 64-character hex SHA-256/);
+
+  const ok = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/fp', '--sandbox', 'none', '--expected-brief-sha256', edited.toUpperCase());
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.deepEqual([lastRun().verdict, lastRun().brief_sha256], ['PASS', edited]);
+});
+
+test('sync qualifies refs/heads/<base> when checking merged branches so a colliding tag named main never prunes unmerged work or archives its brief', () => {
+  const s = setup();
+  const bare = tmp();
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  s.g(['remote', 'add', 'origin', bare]);
+  s.g(['push', '-q', '-u', 'origin', 'main']);
+
+  // Create an unmerged feature branch pushed to origin (so git branch -d WOULD delete it if listed by --merged).
+  s.g(['checkout', '-q', '-b', 'feat/tag-collision']);
+  fs.writeFileSync(path.join(s.repo, 'unmerged-feature.txt'), 'wip\n');
+  s.g(['add', 'unmerged-feature.txt']);
+  s.g(['commit', '-q', '-m', 'unmerged feature work']);
+  s.g(['push', '-q', '-u', 'origin', 'feat/tag-collision']);
+  // Create a colliding tag named `main` pointing at the unmerged feature commit.
+  s.g(['checkout', '-q', 'main']);
+  s.g(['tag', 'main', 'refs/heads/feat/tag-collision']);
+
+  const h = path.join(s.repo, '.handoff');
+  fs.mkdirSync(h, { recursive: true });
+  fs.writeFileSync(path.join(h, 'runs.jsonl'), `${JSON.stringify({ branch: 'feat/tag-collision', verdict: 'NEEDS_HUMAN' })}\n`);
+  fs.writeFileSync(path.join(h, 'builder.md'), briefFor('feat/tag-collision'));
+
+  const res = s.cli('sync', s.repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout, /PRUNE {2}feat\/tag-collision/);
+  assert.doesNotMatch(res.stdout, /^ARCHIVE/m);
+  assert.equal(s.g(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/tag-collision']).length > 0, true, 'unmerged branch survived sync');
+  assert.equal(fs.readFileSync(path.join(h, 'builder.md'), 'utf8'), briefFor('feat/tag-collision'), 'brief was not archived');
   assert.equal(s.g(['status', '--porcelain']), '');
 });
 
