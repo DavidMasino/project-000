@@ -1,6 +1,6 @@
 # Project 000 — Day-1 Onboarding Guide
 
-**Version:** Project 000 `v2.3.3`
+**Version:** Project 000 `v2.4.1`
 
 **Tested on macOS (Apple Silicon).** The `project000` tool is plain Node.js, so it also works on Linux and Windows — the commands below are the macOS versions.
 
@@ -108,7 +108,7 @@ What each line does in plain English:
 
 ```text
 ~/code/project-000/                         ← Created right now by `git clone` (the OS tool — leave it alone except `git pull`)
-├── bin/ & lib/                             ← The 14-command `project000` CLI, Switchboard & Mission Studio
+├── bin/ & lib/                             ← The 15-command `project000` CLI, Switchboard, Studio & Real-Eyes `ui-check`
 ├── project-template/                       ← The canonical 12-file starter kit stamped by `init` & `upgrade`
 ├── srt/                                    ← Safe OS sandbox runtime config
 ├── presets/ & tests/                       ← Word v3.1 workbook presets & automated test suite
@@ -136,7 +136,7 @@ It checks each tool and prints one of 3 clear labels:
 | `gh` (+ logged in) | Optional (`WARN` if missing) | Creates private GitHub repos and opens PRs |
 | `claude` (Claude Code CLI) | Optional (`WARN` if missing) | Builder seat (`Claude Opus 5.5 · xHigh`) for automated runs |
 | `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-6.3 Astra · High · Single-Pass Build Review · Max 2 Attempts`) |
-| `srt` (sandbox runtime) | Optional (`WARN` if missing) | Runs checks and tests inside a safe OS sandbox |
+| `srt` (sandbox runtime) | Optional (`WARN` if missing) | SawStop OS sandbox for Builder & tests (`run` fails closed without it unless you pass `--sandbox none`) |
 
 **What good output looks like:**
 
@@ -159,6 +159,8 @@ It checks each tool and prints one of 3 clear labels:
   PASS  claude        claude present
   PASS  codex         codex present
   PASS  srt           srt OS sandbox ready
+  INFO  model_build   PROJECT000_MODEL_BUILD=(CLI default)
+  INFO  model_review  PROJECT000_MODEL_REVIEW=(CLI default)
 
   RESULT: READY (all required checks passed)
   ```
@@ -456,22 +458,28 @@ The `.docx` files save into `exports/` (which stays in `.gitignore`).
 
 ## 6. Pre-Build Plan Review & The 3 Gears
 
-### Pre-Build Plan Review (Risky or Multi-File Briefs Only)
+### Pre-Build Plan Review (3 Risk Lanes: Green / Yellow / Red)
 
-Before writing a single line of code on a complex brief, let Codex red-team `.handoff/builder.md` against your real repo (100% read-only, saves a **15-Second Plan Check Card** to `.handoff/plan-review.md`):
+Before writing code on a non-trivial brief, let Codex run a defensive boundary & invariant check of `.handoff/builder.md` against your real repo (100% read-only, saves a **15-Second Plan Check Card** to `.handoff/plan-review.md`):
 
 ```bash
 project000 plan-review .
 ```
 
-The **3 Anti-Hypnosis Guardrails** prevent endless plan debates:
-1. **1 pass only** — never a loop.
-2. **Max 3 blockers** — only real risks.
-3. **Architect triage (no blind obedience)** — if Codex flags any blockers, your Architect auto-triages purely mechanical plumbing fixes inside your approved scope (`ACCEPT` / `REJECT` / `DEFER`), and **always pauses for your GO** on any scope, architecture, security, UX, or cost change before any code is written. `plan-review` also saves a **Fail-Closed Acceptance Rubric** (3–5 concrete criteria) that is automatically enforced during Build Review.
+**3 Risk Lanes (only pay strictness where it pays you back):**
+- **Green Lane (Skip `plan-review` · 0 min):** Docs, copy, small UI polish, 1–2 simple files, zero math/money/security/data-loss risk → go straight to Gear 1 (or Adaptive Builder).
+- **Yellow Lane (Fast 1-Pass `plan-review` · ~1 min):** Multi-file feature or new seam → 1 narrow brick passes cleanly in one pass.
+- **Red Lane (Strict `plan-review` · `APPROVE` required):** Quant/ML math, temporal cutoffs, live money, security/sandbox, or data migrations → welcome strictness up front before Claude burns build tokens.
+
+**Severity-Gated Anti-Hypnosis Guardrails & Big Map, Small Bricks:**
+1. **1 pass only** — never an endless debate loop.
+2. **Uncapped genuine `[S0]`/`[S1]` blockers (0 `S2`/`S3` nitpicks)** — every real security, data-loss, leakage, or broken-seam bug is caught up front, while polish/style noise is banned.
+3. **Big Map, Small Bricks (10% Compass · 90% Narrow):** Zoom out briefly once for the high-altitude Compass (North Star, Domino order, handoff seams); keep every Plan, Research question, Audit, and PR narrow (**1 engine / 1 clock / 1 verifiable seam per brick**). `plan-review` prints a non-blocking **dirty-tree `NOTE`** if uncommitted edits exist (since `run --pr` refuses dirty trees) and a **Monolith Split `HINT`** if `REVISE` returns ≥ 6 blockers or repeats on the same branch — split into smaller bricks (and use Gear 2/3 `queue`) instead of patching a monolith.
+4. **Architect triage + Fail-Closed Rubric:** Your Architect auto-triages purely mechanical plumbing fixes inside approved scope (`ACCEPT` / `REJECT` / `DEFER`), and **always pauses for your GO** on any scope, architecture, security, UX, or cost change before code is written. On `VERDICT: APPROVE`, `plan-review` locks a `Brief SHA-256`-bound **Fail-Closed Acceptance Rubric** (3–6 concrete criteria, up to 8 parsed) automatically enforced during Build Review.
 
 ### The 3 Gears (Always One Simple Command)
 
-You never have to memorize long Terminal flags. When you approve a task, **your Architect automatically puts a small header (YAML frontmatter) at the top of `.handoff/builder.md`** — so running Gear 1 is always the exact same 4 words (`project000 run . --pr`). *(Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`, `lock_tests`, `step_timeout`; any flag you type manually still wins.)*
+You never have to memorize long Terminal flags. When you approve a task, **your Architect automatically puts a small header (YAML frontmatter) at the top of `.handoff/builder.md`** — so running Gear 1 is always the exact same 4 words (`project000 run . --pr`). *(Supported keys: `branch`, `title`, `test_cmd`, `max_rounds`, `model_build`, `model_review`, `lock_tests`, `step_timeout`, `idle_timeout`, `allow_domains`, `pass_env`; any flag you type manually still wins.)*
 
 ```markdown
 ---
@@ -492,7 +500,7 @@ max_rounds: 2
 - **GitHub Mode finish:** Read the **30-Second Learning Card** on the PR → merge on GitHub → paste `merged` in Antigravity (`project000 sync`).
 - **Local-Only Mode finish:** Without `--pr`, a passing Gear 1 run (or Gear 2 local pass, which stops after the first PASS so nothing commits behind your back) leaves verified changes uncommitted on the feature branch. Read the **30-Second Learning Card**, then tell your Architect `GO commit & merge into main` before starting the next local brief. *(Gear 3 `--mission-branch` commits each passing step onto the mission branch locally.)*
 - **If a run fails:** Read saved blockers straight off disk with `project000 logs . --failures`, and run `project000 kaizen .` weekly (100% read-only, zero LLM spend) to see your funnel, crew pairing score (`Builder → Reviewer`), repeated mistakes, and 30-day rule-pruning alerts.
-- **Hard Circuit Breaker & Watchdog:** Every run follows a 5-step loop (**Plan → Plan Review + Rubric → Build → Sandboxed Local Fence with Process-Group Watchdog → Single-Pass Build Review**). By default, it enforces **Max 2 Attempts** (`--max-rounds`, default `2`, hard cap `3`, stopping cleanly on `NEEDS_HUMAN`) and kills hanging Builder/check/test/Reviewer process groups automatically (`--step-timeout`, default `20m`). Note: `srt` sandboxes Step 2 (`project000 check` and `--test-cmd`) and falls back to `none` if `srt` isn't installed yet.
+- **Hard Circuit Breaker & SawStop Watchdog:** Every run follows a 5-step loop (**Plan → Plan Review + Rubric → Sandboxed Build → Sandboxed Local Fence → Single-Pass Build Review**). By default, it enforces **Max 2 Attempts** (`--max-rounds`, default `2`, hard cap `3`, stopping cleanly on `NEEDS_HUMAN`) and kills stalled or runaway process groups automatically (`--idle-timeout`, default `10m`; `--step-timeout`, default `60m`). `srt` (SawStop) sandboxes **both Step 1 (Builder) and Step 2 (`project000 check` and `--test-cmd`)**, and `--sandbox auto` fails closed if `srt` is missing — pass `--sandbox none` explicitly only when you intentionally choose to run without `srt`.
 - **Anti-Chaos Cap (Max 2 Lanes):** Today's Gear 2 runs queued tasks cleanly one by one in filename order so branches never collide, and our strict OS cap is **never more than 2 parallel lanes** — keeping diffs conflict-free and your review load sharp instead of burying you in "zombie PRs."
 
 ---
@@ -520,6 +528,6 @@ To pin a different Reviewer model across Terminal restarts, add `export PROJECT0
 
 ---
 
-## 8. Local Preview — Mission Studio (Visual Cockpit)
+## 8. Mission Studio (Visual Cockpit) & Real-Eyes `ui-check`
 
-Prefer visual buttons over Terminal? **Mission Studio** (`project000 studio` — our local visual cockpit on `127.0.0.1` for launching Gear 1/2/3 runs, reviewing Cycles & Weeks, and tracking OS updates across projects) ships as a local preview today and is currently in final UX polish (`T06.7`).
+Prefer visual buttons over Terminal? Run **`project000 studio`** to open **Mission Studio** on `127.0.0.1` — your local visual cockpit featuring a Decision-First Mission Board, collapsible Launch Engine (Gear 1/2/3 + Check Plan First), Queue, 4-Week Multi-Cycle Manager, Kaizen analytics, OS Upgrade Due alerts, Project Encyclopedia downloads, and a built-in 6-section **Guide** tab. For web UIs, **`project000 ui-check`** runs headless Chrome layout, console, and WCAG contrast checks automatically.
