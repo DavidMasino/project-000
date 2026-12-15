@@ -22,6 +22,20 @@ PART 1 · Section 1 — Quick Mac Setup (everyone does this ONCE · ~5 min)
 > - **Git** is like **Time Machine** on your Mac. **It is required** — Project 000 cannot run without it, because it gives you safe branches, clear "what changed" diffs, and 1-click undo.
 > - **GitHub** is like **iCloud** for your code. **It is optional** — add it if you want cloud backup and merging pull requests from your phone. Skip it to run 100% locally on your Mac (**Local-Only Mode**).
 
+> **Fastest Way: Let Antigravity Walk You Through Part 1**
+>
+> 1. Install **Antigravity** and pick **Gemini 4 Neon (High)** in its model picker.
+> 2. On GitHub's `ONBOARDING.md` page, click **Copy raw file** or **Download raw file**.
+> 3. In Antigravity, open a **+ New Conversation** (a no-project/Playground chat or your `~/code` folder), attach or paste `ONBOARDING.md`, and send this short Setup Copilot prompt:
+>
+> ```text
+> Walk me through Part 1 (Quick Mac Setup) of this guide one step at a time. Check what's already installed on my Mac first and skip anything that's ready.
+> Pause for my GO before any install or change.
+> For interactive password/browser logins (Homebrew install and `gh auth login`), give me exact Mac Terminal copy-paste commands to run myself.
+> ```
+>
+> *Prefer running it yourself? The full manual step-by-step guide stays right below.*
+
 ---
 
 ## 1. Quick Mac Setup (4 Short Steps · Skip Anything You Already Have)
@@ -78,7 +92,17 @@ git --version
 ### Step 2 · Quick Choice — Do You Also Want GitHub?
 
 - **If NO (100% Local-Only Mode on your Mac):** Skip this step completely and go straight to **Step 3**. Everything (`init`, `plan-review`, Gear 1/2/3, Mission Studio, Workbooks) still works locally — just leave `--github` and `--pr` off commands.
-- **If YES (Cloud backup + merging PRs from your phone):** Install the GitHub CLI with [Homebrew](https://brew.sh) and sign in once:
+- **If YES (Cloud backup + merging PRs from your phone):** Install the GitHub CLI with [Homebrew](https://brew.sh) and sign in once.
+
+Having a GitHub account in your browser (`github.com`) is separate from having the `gh` Terminal tool installed and signed in. **Check first:**
+
+```bash
+gh auth status
+```
+
+- Prints `Logged in to github.com ...` → **skip Step 2 — you're already set!**
+- Prints `not logged in` → skip `brew install gh` and run `gh auth login && gh auth setup-git`.
+- Prints `command not found` → run both lines below:
 
 ```bash
 brew install gh
@@ -91,7 +115,9 @@ gh auth login && gh auth setup-git
 
 ### Step 3 · Create Your Tidy `~/code/` Home & Download Project 000
 
-Run these 3 lines in Terminal:
+**Already installed?** Run `project000 --version` — if it prints `v2.4.1` (or higher), **skip Step 3** (running `git clone` again just stops harmlessly with `already exists`).
+
+Otherwise, run these 3 lines in Terminal:
 
 ```bash
 mkdir -p ~/code && cd ~/code
@@ -112,7 +138,7 @@ What each line does in plain English:
 ├── project-template/                       ← The canonical 12-file starter kit stamped by `init` & `upgrade`
 ├── srt/                                    ← Safe OS sandbox runtime config
 ├── presets/ & tests/                       ← Word v3.1 workbook presets & automated test suite
-└── README.md · ONBOARDING.md · WORKBOOK.md ← Docs & Master Book
+└── README.md · ONBOARDING.md · WORKBOOK.md ← Docs & Project Encyclopedia
 ```
 
 ---
@@ -173,7 +199,10 @@ As long as the bottom line says **`RESULT: READY`**, **Project 000 is installed 
 
 ## 2. Path A · Brand-New Project (Example: `my-web-app`)
 
-> **Replace the example name with yours!** `my-web-app` (folder name — lowercase with hyphens, no spaces) and `"My Web App"` (display title) are just examples. Swap them for your own project name (for example: `~/code/fitness-tracker --name "Fitness Tracker"`).
+> **Replace the 2 example names with yours!** Swap both in every command below (for example: `~/code/fitness-tracker --name "Fitness Tracker"`):
+>
+> - **`~/code/my-web-app`** = your **Mac folder name** (lowercase, hyphens, no spaces — e.g. `~/code/fitness-tracker`).
+> - **`"My Web App"`** = your **pretty display title** stamped in docs & the Word Encyclopedia (keep the `"quotes"`; `--name` is required — to reuse your folder name as the title, just pass it, e.g. `--name "fitness-tracker"`).
 
 ### Step 1 · Create Your New Project Folder (Pick GitHub or Local-Only)
 
@@ -229,9 +258,9 @@ Option 1 creates `~/code/my-web-app`, stamps the 12 Project 000 files, initializ
 
 ### Step 2 · Open It in Antigravity & Start Your Guided Copilot
 
-1. Open **Antigravity** → **File → Open Folder...** → select `~/code/my-web-app` → **Open**.
+1. Open **Antigravity** → click **+ New Conversation** and select/add `~/code/my-web-app` as your project folder *(or use **File → Open Folder...** if you are in the IDE view)*.
 2. Confirm **Gemini 4 Neon (High)** is selected in the model picker.
-3. Click **+ New Conversation** and paste this Starter Prompt:
+3. Paste this Starter Prompt into that conversation:
 
 ```text
 You are my Architect and Guided Onboarding Copilot for this NEW Project 000 repo.
@@ -250,7 +279,7 @@ Start Checkpoint 1 (read-only check) now.
 
 ## 3. Path B · Existing Project (Example: `my-existing-app` — Coming From Claude, Codex, ChatGPT, or One Model)
 
-> **Example name:** `my-existing-app` and `"My Existing App"` below are just examples — use **your own project's real folder and name**.
+> **Example name:** `my-existing-app` below is just an example — use **your own project's real folder name** (the Step 4 prompt auto-detects your display name unless you type one).
 >
 > **One project = one folder.** Project 000 adds its small rule and "brain" files right inside your existing project folder, next to your code.
 >
@@ -262,16 +291,32 @@ Pick whichever is fastest:
 - Open your old Claude or Codex chat and ask: *"What is the exact full folder path of this project on my Mac?"* — OR
 - Press `⌘ + F` in **Finder**, search for a file you know is inside your project, then right-click the result → **Show in Enclosing Folder**.
 
-### Step 2 · Bring the WHOLE Folder Into `~/code/`
+### Step 2 · Grab a 10-Second Handoff Summary From Your Old AI Chat (Do This BEFORE Moving Your Folder!)
+
+**Why first?** macOS tracks connected folders, so moving or renaming your folder first makes Claude Desktop pop up a *"connected folder was renamed or moved"* warning.
+
+All your code and docs move automatically with your folder, **but** key decisions ("why we avoided X", known gotchas, next priorities) often live only inside old chat history. Paste this 1 line into your old Claude, Codex, ChatGPT, or Grok Build chat, and copy the answer to paste into line 2 of the **Step 4** Starter Prompt:
+
+```text
+Answer from our chat history only (no need to run commands or check files on disk): summarize our project's current architecture, key decisions (including what we ruled out and why), known gotchas, and top next priorities in 10 short bullets so I can hand them to my new Architect.
+```
+
+> *Don't have an old chat anymore? No problem — skip to **Step 3** and leave the Step 4 summary line as `none`; your Architect reads all your repo files automatically.*
+
+### Step 3 · Bring the WHOLE Folder Into `~/code/`
 
 > **Important:** Move or copy the **entire folder itself** — never open the folder and drag individual files, because macOS hides `.git` and `.env` by default and dragging individual files leaves them behind.
 
-Pick one:
+**Already inside `~/code/`** (e.g. from Antigravity, Claude Code, or Codex)? Duplicate it as `my-existing-app-BACKUP` if you want a rollback copy, then move straight to **Step 4**.
+
+Otherwise, pick one:
 
 | Choice | What to do in Finder | Best when |
 | :--- | :--- | :--- |
 | **Safe Copy (Recommended for Day 1)** | Copy your project folder into `~/code/`, then rename the old folder in its original spot to `my-existing-app-BACKUP` | You want an untouched rollback copy until onboarding is 100% green |
 | **Clean Move** | Drag your project folder directly into `~/code/` | You are comfortable and want zero duplicates right away |
+
+> **Finder naming:** Use lowercase letters and hyphens with **no spaces** — especially watch for an accidental **trailing space** at the end when renaming a duplicated folder in Finder!
 
 If you chose Safe Copy, always work inside `~/code/my-existing-app` from now on. Leave `-BACKUP` untouched until everything works, then delete it when you're ready.
 
@@ -281,16 +326,6 @@ Your `~/code/` folder now has **two separate sibling folders** (never inside eac
 ~/code/project-000/        ← The OS engine (from Section 1 — leave alone)
 ~/code/my-existing-app/    ← Your existing project folder (just moved/copied here)
 ```
-
-### Step 3 · Grab a 10-Second Handoff Summary From Your Old AI Chat *(Recommended)*
-
-All your code and docs move automatically with your folder, **but** key decisions ("why we avoided X", known gotchas, next priorities) often live only inside old chat history. Paste this 1 line into your old Claude, Codex, ChatGPT, or Grok Build chat, and copy the answer to paste at the bottom of **Step 4**:
-
-```text
-Summarize our project's current architecture, key decisions (including what we ruled out and why), known gotchas, and top next priorities in 10 short bullets so I can hand them to my new Architect.
-```
-
-> *Don't have an old chat anymore? No problem — skip straight to **Step 4** and leave the bottom line as `none`; your Architect reads all your repo files automatically.*
 
 ---
 
@@ -309,18 +344,22 @@ Before touching a single file, Git branch, or `project000 init`, Antigravity run
 > **What if you close Antigravity halfway through?** No problem. Because `project000 check . --strict` is an automatic mechanical check, the next time you open the folder, your Architect immediately sees onboarding isn't finished yet and picks up right at the incomplete checkpoint.
 
 **Now start Checkpoint 1 (Read-Only Audit):**
-1. Open **Antigravity** → **File → Open Folder...** → select `~/code/my-existing-app` → **Open**.
+1. Open **Antigravity** → click **+ New Conversation** and select/add `~/code/my-existing-app` as your project folder *(or use **File → Open Folder...** if you are in the IDE view)*.
 2. Confirm **Gemini 4 Neon (High)** is selected in the model picker.
-3. Click **+ New Conversation**, replace `My Existing App` with your real project name, and paste this exact prompt:
+3. Paste this exact prompt into that conversation — you only ever edit the **top 2 fields** (leave them as `auto` / `none` if you like):
 
 ```text
+PROJECT NAME (or leave as "auto" to detect from my folder name): auto
+OLD CHAT SUMMARY (paste your Step 2 bullets below, or leave as "none"):
+none
+
 You are my Architect and Guided Onboarding Copilot. This is an EXISTING project I am moving onto Project 000.
 
 HOW WE WILL WORK TOGETHER (FOLLOW STRICTLY):
 1. Guide me ONE checkpoint at a time through these exact 5 checkpoints — never skip ahead, never combine checkpoints, and NEVER write, move, commit, or run state-changing commands until I explicitly reply GO for that checkpoint:
    - Checkpoint 1 · Read-Only Audit & Safety Check (100% read-only)
    - Checkpoint 2 · Safe Foundation (.gitignore secrets first → verify no unignored `.env`/`.env.*`/`.handoff/` files on disk before any `git init`, and if `.git` already exists also check `git ls-files` and `git diff --cached --name-only` before any baseline snapshot commit → if I chose GitHub, also scan full Git history filenames via `git log --all --pretty=format: --name-only` and STOP if any match before creating/pushing a private GitHub repo)
-   - Checkpoint 3 · Clean OS Install (extract custom rules from old CLAUDE.md/AGENTS.md → move colliding old AI files & dead clutter to archive/ without deleting anything → run `project000 init . --name "My Existing App"` → preserve custom rules inside <!-- PROJECT-SPECIFIC --> blocks → fill STATUS.md, TASKS.md, DECISIONS.md → run `project000 register .` → verify `project000 check . --strict` passes)
+   - Checkpoint 3 · Clean OS Install (extract custom rules from old CLAUDE.md/AGENTS.md → move colliding old AI files & dead clutter to archive/ without deleting anything → run `project000 init . --name "<my project name from line 1 (or detected from the folder name)>"` → preserve custom rules inside <!-- PROJECT-SPECIFIC --> blocks → fill STATUS.md, TASKS.md, DECISIONS.md → run `project000 register .` → verify `project000 check . --strict` passes)
    - Checkpoint 4 · Deep Investor-Grade WORKBOOK.md (co-author a deep, project-specific living blueprint covering architecture, engine flow, decisions, risks, and roadmap — review every section with me first, export Light & Dark Word files via `project000 workbook . --both`, then commit the finished onboarding files after my GO and confirm `git status --porcelain` is empty before Checkpoint 5)
    - Checkpoint 5 · First Real Task Loop (pick 1 small real task, write `.handoff/builder.md`, run optional `plan-review`, run `project000 run .` after my GO, walk me through the 30-Second Learning Card, and merge/sync)
 2. Secrets safety: NEVER open, print, or read any `.env` or `.env.*` file.
@@ -335,16 +374,13 @@ HOW WE WILL WORK TOGETHER (FOLLOW STRICTLY):
 START CHECKPOINT 1 (100% READ-ONLY) NOW:
 1. Declare your surface, model, and role, then run:
    pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch
-   Explain in plain English whether this folder already uses Git, has uncommitted work, or is connected to GitHub.
+   Explain in plain English whether this folder already uses Git, has uncommitted work, or is connected to GitHub. Also flag if the folder name contains any spaces or a hidden trailing space.
 2. Check whether `.gitignore` exists and whether it ignores `.env`, `.env.*`, `.handoff/`, and `exports/`.
 3. Audit the folder: list concrete file paths for (a) solid app code/docs, (b) colliding AI rule files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, old prompt files), and (c) dead clutter that should move to `archive/`.
 4. Run these two read-only commands and explain the output in plain English:
    project000 doctor
-   project000 init . --name "My Existing App" --dry-run
+   project000 init . --name "<my project name from line 1 (or detected from the folder name)>" --dry-run
 5. Ask me one simple question: whether I want GitHub connected or Local-Only Mode, and whether I have any questions or want to proceed to Checkpoint 2.
-
-Unwritten decisions from old chats (leave as "none" if everything is in my files):
-none
 ```
 
 ---
