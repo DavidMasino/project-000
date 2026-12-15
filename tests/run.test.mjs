@@ -2259,6 +2259,27 @@ test('T06.4 run: malformed frontmatter, missing branch, and missing default brie
   assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
 });
 
+test('parseBriefFrontmatter quoting: YAML double-quote \\" / \\\\ unescape, single-quote \'\' escape, multi-segment commands untouched', () => {
+  const meta = (fm) => parseBriefFrontmatter(`---\n${fm}\n---\n# T\n`, 'b.md').meta;
+  // 1. Real regression: escaped inner double quotes reach the shell as plain quotes.
+  assert.equal(meta('test_cmd: "python3 -m unittest discover -s \\"radar/pumpswap\\""').testCmd, 'python3 -m unittest discover -s "radar/pumpswap"');
+  // 2. Escaped backslashes + escaped quote, single left-to-right pass.
+  assert.equal(meta('title: "a\\\\\\"b"').title, 'a\\"b');
+  assert.equal(meta('title: "foo\\\\"').title, 'foo\\');
+  // 3. Non-quote backslash sequences (regex escapes) stay intact.
+  assert.equal(meta(`test_cmd: "node --test --test-skip-pattern='^v2\\.4\\.'"`).testCmd, "node --test --test-skip-pattern='^v2\\.4\\.'");
+  // 4. Single-quoted: '' → ', backslashes literal.
+  assert.equal(meta("title: 'can''t skip ^v2\\.4'").title, "can't skip ^v2\\.4");
+  // 5. Unquoted multi-segment commands that start/end with quotes are not stripped.
+  assert.equal(meta('test_cmd: "echo a" && "echo b"').testCmd, '"echo a" && "echo b"');
+  assert.equal(meta("test_cmd: 'echo a' && 'echo b'").testCmd, "'echo a' && 'echo b'");
+  // 6. Unterminated (escaped closing) double quote is left as-is.
+  assert.equal(meta('title: "foo\\"').title, '"foo\\"');
+  // 7. Empty quoted strings still resolve to null.
+  assert.equal(meta('title: ""').title, null);
+  assert.equal(meta("title: ''").title, null);
+});
+
 // ── CLI hardening: step watchdog, lock_tests guard, security signals ──────────────────────────
 
 test('hardening: parseBriefFrontmatter lock_tests (true/false/invalid) + step_timeout; --dry-run shows step timeout + lock tests', () => {
