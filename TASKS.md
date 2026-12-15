@@ -1,13 +1,10 @@
 # Project 000 — Active Task
 
-## `T06.6` Live Path B Stranger-Onboarding (Real Existing Project)
-- **Status:** Active — `v2.4.1` + PR #55–#57 shipped & Hardening FROZEN; `ONBOARDING.md` synced to `v2.4.1`; live cold Path B walkthrough next
-- **Owner:** Antigravity Gemini (Architect) · David (Boss & Cold Stranger) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Walk `ONBOARDING.md` Path B cold from GitHub on a real existing project in GitHub Mode, log every real human friction point, and ship any genuine stranger fixes so `project000 check . --strict` passes effortlessly for Day-1 founders.
-
-## Next Up (`T06.8` · Studio Walkthrough, Remotion Video & Public Launch)
+## Live Mission Studio Walkthrough & `T06.8` Remotion OS Video / Public Launch
+- **Status:** Active — `T06.6` Live Path B Stranger-Onboarding DONE; Hardening FROZEN; hands-on Mission Studio walkthrough next
+- **Owner:** Antigravity Gemini (Architect) · David (Boss) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
+- **Goal:** Walk Mission Studio live on real work, then ship the `T06.8` Remotion OS explainer video and public launch.
 - [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis Guardrails; (2) Dec 11 "Same Codebase. Two Frontier Labs. 86% Different Bugs."; (3) Dec 13 Pawel Huryn quote-post + Astra diff-scoped calibration
-- [ ] Complete `T06.6` Live Path B Stranger-Onboarding and close any real friction found
 - [ ] Run **Live Hands-On Mission Studio Walkthrough** (Mission Board, manual vs. AI vs. future Local MCP, Git vs. GitHub on real work)
 - [ ] Build **Isometric Remotion 4-Seat Cockpit Explainer Video** (separate local repo e.g. `~/code/project-000-launch-video` so `project-000` stays 0-dependency; capped 1-scene prototype first, local Mac render = €0)
 - [ ] Publish remaining **X Launch Articles** (Codex `WORKBOOK.md` 40-claim Fact-Check, Human-in-the-Loop Operator thesis, Bounded RSI / Zero-Token Kaizen, Big Map Small Bricks, Launch + GitHub tag) — rules: `.agents/skills/x-craft/SKILL.md` §4
@@ -15,11 +12,12 @@
 ## Next Up (v2.5+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
 - **Focused Mission Studio Polish + Local MCP Bridge + 1–2 Week Live Dogfooding Trial:** *Next after `T06.8` launch (incl. renaming "Superseded" → "Older run" and live Antigravity ↔ Studio sync).*
 - **Optional `project000 audit` (Automated Milestone Dual-Vendor Sweep: Astra + Fable 5.2 in parallel):** *Revisit after `T06.8` public launch ships.*
-- **Bi-Weekly Lab Radar (`/schedule` check of Anthropic/OpenAI/Google changelogs + `srt`):** *Revisit when `T06.6` finishes.*
+- **Bi-Weekly Lab Radar (`/schedule` check of Anthropic/OpenAI/Google changelogs + `srt`):** *Revisit now that `T06.6` is done (after launch).*
 - **Tony Bui Fire-Event Hit Clock (`lib/kaizen.mjs`) & S2 Async Registry Lock (`lib/registry.mjs`):** *Revisit after launch / when concurrent registry races appear.*
 - **Swappable Seats / Local Open-Weight Models, Parallel Gear 2 Worktrees (`arXiv:2604.03551`), & Mission Studio Pro/Cloud (`P000-v2-007`):** *Revisit only when external founder demand (≥50 GitHub stars or ≥10 active users) or queue runtimes (>30m) trigger them.*
 
 ## Done
+- [x] **`T06.6` · Live Path B Stranger-Onboarding:** Cold GitHub-Mode walkthrough on `crew-inventory` (Checkpoints 1–4 `10/10 PASS`) + 10 stranger UX fixes in `ONBOARDING.md` (Antigravity Part 1 copilot, `gh auth status` check, summary-before-move, top-of-prompt name/summary fields, trailing-space guard).
 - **PR #56–#57 · Big Map Small Bricks + 3-Lane Plan Review + `ONBOARDING.md` `v2.4.1` Sync:** 1-line Big Map Small Bricks law + Green/Yellow/Red `plan-review` risk lanes in `AGENTS.md` & template, dirty-tree preflight `NOTE` + Monolith Split `HINT` (`≥6` blockers / repeat `REVISE`), split-first `heavyBriefNudge`, `ONBOARDING.md` synced to `v2.4.1`.
 - **PR #55 · Mission Studio v2.5 Reality Polish & 4-Week Multi-Cycle Manager:** Race-safe brief archiving & v2 cycle saves, stashed-failure protection, cached GitHub PR reconciliation, Decision-First Mission Board, collapsible Launch Engine, built-in 6-section Guide tab, `287/287` Chrome `ui-check` PASS.
 - **PR #53–#54 · `v2.4.1` 5-Lock Security Hardening & Full Release Sync:** Reviewer isolation, `.git` tamper guard, fail-closed `--sandbox auto`, Investor-Grade Project Encyclopedia (Codex fact-checked + `.docx`), `v2.4.1` diagrams, 2x Studio PNGs, Co-Founder Challenge First rule.
