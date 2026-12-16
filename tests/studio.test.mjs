@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
-  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
+  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
 } from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
@@ -247,6 +247,17 @@ class FakeEl extends FakeNode {
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   dispatch(type, ev = {}) { for (const fn of this.listeners[type] ?? []) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev }); }
   click() { this.dispatch('click'); }
+  // Keyboard activation as the HTML spec defines it: keydown reaches the element's own handlers first; only an
+  // enabled native <button> (or <input type=button|submit>) turns Enter (on keydown) or Space (on keyup) into a click,
+  // unless a handler cancelled the key. Any other element (a <div> with onclick) does nothing.
+  press(key) {
+    let prevented = false;
+    const ev = { key, preventDefault() { prevented = true; } };
+    this.dispatch('keydown', ev);
+    if (key === ' ') this.dispatch('keyup', ev);
+    const native = this.tagName === 'BUTTON' || (this.tagName === 'INPUT' && ['button', 'submit'].includes(this.getAttribute('type')));
+    if (native && !this.disabled && !prevented && (key === 'Enter' || key === ' ')) this.click();
+  }
   focus() {}
   _adopt(kids) { return kids.map((k) => { const n = k instanceof FakeNode ? k : Object.assign(new FakeEl('#text'), { _text: String(k) }); n.parent = this; return n; }); }
   append(...kids) { this.children.push(...this._adopt(kids)); }
@@ -316,7 +327,7 @@ async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false
   vm.createContext(sandbox);
   const exported = ['S', 'setActiveProject', 'splitRuns', 'runKey', 'verdictLabel', 'plainIssueSummary', 'humanTitle', 'jobView', 'planBadge', 'renderCanvas',
     'loadState', 'loadKaizen', 'selectProject', 'refresh', 'goTab', 'pollJob', 'saveCycles', 'mutate', 'doSync', 'doUpgrade', 'doPlanReview', 'doLaunch', 'doStop', 'upgradeConfirmText',
-    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects'];
+    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects', 'updateJob'];
   vm.runInContext(`${APP_SCRIPT}\n;globalThis.app = { ${exported.join(', ')} };`, sandbox);
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await settle();
@@ -1715,7 +1726,9 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   // History shows it all (superseded, paused, dismissed); Restore brings back exactly the dismissed run.
   canvas.byText('button', 'History & Archive (3)').click();
   assert.equal(cardsIn(canvas).length, 3);
-  assert.match(founder(), /Replaced by a newer run/);
+  assert.match(founder(), /Older attempt/);
+  assert.match(founder(), /Newer run exists on this branch/);
+  assert.doesNotMatch(founder(), /Superseded|Replaced by a newer run/, 'one calm label, never a double badge');
   assert.match(founder(), /Hidden/);
   assert.doesNotMatch(cardsIn(canvas).map((c) => c.visibleText(false)).join(' '), /Needs Your Eye/, 'History never asks for the founder’s eye');
   assert.equal(cardsIn(canvas).filter((c) => c.find((n) => n.classList.contains('status') && n.classList.contains('warn'))).length, 0, 'no warning pill in History');
@@ -4323,7 +4336,8 @@ test('[Brick B] markup: inline SVG brand emblem, readable native controls in Day
   const html = renderStudioHtml();
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   // Brand: a real inline vector inside the 22×22 badge — never an empty square, never an external image.
-  assert.match(html, /<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"[^>]*>(<circle [^>]+\/>){3}<path [^>]+\/><\/svg><\/span>/);
+  assert.match(html, /<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"[^>]*>(<circle [^>]*fill="currentColor"[^>]*\/>){3}<path d="M4 19h16"\/><\/svg><\/span>/);
+  assert.doesNotMatch(html.match(/<span class="mark"[\s\S]*?<\/span>/)[0], /https?:|url\(|href/i, 'brand mark has no external reference');
   assert.match(css, /\.brand \.mark \{ width: 22px; height: 22px;/);
   assert.doesNotMatch(html, /<img|xlink:href|<image/i);
   assert.match(html, /book: \['M4 19\.5A2\.5/, 'Encyclopedia book emblem');
@@ -4491,7 +4505,8 @@ test('[Brick B] launch settings are isolated per project; Gear 1 and Gear 3 keep
   let launchReply = jsonRes(200, { job });
   const fx = stubFetch({
     'GET /api/projects': () => { projectCalls++; return jsonRes(200, stubProjects('p1', 'p2')); },
-    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1')),
+    // p1 has a waiting queue brief, so its Gear 3 launch is a real, unblocked launch.
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { queue: { pending: [{ file: '01-step.md', title: 'Step one', branch: null, eligible: true, previewed: true }], doneCount: 0, failedCount: 0, lastDigest: null, warnings: [], maxItems: 5 } })),
     'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2')),
     'POST /api/projects/p1/launch': () => launchReply,
     'POST /api/projects/p2/launch': () => jsonRes(200, { job: { ...job, mode: 'single' } }),
@@ -4753,7 +4768,7 @@ test('[Brick B] Kaizen: plan reviews by reviewer model with honest labels; calm 
   assert.deepEqual(ui.errors, []);
 });
 
-test('[Brick B] Founder View privacy: Doctor fix commands stay behind Developer View; inspector says Sync & Clean Up, FROM TASKS.MD and the selected gear crew', async () => {
+test('[Brick B] Founder View privacy: Doctor fix commands stay behind Developer View; inspector says Sync & Clean Up, NEXT PRIORITY and the selected gear crew', async () => {
   const doctor = { ok: false, env: { model_build: null, model_review: null }, checks: [
     { id: 'srt', status: 'FAIL', required: true, detail: 'srt missing', fix: 'npm install -g RAW_FIX_CMD' },
     { id: 'gh', status: 'WARN', required: false, detail: 'gh not logged in', fix: 'gh auth login RAW_GH' },
@@ -4774,8 +4789,9 @@ test('[Brick B] Founder View privacy: Doctor fix commands stay behind Developer 
   const insp = ui.$('insp');
   assert.ok(insp.byText('button', 'Sync & Clean Up'));
   assert.match(insp.textContent, /Fetches origin, switches to base branch, fast-forwards, prunes merged PASS branches, and archives confirmed closed briefs\./);
-  assert.match(insp.textContent, /FROM TASKS\.MD/);
-  assert.doesNotMatch(insp.textContent, /ACTIVE TASK|Sync Latest/);
+  assert.match(insp.textContent, /NEXT PRIORITY/);
+  assert.match(insp.textContent, /PROJECT SNAPSHOT/);
+  assert.doesNotMatch(insp.textContent, /ACTIVE TASK|Sync Latest|FROM TASKS\.MD|COFFEE BRIEF/);
   assert.match(insp.textContent, /Newer than CLI/);
   for (const s of ['Antigravity Gemini', 'Single-Pass Review', 'Max 2 Attempts', 'For Gear 1 · Single Run', 'Claude Opus 5.5 · brief']) assert.ok(insp.textContent.includes(s), s);
   // Selecting Gear 3 shows the crew of the queue batch it would really run.
@@ -5025,5 +5041,333 @@ test('[Brick B r2] cycles: Retry merges only my edits onto the latest copy; an u
   await ui.settle();
   assert.doesNotMatch(canvas.textContent, /Cycle has no dates yet/);
   assert.match(canvas.textContent, /Dec 14 – Jan 10 · 4 runs/);
+  assert.deepEqual(ui.errors, []);
+});
+
+// ───────── Brick 1: Calm Mirror — clickable metrics, honest Launch Engine, truthful Run Cards ─────────
+const queueOf = (pending, extra = {}) => ({ pending, doneCount: 0, failedCount: 0, lastDigest: null, warnings: [], maxItems: 5, ...extra });
+const qBrief = (i, over = {}) => ({ file: `0${i}-step.md`, title: `Step ${i}`, branch: `feat/step-${i}`, eligible: true, previewed: true, ...over });
+
+test('[Brick 1] Mission Board metrics are native buttons: Open PRs / Needs Your Eye scroll to the exact Active target; Queued Next opens the Queue tab', async () => {
+  const scrolled = [];
+  FakeEl.prototype.scrollIntoView = function () { scrolled.push(this); };
+  try {
+    const active = [
+      // A yellow PR card that is NOT counted by Needs Your Eye — and sits first on the Board.
+      { timestamp: hoursAgo(1), branch: 'feat/unreviewed', verdict: 'PASS', title: 'Unreviewed PR', board: { mode: 'active', status: 'pr_unreviewed', pr: { number: 70, url: 'https://github.com/acme/app/pull/70', state: 'OPEN' } } },
+      { timestamp: hoursAgo(2), branch: 'feat/real-failure', verdict: 'NEEDS_HUMAN', title: 'Real failure', issue: 'reviewer FAIL: RAW', board: { mode: 'active', status: 'needs_eye', pr: null } },
+      { timestamp: hoursAgo(3), branch: 'feat/parked', verdict: 'STASHED', title: 'Parked work', board: { mode: 'active', status: 'parked', pr: null } },
+    ];
+    const history = [{ timestamp: hoursAgo(40), branch: 'feat/gone', verdict: 'PASS', title: 'Gone', board: { mode: 'closed', closedReason: 'closed_local', verifiedMerge: false } }];
+    const st = stubState('p1', { activeRuns: active, historyRuns: history, runs: [...active, ...history], github: { status: 'ok' },
+      boardSummary: { activeCount: 3, needsEyeCount: 2, readyCount: 0, openPrCount: 1, historyCount: 1 }, queue: queueOf([qBrief(1)]) });
+    const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl);
+    const { app, canvas } = ui;
+    const metricBtn = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label));
+    for (const label of ['Open PRs / Ready', 'Needs Your Eye', 'Queued Next']) {
+      const m = metricBtn(label);
+      assert.equal(m.tagName, 'BUTTON', label + ' is a native button (Tab, Enter and Space work)');
+      assert.equal(m.getAttribute('type'), 'button');
+      assert.ok(m.classList.contains('metric-btn'));
+    }
+    assert.equal(metricBtn('Needs Your Eye').textContent, 'Needs Your Eye2');
+    // Exactly the counted cards carry the marker; the unreviewed PR (also yellow) does not.
+    assert.deepEqual(cardsIn(canvas).filter((c) => c.getAttribute('data-needs-eye') === 'true').map((c) => (c.textContent.includes('Real failure') ? 'failure' : 'parked')), ['failure', 'parked']);
+    assert.equal(cardsIn(canvas)[0].classList.contains('warn'), true, 'a warn card precedes the real target');
+    // From History: Needs Your Eye switches back to Active and lands on the real needs_eye card.
+    canvas.byText('button', 'History & Archive (1)').click();
+    assert.equal(app.S.boardView, 'history');
+    metricBtn('Needs Your Eye').click();
+    assert.equal(app.S.boardView, 'active');
+    assert.match(scrolled.at(-1).textContent, /Real failure/);
+    assert.doesNotMatch(scrolled.at(-1).textContent, /Unreviewed PR/);
+    // Open PRs / Ready: back to Active, scrolled to the card list.
+    canvas.byText('button', 'History & Archive (1)').click();
+    metricBtn('Open PRs / Ready').click();
+    assert.equal(app.S.boardView, 'active');
+    assert.ok(scrolled.at(-1).classList.contains('cards'));
+    // Queued Next: the Queue tab.
+    metricBtn('Queued Next').click();
+    assert.equal(app.S.tab, 'queue');
+    assert.deepEqual(ui.errors, []);
+
+    // Keyboard: each metric is reachable by Tab (no tabindex=-1, not disabled) and Enter / Space activate it.
+    const kb = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl, { storage: { 'p000-tab': 'board' } });
+    const kbBtn = (label) => kb.canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label));
+    for (const label of ['Open PRs / Ready', 'Needs Your Eye', 'Queued Next']) {
+      assert.notEqual(kbBtn(label).getAttribute('tabindex'), '-1', label + ' stays in the Tab order');
+      assert.equal(kbBtn(label).disabled, false);
+    }
+    // Enter on Needs Your Eye, from History: back to Active, on the real needs_eye card (never the unreviewed PR).
+    kb.canvas.byText('button', 'History & Archive (1)').click();
+    const before = scrolled.length;
+    kbBtn('Needs Your Eye').press('Enter');
+    assert.equal(kb.app.S.boardView, 'active');
+    assert.equal(scrolled.length, before + 1);
+    assert.match(scrolled.at(-1).textContent, /Real failure/);
+    // Space on Open PRs / Ready, from History: back to Active, on the card list.
+    kb.canvas.byText('button', 'History & Archive (1)').click();
+    kbBtn('Open PRs / Ready').press(' ');
+    assert.equal(kb.app.S.boardView, 'active');
+    assert.ok(scrolled.at(-1).classList.contains('cards'));
+    // Other keys do nothing.
+    kbBtn('Queued Next').press('a');
+    assert.equal(kb.app.S.tab, 'board');
+    // Space on Queued Next: the Queue tab.
+    kbBtn('Queued Next').press(' ');
+    assert.equal(kb.app.S.tab, 'queue');
+    // Enter on Queued Next from the Board again.
+    kb.app.goTab('board');
+    kbBtn('Queued Next').press('Enter');
+    assert.equal(kb.app.S.tab, 'queue');
+    // Control: the same key on a plain (non-button) element would NOT activate — the test harness is not a rubber stamp.
+    let divClicks = 0;
+    const div = new FakeEl('div');
+    div.addEventListener('click', () => { divClicks++; });
+    div.press('Enter');
+    div.press(' ');
+    assert.equal(divClicks, 0);
+    assert.deepEqual(kb.errors, []);
+
+    // Empty board: both Board metrics fall back to the Active / History switcher.
+    const empty = stubState('p2', { activeRuns: [], historyRuns: [], runs: [], github: { status: 'ok' }, boardSummary: { activeCount: 0, needsEyeCount: 0, readyCount: 0, openPrCount: 0, historyCount: 0 } });
+    const ui2 = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p2')), 'GET /api/projects/p2/state': () => jsonRes(200, empty) }).impl, { storage: { 'p000-tab': 'board' } });
+    const m2 = (label) => ui2.canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label));
+    m2('Needs Your Eye').click();
+    assert.ok(scrolled.at(-1).classList.contains('seg'));
+    m2('Open PRs / Ready').click();
+    assert.ok(scrolled.at(-1).classList.contains('seg'));
+    // Styling: visible keyboard focus and a calm hover, in both themes (theme tokens only).
+    const css = renderStudioHtml().match(/<style>([\s\S]*?)<\/style>/)[1];
+    assert.match(css, /\.metric-btn:focus-visible \{ outline: 2px solid var\(--accent\)/);
+    assert.match(css, /\.metric-btn:hover \{ background: var\(--elevated\); border-color: var\(--accent\); \}/);
+    assert.match(css, /\.metric \.k \{[^}]*white-space: normal/);
+  } finally {
+    delete FakeEl.prototype.scrollIntoView;
+  }
+});
+
+test('[Brick 1] Launch Engine: empty Gears 2–3 are blocked in render, updateJob and doLaunch; idle copy never says "press Run" while Run is disabled', async () => {
+  let st = stubState('p1', { queue: queueOf([]) });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st),
+    'POST /api/projects/p1/launch': () => jsonRes(200, { job: { jobId: 'j1', mode: 'single', status: 'running', stage: 'sync', startedAt: hoursAgo(0), logTail: [] } }) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const runBtn = () => canvas.find((n) => n.id === 'runbtn');
+  const panel = () => canvas.find((n) => n.classList.contains('launcher-panel'));
+  // Gear 1 with a fresh brief: Run enabled, the preview names the brief and its branch ABOVE the controls.
+  assert.equal(runBtn().disabled, false);
+  const kids = panel().children;
+  const pre = kids.findIndex((n) => n.id === 'nextrunwrap' || n.classList.contains('nextrun'));
+  assert.ok(pre >= 0 && pre < kids.findIndex((n) => n.classList.contains('controls')), 'preview sits above the Run controls');
+  assert.match(kids[pre].textContent, /What will run next.*Next brief: A brief.*Branch: feat\/p1-brief/);
+  assert.match(panel().textContent, /Pick a gear, then press Run\./);
+  const br = canvas.find((n) => n.getAttribute('aria-label') === 'Gear 1 branch name');
+  br.value = 'feat/typed';
+  br.dispatch('input');
+  assert.equal(canvas.find((n) => n.id === 'nextbranch').textContent, 'Branch: feat/typed', 'preview follows the branch Run will use');
+  for (const gear of ['queue', 'mission']) {
+    app.S.gear = gear;
+    app.renderCanvas();
+    assert.equal(runBtn().disabled, true, gear + ' blocked with an empty queue');
+    assert.match(panel().textContent, /Ready to run once briefs are queued\./);
+    assert.doesNotMatch(panel().textContent, /press Run/);
+    assert.match(panel().textContent, /Waiting for queued briefs/);
+    app.updateJob();
+    assert.equal(runBtn().disabled, true, 'updateJob keeps it blocked');
+    assert.doesNotMatch(panel().textContent, /press Run/);
+    await app.doLaunch();
+  }
+  assert.equal(fx.calls.filter((c) => c.key.startsWith('POST ')).length, 0, 'a blocked gear never submits');
+  // Gear 1 without a brief: the same calm, truthful idle line.
+  st = stubState('p1', { project: { hasBuilderBrief: false, builderBriefTitle: null, builderBriefBranch: null }, queue: queueOf([]) });
+  app.S.gear = 'single';
+  await app.loadState();
+  // Nothing to launch: the Launcher rests as a slim bar; open it by hand to read the idle copy.
+  canvas.find((n) => n.id === 'launcher-toggle').click();
+  assert.equal(runBtn().disabled, true);
+  assert.match(panel().textContent, /Ready to run once a fresh brief is prepared\./);
+  assert.match(panel().textContent, /Waiting for a brief/);
+  assert.doesNotMatch(panel().textContent, /press Run|\.handoff/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick 1] Launch Engine preview for Gears 2–3 follows the runner contract: 5-brief cap, refused queue, malformed brief inside vs. beyond the batch', async () => {
+  let st = stubState('p1', { queue: queueOf([1, 2, 3, 4, 5, 6, 7].map((i) => qBrief(i))) });
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const preview = () => canvas.find((n) => n.classList.contains('nextrun'));
+  const runBtn = () => canvas.find((n) => n.id === 'runbtn');
+  const load = async (queue, gear = 'queue') => { st = stubState('p1', { queue }); app.S.gear = gear; await app.loadState(); };
+  await load(st.queue);
+  // Over the cap: exactly the first 5 (in name order), never all 7.
+  assert.match(preview().textContent, /^Next batch: 5 briefs of 7 waiting/);
+  assert.deepEqual(preview().findAll((n) => n.tagName === 'LI').map((n) => n.textContent), ['Step 1', 'Step 2', 'Step 3', 'Step 4', 'Step 5']);
+  assert.match(preview().textContent, /2 more briefs wait for a later batch \(up to 5 run per batch\)/);
+  assert.equal(runBtn().disabled, false);
+  // A malformed brief past the cap is not parsed by the runner: the batch still runs.
+  await load(queueOf([1, 2, 3, 4, 5, 6].map((i) => qBrief(i, i === 6 ? { title: '06-step.md', eligible: false } : {})), { warnings: ['06-step.md: bad frontmatter — the queue preflight will fail'] }), 'mission');
+  assert.match(preview().textContent, /^Next batch: 5 briefs of 6 waiting/);
+  assert.equal(runBtn().disabled, false);
+  // A malformed brief INSIDE the batch: the runner's preflight stops the whole batch, so Run is blocked and says why.
+  await load(queueOf([qBrief(1), qBrief(2, { title: '02-step.md', eligible: false })], { warnings: ['02-step.md: bad frontmatter — the queue preflight will fail'] }));
+  assert.match(preview().textContent, /This batch will not start.*02-step\.md/);
+  assert.equal(runBtn().disabled, true);
+  assert.match(canvas.textContent, /Ready to run once the queued briefs above are fixed\./);
+  await app.doLaunch();
+  // A file the runner refuses to start on (symlink / secret-style / non-file) blocks every batch.
+  await load(queueOf([qBrief(1)], { warnings: ['07-link.md: symlinked brief — the queue will refuse to start'] }), 'mission');
+  assert.match(preview().textContent, /This batch will not start.*07-link\.md: symlinked brief/);
+  assert.equal(runBtn().disabled, true);
+  await app.doLaunch();
+  assert.equal(fx.calls.filter((c) => c.key.startsWith('POST ')).length, 0, 'nothing is submitted for a refused batch');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick 1] Launch Engine never advertises a batch the runner rejects: refusal-only queue, unreadable brief, oversized 6th brief, Gear 2 branch rules', async () => {
+  let st;
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st),
+    'POST /api/projects/p1/launch': () => jsonRes(200, { job: { jobId: 'j1', mode: 'queue', status: 'running', stage: 'sync', startedAt: hoursAgo(0), logTail: [] } }) });
+  st = stubState('p1', { queue: queueOf([]) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const preview = () => canvas.find((n) => n.classList.contains('nextrun'));
+  const runBtn = () => canvas.find((n) => n.id === 'runbtn');
+  const posts = () => fx.calls.filter((c) => c.key.startsWith('POST ')).length;
+  // Real server crew for the queue (computed by the same function the server uses), so unverifiable batches are honest.
+  const load = async (queue, gear) => {
+    st = stubState('p1', { queue, crewByGear: crewByGearFor(null, queue) });
+    app.S.gear = gear;
+    app.S.launch.expanded = true;
+    await app.loadState();
+  };
+  const blocked = async (gear, re, why) => {
+    assert.equal(runBtn().disabled, true, why + ' (' + gear + '): Run disabled');
+    assert.match(preview().textContent, re, why + ' (' + gear + '): preview names the real problem');
+    assert.match(preview().textContent, /^This batch will not start/);
+    assert.doesNotMatch(canvas.textContent, /press Run|No briefs are queued yet/);
+    app.updateJob();
+    assert.equal(runBtn().disabled, true, why + ': updateJob keeps it blocked');
+    const n = posts();
+    await app.doLaunch();
+    assert.equal(posts(), n, why + ': doLaunch submits nothing');
+  };
+
+  // 1. Refusal-only queue: the server keeps symlinked / protected files out of `pending`, but the queue is NOT empty.
+  for (const gear of ['queue', 'mission']) {
+    await load(queueOf([], { warnings: ['01-link.md: symlinked brief — the queue will refuse to start', '.env.md: protected secret-style name — the queue will refuse to start'] }), gear);
+    await blocked(gear, /The queue would refuse to start: 01-link\.md: symlinked brief/, 'refusal-only queue');
+    assert.match(canvas.textContent, /Ready to run once the queued briefs above are fixed\./);
+  }
+
+  // 2. Unreadable FIRST brief, valid second: the runner lists it in name order and fails preflight, so the batch is blocked.
+  for (const gear of ['queue', 'mission']) {
+    await load(queueOf([qBrief(2)], { warnings: ['01-step.md: could not be read safely'] }), gear);
+    await blocked(gear, /could not be read \(01-step\.md\)/, 'unreadable first brief');
+    assert.doesNotMatch(preview().textContent, /Next batch/, 'the valid second brief is never advertised as the next batch');
+  }
+  // …but an unreadable brief past the 5-brief cap is not in this batch: Run stays available and the count is honest.
+  await load(queueOf([1, 2, 3, 4, 5].map((i) => qBrief(i)), { warnings: ['06-step.md: could not be read safely'] }), 'queue');
+  assert.equal(runBtn().disabled, false);
+  assert.match(preview().textContent, /^Next batch: 5 briefs of 6 waiting/);
+  assert.doesNotMatch(preview().textContent, /06-step\.md/);
+
+  // 3. Oversized brief as the 6th (outside the batch): Run enabled, and no "it will not launch this batch" contradiction.
+  const big = (i) => qBrief(i, { title: `0${i}-step.md`, branch: null, previewed: false });
+  const bigWarn = (i) => `0${i}-step.md: larger than 2 MB — Studio cannot verify its models, so it will not launch this batch (run the queue from the terminal)`;
+  await load(queueOf([1, 2, 3, 4, 5, 6].map((i) => (i === 6 ? big(6) : qBrief(i))), { warnings: [bigWarn(6)] }), 'queue');
+  assert.equal(runBtn().disabled, false, 'an oversized brief outside the batch does not block it');
+  assert.doesNotMatch(canvas.textContent, /will not launch this batch|too large for Studio/);
+  assert.match(preview().textContent, /^Next batch: 5 briefs of 6 waiting/);
+  await app.doLaunch();
+  assert.equal(posts(), 1, 'the verified batch of 5 really launches');
+  app.S.job = null;
+  // …and the same oversized brief as the 5th (inside the batch): Run blocked, and the warning is shown.
+  await load(queueOf([1, 2, 3, 4, 5].map((i) => (i === 5 ? big(5) : qBrief(i))), { warnings: [bigWarn(5)] }), 'queue');
+  assert.equal(runBtn().disabled, true);
+  assert.match(preview().textContent, /Heads up: 05-step\.md: larger than 2 MB/);
+  await app.doLaunch();
+  assert.equal(posts(), 1, 'an unverifiable batch submits nothing');
+
+  // 4. Gear 2 branch rules: two briefs on one branch, or a brief on a protected branch, are refused by the runner.
+  await load(queueOf([qBrief(1), qBrief(2, { branch: 'feat/step-1' })]), 'queue');
+  await blocked('queue', /Step 1 and Step 2 both target feat\/step-1/, 'duplicate branch');
+  await load(queueOf([qBrief(1, { branch: 'main' })]), 'queue');
+  await blocked('queue', /Step 1 targets main, which is protected/, 'protected branch');
+  await load(queueOf([qBrief(1, { branch: 'feat/bad..name' })]), 'queue');
+  await blocked('queue', /invalid branch name/, 'invalid branch (..)');
+  for (const bad of ['feat/bad:name', 'feat/bad~1', 'feat/bad^2', 'feat/bad?', 'feat/bad*', 'feat/bad[0]', 'feat/bad\\name', 'feat/bad@{0}', 'feat/a.lock', 'feat/.hidden', 'feat/trailing/', 'feat/trailing.']) {
+    await load(queueOf([qBrief(1, { branch: bad })]), 'queue');
+    await blocked('queue', /invalid branch name/, 'invalid branch (' + bad + ')');
+  }
+  // `@` is accepted by git check-ref-format --branch and the runner, so Gear 2 must not falsely reject it.
+  await load(queueOf([qBrief(1, { branch: '@' })]), 'queue');
+  assert.equal(runBtn().disabled, false, 'branch "@" is accepted by git check-ref-format --branch');
+  // 5. Invalid model flags (`-bad`) in a queued brief block BOTH Gears 2 and 3; live model override inputs refresh Run & preview immediately.
+  for (const gear of ['queue', 'mission']) {
+    await load(queueOf([qBrief(1, { modelBuild: '-bad' })]), gear);
+    await blocked(gear, /invalid build model \(-bad\)/, 'invalid brief model_build');
+    await load(queueOf([qBrief(1, { modelReview: '-bad' })]), gear);
+    await blocked(gear, /invalid review model \(-bad\)/, 'invalid brief model_review');
+  }
+  // Oversized brief inside batch: typing BOTH model overrides live enables Run and clears the unverifiable heads-up without losing focus.
+  for (const gear of ['queue', 'mission']) {
+    app.S.launch.modelBuild = '';
+    app.S.launch.modelReview = '';
+    await load(queueOf([big(1)], { warnings: [bigWarn(1)] }), gear);
+    assert.equal(runBtn().disabled, true, gear + ': unverifiable oversized brief initially blocked');
+    const mbIn = canvas.find((n) => n.getAttribute('aria-label') === 'Build model override');
+    const mrIn = canvas.find((n) => n.getAttribute('aria-label') === 'Review model override');
+    mbIn.value = 'claude-opus-5-5';
+    mbIn.dispatch('input');
+    assert.equal(runBtn().disabled, true, gear + ': one override alone is not enough');
+    mrIn.value = 'gpt-6.3-astra';
+    mrIn.dispatch('input');
+    assert.equal(runBtn().disabled, false, gear + ': both valid overrides unlock Run live');
+    assert.doesNotMatch(preview().textContent, /larger than 2 MB/, gear + ': stale oversized heads-up cleared live');
+    assert.equal(canvas.find((n) => n.id === 'unverifiable-note').hidden, true, gear + ': unverifiable note hidden live');
+    // Typing an invalid leading-dash override live re-blocks immediately.
+    mbIn.value = '-bad';
+    mbIn.dispatch('input');
+    assert.equal(runBtn().disabled, true, gear + ': leading-dash override blocks Run live');
+    assert.match(preview().textContent, /invalid build model \(-bad\)/);
+  }
+  app.S.launch.modelBuild = '';
+  app.S.launch.modelReview = '';
+  // Gear 3 sends every step to the one mission branch, so the same briefs are fine there.
+  for (const queue of [queueOf([qBrief(1), qBrief(2, { branch: 'feat/step-1' })]), queueOf([qBrief(1, { branch: 'main' })]), queueOf([qBrief(1, { branch: 'feat/bad:name' })])]) {
+    await load(queue, 'mission');
+    assert.equal(runBtn().disabled, false, 'Gear 3 overrides per-brief branches');
+    assert.match(preview().textContent, /^Next batch:/);
+  }
+  // A duplicate past the 5-brief cap is not in this batch, so Gear 2 still runs.
+  await load(queueOf([1, 2, 3, 4, 5, 6].map((i) => qBrief(i, i === 6 ? { branch: 'feat/step-1' } : {}))), 'queue');
+  assert.equal(runBtn().disabled, false);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick 1] Run Cards: Ran / Took on receipts, Updated on PR-only cards, no fake time on stash-only cards; honest parked note; calm inspector headings', async () => {
+  const active = [
+    { timestamp: hoursAgo(3), branch: 'feat/receipt', verdict: 'NEEDS_HUMAN', title: 'Receipt run', rounds: 2, max_rounds: 2, duration_ms: 1475000, issue: 'reviewer FAIL: RAW', board: { mode: 'active', status: 'needs_eye', pr: null } },
+    { timestamp: hoursAgo(1), branch: 'feat/pr-only', verdict: null, title: 'Hand-made PR', board: { mode: 'active', status: 'pr_open', kind: 'pr', pr: { number: 61, url: 'https://github.com/acme/app/pull/61', state: 'OPEN' } } },
+    { timestamp: null, branch: 'feat/stash-only', verdict: null, title: 'Stashed work', board: { mode: 'active', status: 'parked', kind: 'stash', pr: null } },
+  ];
+  const st = stubState('p1', { activeRuns: active, historyRuns: [], runs: active, github: { status: 'ok' }, boardSummary: { activeCount: 3, needsEyeCount: 2, readyCount: 0, openPrCount: 1, historyCount: 0 } });
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl);
+  const card = (t) => cardsIn(ui.canvas).find((c) => c.textContent.includes(t)).visibleText(false);
+  assert.match(card('Receipt run'), /Ran 3h ago · Took 24m 35s · Attempt 2 of 2/);
+  assert.match(card('Hand-made PR'), /Updated 1h ago/);
+  assert.doesNotMatch(card('Hand-made PR'), /\bRan\b/);
+  assert.doesNotMatch(card('Stashed work'), /\bRan\b|Took|Updated/);
+  assert.match(card('Stashed work'), /Unfinished work from an earlier queue run is still parked in a local Git stash on feat\/stash-only\. Review or resolve the branch in Git to move it to History\./);
+  assert.doesNotMatch(card('Stashed work'), /Copy|git stash (apply|pop|drop)/, 'no copy-paste homework, no Git promises');
+  const insp = ui.$('insp').textContent;
+  assert.match(insp, /PROJECT SNAPSHOT/);
+  assert.match(insp, /NEXT PRIORITY/);
+  assert.doesNotMatch(insp, /COFFEE BRIEF|FROM TASKS\.MD/);
   assert.deepEqual(ui.errors, []);
 });
