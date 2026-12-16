@@ -388,7 +388,12 @@ test('createStudioFixture: real candidate Studio over in-memory sockets; stubs i
   assert.equal(state.json.project.name, 'Fixture Cockpit');
   assert.equal(state.json.project.branch, 'main', 'branch came from the stub git (literal `git` on PATH intercepted)');
   assert.equal(state.json.project.headSha, 'abc1234');
-  assert.equal(state.json.runs.length, 2);
+  assert.equal(state.json.runs.length, 5);
+  // Representative in-window Kaizen data: recorded model names, 2 repeated failure patterns, and Pre-Build Plan Reviews.
+  const kz = state.json.kaizen;
+  assert.ok(kz.pairings.some((p) => p.model === 'claude-opus-5-5 → gpt-6.3-astra'), 'recorded model pairing');
+  assert.equal(kz.repeated_patterns.length, 2, 'two repeated failure patterns');
+  assert.equal(kz.planner.total_reviews, 2, 'in-window plan reviews');
   assert.equal(state.json.queue.pending.length, 1);
   assert.ok(Array.isArray(state.json.doctor.checks));
 
@@ -479,6 +484,10 @@ function makeMock(opts = {}) {
       selector: opts.mode === 'custom' ? 'main' : '.canvas', width, height: 900, visible: width > 0,
       scrollWidth: opts.overflow || onlyOn(opts.overflowOn) ? vp.width + 40 : vp.width, innerWidth: vp.width,
       clipped: opts.clipped || onlyOn(opts.clippedOn) ? ['#go "Run"'] : [],
+      // Kaizen rows and the North Star are only on their own tabs; opts inject a collision / empty rows / squeezed textarea.
+      collisions: page.tab === 'kaizen' && opts.collisionAt === vp.width ? ['.krow "4 plans checked before building": .grow text overflows its box into .kstats'] : [],
+      krows: page.tab === 'kaizen' && !opts.emptyKrows ? { model: 1, plan: 1, pattern: 2 } : { model: 0, plan: 0, pattern: 0 },
+      northStar: page.tab === 'cycles' ? { width: opts.nsSqueezedAt === vp.width ? 300 : width - 36, available: width - 36 } : null,
     };
   };
   const click = (sel) => {
@@ -633,6 +642,31 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   // The Guide tab is visited and verified (all 6 sections) everywhere.
   assert.ok(result.checks.some((c) => c.name === 'narrow/dark: tab guide shows loaded content' && c.ok));
   assert.equal(result.screenshots.length, 4, 'the intermediate check adds measurements, not screenshots');
+  // 600×900 split-screen: Kaizen (populated rows, zero collisions) and Cycles (North Star fills its panel) — measured only.
+  assert.ok(metrics.some((p) => p.width === 600 && p.height === 900 && p.deviceScaleFactor === 2));
+  for (const name of ['tab kaizen shows loaded content', 'tab kaizen: no horizontal overflow', 'tab kaizen: no text/badge collisions',
+    'tab kaizen shows populated model, plan-review & repeated-mistake rows', 'tab kaizen populated rows have no text/badge collisions',
+    'tab cycles shows loaded content', 'tab cycles: no horizontal overflow', 'tab cycles North Star textarea fills the panel width', 'active project title #ptitle stays visible']) {
+    assert.ok(result.checks.some((c) => c.name === `split/light: ${name}` && c.ok), `split/light: ${name}`);
+  }
+  assert.ok(!result.screenshots.some((s) => /split/.test(s.name)), 'no split-screen screenshot');
+});
+
+test('verifyUi (mock CDP): split-screen 600px — a Kaizen text/badge collision, unpopulated rows, or a squeezed North Star each fail with a clear diagnostic', async () => {
+  const hit = await runMock({ collisionAt: 600 });
+  assert.deepEqual(hit.result.failures, [
+    'split/light: tab kaizen: no text/badge collisions: .krow "4 plans checked before building": .grow text overflows its box into .kstats',
+    'split/light: tab kaizen populated rows have no text/badge collisions: .krow "4 plans checked before building": .grow text overflows its box into .kstats',
+  ]);
+  assert.equal(hit.result.ok, false);
+  assert.equal(hit.result.screenshots.length, 4);
+  // The same collision at the 680px narrow width fails there too (every geometry check now looks for collisions).
+  const narrowHit = await runMock({ collisionAt: 680 });
+  assert.ok(failed(narrowHit.result, /^narrow\/light: tab kaizen: no text\/badge collisions: \.krow/), JSON.stringify(narrowHit.result.failures));
+  const empty = await runMock({ emptyKrows: true });
+  assert.deepEqual(empty.result.failures, ['split/light: tab kaizen shows populated model, plan-review & repeated-mistake rows: model rows 0, plan-review rows 0, repeated-mistake rows 0']);
+  const squeezed = await runMock({ nsSqueezedAt: 600 });
+  assert.deepEqual(squeezed.result.failures, ['split/light: tab cycles North Star textarea fills the panel width: textarea width 300 < available panel width 564']);
 });
 
 test('verifyUi (mock CDP): a Launch Engine gear clipped at 842px fails the intermediate-width check only', async () => {
@@ -934,6 +968,80 @@ test('PAGE_MEASURE_JS: invisible canvas (opacity 0) and zero-sized overflow-hidd
   const doc2 = { documentElement: htmlZero, body: body2, querySelector: () => main2, querySelectorAll: () => [] };
   const res2 = new Function('document', 'window', 'getComputedStyle', `return ${PAGE_MEASURE_JS}`)(doc2, { innerWidth: 1000 }, (el) => el._style);
   assert.equal(res2.visible, false, 'html { opacity: 0 } must not count as visible');
+});
+
+// Simulated Kaizen .krow: a .grow text box and a .kstats badge group side by side. `grow.text` = the rendered text rects.
+function runKrowProbe({ grow, stats, textRects = null, overflow = false, kind = 'plan', hidden = false, noStats = false }) {
+  const rect = (l, t, w, h) => ({ left: l, top: t, width: w, height: h, right: l + w, bottom: t + h });
+  const mk = (tag, cls, r, parent, extra = {}) => {
+    const n = { tagName: tag, id: '', className: cls, textContent: '', children: [], parentElement: parent, getBoundingClientRect: () => r,
+      classList: { contains: (c) => cls.split(' ').includes(c) }, getAttribute: () => null,
+      _style: { visibility: 'visible', display: 'block', opacity: '1', overflowX: 'visible', overflowY: 'visible' }, ...extra };
+    if (parent) parent.children.push(n);
+    return n;
+  };
+  const html = Object.assign(mk('html', '', rect(0, 0, 600, 900), null), { scrollWidth: 600 });
+  const body = mk('body', '', rect(0, 0, 600, 900), html);
+  const main = mk('main', 'canvas', rect(0, 0, 600, 900), body);
+  const row = mk('div', 'row krow', rect(0, 100, 560, 48), main, { getAttribute: (a) => (a === 'data-krow' ? kind : null) });
+  if (hidden) row._style.display = 'none';
+  const g = mk('div', 'grow', rect(...grow), row, { textContent: '58 plans checked before building', scrollWidth: overflow ? 260 : grow[2], clientWidth: grow[2] });
+  g._textRects = (textRects ?? [grow]).map((r) => rect(...r));
+  if (!noStats) {
+    const k = mk('div', 'kstats', rect(...stats), row);
+    mk('span', 'badge ok', rect(...stats), k, { textContent: '4 approved' });
+  }
+  const doc = {
+    documentElement: html, body,
+    querySelector: () => main,
+    querySelectorAll: (sel) => (sel === '.krow' ? [row] : []),
+    createRange: () => { let node = null; return { selectNodeContents: (n) => { node = n; }, getClientRects: () => node._textRects }; },
+  };
+  return new Function('document', 'window', 'getComputedStyle', `return ${PAGE_MEASURE_JS}`)(doc, { innerWidth: 600 }, (el) => el._style);
+}
+
+test('PAGE_MEASURE_JS: Kaizen .krow collisions — clean layout passes; overlapping boxes and overflowing text painted behind a badge both fail', () => {
+  // Clean: the badges wrapped onto their own line below the text.
+  const clean = runKrowProbe({ grow: [14, 110, 300, 20], stats: [14, 134, 200, 20] });
+  assert.deepEqual(clean.collisions, []);
+  assert.deepEqual(clean.krows, { model: 0, plan: 1, pattern: 0 });
+  // Side by side with a gap and no overflow: still clean (touching edges within 1px is not a collision).
+  assert.deepEqual(runKrowProbe({ grow: [14, 110, 300, 20], stats: [315, 110, 200, 20] }).collisions, []);
+  // Overlapping sibling boxes.
+  assert.deepEqual(runKrowProbe({ grow: [14, 110, 320, 20], stats: [300, 110, 200, 20] }).collisions,
+    ['.krow "58 plans checked before building": .grow box overlaps .kstats']);
+  // The live bug: .grow is crushed to 40px (disjoint from .kstats), its text overflows and is stacked behind "4 approved".
+  const crushed = runKrowProbe({ grow: [14, 110, 40, 60], stats: [60, 110, 200, 20], overflow: true, textRects: [[14, 110, 60, 20], [14, 130, 120, 20], [14, 150, 130, 20]] });
+  assert.deepEqual(crushed.collisions, ['.krow "58 plans checked before building": .grow text overflows its box into .kstats']);
+  // Overflowing text that stays clear of the badge (e.g. it wraps downward) is not reported as a collision.
+  assert.deepEqual(runKrowProbe({ grow: [14, 110, 40, 20], stats: [60, 110, 200, 20], overflow: true, textRects: [[14, 140, 45, 20]] }).collisions, []);
+  // Text rects that collide but with NO overflow (scrollWidth == clientWidth) never come from this row's text.
+  assert.deepEqual(runKrowProbe({ grow: [14, 110, 40, 20], stats: [60, 110, 200, 20], textRects: [[14, 110, 120, 20]] }).collisions, []);
+  // A hidden row (e.g. a Developer View row while Founder View is on) is never measured or counted.
+  const hidden = runKrowProbe({ grow: [14, 110, 320, 20], stats: [300, 110, 200, 20], hidden: true });
+  assert.deepEqual([hidden.collisions, hidden.krows.plan], [[], 0]);
+});
+
+test('PAGE_MEASURE_JS: an empty-state Kaizen row (no badges) is never counted as populated', () => {
+  // Only the plan reviews are missing: the row carries the empty message and no .kstats / badges at all.
+  const empty = runKrowProbe({ grow: [14, 110, 530, 20], stats: [0, 0, 0, 0], noStats: true });
+  assert.deepEqual([empty.collisions, empty.krows], [[], { model: 0, plan: 0, pattern: 0 }]);
+  // A .kstats group that exists but has collapsed to zero size is not "visible, populated statistics" either.
+  assert.equal(runKrowProbe({ grow: [14, 110, 300, 20], stats: [14, 134, 0, 0] }).krows.plan, 0);
+  // The same row with real badges counts.
+  assert.equal(runKrowProbe({ grow: [14, 110, 300, 20], stats: [14, 134, 200, 20] }).krows.plan, 1);
+});
+
+test('PAGE_MEASURE_JS: a .grow crushed to zero width still has its text checked against the badges', () => {
+  const textRects = [[14, 110, 120, 20], [14, 130, 130, 20]];
+  // 1px and 0px wide boxes with identical overflowing text both report the collision.
+  for (const w of [1, 0]) {
+    const m = runKrowProbe({ grow: [14, 110, w, 40], stats: [16, 110, 200, 20], overflow: true, textRects });
+    assert.deepEqual(m.collisions, ['.krow "58 plans checked before building": .grow text overflows its box into .kstats'], `width ${w}`);
+    assert.equal(m.krows.plan, 1, `width ${w}`);
+  }
+  // Even if the browser reports no overflow for a 0-width box, its text rects are still examined.
+  assert.equal(runKrowProbe({ grow: [14, 110, 0, 40], stats: [16, 110, 200, 20], textRects }).collisions.length, 1);
 });
 
 test('verifyUi (mock CDP): failed child-target containment keeps target paused and aborts verification', async () => {
