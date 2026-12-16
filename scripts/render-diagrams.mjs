@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Deterministic, code-rendered hero banner + architecture diagrams (HTML/SVG → PNG via local headless Chrome).
-// Zero npm dependencies, zero network, zero AI image generators. Usage: node scripts/render-diagrams.mjs
+// Deterministic, code-rendered architecture diagrams (HTML/SVG → PNG via local headless Chrome).
+// Zero npm dependencies, zero network, zero AI image generators.
+// Usage: node scripts/render-diagrams.mjs
+// Note: assets/banner.png (2560×800 dual-gate banner, PR #62) is maintained separately and is never overwritten by default.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -220,9 +222,9 @@ function oneJob(p) {
     </div>`;
   const inner = `
   <div style="display:grid;grid-template-columns:1fr 22px 1fr 22px 1fr 22px 1fr 22px 150px;align-items:center">
-    ${step('01', 'PLAN + RED-TEAM', `Gemini 4 Neon (High) writes ${c('.handoff/builder.md')}. Risk-gated ${c('plan-review')} locks Fail-Closed Rubric + triage → Human GO.`, p.amber, p.amberTint, p.amberInk)}
+    ${step('01', 'PLAN + RED-TEAM', `Gemini 4 Neon (High) writes ${c('.handoff/builder.md')}. Green/Yellow/Red 3-Lane ${c('plan-review')} locks Fail-Closed Rubric + Split HINT → Human GO.`, p.amber, p.amberTint, p.amberInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
-    ${step('02', 'BUILD', `Claude Opus 5.5 (xHigh) edits feature branch + tests under process-group watchdog. Gear 1 ${c('run . --pr')} · Gear 2 ${c('queue')} · Gear 3 mission.`, p.blue, p.surface, p.blueInk)}
+    ${step('02', 'BUILD', `Claude Opus 5.5 edits feature branch + tests under process-group watchdog. Gear 1 ${c('run . --pr')} · Gear 2 ${c('queue')} · Gear 3 mission.`, p.blue, p.surface, p.blueInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
     ${step('03', 'VERIFY (srt)', `${c('project000 check')} (incl. Context-Rot Detector) + ${c('--test-cmd')} inside OS sandbox with SIGKILL watchdog &amp; env isolation.`, p.blue, p.surface, p.blueInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
@@ -240,7 +242,7 @@ function oneJob(p) {
 
   <div style="display:grid;grid-template-columns:310px 1fr;gap:24px;align-items:stretch">
     <div class="card" style="background:${p.band};border-color:${p.bandBorder};padding:18px 22px;font-size:16.5px;line-height:1.45">
-      <b style="color:${p.heading}">Code, not prose.</b> Every gate here is enforced by ${c('project000 run . --pr')} (reading brief frontmatter) &amp; ${c('project000 queue')}.
+      <b style="color:${p.heading}">Code, not prose.</b> ${c('project000 run . --pr')} &amp; ${c('queue')} enforce build, sandbox, review &amp; retry breakers; ${c('plan-review')} runs ahead of builds by 3-Lane policy.
     </div>
     <div class="card" style="background:${p.redTint};border-color:${p.red};padding:18px 24px">
       <div class="role" style="color:${p.redInk};margin-bottom:8px">SINGLE-PASS BUILD REVIEW · MAX 2 ATTEMPTS (HARD BREAKER + WATCHDOG)</div>
@@ -251,7 +253,7 @@ function oneJob(p) {
   </div>
 
   <div style="display:grid;grid-template-columns:1fr 24px 1fr 24px 1fr;align-items:center">
-    ${step('05', 'LEARNING CARD & HASH', `Auto-embeds 4 plain-English lines (<i>What / How / Why / Watch</i>) + 64-char SHA-256 ${c('reviewed_hash')} + exact verified ${c('commit_sha')} pushed by SHA.`, p.green, p.greenTint, p.greenInk, 185)}
+    ${step('05', 'LEARNING CARD & HASH', `Embeds parsed 4-line Learning Card (<i>What / How / Why / Watch</i>) on PRs and logs SHA-256 ${c('reviewed_hash')} + ${c('commit_sha')} in ${c('runs.jsonl')}.`, p.green, p.greenTint, p.greenInk, 185)}
     <div style="text-align:center;color:${p.green};font-size:24px;font-weight:800">→</div>
     ${step('06', 'HUMAN MERGE GO', `Owner audits the 30-Second Learning Card (desktop or mobile) and clicks Merge — zero blind commits, zero unreviewed bytes.`, p.green, p.greenTint, p.greenInk, 185)}
     <div style="text-align:center;color:${p.green};font-size:24px;font-weight:800">→</div>
@@ -274,19 +276,19 @@ function twoLayer(p) {
   <div style="display:grid;grid-template-columns:1.15fr 52px 1fr 42px 0.95fr;align-items:stretch;gap:0">
     <div class="card" style="background:${p.surface};border-color:${p.blue};display:flex;flex-direction:column;justify-content:space-between">
       <div>
-        <div class="role" style="color:${p.blueInk}">LAYER 1 · ALWAYS-ON · ZONE 1 OS RULES</div>
+        <div class="role" style="color:${p.blueInk}">LAYER 1 · ALWAYS-ON (&lt;= 200 LINES)</div>
         <div style="font-size:26px;font-weight:800;color:${p.heading};margin:6px 0 10px">Hard cap &lt;= 200 lines</div>
         <span class="pill" style="background:${p.blueTint};border-color:${p.blue};color:${p.blueInk};margin-bottom:14px">project000 check --strict</span>
-        <div style="font-size:14.5px;color:${p.muted};margin-bottom:8px">Loaded on Message #1 (Context-Rot Detector checks all paths):</div>
-        ${row('AGENTS.md', 'OS v2.4.1 laws · Build Review · Kaizen')}
-        ${row('PROFILE.md', 'partner tone · Rooms, Tools & Dominoes')}
-        ${row('STATUS.md', '2-sentence plain-English Coffee Brief')}
-        ${row('TASKS.md', 'active card + Default-Cut parked queue')}
-        ${row('GEMINI.md', 'Architect adapter · Heartbeat · Gears 1/2/3')}
-        ${row('CLAUDE.md', 'Builder adapter · &lt;!-- PROJECT-SPECIFIC --&gt;')}
+        <div style="font-size:14.5px;color:${p.muted};margin-bottom:8px">Loaded on Message #1 (Context-Rot Detector checks inline repo paths):</div>
+        ${row('AGENTS.md', 'Zone 1 · OS v2.4.1 laws &amp; Build Review')}
+        ${row('PROFILE.md', 'Zone 1 · partner tone &amp; guardrails')}
+        ${row('GEMINI.md', 'Zone 1 · Architect adapter &amp; Gears 1–3')}
+        ${row('CLAUDE.md', 'Zone 1 · Builder adapter &amp; custom blocks')}
+        ${row('STATUS.md', 'Zone 2 · Coffee Brief (never overwritten)')}
+        ${row('TASKS.md', 'Zone 2 · active card (never overwritten)')}
       </div>
       <div style="margin-top:14px">
-        <span class="pill" style="background:${p.greenTint};border-color:${p.green};color:${p.greenInk}">&lt;=200 lines · 0 dead paths</span>
+        <span class="pill" style="background:${p.greenTint};border-color:${p.green};color:${p.greenInk}">&lt;=200 lines · checked repo paths</span>
       </div>
     </div>
 
@@ -338,7 +340,7 @@ function twoLayer(p) {
 
   <div class="card" style="background:${p.band};border-color:${p.bandBorder};padding:16px 26px;font-size:16.5px;line-height:1.45">
     <span class="role" style="color:${p.muted};margin-right:14px">INIT &amp; OPT-IN UPGRADES</span>
-    ${c('project000 init --github')} stamps a private-by-default repo · ${c('project000 upgrade --all')} refreshes Zone 1 OS rules while keeping ${c('&lt;!-- PROJECT-SPECIFIC --&gt;')} blocks &amp; Zone 2/3 intact.
+    ${c('project000 init --github')} stamps a private-by-default repo · ${c('project000 upgrade --all')} refreshes the 5 Zone 1 OS rule files (skipping Project 000's own checkout) while keeping ${c('&lt;!-- PROJECT-SPECIFIC --&gt;')} blocks &amp; Zone 2/3 intact.
   </div>`;
   return page(p, 'Diagram 03 · Two-Layer Brain & 3-Zone Upgrades (v2.4.1)', 'Lean always-on context, rich on-demand truth, safe opt-in upgrades', inner);
 }
@@ -410,9 +412,12 @@ function main() {
     process.exit(1);
   }
   fs.mkdirSync(OUT_DIR, { recursive: true });
+  const includeLegacyBanner = process.argv.includes('--include-legacy-banner');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-diagrams-'));
   try {
-    renderOne(chrome, work, bannerHtml(), BANNER_OUT, BANNER_W, BANNER_H);
+    if (includeLegacyBanner) {
+      renderOne(chrome, work, bannerHtml(), BANNER_OUT, BANNER_W, BANNER_H);
+    }
     for (const [name, render] of DIAGRAMS) {
       for (const theme of ['light', 'dark']) {
         const file = `${name}${theme === 'dark' ? '_dark' : ''}.png`;
