@@ -2466,8 +2466,11 @@ test('studio UI v2.4.0 markup: Kaizen tab, pinned grid tracks (A12-1), upgrade b
   assert.ok(html.includes('[hidden] { display: none !important; }'));
   assert.doesNotMatch(html, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.doesNotMatch(html, /<script[^>]+src=/i);
-  assert.doesNotMatch(html, /<link[^>]+href=/i);
-  assert.doesNotMatch(html, /url\(|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'no external URLs anywhere in the page');
+  const links = html.match(/<link\b[^>]*>/gi) ?? [];
+  assert.equal(links.length, 1, 'only the inline SVG favicon <link> is present');
+  assert.match(links[0], /^<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,[^"]+">$/);
+  assert.doesNotMatch(decodeURIComponent(links[0]), /url\((?!#p0_)|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'favicon has no external URLs');
+  assert.doesNotMatch(html.replace(links[0], ''), /url\((?!#p0_)|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'no external URLs anywhere in the page');
 });
 
 // A `git` on PATH (plus gh / claude probes) that takes ~350 ms per call, then behaves like the real thing.
@@ -4340,10 +4343,12 @@ test('[S1] Brick A Round-2 closes: QUEUE_BRIEF_CHANGED never merges, mismatched 
 test('[Brick B] markup: inline SVG brand emblem, readable native controls in Day + Dark, WCAG tokens, button nav, #ptitle kept at narrow widths', () => {
   const html = renderStudioHtml();
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
-  // Brand: a real inline vector inside the 22×22 badge — never an empty square, never an external image.
-  assert.match(html, /<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"[^>]*>(<circle [^>]*fill="currentColor"[^>]*\/>){3}<path d="M4 19h16"\/><\/svg><\/span>/);
-  assert.doesNotMatch(html.match(/<span class="mark"[\s\S]*?<\/span>/)[0], /https?:|url\(|href/i, 'brand mark has no external reference');
-  assert.match(css, /\.brand \.mark \{ width: 22px; height: 22px;/);
+  // Brand: official inline Tri-Lab Zero Ribbon vector inside the 24×24 badge + inline SVG favicon (zero external images).
+  const markHtml = html.match(/<span class="mark"[\s\S]*?<\/span>/)[0];
+  assert.match(markHtml, /<span class="mark" aria-hidden="true"><svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 100 100"[^>]*>[\s\S]*id="p0_go"[\s\S]*id="p0_gm"[\s\S]*id="p0_cl"[\s\S]*id="p0_as"[\s\S]*id="p0_cp"[\s\S]*<\/svg><\/span>/);
+  assert.doesNotMatch(markHtml, /https?:\/\/(?!www\.w3\.org\/2000\/svg)|url\((?!#p0_)|href/i, 'brand mark has no external reference');
+  assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+  assert.match(css, /\.brand \.mark \{ width: 24px; height: 24px;/);
   assert.doesNotMatch(html, /<img|xlink:href|<image/i);
   assert.match(html, /book: \['M4 19\.5A2\.5/, 'Encyclopedia book emblem');
   // Native controls inherit the theme text color, and the browser is told which scheme is active.
