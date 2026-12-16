@@ -14,6 +14,7 @@ import vm from 'node:vm';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
+  runFolderPickerChild, normalizePickedPath,
 } from '../lib/studio.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
@@ -279,7 +280,7 @@ class FakeEl extends FakeNode {
 }
 
 const APP_SCRIPT = renderStudioHtml().match(/<script type="module">([\s\S]*?)<\/script>/)[1];
-const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath'];
+const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath', 'browsebtn'];
 const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 
 // Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
@@ -5370,4 +5371,245 @@ test('[Brick 1] Run Cards: Ran / Took on receipts, Updated on PR-only cards, no 
   assert.match(insp, /NEXT PRIORITY/);
   assert.doesNotMatch(insp, /COFFEE BRIEF|FROM TASKS\.MD/);
   assert.deepEqual(ui.errors, []);
+});
+
+// ───────── Brick 2: native macOS folder picker (POST /api/browse-folder) — zero real Finder dialogs ─────────
+// A deferred picker the test releases by hand; records every ctx it was started with.
+function deferredPicker() {
+  const calls = [];
+  const pick = (ctx) => new Promise((resolve) => calls.push({ ctx, resolve }));
+  return { calls, pick };
+}
+// A stand-in picker CHILD (node, not osascript) run through the real child runner the macOS picker uses.
+const nodePicker = (script) => (ctx) => runFolderPickerChild({ ...ctx, command: NODE, args: ['-e', script] });
+
+test('studio browse-folder: CSRF / Host / Origin gates, no-store, path normalization, and pickerSupported capability flag', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const configPath = path.join(base, 'studio-projects.json');
+  let started = 0;
+  const { call, raw, port } = await startStudio({ configPath, env, pickFolder: async () => { started++; return { path: '  /Users/me/code/app/\n' }; } });
+
+  const noHeader = await call('POST', '/api/browse-folder', { body: {} });
+  assert.equal(noHeader.status, 403);
+  assert.equal(noHeader.headers.get('cache-control'), 'no-store');
+  const evilOrigin = await call('POST', '/api/browse-folder', { body: {}, headers: { ...MUT, Origin: 'https://evil.example' } });
+  assert.equal(evilOrigin.status, 403);
+  const evilHost = await raw('POST', '/api/browse-folder', { ...MUT, Host: 'evil.example' });
+  assert.equal(evilHost.res.statusCode, 403);
+  assert.equal(started, 0, 'a forbidden request never opens a picker');
+  assert.equal((await call('GET', '/api/browse-folder')).status, 405);
+  assert.equal((await call('POST', '/api/browse-folder', { body: JSON.stringify({ x: 'y'.repeat(70 * 1024) }), headers: MUT })).status, 413);
+  assert.equal(started, 0);
+
+  const ok = await call('POST', '/api/browse-folder', { body: {}, headers: { ...MUT, Origin: `http://127.0.0.1:${port}` } });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json, { path: '/Users/me/code/app' });
+  assert.equal(ok.headers.get('cache-control'), 'no-store');
+  assert.equal(ok.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(fs.existsSync(configPath), false, 'picking a folder never touches the registry on its own');
+
+  const list = await call('GET', '/api/projects');
+  assert.equal(list.json.pickerSupported, true);
+  assert.ok(Array.isArray(list.json.projects), 'existing projects consumers keep working');
+
+  assert.equal(normalizePickedPath('/'), '/');
+  assert.equal(normalizePickedPath('///'), '/');
+  assert.equal(normalizePickedPath('/a/b//\n'), '/a/b');
+  assert.equal(normalizePickedPath(''), '');
+});
+
+test('studio browse-folder: pickFolder null → 501 + pickerSupported false; cancel → 200 cancelled; timeout → 504; error → 500', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const none = await startStudio({ configPath: path.join(base, 'a.json'), env, pickFolder: null });
+  const r501 = await none.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.equal(r501.status, 501);
+  assert.equal(r501.json.error, 'Native folder picker is only available on macOS.');
+  assert.equal((await none.call('GET', '/api/projects')).json.pickerSupported, false);
+
+  const results = [{ cancelled: true }, { timedOut: true }, { error: 'boom' }, { path: '' }];
+  const s = await startStudio({ configPath: path.join(base, 'b.json'), env, pickFolder: async () => results.shift() });
+  const cancel = await s.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.deepEqual([cancel.status, cancel.json], [200, { cancelled: true }]);
+  const timeout = await s.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.deepEqual([timeout.status, timeout.json], [504, { error: 'Folder picker timed out.' }]);
+  const err = await s.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.equal(err.status, 500);
+  assert.match(err.json.error, /boom/);
+  const empty = await s.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.equal(empty.status, 500);
+
+  const thrower = await startStudio({ configPath: path.join(base, 'c.json'), env, pickFolder: async () => { throw new Error('kaboom'); } });
+  const thrown = await thrower.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.equal(thrown.status, 500);
+  assert.match(thrown.json.error, /kaboom/);
+
+  // The real child runner: osascript's cancel shape (exit 1 + -128), a hung dialog (timeout), and a genuine failure.
+  const viaChild = async (script, extra = {}) => {
+    const st = await startStudio({ configPath: path.join(base, `${crypto.randomUUID()}.json`), env, pickFolder: nodePicker(script), ...extra });
+    return st.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  };
+  const childCancel = await viaChild('process.stderr.write("execution error: User canceled. (-128)\\n"); process.exit(1);');
+  assert.deepEqual([childCancel.status, childCancel.json], [200, { cancelled: true }]);
+  const childHang = await viaChild('setTimeout(() => {}, 60000);', { pickerTimeoutMs: 200 });
+  assert.equal(childHang.status, 504);
+  const childFail = await viaChild('process.stderr.write("execution error: something else (-1700)\\n"); process.exit(1);');
+  assert.equal(childFail.status, 500);
+  assert.match(childFail.json.error, /-1700/);
+  const childOk = await viaChild('process.stdout.write("/tmp/picked/\\n");');
+  assert.deepEqual([childOk.status, childOk.json], [200, { path: '/tmp/picked' }]);
+});
+
+test('studio browse-folder: single-flight — a second picker while one is open is 409, and works again once it resolves', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const d = deferredPicker();
+  const { call } = await startStudio({ configPath: path.join(base, 'p.json'), env, pickFolder: d.pick });
+  const first = call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  await until(() => d.calls.length === 1, 'first picker started');
+  const second = await call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.deepEqual([second.status, second.json], [409, { error: 'A folder picker is already open.' }]);
+  assert.equal(d.calls.length, 1, 'the rejected request never opened a second picker');
+  d.calls[0].resolve({ path: '/x/one/' });
+  assert.deepEqual((await first).json, { path: '/x/one' });
+  const third = call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  await until(() => d.calls.length === 2, 'picker reopens after the first resolved');
+  d.calls[1].resolve({ cancelled: true });
+  assert.deepEqual((await third).json, { cancelled: true });
+});
+
+test('studio browse-folder: the picker gets the server childEnv() (injected env, loader vars scrubbed) — never the host process.env', async () => {
+  const base = tmp();
+  const hostOnly = `P000_HOST_ONLY_${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+  process.env[hostOnly] = 'leak';
+  try {
+    const env = { ...studioEnv(base), P000_INJECTED: 'kept', NODE_OPTIONS: '--no-warnings' };
+    delete env[hostOnly];
+    let seen;
+    const { call } = await startStudio({ configPath: path.join(base, 'p.json'), env, pickFolder: async (ctx) => { seen = ctx.env; return { cancelled: true }; } });
+    await call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+    assert.equal(seen.P000_INJECTED, 'kept');
+    assert.equal(seen[hostOnly], undefined, 'host-only variables stay excluded');
+    assert.equal(seen.NODE_OPTIONS, undefined, 'loader variables are scrubbed');
+
+    // End to end through the real child runner: the spawned child sees exactly that env.
+    const script = `process.stdout.write('/' + [process.env.P000_INJECTED, process.env.${hostOnly} || 'none', process.env.NODE_OPTIONS || 'none'].join('/'))`;
+    const s = await startStudio({ configPath: path.join(base, 'q.json'), env, pickFolder: nodePicker(script) });
+    const r = await s.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+    assert.deepEqual(r.json, { path: '/kept/none/none' });
+  } finally {
+    delete process.env[hostOnly];
+  }
+});
+
+// A picker stand-in that spawns a long-lived grandchild sharing its stdout/stderr pipes, then records both pids.
+const pickerWithGrandchild = (pidFile) => `const { spawn } = require('child_process');
+const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+require('fs').writeFileSync(${JSON.stringify(pidFile)}, process.pid + ' ' + g.pid);
+setTimeout(() => {}, 60000);`;
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; } };
+async function readPickerPids(pidFile) {
+  await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').includes(' '), 'picker child + descendant started');
+  return fs.readFileSync(pidFile, 'utf8').trim().split(' ').map(Number);
+}
+
+test('studio browse-folder: a picker timeout kills the whole process group (descendants too) and returns promptly', { skip: process.platform === 'win32' }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const pidFile = path.join(base, 'picker.pid');
+  const { call } = await startStudio({ configPath: path.join(base, 'p.json'), env, pickFolder: nodePicker(pickerWithGrandchild(pidFile)), pickerTimeoutMs: 1500 });
+  const t0 = Date.now();
+  const pending = call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  const [pid, grandPid] = await readPickerPids(pidFile);
+  const res = await pending;
+  const elapsed = Date.now() - t0;
+  assert.deepEqual([res.status, res.json], [504, { error: 'Folder picker timed out.' }]);
+  assert.ok(elapsed < 1500 + 700, `timeout response is not held open by a descendant's pipes (took ${elapsed} ms)`);
+  await until(() => !pidAlive(pid), 'picker child gone', 3000);
+  await until(() => !pidAlive(grandPid), 'picker descendant gone after timeout', 3000);
+});
+
+test('studio browse-folder: close() kills an open picker child (no orphan) and refuses new pickers with 503 while shutting down', { skip: process.platform === 'win32' }, async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const pidFile = path.join(base, 'picker.pid');
+  const a = await startStudio({ configPath: path.join(base, 'a.json'), env, pickFolder: nodePicker(pickerWithGrandchild(pidFile)) });
+  const pending = a.call('POST', '/api/browse-folder', { body: {}, headers: MUT }).catch((err) => ({ error: err }));
+  const [pid, grandPid] = await readPickerPids(pidFile);
+  const t0 = Date.now();
+  await a.studio.close();
+  assert.ok(Date.now() - t0 < 5000, 'close() does not wait out the 60 s picker timeout');
+  await until(() => !pidAlive(pid), 'picker child gone', 3000);
+  await until(() => !pidAlive(grandPid), 'picker descendant gone (whole process group killed)', 3000);
+  const res = await pending;
+  if (!res.error) assert.equal(res.status, 503);
+
+  // An injected picker that only finishes when released: close() aborts it and waits; a request arriving meanwhile is
+  // 503 and never starts another picker.
+  const d = deferredPicker();
+  const b = await startStudio({ configPath: path.join(base, 'b.json'), env, pickFolder: d.pick });
+  const inFlight = b.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  await until(() => d.calls.length === 1, 'picker started');
+  const closing = b.studio.close();
+  assert.equal(d.calls[0].ctx.signal.aborted, true, 'close() signals the open picker');
+  const late = await b.call('POST', '/api/browse-folder', { body: {}, headers: MUT });
+  assert.deepEqual([late.status, late.json], [503, { error: 'Studio is shutting down.' }]);
+  assert.equal(d.calls.length, 1, 'no new picker once closed');
+  d.calls[0].resolve({ path: '/too/late' });
+  assert.equal((await inFlight).status, 503, 'a pick that lands during shutdown is not reported as a success');
+  await closing;
+});
+
+test('studio UI (real script): Browse… shows only when supported, registers the picked folder, stays quiet on cancel, and typing still works', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const typed = path.join(base, 'typed');
+  fs.mkdirSync(typed);
+  const picks = [];
+  const s = await startStudio({ configPath: path.join(base, 'p.json'), env, pickFolder: async () => picks.shift() });
+  const ui = await bootUi(fetchVia(s.call));
+  const btn = ui.$('browsebtn');
+  assert.equal(ui.app.S.pickerSupported, true);
+  assert.equal(btn.hidden, false, 'Browse… is visible when the server supports the picker');
+
+  // Cancel: no toast, button re-enabled, nothing registered.
+  picks.push({ cancelled: true });
+  btn.click();
+  await ui.settle();
+  assert.equal(ui.toastEl.textContent, '');
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, 'Browse…');
+  assert.equal(ui.app.S.projects.length, 0);
+
+  // Pick → registered, selected, standard toast.
+  picks.push({ path: `${repo}/` });
+  btn.click();
+  assert.equal(btn.disabled, true, 'disabled while the picker is open');
+  assert.equal(btn.textContent, 'Picking…');
+  await until(() => ui.app.S.projects.length === 1 && !btn.disabled, 'picked project registered');
+  assert.match(ui.toastEl.textContent, /Added Alpha Project/);
+  assert.equal(ui.app.S.activeId, projectId(repo));
+
+  // A picked folder that is not a valid project → friendly error, nothing added.
+  picks.push({ path: path.join(base, 'does-not-exist') });
+  btn.click();
+  await until(() => /Could not add project/.test(ui.toastEl.textContent) && !btn.disabled, 'friendly validation error');
+  assert.equal(ui.app.S.projects.length, 1);
+
+  // Manual typing fallback still registers.
+  ui.$('addpath').value = typed;
+  ui.$('addform').dispatch('submit');
+  await until(() => ui.app.S.projects.length === 2, 'typed project registered');
+  assert.match(ui.toastEl.textContent, /Added typed/);
+  assert.deepEqual(ui.errors, []);
+
+  // pickerSupported false → hidden; typing still works there too.
+  const none = await startStudio({ configPath: path.join(base, 'q.json'), env, pickFolder: null });
+  const ui2 = await bootUi(fetchVia(none.call));
+  assert.equal(ui2.$('browsebtn').hidden, true);
+  ui2.$('addpath').value = typed;
+  ui2.$('addform').dispatch('submit');
+  await until(() => ui2.app.S.projects.length === 1, 'typed project registered without the picker');
 });
