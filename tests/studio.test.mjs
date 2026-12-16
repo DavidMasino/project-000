@@ -328,7 +328,7 @@ async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false
   vm.createContext(sandbox);
   const exported = ['S', 'setActiveProject', 'splitRuns', 'runKey', 'verdictLabel', 'plainIssueSummary', 'humanTitle', 'jobView', 'planBadge', 'renderCanvas',
     'loadState', 'loadKaizen', 'selectProject', 'refresh', 'goTab', 'pollJob', 'saveCycles', 'mutate', 'doSync', 'doUpgrade', 'doPlanReview', 'doLaunch', 'doStop', 'upgradeConfirmText',
-    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects', 'updateJob'];
+    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects', 'updateJob', 'fmtBuilderModel', 'fmtReviewerModel'];
   vm.runInContext(`${APP_SCRIPT}\n;globalThis.app = { ${exported.join(', ')} };`, sandbox);
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await settle();
@@ -1752,8 +1752,11 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   // Kaizen: repeated-mistake rows use plain categories; the raw Reviewer sentence is Developer View only.
   app.goTab('kaizen');
   assert.match(founder(), /The Reviewer flagged the same kind of problem/);
-  assert.match(founder(), /Crew Pairing Scorecard/);
-  assert.match(founder(), /Tier 3 Milestone Audit/);
+  assert.match(founder(), /Model Track Record/);
+  assert.match(founder(), /Rules Checkup/);
+  // Founder View stays calm: the raw audit / renewal-rule jargon lives behind Developer View only.
+  assert.doesNotMatch(founder(), /Tier 3 Milestone Audit|Tony Bui renewal rule|dual-vendor/);
+  assert.match(developer(), /Tier 3 Milestone Audit/);
   assert.match(founder(), /\/ 200 lines/);
   assert.match(developer(), /Reviewer FAIL: RAW_REPEAT missing guard/);
   assert.equal(canvas.findAll((n) => n.classList.contains('metric')).length, 3);
@@ -2306,14 +2309,14 @@ test('studio UI (real script): Kaizen figures always belong to the selected wind
   const loadedWindow = () => canvas.find((n) => n.getAttribute?.('data-kaizen-window'))?.getAttribute('data-kaizen-window') ?? null;
   const pressed = () => canvas.findAll((n) => n.tagName === 'BUTTON' && n.getAttribute('aria-pressed') === 'true').map((n) => n.textContent).join();
   assert.deepEqual([metrics().length, loadedWindow(), pressed()], [3, '7d', 'Last 7 days']);
-  assert.match(canvas.textContent, /Jobs in Window\s*7/);
+  assert.match(canvas.textContent, /CLI Runs Logged\s*7/);
 
   // The 30-day request fails: the 30-day pill stays selected, and NO 7-day figures remain under it.
   await app.loadKaizen('30d');
   assert.equal(pressed(), 'Last 30 days');
   assert.deepEqual([metrics().length, loadedWindow()], [0, null], 'no figures and no placeholder cards');
   assert.match(canvas.textContent, /last 30 days report could not be loaded, so no figures are shown/);
-  assert.doesNotMatch(canvas.textContent, /Jobs in Window/);
+  assert.doesNotMatch(canvas.textContent, /CLI Runs Logged/);
   assert.match(ui.toastEl.textContent, /Could not load Kaizen/);
 
   // Refresh: the state reply carries only the 7-day report — it must not be shown as 30 days; 30 days is re-requested.
@@ -2326,7 +2329,7 @@ test('studio UI (real script): Kaizen figures always belong to the selected wind
   await app.refresh();
   await ui.settle();
   assert.deepEqual([pressed(), metrics().length, loadedWindow()], ['Last 30 days', 3, '30d']);
-  assert.match(canvas.textContent, /Jobs in Window\s*30/);
+  assert.match(canvas.textContent, /CLI Runs Logged\s*30/);
 
   // While a window is loading its predecessor's figures are hidden; a reply for the wrong window is refused.
   const loading = app.loadKaizen('all');
@@ -2386,7 +2389,7 @@ test('studio UI (real script): the Founder digest honours queue failures — an 
   assert.match(text(skipped), /1 passed · 0 needed review · 1 skipped at the time/);
   assert.doesNotMatch(text(skipped), /still waiting/, 'nothing is waiting now, so a skipped count from the last run is not "waiting"');
   const stamped = digest('PASS 2 · FAIL/NEEDS_HUMAN 0 · SKIPPED 0', ['| 01-a.md | feat/a | PASS | 1/2 | x |'], []);
-  assert.match(text(stamped, { lastDigestMeta: { finishedAt: '2026-12-01T09:30:00.000Z' } }), /^Last run · \S/, 'timestamped header');
+  assert.match(text(stamped, { lastDigestMeta: { finishedAt: '2026-12-01T09:30:00.000Z' } }), /^Last queue run · \S/, 'timestamped header');
   assert.equal(boxOf(ui, [app.digestPanel({ pending: [], doneCount: 3, failedCount: 1, lastDigest: clean })]).findAll((n) => n.classList.contains('metric')).length, 0, 'no duplicate metric boxes');
   assert.deepEqual(ui.errors, []);
 });
@@ -2440,7 +2443,7 @@ test('studio UI v2.4.0 markup: Kaizen tab, pinned grid tracks (A12-1), upgrade b
   assert.match(html, /const TABS = \['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'\];/);
   assert.match(html, /kaizen: \['M3 3v18h18'/, 'ICONS.kaizen');
   assert.match(html, /h\('h2', \{ text: 'Weekly Kaizen' \}\)/);
-  for (const label of ['Last 7 days', 'Last 30 days', 'All time', 'Crew Pairing Scorecard', 'Pre-Build Plan Reviews', 'Drift Alerts', 'Repeated Mistakes (2+×)', 'Rule Hygiene', 'Tier 3 Milestone Audit', 'Tony Bui renewal rule']) {
+  for (const label of ['Last 7 days', 'Last 30 days', 'All time', 'Model Track Record', 'Pre-Build Plan Reviews', 'Drift Alerts', 'Repeated Mistakes (2+×)', 'Rules Checkup', 'Tier 3 Milestone Audit', 'Tony Bui renewal rule']) {
     assert.ok(html.includes(label), label);
   }
   // A12-1: every pane is pinned to an explicit grid track at all three widths, so hiding a sidebar can never
@@ -3682,7 +3685,7 @@ test('v2.5 UI (real script): multi-cycle manager — title edit, + New Cycle (4 
   assert.equal(byLabel('Cycle title').value, 'Cycle 2');
   assert.equal(weeksShown(), 4);
   const options = byLabel('Select cycle').findAll((n) => n.tagName === 'OPTION').map((o) => o.textContent);
-  assert.deepEqual(options, ['Renamed cycle (Archived)', `Cycle 2 · ${today}`]);
+  assert.deepEqual(options, ['Renamed cycle · Archived', `Cycle 2 · Active · ${today}`]);
 
   // Navigation: < Prev, Next >, and the <select>.
   byLabel('Previous cycle').click();
@@ -3745,16 +3748,17 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   const metricKeys = () => canvas.findAll((n) => n.classList.contains('metric')).map((m) => m.children[0].textContent);
 
   assert.equal(heading(), 'Weekly Review');
-  assert.match(canvas.textContent, /Auto-Built from Receipts/);
+  assert.match(canvas.textContent, /CLI-Logged Runs/);
+  assert.match(canvas.textContent, /Totals count CLI-logged Gear runs only — not every GitHub pull request\./);
   assert.equal(mode('weekly').getAttribute('aria-pressed'), 'true');
   assert.match(canvas.textContent, /Last 7 days · 7 runs/);
   assert.equal(byLabel('Newer period').disabled, true, 'Next > is disabled on the newest period');
-  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Unsuccessful runs']);
+  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Stopped Runs']);
   // Independent expectation: 3 distinct branches passed review, but none has merge proof — nothing is called "shipped".
   assert.match(canvas.textContent, /3 branches passed/);
   assert.doesNotMatch(canvas.textContent, /verified merge/);
-  const unsuccessful = canvas.findAll((n) => n.classList.contains('metric')).find((m) => m.children[0].textContent === 'Unsuccessful runs');
-  assert.ok(unsuccessful.classList.contains('info') && !unsuccessful.classList.contains('warn'), 'unsuccessful runs are a calm neutral figure, never a yellow alarm');
+  const stopped = canvas.findAll((n) => n.classList.contains('metric')).find((m) => m.children[0].textContent === 'Stopped Runs');
+  assert.ok(stopped.classList.contains('info') && !stopped.classList.contains('warn'), 'stopped runs are a calm neutral figure, never a yellow alarm');
   assert.doesNotMatch(canvas.textContent, /Needs Attention/);
   assert.match(canvas.textContent, /Recorded improvements/);
   assert.doesNotMatch(canvas.textContent, /shipped/i);
@@ -3773,7 +3777,7 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['monthly', 0], 'switching mode returns to the newest period');
   assert.equal(heading(), 'Monthly Review');
   assert.match(canvas.textContent, /Last 4 Weeks \(28d\) · 28 runs/);
-  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Unsuccessful runs'], 'cycle outcomes never mix into a 28-day receipt window');
+  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Stopped Runs'], 'cycle missions never mix into a 28-day receipt window');
   byLabel('Older period').click();
   byLabel('Older period').click();
   assert.match(canvas.textContent, /Sep 21 – Oct 18 · 4 runs/);
@@ -3794,7 +3798,7 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   // All time: the full-history bucket.
   mode('all').click();
   assert.equal(heading(), 'All-Time Review');
-  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Unsuccessful runs']);
+  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Stopped Runs']);
   assert.match(canvas.textContent, new RegExp('All time · .* · ' + reviews.allTime.totalRuns + ' runs'));
   for (const [m, label] of [['weekly', 'Last 7 days'], ['monthly', 'Last 28 days'], ['cycle', 'Selected Cycle'], ['all', 'All time']]) assert.equal(mode(m).textContent, label);
 
@@ -4588,11 +4592,11 @@ test('[Brick B] queue: one Queue Now strip, a disabled Review button at 0 waitin
   app.goTab('queue');
   const founder = () => canvas.visibleText(false);
   const metricKeys = () => canvas.findAll((n) => n.classList.contains('metric')).map((m) => m.children[0].textContent);
-  assert.deepEqual(metricKeys(), ['Waiting', 'Running', 'Set Aside'], 'exactly one metric strip — no duplicate Finished / Set Aside / Waiting boxes');
+  assert.deepEqual(metricKeys(), ['Waiting', 'Running', 'Parked'], 'exactly one metric strip — no duplicate Finished / Parked / Waiting boxes');
   assert.match(founder(), /Nothing is waiting\. Ask your Architect to prepare briefs in \.handoff\/queue\/\./);
   assert.equal(canvas.byText('button', 'Review Queue Settings').disabled, true);
   assert.match(founder(), /Last Queue Run/);
-  assert.match(founder(), /Last run · \S/);
+  assert.match(founder(), /Last queue run · \S/);
   assert.match(founder(), /3 passed · 1 needed review · 2 skipped at the time/);
   assert.doesNotMatch(founder(), /still waiting|RAW_Q/, 'a past skipped count never contradicts Waiting: 0');
   // With a waiting brief, the button opens the Launch Engine with Gear 2 selected and expanded.
@@ -4640,7 +4644,7 @@ test('[Brick B] cycles: archived cycles are read-only until Reopen; drafts survi
   app.renderCanvas();
   assert.match(canvas.visibleText(false), /Archived \(read-only\)/);
   for (const l of ['Cycle title', 'North Star', 'Cycle reflection', 'Done: Old outcome']) assert.equal(byLabel(l).disabled, true, l);
-  assert.equal(byLabel('Add outcome to Week 1'), null, 'no add-outcome form on an archived cycle');
+  assert.equal(byLabel('Add mission to Week 1'), null, 'no add-mission form on an archived cycle');
   assert.equal(canvas.findAll((n) => n.classList.contains('mini')).length, 0, 'no move / delete buttons');
   assert.equal(canvas.byText('button', '+ Add Week').disabled, true);
   canvas.byText('button', 'Reopen Cycle').click();
@@ -4729,7 +4733,7 @@ test('[Brick B] reviews: Selected Cycle uses its own dated full-history bucket w
   assert.match(canvas.textContent, /Last 7 days · 0 runs/);
   assert.equal(metrics()['Runs passed'], '0');
   canvas.find((n) => n.dataset['review-mode'] === 'cycle').click();
-  assert.deepEqual(metrics(), { 'Runs passed': '1', 'Passed on try 1': '50%', 'Unsuccessful runs': '1', 'Cycle outcomes': '2 / 3' });
+  assert.deepEqual(metrics(), { 'Runs passed': '1', 'Passed on try 1': '50%', 'Stopped Runs': '1', 'Cycle missions': '2 / 3' });
   assert.match(canvas.textContent, /December · Dec 1 – Dec 28 · 2 runs/);
   assert.match(canvas.textContent, /Recorded improvements/);
   assert.doesNotMatch(canvas.textContent, /September win/, 'September receipts never mix into a December cycle');
@@ -4760,11 +4764,15 @@ test('[Brick B] Kaizen: plan reviews by reviewer model with honest labels; calm 
   assert.match(t, /GPT-6\.3 Astra: 18 checked · 18 changes requested · 104 blockers/);
   assert.match(t, /GPT-6\.2 Astra: 2 checked · 0 changes requested · 0 blockers/);
   assert.match(t, /No significant change detected \(models need 6\+ dated runs to assess drift\)\./);
-  assert.match(t, /\(estimated from commit history\)/);
+  // The audit detail is Developer View only; Founder View never shows the raw Tier 3 wording.
+  assert.doesNotMatch(t, /Tier 3 Milestone Audit|estimated from commit history|dual-vendor/);
+  assert.match(ui.canvas.visibleText(true), /Tier 3 Milestone Audit/);
+  assert.match(ui.canvas.visibleText(true), /\(estimated from commit history\)/);
   ui.app.S.state.kaizen.milestone_audit.last_audit.source = 'log';
   ui.app.S.kaizenData = { ...kaizen, milestone_audit: { ...kaizen.milestone_audit, last_audit: { source: 'log', sha: 'abc1234', date: '2026-12-01T00:00:00Z' } } };
   ui.app.renderCanvas();
-  assert.doesNotMatch(ui.canvas.visibleText(false), /estimated from commit history/, 'a logged sweep is a real receipt');
+  assert.match(ui.canvas.visibleText(true), /12 \/ 50 commits on HEAD since last dual-vendor sweep \(logged sweep at abc1234/);
+  assert.doesNotMatch(ui.canvas.visibleText(true), /estimated from commit history/, 'a logged sweep is a real receipt');
   assert.ok(ui.canvas.find((n) => n.tagName === 'BUTTON' && n.dataset.guide === 'cycles'), 'Kaizen ? link');
   assert.deepEqual(ui.errors, []);
 });
@@ -5612,4 +5620,176 @@ test('studio UI (real script): Browse… shows only when supported, registers th
   ui2.$('addpath').value = typed;
   ui2.$('addform').dispatch('submit');
   await until(() => ui2.app.S.projects.length === 1, 'typed project registered without the picker');
+});
+
+// ───────── Brick 3: Calm Mirror — split-screen Kaizen, Cycles, Queue & Guide ─────────
+
+test('[Brick 3] fmtBuilderModel formats both short aliases and the full model IDs the runner logs', async () => {
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) });
+  const { app, errors } = await bootUi(fx.impl);
+  for (const [slug, want] of [['opus', 'Claude Opus 5.5'], ['claude-opus-5-5', 'Claude Opus 5.5'], [' CLAUDE-OPUS-5-5 ', 'Claude Opus 5.5'],
+    ['sonnet', 'Claude Sonnet'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5'], ['fable', 'Claude Fable 5.2'], ['claude-fable-5-2', 'Claude Fable 5.2'],
+    ['claude-haiku-4-5-20251001', 'Claude Haiku 4.5'], [null, 'Claude (auto)'], ['auto', 'Claude (auto)'], ['custom-x', 'custom-x']]) {
+    assert.equal(app.fmtBuilderModel(slug), want, String(slug));
+  }
+  for (const [slug, want] of [['gpt-6.3-astra', 'GPT-6.3 Astra (High)'], ['gpt-6.3-astra-20261211', 'GPT-6.3 Astra (High)'],
+    [' GPT-6.3-ASTRA-2026-12-11 ', 'GPT-6.3 Astra (High)'], ['gpt-6.2-astra', 'GPT-6.2 Astra'], ['gpt-6.2-astra-20261115', 'GPT-6.2 Astra'],
+    ['gpt-5.6-luna', 'GPT-5.6 Luna'], ['gpt-5.6-luna-20261101', 'GPT-5.6 Luna'], [null, 'Codex (auto)'], ['auto', 'Codex (auto)'], ['custom-r', 'custom-r']]) {
+    assert.equal(app.fmtReviewerModel(slug), want, String(slug));
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('[Brick 3] Kaizen Founder View vs Developer View: recorded model names, legacy-only and mixed drift, renewal details, estimated vs logged audits', async () => {
+  const legacyDrift = 'builder ((not recorded)): whole-run Round-1 pass rate dropped 80% → 20% (5 older vs 5 recent runs)';
+  const realDrift = 'reviewer (gpt-6.3-astra-20261211): end-to-end median duration jumped 1m 0s → 3m 0s';
+  const base = {
+    ...kaizenStub('7d', 6),
+    pairings: [
+      { model: 'claude-opus-5-5 → gpt-6.3-astra', runs: 5, pass: 4, round1_rate: 60, hard_stops: 1, median_duration_ms: 120000 },
+      { model: 'claude-fable-5-2-20261201 → gpt-6.3-astra-20261211', runs: 3, pass: 3, round1_rate: 100, hard_stops: 0, median_duration_ms: 90000 },
+    ],
+    planner: { total_reviews: 3, approved: 2, revised: 1, errors: 0, traps_caught: 1, by_model: [
+      { model: 'gpt-6.3-astra', reviews: 1, approved: 1, revised: 0, errors: 0, blockers: 0 },
+      { model: 'gpt-6.3-astra-20261211', reviews: 2, approved: 1, revised: 1, errors: 0, blockers: 1 },
+    ] },
+    drift_alerts: [legacyDrift],
+    prune_check: { layer1_lines: 150, layer1_limit: 200, custom_rule_blocks: 4, stale_custom_files: [], stale_days: 30, warnings: [],
+      unverified_custom_files: [{ file: 'AGENTS.md', custom_blocks: 2 }, { file: 'CLAUDE.md', custom_blocks: 1 }] },
+    milestone_audit: { commits: 52, threshold: 50, due: true, last_audit: { source: 'commit', sha: 'abc1234', subject: 'audit sweep', date: '2026-12-01T00:00:00Z' } },
+  };
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1', { kaizen: base })) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-tab': 'kaizen' } });
+  await until(() => ui.app.S.state, 'state');
+  const founder = () => ui.canvas.visibleText(false);
+  const dev = () => ui.canvas.visibleText(true);
+  const calm = /No significant change detected \(models need 6\+ dated runs to assess drift\)\./;
+
+  // Model Track Record: human names for the founder (incl. dated logged IDs), raw logged IDs for the developer.
+  assert.match(founder(), /Model Track Record/);
+  assert.match(founder(), /First-try pass rates for each Builder and Reviewer pair\./);
+  assert.match(founder(), /Claude Opus 5\.5 → GPT-6\.3 Astra/);
+  assert.match(founder(), /Claude Fable 5\.2 → GPT-6\.3 Astra/);
+  assert.doesNotMatch(founder(), /claude-opus-5-5|claude-fable-5-2-20261201|gpt-6\.3-astra/);
+  assert.match(dev(), /claude-opus-5-5 → gpt-6\.3-astra/);
+  assert.match(dev(), /claude-fable-5-2-20261201 → gpt-6\.3-astra-20261211/);
+
+  // Pre-Build Plan Reviews: friendly names for the founder, distinct raw snapshot IDs preserved for the developer.
+  assert.match(founder(), /GPT-6\.3 Astra: 1 checked · 0 changes requested · 0 blockers/);
+  assert.match(founder(), /GPT-6\.3 Astra: 2 checked · 1 changes requested · 1 blocker/);
+  assert.match(dev(), /gpt-6\.3-astra: 1 checked · 0 changes requested · 0 blockers/);
+  assert.match(dev(), /gpt-6\.3-astra-20261211: 2 checked · 1 changes requested · 1 blocker/);
+
+  // Legacy-only drift: Founder View is calm; Developer View keeps the legacy alert word for word.
+  assert.match(founder(), calm);
+  assert.doesNotMatch(founder(), /not recorded|Heads-up/);
+  assert.ok(dev().includes(legacyDrift));
+  assert.doesNotMatch(dev(), calm, 'Developer View shows the real alert instead of the calm note');
+
+  // Renewals: one calm count for the founder (2 + 1 blocks), every per-file Tony Bui line for the developer.
+  assert.match(founder(), /Rules Checkup/);
+  assert.match(founder(), /Core rules: 150 \/ 200 lines/);
+  assert.match(founder(), /3 project rules are due for a quick check-in/);
+  assert.doesNotMatch(founder(), /Tony Bui|Rule Hygiene|AGENTS\.md/);
+  assert.match(dev(), /AGENTS\.md — Tony Bui renewal rule/);
+  assert.match(dev(), /CLAUDE\.md — Tony Bui renewal rule/);
+
+  // Estimated, due audit: a calm jargon-free note for the founder; the full Tier 3 text for the developer.
+  assert.match(founder(), /A deeper whole-project review is due before your next release\./);
+  assert.doesNotMatch(founder(), /Tier 3|dual-vendor|commits on HEAD|estimated from commit history/);
+  assert.match(dev(), /Tier 3 Milestone Audit/);
+  assert.match(dev(), /52 \/ 50 commits on HEAD since last dual-vendor sweep \(commit abc1234 "audit sweep".*\(estimated from commit history\)/);
+
+  // Mixed drift (dated reviewer ID) + a logged, not-yet-due audit.
+  ui.app.S.kaizenData = { ...base, drift_alerts: [legacyDrift, realDrift], milestone_audit: { commits: 3, threshold: 50, due: false, last_audit: { source: 'log', sha: 'def5678', date: '2026-12-10T00:00:00Z' } } };
+  ui.app.renderCanvas();
+  assert.match(founder(), /Reviewer · GPT-6\.3 Astra: end-to-end median duration jumped 1m 0s → 3m 0s/);
+  assert.doesNotMatch(founder(), /gpt-6\.3-astra-20261211/);
+  assert.doesNotMatch(founder(), /not recorded/);
+  assert.doesNotMatch(founder(), calm, 'a real alert is never hidden behind the calm note');
+  assert.ok(dev().includes(realDrift) && dev().includes(legacyDrift));
+  assert.doesNotMatch(founder(), /deeper whole-project review|Tier 3/);
+  assert.match(dev(), /3 \/ 50 commits on HEAD since last dual-vendor sweep \(logged sweep at def5678/);
+  assert.doesNotMatch(dev(), /estimated from commit history/);
+
+  // No drift alerts at all: the calm note shows in both views.
+  ui.app.S.kaizenData = { ...base, drift_alerts: [] };
+  ui.app.renderCanvas();
+  assert.match(founder(), calm);
+  assert.match(dev(), calm);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick 3] real server: Kaizen counts post-approval failures and pre-review stops honestly; Queue Parked counts a no-stash archived brief', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const m = { model_build: 'claude-opus-5-5', model_review: 'gpt-6.3-astra' };
+  const runs = [
+    { timestamp: hoursAgo(9), branch: 'feat/a', verdict: 'PASS', rounds: 1, max_rounds: 2, ...m },
+    { timestamp: hoursAgo(8), branch: 'feat/b', verdict: 'PR_ERROR', rounds: 1, max_rounds: 2, issue: 'gh pr create failed', ...m },
+    { timestamp: hoursAgo(7), branch: 'feat/c', verdict: 'BUILDER_ERROR', rounds: 1, max_rounds: 2, issue: 'builder exited 1', ...m },
+    { timestamp: hoursAgo(6), branch: 'feat/d', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: missing guard', ...m },
+    { timestamp: hoursAgo(5), branch: 'feat/e', verdict: 'NEEDS_HUMAN', rounds: 1, max_rounds: 2, issue: 'reviewer policy refusal: no verdict', ...m },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  // A stopped brief archived in queue/failed/ with NO stash behind it (the queue archives briefs even with nothing to stash).
+  fs.mkdirSync(path.join(repo, '.handoff', 'queue', 'failed'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.handoff', 'queue', 'failed', '03-stopped.md'), '# Stopped brief\n');
+  assert.equal(g(['stash', 'list']), '', 'no stash exists');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const ui = await bootUi(fetchVia(call));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'first state load');
+  const metrics = () => Object.fromEntries(canvas.findAll((n) => n.classList.contains('metric')).map((x) => [x.children[0].textContent, x.children[1].textContent]));
+
+  app.goTab('kaizen');
+  await until(() => canvas.find((n) => n.getAttribute?.('data-kaizen-window')), 'kaizen report');
+  // 5 runs = 1 approved + 1 failed after approval + 1 stopped before review + 1 caught + 1 declined: never conflated.
+  assert.deepEqual(metrics(), { 'CLI Runs Logged': '5', 'Approved Runs': '1', 'Caught by Reviewer': '1' });
+  const founder = canvas.visibleText(false);
+  assert.match(founder, /1 approved on the first try · 1 stopped before review · 1 failed after approval · 1 declined by the Reviewer · 5 runs logged overall/);
+  assert.match(founder, /early stops and post-approval failures not included/);
+  assert.match(founder, /CLI-logged Gear runs only, not manual PRs/);
+  assert.match(founder, /Claude Opus 5\.5 → GPT-6\.3 Astra/);
+  assert.doesNotMatch(founder, /claude-opus-5-5/);
+
+  app.goTab('queue');
+  assert.deepEqual(metrics(), { Waiting: '2', Running: '0', Parked: '1' });
+  const parked = canvas.findAll((n) => n.classList.contains('metric')).find((x) => x.children[0].textContent === 'Parked');
+  assert.equal(parked.children[2].textContent, 'Stopped briefs archived in queue/failed/');
+  assert.doesNotMatch(canvas.visibleText(false), /stash/i, 'Founder View never claims a parked brief was stashed');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick 3] split-screen CSS: Kaizen text keeps a 200px basis so badges wrap; North Star stacks full-width on narrow screens; Guide keeps its structure', async () => {
+  const html = renderStudioHtml();
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.match(css, /\.krow > \.grow \{ flex: 1 1 200px; min-width: 0;/);
+  assert.match(css, /\.krow \.kstats \{[^}]*flex-wrap: wrap;/);
+  assert.match(css, /\.nslabel \{ display: flex; flex-wrap: wrap;/);
+  const narrow = css.split('@media (max-width: 760px)')[1];
+  assert.match(narrow, /\.nslabel \{ flex-direction: column; align-items: stretch; \}/);
+  assert.match(narrow, /\.nslabel \.field \{[^}]*width: 100%;/);
+
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-tab': 'cycles' } });
+  await until(() => ui.app.S.state, 'state');
+  const ns = ui.canvas.find((n) => n.id === 'cy-northstar');
+  assert.deepEqual([ns.tagName, ns.getAttribute('rows'), ns.getAttribute('maxlength')], ['TEXTAREA', '2', '300']);
+  assert.match(ui.canvas.textContent, /missions done/);
+  assert.ok(ui.canvas.find((n) => n.getAttribute?.('aria-label') === 'Add mission to Week 1'));
+  ui.app.goTab('guide');
+  const cards = ui.canvas.findAll((n) => n.classList.contains('guide-card'));
+  assert.deepEqual(cards.map((c) => c.id), ['guide-start', 'guide-crew', 'guide-board', 'guide-launch', 'guide-cycles', 'guide-sync']);
+  for (const c of cards) {
+    assert.deepEqual(c.findAll((n) => n.tagName === 'DT').map((n) => n.textContent), ['What it is', 'When to use it', 'What changes', 'If something goes wrong']);
+    for (const dd of c.findAll((n) => n.tagName === 'DD')) assert.equal(dd.textContent.split(/(?<=[.!?])\s+(?=[A-Z])/).length, 1, 'one sentence: ' + dd.textContent);
+  }
+  // Parked is honest: only briefs archived in queue/failed/ count; hard stops and linked-mission failures stay queued.
+  const sync = cards.find((c) => c.id === 'guide-sync').textContent;
+  assert.match(sync, /Only stopped briefs archived in queue\/failed\/ count as Parked/);
+  assert.match(sync, /hard stops and linked-mission failures stay in the queue/);
+  assert.doesNotMatch(sync, /Stopped queue briefs are parked/);
+  assert.deepEqual(ui.errors, []);
 });
