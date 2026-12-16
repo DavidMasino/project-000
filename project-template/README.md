@@ -1,5 +1,10 @@
 # <Project Name>
 
+<p>
+  <img src="https://img.shields.io/badge/STATUS-ACTIVE-10B981?style=flat-square&labelColor=0F172A" alt="Status: Active" />
+  <img src="https://img.shields.io/badge/OS-PROJECT%20000%20v2.2-38BDF8?style=flat-square&labelColor=0F172A" alt="OS: Project 000 v2.2" />
+</p>
+
 One plain-English line: what <Project Name> does and the result it gives its users.
 
 ## Why <Project Name> Exists
@@ -48,8 +53,11 @@ One plain-English line: what <Project Name> does and the result it gives its use
 
 ## Documentation
 
-- [`WORKBOOK.md`](WORKBOOK.md) — the living executive white paper for <Project Name> (source for the Word `.docx` book).
+- [`STATUS.md`](STATUS.md) — 2-sentence coffee brief, current phase, and scope fence.
+- [`TASKS.md`](TASKS.md) — active task card and next priorities.
+- [`WORKBOOK.md`](WORKBOOK.md) — living Project Encyclopedia for <Project Name> (source for Light & Dark Word `.docx` exports).
 - [`DECISIONS.md`](DECISIONS.md) — append-only log of key decisions and retired ideas.
+- [`SECURITY.md`](SECURITY.md) — non-negotiable secrets, spend, and sandbox guardrails.
 
 ---
 
@@ -59,20 +67,22 @@ One plain-English line: what <Project Name> does and the result it gives its use
 ```bash
 project000 doctor                      # verify local tools (node, git, gh, claude, codex, srt)
 project000 check . --strict            # verify repo hygiene and v2.2 alignment
-project000 run . --pr                  # Builder → sandboxed tests → 1-round Reviewer → PR on PASS
-project000 queue . --pr --on-fail stash  # run 2–5 briefs from .handoff/queue/*.md
-project000 sync                        # sync main and prune merged branches
+project000 plan-review .               # read-only 1-pass Codex check of .handoff/builder.md (Yellow/Red lanes)
+project000 run . --pr                  # Builder → sandboxed checks/tests → Single-Pass Review (Max 2 Attempts) → PR on PASS
+project000 queue . --pr --on-fail stash  # run 2–5 independent briefs from .handoff/queue/*.md
+project000 sync                        # fast-forward main and prune merged branches
 project000 workbook . --both           # export WORKBOOK.md to Light & Dark Word .docx in exports/
 project000 kaizen                      # weekly zero-token funnel, pairing score & rule pruning
-project000 studio                      # open local Mission Studio preview (in final UX polish)
+project000 studio                      # open Mission Studio local visual cockpit on 127.0.0.1
+project000 ui-check .                  # headless-Chrome loopback UI gate (optional)
 ```
 
 | File | Layer | Purpose |
 | :--- | :--- | :--- |
-| `AGENTS.md` | Layer 1 | Crew roles, OS v2.2 rules, and approval gates |
-| `STATUS.md` / `TASKS.md` | Layer 1 | Current status, scope fence, and active task card |
-| `WORKBOOK.md` | Layer 2 | Living executive white paper (Word `.docx` source) |
-| `DECISIONS.md` | Layer 2 | Append-only decision log |
-| `SECURITY.md` | Layer 2 | Non-negotiable secrets, spend, and sandbox rules |
+| [`AGENTS.md`](AGENTS.md) | Layer 1 | Crew roles, OS v2.2 rules, and approval gates |
+| [`STATUS.md`](STATUS.md) / [`TASKS.md`](TASKS.md) | Layer 1 | Current status, scope fence, and active task card |
+| [`WORKBOOK.md`](WORKBOOK.md) | Layer 2 | Living Project Encyclopedia (Word `.docx` source) |
+| [`DECISIONS.md`](DECISIONS.md) | Layer 2 | Append-only decision log |
+| [`SECURITY.md`](SECURITY.md) | Layer 2 | Non-negotiable secrets, spend, and sandbox rules |
 
 </details>
