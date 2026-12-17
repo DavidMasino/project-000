@@ -14,8 +14,9 @@ import vm from 'node:vm';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
-  runFolderPickerChild, normalizePickedPath,
+  runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv,
 } from '../lib/studio.mjs';
+import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
@@ -3512,12 +3513,14 @@ test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping bu
     offset: 0, label: 'Last 7 days', rangeLabel: 'Dec 7 – Dec 13', windowDays: 7, scope: 'window', totalRuns: 7,
     // Local PASS receipts with no merge proof: 3 branches passed, 0 verified merges (never "shipped").
     passCount: 4, uniqueBranchesPassed: 3, verifiedMerges: 0, failCount: 3, attempt1PassRate: 29, recentWins: ['Win 0', 'Win 1'],
+    // Kaizen-aligned funnel: the 3 NEEDS_HUMAN receipts carry no reviewer evidence, so they stopped before review.
+    reviewedCount: 4, approvedTry1: 2, firstTryPassRate: 50, caughtByReviewer: 0, stoppedBeforeReview: 3,
   });
   assert.deepEqual(monthly[0].recentWins, ['Win 0', 'Win 1', 'Win 2', 'Win 3', 'Win 4'], 'deduped, capped at 5, receipt order');
   assert.equal(monthly[0].uniqueBranchesPassed, 3);
   assert.equal(monthly[0].verifiedMerges, 0);
   assert.ok(weekly.every((b) => b.scope === 'window') && monthly.every((b) => b.scope === 'window'));
-  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0, verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0, verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [], reviewedCount: 0, approvedTry1: 0, firstTryPassRate: null, caughtByReviewer: 0, stoppedBeforeReview: 0 });
 
   // Half-open (start, end]: a run exactly on a boundary is counted once, in the OLDER bucket; skew only on the newest.
   const at = (ms, verdict = 'PASS') => ({ timestamp: new Date(ms).toISOString(), verdict, rounds: 1, branch: 'feat/edge' });
@@ -3576,7 +3579,10 @@ test('v2.5 state: reviews come from the full receipt log, not the 50 runs sent f
   const base = tmp();
   const env = studioEnv(base);
   const { repo } = makeProject(base, env);
-  const runs = dailyRuns(Date.now(), 60).reverse(); // runs.jsonl is oldest first
+  // Anchor to the current UTC day (newest receipt = today 00:00:01Z) so the count never depends on the
+  // wall-clock hour: `now - 1h` would land on yesterday during 00:00–00:59 UTC and push one receipt out of 8 weeks.
+  const anchor = Math.floor(Date.now() / 86400000) * 86400000 + 3600000 + 1000;
+  const runs = dailyRuns(anchor, 60).reverse(); // runs.jsonl is oldest first
   fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
   const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
   const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
@@ -5792,4 +5798,187 @@ test('[Brick 3] split-screen CSS: Kaizen text keeps a 200px basis so badges wrap
   assert.match(sync, /hard stops and linked-mission failures stay in the queue/);
   assert.doesNotMatch(sync, /Stopped queue briefs are parked/);
   assert.deepEqual(ui.errors, []);
+});
+
+// ── v2.6 Brick 1: honest allowlisted Sync reasons + Kaizen-aligned cycle metrics ──
+
+test('v2.6 sanitizedGitEnv: strips repo/index/config-injection overrides (case-insensitively), keeps hermetic config isolation', () => {
+  const out = sanitizedGitEnv({
+    PATH: '/usr/bin', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/idx', GIT_OBJECT_DIRECTORY: '/o',
+    GIT_CONFIG_PARAMETERS: "'core.pager=evil'", GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.pager', git_config_value_0: 'evil',
+    GIT_CONFIG_GLOBAL: '/hermetic/gitconfig', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Test',
+  });
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'git_config_value_0']) {
+    assert.equal(k in out, false, k);
+  }
+  assert.equal(out.GIT_CONFIG_GLOBAL, '/hermetic/gitconfig');
+  assert.equal(out.GIT_CONFIG_NOSYSTEM, '1');
+  assert.equal(out.GIT_AUTHOR_NAME, 'Test');
+  assert.equal(out.PATH, '/usr/bin');
+});
+
+test('v2.6 plainSyncReason: curated, allowlisted plain-English reasons — never raw Git text or arbitrary branch names', () => {
+  const dirty = 'ERROR: uncommitted changes exist in /Users/alice/repo. Commit/stash them before sync.';
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 1, branch: 'main' }), '1 unsaved file on main — commit or stash it first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 2, branch: 'master' }), '2 unsaved files on master — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 2, branch: 'Main' }), '2 unsaved files on your current branch — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 1, branch: 'MASTER' }), '1 unsaved file on your current branch — commit or stash it first.');
+  const secret = plainSyncReason(dirty, { dirtyFileCount: 2, branch: 'feat/secret-token-xyz' });
+  assert.equal(secret, '2 unsaved files on your current branch — commit or stash them first.');
+  assert.doesNotMatch(secret, /secret|token|xyz|alice/);
+  assert.equal(plainSyncReason(dirty), 'You have unsaved changes — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 0 }), 'You have unsaved changes — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 1.5, branch: 'main' }), 'You have unsaved changes — commit or stash them first.');
+
+  assert.equal(plainSyncReason('ERROR: no local main or master branch found in /r.'), 'No local main or master branch was found in this repository.');
+  assert.equal(plainSyncReason('ERROR: git fetch --prune origin failed: fatal: unable to access'), 'Could not fetch updates from origin — check your internet connection or remote sign-in.');
+
+  assert.equal(plainSyncReason('ERROR: git checkout main failed: error: x'), 'Could not switch to main safely — check for conflicting local edits.');
+  assert.equal(plainSyncReason('ERROR: git checkout master failed: error: x'), 'Could not switch to master safely — check for conflicting local edits.');
+  assert.equal(plainSyncReason('ERROR: git checkout failed: error: x'), 'Could not switch to your base branch safely — check for conflicting local edits.');
+  assert.equal(plainSyncReason('ERROR: git checkout feat/foo failed: error: x'), 'Could not switch to your base branch safely — check for conflicting local edits.');
+
+  const pull = (b, msg) => `ERROR: git pull --ff-only origin${b ? ` ${b}` : ''} failed (diverged? nothing was reset or merged): ${msg}`;
+  const ffMain = 'Could not fast-forward main from origin — check your connection, sign-in, or Git history.';
+  assert.equal(plainSyncReason(pull('main', 'fatal: unable to access')), ffMain);
+  assert.equal(plainSyncReason(pull('master', 'fatal: unable to access')), 'Could not fast-forward master from origin — check your connection, sign-in, or Git history.');
+  assert.equal(plainSyncReason(pull('', 'fatal: unable to access')), 'Could not fast-forward your base branch from origin — check your connection, sign-in, or Git history.');
+  assert.equal(plainSyncReason(pull('main', "fatal: Authentication failed for 'https://example.com/r.git/'")), ffMain);
+  assert.equal(plainSyncReason(pull('main', 'From /projects/non-fast-forward')), ffMain, 'a remote-info first line is inconclusive — never divergence');
+  assert.equal(plainSyncReason(pull('main', '')), ffMain, 'the runner wrapper "(diverged? …)" alone never means divergence');
+  assert.equal(plainSyncReason(pull('main', 'fatal: Not possible to fast-forward, aborting.')), 'Your local main branch has diverged from origin — resolve it in Git before syncing.');
+  assert.equal(plainSyncReason(pull('', 'fatal: Not possible to fast-forward, aborting.')), 'Your local base branch has diverged from origin — resolve it in Git before syncing.');
+
+  assert.equal(plainSyncReason('ERROR: target is not inside a Git work tree: /x'), 'This folder is not a Git repository root, so Sync could not run.');
+  assert.equal(plainSyncReason('ERROR: sync requires the repository root, not a subdirectory: /x'), 'This folder is not a Git repository root, so Sync could not run.');
+  assert.equal(plainSyncReason('ERROR: target is a symlink (refusing to follow): /x'), 'This project folder is missing or is a symbolic link, so Sync did not run.');
+
+  // Timeout precedence: partial output never hides a timeout.
+  assert.equal(plainSyncReason('ERROR: uncommitted changes exist in /r', { dirtyFileCount: 1, branch: 'main' }, { error: 'timed out after 30s' }),
+    'Sync timed out before finishing — check your repository status or try again in a moment.');
+  assert.equal(plainSyncReason('', null, { error: 'spawn ENOENT' }), 'Sync could not start on this machine — open Developer View for details.');
+
+  const leaky = 'ERROR: something odd https://ghp_secret123@example.com/org/repo.git at /Users/alice/My Private Repo/file.txt';
+  const fb = plainSyncReason(leaky);
+  assert.equal(fb, 'Sync stopped before finishing — open Developer View for the full Git message.');
+  for (const s of ['ghp_secret123', 'example.com', 'alice', 'Private', 'file.txt']) assert.equal(fb.includes(s), false, s);
+});
+
+test('v2.6 studio sync (real git): honest reason for clean, dirty (distinct files), same-path delete+recreate, and a poisoned inherited GIT_INDEX_FILE', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'f\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'add f']);
+  const poisonedEnv = { ...env, GIT_INDEX_FILE: path.join(base, 'poisoned-index') };
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env: poisonedEnv });
+  const id = projectId(repo);
+  const sync = async () => {
+    const r = await call('POST', `/api/projects/${id}/sync`, { headers: MUT });
+    assert.equal(r.status, 200);
+    return r.json;
+  };
+
+  const clean = await sync();
+  assert.equal(clean.ok, true, clean.output);
+  assert.equal(clean.reason, null);
+  assert.equal(fs.existsSync(poisonedEnv.GIT_INDEX_FILE), false, 'the inherited index override is never used');
+
+  fs.mkdirSync(path.join(repo, 'sub'));
+  fs.writeFileSync(path.join(repo, 'sub', 'a.txt'), 'a\n');
+  fs.writeFileSync(path.join(repo, 'sub', 'b.txt'), 'b\n');
+  const two = await sync();
+  assert.equal(two.ok, false);
+  assert.equal(two.reason, '2 unsaved files on main — commit or stash them first.');
+  fs.rmSync(path.join(repo, 'sub'), { recursive: true });
+
+  g(['rm', '-q', 'f.txt']);
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'recreated\n');
+  const same = await sync();
+  assert.equal(same.ok, false);
+  assert.equal(same.reason, '1 unsaved file on main — commit or stash it first.', 'staged deletion + untracked re-creation is 1 file');
+  assert.equal(fs.existsSync(poisonedEnv.GIT_INDEX_FILE), false);
+
+  // Distinct branch with trailing Unicode NBSP (`main\u00A0`) must NEVER be trimmed into `main`.
+  g(['reset', '-q', '--hard', 'HEAD']);
+  g(['checkout', '-q', '-b', 'main\u00A0']);
+  fs.writeFileSync(path.join(repo, 'nbsp.txt'), 'x\n');
+  const nbsp = await sync();
+  assert.equal(nbsp.ok, false);
+  assert.equal(nbsp.reason, '1 unsaved file on your current branch — commit or stash it first.');
+});
+
+test('v2.6 studio sync: close() during failed-Sync diagnostics reaps the tracked git child', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, 'dirty.txt'), 'd\n');
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', env }).stdout.trim();
+  assert.ok(realGit, 'git on PATH');
+  const shim = path.join(base, 'shim');
+  fs.mkdirSync(shim);
+  const marker = path.join(base, 'diag-pid');
+  // Delegates to real git, except the diagnostic `status --porcelain=v1` which records its pid and hangs.
+  fake(shim, 'git', [
+    `if (args.includes('--porcelain=v1')) { require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000); }`,
+    `else { const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' }); process.exit(r.status ?? 1); }`,
+  ].join('\n'));
+  const shimEnv = { ...env, PATH: `${shim}${path.delimiter}${env.PATH}` };
+  const { studio, call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env: shimEnv });
+  const pending = call('POST', `/api/projects/${projectId(repo)}/sync`, { headers: MUT }).catch((err) => ({ error: err }));
+  let pid = 0;
+  for (const deadline = Date.now() + 20000; !pid && Date.now() < deadline; ) {
+    pid = fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) : 0;
+    if (!pid) await sleep(25);
+  }
+  assert.ok(pid > 0, 'the diagnostic git child started');
+  const t0 = Date.now();
+  await studio.close();
+  assert.ok(Date.now() - t0 < 4000, 'close() kills the diagnostic child instead of waiting for its 5 s timeout');
+  const alive = (() => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  assert.equal(alive, false, 'the diagnostic child is gone after close()');
+  const r = await pending;
+  if (!r.error && r.json) {
+    assert.equal(r.json.ok, false);
+    assert.equal(r.json.reason, 'You have unsaved changes — commit or stash them first.', 'an interrupted status run never yields a count');
+  }
+});
+
+test('v2.6 buildReviews: real NEEDS_HUMAN receipts — Studio all-time funnel matches Weekly Kaizen exactly', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const ts = (h) => new Date(Date.now() - h * 3600000).toISOString();
+  const runs = [
+    { timestamp: ts(6), branch: 'feat/a', verdict: 'PASS', rounds: 1, max_rounds: 2 },
+    { timestamp: ts(5), branch: 'feat/b', verdict: 'PASS', rounds: 2, max_rounds: 2 },
+    { timestamp: ts(4), branch: 'feat/c', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: missing input guard' },
+    { timestamp: ts(3), branch: 'feat/d', verdict: 'BUILDER_ERROR', rounds: 1, max_rounds: 2, issue: 'builder crashed' },
+    { timestamp: ts(2), branch: 'feat/e', verdict: 'PR_ERROR', rounds: 1, max_rounds: 2, issue: 'gh pr create failed' },
+    { timestamp: ts(1), branch: 'feat/f', verdict: 'NEEDS_HUMAN', rounds: 1, max_rounds: 2, issue: 'reviewer policy refusal (exit 0 without VERDICT)' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  const allTime = st.reviews.allTime;
+  assert.equal(allTime.totalRuns, 6);
+  assert.equal(allTime.passCount, 2);
+  assert.equal(allTime.reviewedCount, 5);
+  assert.equal(allTime.approvedTry1, 1);
+  assert.equal(allTime.firstTryPassRate, 20);
+  assert.equal(allTime.caughtByReviewer, 1);
+  assert.equal(allTime.stoppedBeforeReview, 1);
+  const { funnel } = analyzeKaizen(repo, { all: true, env });
+  assert.equal(allTime.reviewedCount, funnel.reached_reviewer);
+  assert.equal(allTime.approvedTry1, funnel.approved_try1);
+  assert.equal(allTime.caughtByReviewer, funnel.caught_by_reviewer);
+  assert.equal(allTime.stoppedBeforeReview, funnel.stopped_before_review);
 });
