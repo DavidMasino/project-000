@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/CLI-v2.4.1-FACC15?style=flat-square&labelColor=0F172A" alt="CLI v2.4.1" />
-  <img src="https://img.shields.io/badge/STUDIO-v2.5-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v2.5" />
+  <img src="https://img.shields.io/badge/STUDIO-v2.6-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v2.6" />
   <img src="https://img.shields.io/badge/NODE-%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
@@ -43,17 +43,17 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop hits multi-ro
 
 ---
 
-## Mission Studio (`project000 studio` · v2.5)
+## Mission Studio (`project000 studio` · v2.6)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/studio-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/studio-light.png" />
-    <img src="assets/studio-light.png" alt="Project 000 Mission Studio v2.5 — Local Founder Cockpit (Day & Dark)" width="100%" />
+    <img src="assets/studio-light.png" alt="Project 000 Mission Studio v2.6 — Local Founder Cockpit (Day & Dark)" width="100%" />
   </picture>
 </p>
 
-*Local founder cockpit on `127.0.0.1` — clickable Mission Board metrics, Gear 1/2/3 Launch Engine, native macOS Finder `Browse...` project picker (with manual path fallback everywhere), 4-week Cycles & Weekly/Monthly reviews, Weekly Kaizen health, built-in Guide, Encyclopedia `.docx` downloads, and Founder vs. Developer View — verified across all 7 tabs and 600px split-screen via headless Chrome (`project000 ui-check`).*
+*Standalone Mission Studio founder cockpit on `127.0.0.1` — actionable `Needs Your Eye` / `Work Parked` cards with 1-click `Copy Fix Prompt for Architect`, honest plain-English sync notices, Kaizen Health Read with 1-click Architect prompts, North Star & Kaizen-aligned Cycles, Gear 1/2/3 Launch Engine, native macOS Finder `Browse...` picker, built-in Guide, Encyclopedia `.docx` downloads, and Founder vs. Developer View — verified via headless Chrome (`project000 ui-check`).*
 
 ---
 
@@ -139,7 +139,7 @@ project000 studio
 | `project000 sync <dir>` | Fast-forwards `main`, safely prunes merged branches, and prints calm doc/audit/OS-upgrade nudges |
 | `project000 logs <dir> [--failures] [--verbose] [--limit N]` | Inspects `.handoff/runs.jsonl` verdicts, models, durations, and saved failure blockers |
 | `project000 kaizen <dir>` | 100% read-only, zero-LLM weekly funnel, `Builder → Reviewer` scorecard, repeated-mistake radar, and 30-day rule-pruning check |
-| `project000 studio` | Launches Mission Studio `v2.5` local visual cockpit on `127.0.0.1` |
+| `project000 studio` | Launches Mission Studio `v2.6` local visual cockpit on `127.0.0.1` |
 | `project000 ui-check <dir> [--ui-url <url>]` | Real-Eyes headless Chrome (loopback only) UI gate across desktop/600px viewports and Light/Dark themes |
 | `project000 workbook <dir> [--dark \| --both]` | Compiles `WORKBOOK.md` + PNG diagrams into native zero-dep Word `.docx` Project Encyclopedias |
 | `project000 whats-new <dir> [--all]` | Read-only check of OS release highlights your repo is behind on |
@@ -174,8 +174,8 @@ Project 000 splits repo memory into **Layer 1 Always-On (`<= 200` lines total)**
 
 ## Roadmap
 
-- **Shipped (`CLI v2.4.1` · `OS v2.2` · `Studio v2.5`):** 15-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, native Light/Dark Word `.docx` Project Encyclopedia, live-tested `ONBOARDING.md`, and Mission Studio `v2.5` Calm Mirror. *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 8.)*
-- **Next:** Live Mission Studio walkthrough across real repos, official Project 000 logo & pro starter `project-template/README.md`, isometric Remotion explainer video (separate zero-dep launch repo), and public launch articles.
+- **Shipped (`CLI v2.4.1` · `OS v2.2` · `Studio v2.6`):** 15-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, native Light/Dark Word `.docx` Project Encyclopedia, live-tested `ONBOARDING.md`, official Tri-Lab Zero Ribbon brand identity (`assets/logo.svg`, refreshed hero banner & Mission Studio icon), and Mission Studio `v2.6` Real Founder Upgrade (PRs #65–#66). *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 8.)*
+- **Next:** Overnight-reliability OS fixes, refreshed `v2.6` Studio screenshots & live walkthrough across real repos, isometric Remotion explainer video (separate zero-dep launch repo), and remaining X launch articles.
 - **Conditional / Post-Launch:** Local MCP Bridge (`Antigravity ↔ Mission Studio`), Google Stitch `v3.0` Studio visual refresh, Guided Spotlight Tour, and (triggered only by real external demand or queue runtimes) Swappable Seats / Local Open-Weight Models, parallel Gear 2 worktrees, and Mission Studio Pro / Cloud.
 
 ---
