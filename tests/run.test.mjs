@@ -748,6 +748,8 @@ test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidan
   assert.match(rp, /\nSwitchboard already ran and passed the local checks above before calling you\. Do NOT fail a run solely because this read-only sandbox blocks temp-directory or socket tests — audit the diff, security, spec, and test quality instead\./);
   assert.ok(rp.includes('Inspect test-file changes separately and FAIL if the Builder weakened, skipped, or deleted assertions (including .skip/@Disabled annotations, early-return guards, or test-runner config excludes) just to make tests pass.'), rp);
   assert.ok(rp.includes('No Tautological Tests [S1]: FAIL if newly added or edited tests are tautological (mirroring implementation logic, duplicating formulas, or asserting mocked stubs) instead of proving real contracts, invariants, or failure modes.'), rp);
+  // v2.4.2 Inspector-not-Planner: the calibration line is the final line, right after the [S0]/[S1] blocker-format rule.
+  assert.ok(rp.endsWith('If FAIL, list numbered concrete blockers only, each prefixed with `[S0]` or `[S1]`.\nInspector, Never Planner: never FAIL a build over non-functional wording, prose condensation, or style preferences when tests and brief contracts hold; block ONLY on real [S0]/[S1] defects, broken seams, weakened/tautological tests, or unmet locked rubric criteria.'), rp);
 
   const bp = s.stdinOf('claude', 1);
   assert.ok(bp.includes('Switchboard automatically runs `project000 check` and the test suite right after you finish'), bp);
@@ -960,7 +962,7 @@ test('sync OS upgrade nudge: legacy v2.2 repo gets a read-only INFO hint; up-to-
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
   assert.match(
     legacy.stdout,
-    /^INFO {3}OS update available: v2\.2 → v2\.4\.1 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
+    /^INFO {3}OS update available: v2\.2 → v2\.4\.2 \(run: project000 whats-new \. · preview: project000 upgrade \. --dry-run · apply: project000 upgrade \.\)$/m,
   );
   assert.deepEqual(osFiles.map((f) => fs.readFileSync(path.join(s.repo, f), 'utf8')), before, 'zero OS file mutations');
   assert.equal(s.g(['status', '--porcelain']), '');

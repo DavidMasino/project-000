@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/CLI-v2.4.1-FACC15?style=flat-square&labelColor=0F172A" alt="CLI v2.4.1" />
+  <img src="https://img.shields.io/badge/CLI-v2.4.2-FACC15?style=flat-square&labelColor=0F172A" alt="CLI v2.4.2" />
   <img src="https://img.shields.io/badge/STUDIO-v2.6-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v2.6" />
   <img src="https://img.shields.io/badge/NODE-%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
@@ -126,7 +126,7 @@ project000 studio
 ```
 
 <details>
-<summary><strong>All 15 CLI Commands (`project000` v2.4.1 Reference)</strong></summary>
+<summary><strong>All 15 CLI Commands (`project000` v2.4.2 Reference)</strong></summary>
 
 | Command | Purpose |
 | :--- | :--- |
@@ -174,7 +174,7 @@ Project 000 splits repo memory into **Layer 1 Always-On (`<= 200` lines total)**
 
 ## Roadmap
 
-- **Shipped (`CLI v2.4.1` · `OS v2.2` · `Studio v2.6`):** 15-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, native Light/Dark Word `.docx` Project Encyclopedia, live-tested `ONBOARDING.md`, official Tri-Lab Zero Ribbon brand identity (`assets/logo.svg`, refreshed hero banner & Mission Studio icon), and Mission Studio `v2.6` Real Founder Upgrade (PRs #65–#66). *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 8.)*
+- **Shipped (`CLI v2.4.2` · `OS v2.2` · `Studio v2.6`):** 15-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, native Light/Dark Word `.docx` Project Encyclopedia, live-tested `ONBOARDING.md`, official Tri-Lab Zero Ribbon brand identity (`assets/logo.svg`, refreshed hero banner & Mission Studio icon), and Mission Studio `v2.6` Real Founder Upgrade (PRs #65–#66). *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 8.)*
 - **Next:** Overnight-reliability OS fixes, refreshed `v2.6` Studio screenshots & live walkthrough across real repos, isometric Remotion explainer video (separate zero-dep launch repo), and remaining X launch articles.
 - **Conditional / Post-Launch:** Local MCP Bridge (`Antigravity ↔ Mission Studio`), Google Stitch `v3.0` Studio visual refresh, Guided Spotlight Tour, and (triggered only by real external demand or queue runtimes) Swappable Seats / Local Open-Weight Models, parallel Gear 2 worktrees, and Mission Studio Pro / Cloud.
 

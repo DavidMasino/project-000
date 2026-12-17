@@ -1,10 +1,10 @@
 # Project 000 — Current Status
 
 **Last Updated:** 2026-12-17
-**Phase:** `v2.4.1` Hardened OS, Official Tri-Lab Zero Ribbon Brand Identity (PR #65) & Mission Studio `v2.6` Real Founder Upgrade (PR #66) Shipped on `main` · **Hardening FROZEN** → Active: Overnight-Reliability OS Fixes → Live Mission Studio Walkthrough #2 → `T06.8` Remotion Video & X Launch
+**Phase:** `v2.4.2` Hardened OS, Official Tri-Lab Zero Ribbon Brand Identity (PR #65) & Mission Studio `v2.6` Real Founder Upgrade (PR #66) Shipped on `main` · **Hardening FROZEN** → Active: Overnight-Reliability OS Fixes → Live Mission Studio Walkthrough #2 → `T06.8` Remotion Video & X Launch
 
 ## 2-Sentence Coffee Brief
-Project 000 now ships a hardened `v2.4.1` zero-dependency CLI, a calmer Mission Studio `v2.6` that tells the founder in plain English what needs their eye and hands them a 1-click fix prompt, and an official Tri-Lab Zero Ribbon logo across the banner and Studio. Next up: making overnight runs reliable, walking Mission Studio live across real repos with fresh screenshots, and shipping the public launch video.
+Project 000 now ships a hardened `v2.4.2` zero-dependency CLI, a calmer Mission Studio `v2.6` that tells the founder in plain English what needs their eye and hands them a 1-click fix prompt, and an official Tri-Lab Zero Ribbon logo across the banner and Studio. Next up: making overnight runs reliable, walking Mission Studio live across real repos with fresh screenshots, and shipping the public launch video.
 
 ## Scope Fence
 - **In scope now:** Overnight-reliability OS fixes → Live Mission Studio Walkthrough #2 (refreshed `v2.6` screenshots) → `T06.8` Remotion video & remaining X launch articles.

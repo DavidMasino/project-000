@@ -206,6 +206,12 @@ test('APPROVE on a dirty tree: exit 0, card printed + saved, no runs.jsonl, no b
   // The anti-tautology rule sits inside the Guardrails block, before the S2/S3 cap and the Output format.
   const guard = prompt.slice(prompt.indexOf('## Guardrails'), prompt.indexOf('## Output format'));
   assert.match(guard, /No Tautological Tests \[S1\]/);
+  // v2.4.2 Inspector-not-Planner calibration lives inside Guardrails (before Output format), after the APPROVE rule,
+  // and keeps every S0/S1 category while banning optional rubric reminders.
+  assert.match(guard, /If 0 S0\/S1 blockers exist, APPROVE\.\n- Inspector, Never Planner: audit the brief's stated scope and real repo seams — never invent new features, redesign UX, or reject a sound plan over minor edge-case polish or extra test ideas\.\n/);
+  assert.match(guard, /- Keep every \[S0\]\/\[S1\] blocker category above \(including flawed core ideas, guaranteed broken tests, file omissions, and tautological test plans\) intact/);
+  assert.match(guard, /keep ACCEPTANCE_CRITERIA strictly to concrete verifiable criteria grounded in the brief's stated contracts \(never optional nice-to-have reminders, since the locked rubric is fail-closed on Review\)\.\n\n$/);
+  assert.equal(prompt.split('Inspector, Never Planner').length - 1, 1, 'calibration appears exactly once');
   assert.match(prompt, /Hard 0 cap on S2 \(polish, scope expansion, extra flags or docs\) and S3 \(sci-fi paranoia, style nitpicks\)/);
   assert.match(prompt, /If 0 S0\/S1 blockers exist, APPROVE\./);
   assert.match(prompt, /## 1-Hop Neighbor Seam & Invariant Check\nDo not stop at the files the brief names: trace 1 hop into the neighboring callers, consumers, schemas, and temporal\/data\nboundaries the brief does NOT name/);
