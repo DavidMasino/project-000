@@ -50,7 +50,7 @@ Usage:
   project000 init <target-dir> --name "<Project Name>" [--owner "<Owner Name>"] [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
   project000 run [target-dir] [--brief <file>] [--branch <feat/...>] [options]
-  project000 plan-review [target-dir] [--brief <file>] [--model-review <m>] [--json] [--dry-run]
+  project000 plan-review [target-dir] [--brief <file>] [--model-review <m>] [--json] [--dry-run] [--max-revise <1-10>] [--force]
   project000 queue <target-dir> [options]
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
@@ -118,6 +118,8 @@ Commands:
                                   CLI default, ~/.codex/config.toml stays ignored).
           --json                  Print a single JSON object.
           --dry-run               Print the plan only: zero file writes, zero codex calls.
+          --max-revise <1-10>     Refuse to call Codex after this many consecutive REVISE verdicts on the branch (default 3).
+          --force                 Override the consecutive-REVISE breaker (and an unreadable review history).
   queue  Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
@@ -534,7 +536,14 @@ function initGitHubRepo(target, projectName, slug) {
   const gh = spawnSync(
     ghBin,
     ['repo', 'create', slug, '--private', '--source=.', '--remote=origin', '--push'],
-    { cwd: target, encoding: 'utf8', env },
+    {
+      cwd: target,
+      encoding: 'utf8',
+      // Non-interactive gh: an unattended init must fail fast instead of hanging on an auth/confirm/credential prompt.
+      env: { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+    },
   );
   if (gh.error?.code === 'ENOENT') return fail("gh CLI not found (install GitHub CLI and run 'gh auth login')");
   if (gh.error || gh.status !== 0) return fail(`gh repo create failed: ${firstLine(gh.stderr || gh.error?.message)}`);
@@ -757,7 +766,7 @@ async function check(argv) {
 const VALUE_FLAGS = new Set([
   '--ui-cmd', '--ui-url', '--out-dir', '--timeout', '--test-cmd', '--title', '--brief', '--branch', '--name', '--owner', '--repo', '--out',
   '--model-build', '--model-review', '--step-timeout', '--idle-timeout', '--max-rounds', '--max-items', '--on-fail', '--sandbox', '--port',
-  '--days', '--limit', '--dir', '--mission-branch', '--scan',
+  '--days', '--limit', '--dir', '--mission-branch', '--scan', '--max-revise',
 ]);
 function hasHelpFlag(args) {
   for (let i = 0; i < args.length; i++) {
