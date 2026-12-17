@@ -1115,3 +1115,48 @@ test('REVISE breaker: append keeps JSONL records separate when the log lacks a t
   assert.equal(fourth.prior_revise_count, 3);
   assert.equal(s.count(), 1, 'blocked attempt #4 makes zero codex calls');
 });
+
+test('v2.4.3 brief-size preflight NOTE: exact 150/151 boundary (trailing newline stripped), human dry-run + real run before Codex, never in --json', async () => {
+  const { briefSizeNote, BRIEF_SIZE_NOTE_LINES } = await import('../lib/plan-review.mjs');
+  assert.equal(BRIEF_SIZE_NOTE_LINES, 150);
+  const body = (n, eol = '\n') => Array.from({ length: n }, (_, i) => `step ${i + 1}`).join(eol) + eol;
+  assert.equal(briefSizeNote(''), null);
+  assert.equal(briefSizeNote(undefined), null);
+  assert.equal(briefSizeNote(body(150)), null, 'newline-terminated 150-line body counts as 150');
+  assert.equal(briefSizeNote(body(150, '\r\n')), null, 'CRLF newline-terminated 150-line body counts as 150');
+  assert.equal(briefSizeNote(body(150).slice(0, -1)), null, 'unterminated 150-line body counts as 150');
+  assert.match(briefSizeNote(body(151)), /^NOTE {4}Brief body is 151 lines \(> 150\) — consider splitting/);
+  assert.match(briefSizeNote(body(151, '\r\n')), /^NOTE {4}Brief body is 151 lines \(> 150\)/);
+  assert.match(briefSizeNote(`${body(150)}\n`), /Brief body is 151 lines/, 'only ONE trailing newline is stripped');
+
+  const s = setup();
+  const brief = path.join(s.repo, '.handoff', 'builder.md');
+  const NOTE_151 = 'NOTE    Brief body is 151 lines (> 150)';
+  const writeBrief = (n) => fs.writeFileSync(brief, `---\nbranch: feat/planned\n---\n${body(n)}`);
+
+  writeBrief(150);
+  const dry150 = s.cli(s.repo, '--dry-run');
+  assert.equal(dry150.status, 0, dry150.stderr);
+  assert.ok(!dry150.stdout.includes('Brief body is'), dry150.stdout);
+  const real150 = s.cli(s.repo);
+  assert.equal(real150.status, 0, real150.stdout + real150.stderr);
+  assert.ok(!real150.stdout.includes('Brief body is'), real150.stdout);
+
+  writeBrief(151);
+  const callsBefore = s.count();
+  const dry = s.cli(s.repo, '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.ok(dry.stdout.includes(NOTE_151), dry.stdout);
+  assert.equal(s.count(), callsBefore, 'dry-run NOTE costs zero codex calls');
+  const real = s.cli(s.repo);
+  assert.equal(real.status, 0, real.stdout + real.stderr);
+  const at = real.stdout.indexOf(NOTE_151);
+  assert.ok(at >= 0 && at < real.stdout.indexOf('REVIEW  '), `NOTE precedes the Codex launch: ${real.stdout}`);
+  const dryJson = s.cli(s.repo, '--dry-run', '--json');
+  assert.equal(dryJson.status, 0, dryJson.stderr);
+  assert.deepEqual(Object.keys(JSON.parse(dryJson.stdout)), ['dry_run', 'target', 'brief', 'model_review']);
+  const json = s.cli(s.repo, '--json');
+  assert.equal(json.status, 0, json.stdout + json.stderr);
+  assert.equal(JSON.parse(json.stdout).verdict, 'APPROVE');
+  assert.ok(!(dryJson.stdout + dryJson.stderr + json.stdout + json.stderr).includes('NOTE'), '--json never carries the NOTE');
+});
