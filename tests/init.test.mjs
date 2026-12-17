@@ -706,6 +706,36 @@ test('init --github initializes main, commits the template (never .env), and cre
   assert.deepEqual(custom.calls()[0].args, ['repo', 'create', 'acme/custom-app', '--private', '--source=.', '--remote=origin', '--push']);
 });
 
+test('init --github runs gh repo create non-interactively: GH_PROMPT_DISABLED=1, GH_NO_UPDATE_NOTIFIER=1, GIT_TERMINAL_PROMPT=0, NO_COLOR=1', () => {
+  const { env } = ghSandbox();
+  const dir = tmp();
+  const log = path.join(tmp(), 'gh-env.json');
+  const keys = ['GH_PROMPT_DISABLED', 'GH_NO_UPDATE_NOTIFIER', 'GIT_TERMINAL_PROMPT', 'NO_COLOR', 'MOCK_GH_LOG', 'GIT_OPTIONAL_LOCKS'];
+  const ghBin = path.join(path.dirname(log), 'mock-gh-env.mjs');
+  fs.writeFileSync(
+    ghBin,
+    `#!${process.execPath}\nimport fs from 'node:fs';\n` +
+      `let stdin = null; try { stdin = fs.readFileSync(0, 'utf8'); } catch { stdin = null; }\n` +
+      `fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({ stdin, env: Object.fromEntries(${JSON.stringify(keys)}.map((k) => [k, process.env[k] ?? null])) }));\n` +
+      `console.log('https://github.com/mock/' + process.argv[4]);\n`,
+    { mode: 0o755 },
+  );
+  env.PROJECT000_GH_BIN = ghBin;
+  env.GH_PROMPT_DISABLED = '0'; // hostile host values must be overridden, not inherited
+  env.GIT_TERMINAL_PROMPT = '1';
+  delete env.NO_COLOR;
+  delete env.GH_NO_UPDATE_NOTIFIER;
+  const res = runWith(CLI, ['init', dir, '--name', 'Prompt Free', '--github'], env);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /GITHUB {2}created private repo prompt-free/);
+  const got = JSON.parse(fs.readFileSync(log, 'utf8'));
+  assert.deepEqual(got.env, {
+    GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1',
+    MOCK_GH_LOG: env.MOCK_GH_LOG, GIT_OPTIONAL_LOCKS: '0',
+  });
+  assert.equal(got.stdin, '', 'gh never gets an interactive stdin');
+});
+
 test('init --github fails cleanly on bad flags, existing origin, staged secrets, and missing gh', () => {
   const { env, calls } = ghSandbox();
 

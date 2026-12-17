@@ -946,3 +946,166 @@ test('v2.4.1 live codex: user MCP server starts without isolation and never star
   const ctl = await run(['exec', '-s', 'read-only', '-C', work, '--ephemeral', '--color', 'never', '-o', path.join(base, 'ctl.md'), '-']);
   assert.equal(fs.existsSync(marker), true, `control run must start user_probe:\n${ctl.out}`);
 });
+
+// ── Overnight reliability: hard consecutive-REVISE circuit breaker ───────────────────────────────────────────────────
+
+const snap = (f) => (fs.existsSync(f) ? fs.readFileSync(f) : null);
+
+test('REVISE breaker: after 3 consecutive REVISE on a branch, attempt #4 exits 1 with ZERO codex calls and ZERO .handoff writes; --force overrides', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = reviseWith(2);
+  for (let i = 1; i <= 3; i++) {
+    const r = s.cli(s.repo, '--json');
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.equal(JSON.parse(r.stdout).verdict, 'REVISE');
+    assert.equal(s.count(), i, `REVISE #${i} really ran codex`);
+  }
+  const mdBefore = snap(s.md);
+  const logBefore = snap(s.log);
+  assert.ok(mdBefore && logBefore);
+
+  const blocked = s.cli(s.repo, '--json');
+  assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+  assert.equal(s.count(), 3, 'codex is never invoked once the breaker trips');
+  const out = JSON.parse(blocked.stdout);
+  assert.equal(out.verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(out.prior_revise_count, 3);
+  assert.equal(out.max_revise, 3);
+  assert.equal(out.saved, null);
+  assert.equal(out.branch, 'feat/planned');
+  assert.match(out.issue, /consecutive REVISE limit reached \(3\/3 on branch feat\/planned\)/);
+  assert.match(out.brief_sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(snap(s.md), mdBefore, 'plan-review.md untouched');
+  assert.deepEqual(snap(s.log), logBefore, 'plan-reviews.jsonl untouched');
+
+  const human = s.cli(s.repo);
+  assert.equal(human.status, 1);
+  assert.match(human.stderr, /^ERROR {2}consecutive REVISE limit reached \(3\/3 on branch feat\/planned\) — .*--force/m);
+  assert.equal(s.count(), 3);
+  assert.deepEqual(snap(s.log), logBefore);
+
+  // --force escape hatch: Codex runs, and the result is saved (streak keeps growing on REVISE).
+  const forced = s.cli(s.repo, '--json', '--force');
+  assert.equal(forced.status, 1, forced.stdout + forced.stderr);
+  assert.equal(JSON.parse(forced.stdout).verdict, 'REVISE');
+  assert.equal(s.count(), 4);
+  assert.equal(s.reviews().length, 4);
+
+  // A forced APPROVE resets the streak: the next normal run is allowed again.
+  s.env.FAKE_REVIEW = APPROVE;
+  assert.equal(s.cli(s.repo, '--force').status, 0);
+  assert.equal(s.count(), 5);
+  s.env.FAKE_REVIEW = reviseWith(2);
+  const afterReset = s.cli(s.repo, '--json');
+  assert.equal(JSON.parse(afterReset.stdout).verdict, 'REVISE');
+  assert.equal(s.count(), 6, 'APPROVE reset the streak');
+});
+
+test('REVISE breaker: --max-revise bounds, APPROVE reset in seeded history, other branch unaffected, --dry-run shows the limit', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = reviseWith(2);
+  for (const bad of ['0', '11', 'abc', '-1', '2.5', '']) {
+    const r = s.cli(s.repo, `--max-revise=${bad}`);
+    assert.equal(r.status, 1, `--max-revise=${bad}`);
+    assert.match(r.stderr, /--max-revise must be an integer 1\.\.10/);
+  }
+  const amb = s.cli(s.repo, '--dry-run', '--max-revise', '--help');
+  assert.equal(amb.status, 1, amb.stdout + amb.stderr);
+  assert.doesNotMatch(amb.stdout, /Usage:/, '--help after --max-revise is a (bad) value, not a help request');
+  assert.match(amb.stderr, /--max-revise/);
+  assert.equal(s.count(), 0, 'invalid --max-revise never reaches codex');
+
+  const dry = s.cli(s.repo, '--dry-run', '--max-revise', '7', '--force');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /^ {2}max revise {2}7 \(--force\)$/m);
+  const dryJson = JSON.parse(s.cli(s.repo, '--dry-run', '--json').stdout);
+  assert.deepEqual(Object.keys(dryJson), ['dry_run', 'target', 'brief', 'model_review'], 'dry-run JSON stays backward compatible');
+
+  // --max-revise 1: the first REVISE runs, attempt #2 is blocked.
+  const first = s.cli(s.repo, '--max-revise', '1', '--json');
+  assert.equal(JSON.parse(first.stdout).verdict, 'REVISE');
+  assert.equal(s.count(), 1);
+  const second = JSON.parse(s.cli(s.repo, '--max-revise', '1', '--json').stdout);
+  assert.equal(second.verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(second.prior_revise_count, 1);
+  assert.equal(second.max_revise, 1);
+  assert.equal(s.count(), 1);
+  // Default limit (3) still allows attempt #2.
+  assert.equal(JSON.parse(s.cli(s.repo, '--json').stdout).verdict, 'REVISE');
+  assert.equal(s.count(), 2);
+
+  // Seeded history: 3 REVISE, APPROVE, 2 REVISE on this branch → streak 2 < 3: allowed.
+  const line = (branch, verdict) => JSON.stringify({ branch, verdict, blockers: [] });
+  fs.writeFileSync(s.log, `${['REVISE', 'REVISE', 'REVISE', 'APPROVE', 'REVISE', 'REVISE'].map((v) => line('feat/planned', v)).join('\n')}\n`);
+  assert.equal(JSON.parse(s.cli(s.repo, '--json').stdout).verdict, 'REVISE');
+  assert.equal(s.count(), 3);
+  // Now 3 trailing REVISE → blocked; another branch's brief in the same log is unaffected.
+  assert.equal(JSON.parse(s.cli(s.repo, '--json').stdout).verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(s.count(), 3);
+  const other = path.join(s.repo, '.handoff', 'other.md');
+  fs.writeFileSync(other, '---\nbranch: feat/other\n---\n# Other\n\nAdd another thing.\n');
+  const otherRun = JSON.parse(s.cli(s.repo, '--brief', other, '--json').stdout);
+  assert.equal(otherRun.verdict, 'REVISE');
+  assert.equal(otherRun.branch, 'feat/other');
+  assert.equal(s.count(), 4);
+});
+
+test('REVISE breaker fails CLOSED on unverifiable history (oversized / unreadable log); --force overrides; fail-soft counter unchanged', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = reviseWith(2);
+  const line = JSON.stringify({ branch: 'feat/planned', verdict: 'REVISE', blockers: [] });
+  fs.writeFileSync(s.log, `${line}\n${' '.repeat(2 * 1024 * 1024)}\n`);
+  const before = snap(s.log);
+  const r = s.cli(s.repo, '--json');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(out.prior_revise_count, null);
+  assert.equal(out.saved, null);
+  assert.match(out.issue, /cannot verify prior REVISE streak for branch feat\/planned \(plan-reviews\.jsonl exceeds 2097152 bytes\)/);
+  assert.equal(s.count(), 0, 'codex never runs against an unverifiable history');
+  assert.equal(fs.existsSync(s.md), false);
+  assert.deepEqual(snap(s.log), before);
+  // The advisory fail-soft counter keeps its contract for the same file.
+  assert.equal(countPriorReviseOnBranch(s.log, 'feat/planned'), 0);
+
+  const forced = s.cli(s.repo, '--json', '--force');
+  assert.equal(JSON.parse(forced.stdout).verdict, 'REVISE', forced.stderr);
+  assert.equal(s.count(), 1, '--force overrides the unverifiable-history block');
+
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const u = setup();
+    u.env.FAKE_REVIEW = reviseWith(2);
+    fs.writeFileSync(u.log, `${line}\n`);
+    fs.chmodSync(u.log, 0o000);
+    try {
+      const ur = JSON.parse(u.cli(u.repo, '--json').stdout);
+      assert.equal(ur.verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+      assert.equal(ur.prior_revise_count, null);
+      assert.match(ur.issue, /unreadable plan-reviews\.jsonl \(EACCES\)/);
+      assert.equal(u.count(), 0);
+      assert.equal(countPriorReviseOnBranch(u.log, 'feat/planned'), 0, 'fail-soft counter: unreadable → 0');
+    } finally {
+      fs.chmodSync(u.log, 0o644);
+    }
+  }
+});
+
+test('REVISE breaker: append keeps JSONL records separate when the log lacks a trailing newline, so the streak still trips', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = reviseWith(2);
+  const line = (verdict) => JSON.stringify({ branch: 'feat/planned', verdict, blockers: [] });
+  fs.writeFileSync(s.log, `${line('REVISE')}\n${line('REVISE')}`); // no final \n
+  const third = s.cli(s.repo, '--json');
+  assert.equal(JSON.parse(third.stdout).verdict, 'REVISE', third.stderr);
+  assert.equal(s.count(), 1);
+  const raw = fs.readFileSync(s.log, 'utf8');
+  assert.ok(raw.endsWith('\n'));
+  const lines = raw.trim().split('\n');
+  assert.equal(lines.length, 3, 'two records never concatenate onto one line');
+  assert.deepEqual(lines.map((l) => JSON.parse(l).verdict), ['REVISE', 'REVISE', 'REVISE']);
+  const fourth = JSON.parse(s.cli(s.repo, '--json').stdout);
+  assert.equal(fourth.verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(fourth.prior_revise_count, 3);
+  assert.equal(s.count(), 1, 'blocked attempt #4 makes zero codex calls');
+});

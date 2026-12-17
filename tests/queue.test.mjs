@@ -7,6 +7,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseQueueBrief, NEEDS_HUMAN_VERDICTS, HARD_STOP_VERDICTS } from '../lib/queue.mjs';
+import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
+
+const settle = (ms = 300) => new Promise((r) => setTimeout(r, ms));
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -641,9 +644,11 @@ test('linked mission: a stale 0-ahead local mission branch is recreated from the
   assert.equal(s.g(['show', 'feat/mission-stale:base-marker.txt']), 'newer base');
 });
 
-test('linked mission --pr: no origin/main, or local main ahead of origin/main, is refused before step 1 Builder (zero push/PR)', () => {
+test('linked mission --pr: no origin/main, or local main ahead of origin/main, is refused before step 1 Builder (zero push/PR)', async () => {
+  const stub = makeSleepGuardStub(tmpDirs);
   // (a) No remote at all: no verified origin/main base.
   const s = setup();
+  armSleepGuardStub(s.env, stub);
   s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });
   const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-noremote', '--pr');
   assert.equal(res.status, 1, res.stdout + res.stderr);
@@ -656,6 +661,7 @@ test('linked mission --pr: no origin/main, or local main ahead of origin/main, i
 
   // (b) Remote exists but local main carries an unpushed, unreviewed commit.
   const r = setup({ remote: true });
+  armSleepGuardStub(r.env, stub);
   fs.writeFileSync(path.join(r.repo, 'unreviewed.txt'), 'local only\n');
   r.g(['add', '-A']);
   r.g(['commit', '-q', '-m', 'unreviewed local commit']);
@@ -668,6 +674,8 @@ test('linked mission --pr: no origin/main, or local main ahead of origin/main, i
   assert.equal(r.count('gh'), 0);
   assert.notEqual(r.gitRaw(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/mission-ahead'], r.remoteDir).status, 0, 'nothing pushed');
   assert.notEqual(r.gitRaw(['cat-file', '-e', `${r.g(['rev-parse', 'main'])}^{commit}`], r.remoteDir).status, 0, 'unreviewed commit never reached the remote');
+  await settle();
+  assert.deepEqual(stub.launches(), [], 'a queue preflight rejection never starts the macOS sleep guard');
 });
 
 test('local-only PASS whose brief cannot be archived to done/ keeps verdict PASS but fails the queue (exit 1)', () => {
@@ -1088,7 +1096,7 @@ fs.appendFileSync(${JSON.stringify(log)}, '"BUILDER_DONE"\\n');`,
   assert.ok(HARD_STOP_VERDICTS.has('BUILDER_GIT_TAMPER'));
 });
 
-test('PR53: queue treats an unverifiable PRE-Builder Git fingerprint as BUILDER_GIT_TAMPER — no digest check-ignore, no stash, zero further git', { skip: process.platform === 'win32' }, () => {
+test('PR53: queue treats an unverifiable PRE-Builder Git fingerprint as BUILDER_GIT_TAMPER — no digest check-ignore, no stash, zero further git', { skip: process.platform === 'win32' }, async () => {
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-queue-gitlog-'));
   tmpDirs.push(logDir);
   const log = path.join(logDir, 'git-calls.log');
@@ -1111,6 +1119,8 @@ process.exit(r.status ?? 1);
   s.g(['push', '-q', 'origin', 'main']); // keep main == origin/main so the --pr base guard passes
   s.g(['config', 'core.hooksPath', '.githooks/hooks']);
   s.env.PATH = `${logDir}${path.delimiter}${s.env.PATH}`;
+  const stub = makeSleepGuardStub(tmpDirs);
+  armSleepGuardStub(s.env, stub);
   s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
   const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--on-fail', 'stash');
   assert.equal(res.status, 1, res.stdout + res.stderr);
@@ -1127,4 +1137,55 @@ process.exit(r.status ?? 1);
   assert.equal(fs.existsSync(s.digestFile), false, 'no digest written');
   assert.equal(fs.existsSync(s.logFile), false, 'no logbook written');
   assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], 'briefs not moved');
+  await settle();
+  assert.deepEqual(stub.launches(), [], 'a pre-Builder fingerprint rejection never starts the macOS sleep guard');
+});
+
+// ── Overnight reliability: ONE outer sleep guard per queue + non-interactive gh ────────────────────────────────────
+
+test('queue sleep guard: 2-step linked mission spawns EXACTLY 1 guard (released after queue), 0 on --dry-run; gh gets non-interactive env', async () => {
+  const keys = ['GH_PROMPT_DISABLED', 'GH_NO_UPDATE_NOTIFIER', 'GIT_TERMINAL_PROMPT', 'NO_COLOR'];
+  const s = setup({
+    remote: true,
+    claude: MISSION_CLAUDE,
+    gh: `fs.writeFileSync(path.join(STATE, 'gh-' + n + '.env'), JSON.stringify(Object.fromEntries(${JSON.stringify(keys)}.map((k) => [k, process.env[k] ?? null]))));
+${BODIES.gh}`,
+  });
+  const stub = makeSleepGuardStub(tmpDirs);
+  armSleepGuardStub(s.env, stub);
+  s.env.GH_PROMPT_DISABLED = '0'; // hostile host values must be overridden
+  s.env.GIT_TERMINAL_PROMPT = '1';
+  delete s.env.NO_COLOR;
+  delete s.env.GH_NO_UPDATE_NOTIFIER;
+  s.writeBriefs({
+    '01-foundation.md': '# Foundation\n\n## Objective\nSTEP-FOUNDATION: create foundation.txt.\n',
+    '02-consumer.md': '# Consumer\n\n## Objective\nSTEP-CONSUMER: read foundation.txt, write consumer.txt.\n',
+  });
+
+  const dry = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-guard', '--pr', '--dry-run');
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  await settle();
+  assert.deepEqual(stub.launches(), [], '--dry-run never starts the sleep guard');
+
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-guard', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2, 'both steps really ran');
+  assert.equal(s.count('gh'), 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.state, 'gh-1.env'), 'utf8')), {
+    GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1',
+  });
+
+  const l = await stub.waitFor((x) => x.length >= 1 && x.every((e) => e.exit !== null));
+  if (!GUARDED) {
+    assert.deepEqual(l, [], 'no sleep guard off macOS');
+    return;
+  }
+  assert.equal(l.length, 1, `exactly one outer guard across both steps: ${JSON.stringify(l)}`);
+  assert.deepEqual(l[0].args.slice(0, 2), ['-ims', '-w']);
+  assert.match(l[0].args[2], /^\d+$/);
+  assert.equal(l[0].args[2], String(res.pid), 'watches the queue process itself');
+  assert.equal(l[0].args.length, 3);
+  assert.equal(l[0].term, 'SIGTERM');
+  assert.equal(l[0].exit, '0');
+  assert.equal(l[0].orphan, null, 'released by queue, not by the watched pid exiting');
 });

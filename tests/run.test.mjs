@@ -18,7 +18,9 @@ import {
   resolveBuildModel, showBuildModel, heavyBriefNudge, DEFAULT_MODEL_BUILD,
   buildClaudeSettings, clipHead, handoffWriteBlocker, gitMetaHash, isSecurityRulePath, hardenedGitArgs, hardenedGitEnv,
   archiveClosedBriefWithOps, syncRunLog, queueStashBranches, receiptMatchesBrief,
+  hardenedGhEnv, startSleepGuard, withSleepGuard,
 } from '../lib/runner.mjs';
+import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -4227,4 +4229,141 @@ test('PR53: inspectDiffSecuritySignals flags skills, workflows, .claude/.codex c
   assert.equal(isSecurityRulePath('./.claude/hooks.json'), true);
   assert.equal(isSecurityRulePath('src/package.json.bak'), false);
   assert.equal(isSecurityRulePath('docs/.claude-notes.md'), false);
+});
+
+// ── Overnight reliability: non-interactive gh + macOS sleep guard ─────────────────────────────────────────────────
+
+const GH_ENV_KEYS = ['GH_PROMPT_DISABLED', 'GH_NO_UPDATE_NOTIFIER', 'GIT_TERMINAL_PROMPT', 'NO_COLOR', 'MOCK_STATE'];
+// Fake gh that records the env it ACTUALLY received (selected keys only) next to its argv.
+const GH_ENV_BODY = `fs.writeFileSync(path.join(STATE, 'gh-' + n + '.env'), JSON.stringify(Object.fromEntries(${JSON.stringify(GH_ENV_KEYS)}.map((k) => [k, process.env[k] ?? null]))));
+${BODIES.gh}`;
+
+test('hardenedGhEnv: forces non-interactive gh keys (overriding hostile host values) and preserves every other key', () => {
+  const host = { PATH: '/x/bin', HOME: '/h', GH_PROMPT_DISABLED: '0', GIT_TERMINAL_PROMPT: '1', NO_COLOR: '', GH_TOKEN: 'synthetic' };
+  const out = hardenedGhEnv(host);
+  assert.deepEqual(out, {
+    PATH: '/x/bin', HOME: '/h', GH_TOKEN: 'synthetic',
+    GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1',
+  });
+  assert.equal(host.GH_PROMPT_DISABLED, '0', 'input env is never mutated');
+  assert.equal(hardenedGhEnv().PATH, process.env.PATH, 'defaults to process.env');
+});
+
+test('run --pr: gh pr create really receives GH_PROMPT_DISABLED=1, GH_NO_UPDATE_NOTIFIER=1, GIT_TERMINAL_PROMPT=0, NO_COLOR=1', () => {
+  const s = setup({ gh: GH_ENV_BODY });
+  s.env.GH_PROMPT_DISABLED = '0'; // a hostile host value must be overridden, not inherited
+  s.env.GIT_TERMINAL_PROMPT = '1';
+  delete s.env.NO_COLOR;
+  delete s.env.GH_NO_UPDATE_NOTIFIER;
+  s.addRemote();
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/gh-env', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('gh'), 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.state, 'gh-1.env'), 'utf8')), {
+    GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1', MOCK_STATE: s.state,
+  });
+  assert.equal(s.stdinOf('gh', 1), '', 'gh never gets an interactive stdin');
+  assert.equal(s.runs()[0].pr_url, 'https://github.com/example/repo/pull/1');
+});
+
+test('startSleepGuard/withSleepGuard (darwin): real stub gets [-ims, -w, pid] and is SIGTERMed on normal return AND on throw', async () => {
+  const stub = makeSleepGuardStub(tmpDirs);
+  const env = armSleepGuardStub({ ...process.env }, stub);
+  const opts = { platform: 'darwin', env, pid: process.pid };
+  assert.equal(withSleepGuard(() => {
+    assert.equal(stub.waitStartedSync(), 1, 'guard is running while fn runs');
+    return 'value';
+  }, opts), 'value');
+  let l = await stub.waitFor((x) => x.length === 1 && x[0].exit !== null);
+  assert.equal(l.length, 1);
+  assert.deepEqual(l[0].args, ['-ims', '-w', String(process.pid)]);
+  assert.equal(l[0].term, 'SIGTERM');
+  assert.equal(l[0].exit, '0', 'stub exited cleanly');
+  assert.equal(l[0].orphan, null, 'stopped by us, not by the -w watchdog');
+
+  assert.throws(() => withSleepGuard(() => {
+    assert.equal(stub.waitStartedSync(2), 2);
+    throw new Error('boom');
+  }, opts), /boom/);
+  l = await stub.waitFor((x) => x.length === 2 && x.every((e) => e.exit !== null));
+  assert.equal(l.length, 2);
+  assert.ok(l.every((e) => e.term === 'SIGTERM' && e.exit === '0'), JSON.stringify(l));
+
+  // stop() is idempotent.
+  const stop = startSleepGuard(opts);
+  assert.equal(stub.waitStartedSync(3), 3);
+  stop();
+  stop();
+  l = await stub.waitFor((x) => x.length === 3 && x.every((e) => e.exit !== null));
+  assert.ok(l.every((e) => e.term === 'SIGTERM'), JSON.stringify(l));
+});
+
+test('startSleepGuard: skipped off darwin, on opt-out, under an active outer guard; fails soft on a missing / non-executable binary', async () => {
+  const stub = makeSleepGuardStub(tmpDirs);
+  const env = armSleepGuardStub({ ...process.env }, stub);
+  for (const [label, opts] of [
+    ['linux', { platform: 'linux', env }],
+    ['win32', { platform: 'win32', env }],
+    ['PROJECT000_NO_SLEEP_GUARD=1', { platform: 'darwin', env: { ...env, PROJECT000_NO_SLEEP_GUARD: '1' } }],
+    ['PROJECT000_SLEEP_GUARD_ACTIVE=1', { platform: 'darwin', env: { ...env, PROJECT000_SLEEP_GUARD_ACTIVE: '1' } }],
+  ]) {
+    // Hold the (would-be) guard alive for a full observation window BEFORE cleanup runs: a wrongly spawned stub gets
+    // time to boot and record its launch, so a broken skip condition cannot hide behind an immediate SIGTERM.
+    assert.equal(withSleepGuard(() => {
+      assert.equal(stub.waitStartedSync(1, 1500), 0, `${label}: no sleep guard may launch`);
+      return 7;
+    }, opts), 7);
+    assert.deepEqual(stub.launches(), [], `${label}: no sleep guard launch recorded`);
+  }
+  // Positive control in the same dir, same observation window, proves the stub WOULD have recorded a launch.
+  assert.equal(withSleepGuard(() => stub.waitStartedSync(1, 1500), { platform: 'darwin', env }), 1);
+  const l = await stub.waitFor((x) => x.length >= 1 && x.every((e) => e.exit !== null), 3000);
+  assert.equal(l.length, 1, 'only the positive control launched');
+
+  const missing = path.join(tmp(), 'no-such-caffeinate');
+  const plain = path.join(tmp(), 'caffeinate-not-exec');
+  fs.writeFileSync(plain, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+  for (const bin of [missing, plain]) {
+    let stop;
+    assert.doesNotThrow(() => {
+      stop = startSleepGuard({ platform: 'darwin', env: { ...env, PROJECT000_CAFFEINATE_BIN: bin } });
+    });
+    await new Promise((r) => setTimeout(r, 150)); // let the async spawn 'error' event fire (must be swallowed)
+    assert.doesNotThrow(() => stop());
+    assert.equal(withSleepGuard(() => 'ok', { platform: 'darwin', env: { ...env, PROJECT000_CAFFEINATE_BIN: bin } }), 'ok');
+  }
+});
+
+test('run sleep guard: exactly 1 launch on a successful standalone run; 0 on --dry-run and on a rejected --pr preflight', async () => {
+  const stub = makeSleepGuardStub(tmpDirs);
+  const s = setup();
+  armSleepGuardStub(s.env, stub);
+  s.addRemote();
+
+  const dry = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/guard-dry', '--sandbox', 'none', '--pr', '--dry-run');
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  // Rejected preflight: local main ahead of origin/main → refused before Round 1 (unreviewedAheadError).
+  s.g(['commit', '-q', '--allow-empty', '-m', 'local-only unreviewed commit']);
+  const ahead = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/guard-ahead', '--sandbox', 'none', '--pr', '--no-sync');
+  assert.equal(ahead.status, 1, ahead.stdout + ahead.stderr);
+  assert.match(ahead.stderr, /pre-existing unreviewed outgoing commit/);
+  assert.equal(s.count('claude'), 0);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(stub.launches(), [], 'zero sleep-guard launches on --dry-run or a preflight rejection');
+
+  // Successful standalone (non --pr) run: ONE guard, watching the CLI's own pid, SIGTERMed before exit.
+  s.g(['checkout', '-q', 'main']);
+  const ok = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/guard-ok', '--sandbox', 'none');
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.equal(s.count('claude'), 1);
+  const l = await stub.waitFor((x) => x.length >= 1 && x.every((e) => e.exit !== null));
+  if (!GUARDED) {
+    assert.deepEqual(l, [], 'no sleep guard off macOS');
+    return;
+  }
+  assert.equal(l.length, 1, JSON.stringify(l));
+  assert.deepEqual(l[0].args, ['-ims', '-w', String(ok.pid)]);
+  assert.equal(l[0].term, 'SIGTERM');
+  assert.equal(l[0].exit, '0');
+  assert.equal(l[0].orphan, null, 'released by the run itself, not by the watched pid exiting');
 });
