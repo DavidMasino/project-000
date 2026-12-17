@@ -14,8 +14,9 @@ import vm from 'node:vm';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
-  runFolderPickerChild, normalizePickedPath,
+  runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv,
 } from '../lib/studio.mjs';
+import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
@@ -280,7 +281,7 @@ class FakeEl extends FakeNode {
 }
 
 const APP_SCRIPT = renderStudioHtml().match(/<script type="module">([\s\S]*?)<\/script>/)[1];
-const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath', 'browsebtn'];
+const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath', 'browsebtn', 'addbtn'];
 const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 
 // Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
@@ -290,7 +291,7 @@ async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false
   const rootEl = Object.assign(new FakeEl('html'), { isRoot: true });
   rootEl.dataset = { dev: dev ? 'true' : 'false', theme: 'light', rail: 'open', insp: 'open' };
   for (const id of STATIC_IDS) {
-    const el = new FakeEl(id === 'addpath' ? 'input' : 'div');
+    const el = new FakeEl(id === 'addpath' ? 'input' : id === 'addbtn' ? 'button' : 'div');
     el.setAttribute('id', id);
     rootEl.append(el);
   }
@@ -328,7 +329,8 @@ async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false
   vm.createContext(sandbox);
   const exported = ['S', 'setActiveProject', 'splitRuns', 'runKey', 'verdictLabel', 'plainIssueSummary', 'humanTitle', 'jobView', 'planBadge', 'renderCanvas',
     'loadState', 'loadKaizen', 'selectProject', 'refresh', 'goTab', 'pollJob', 'saveCycles', 'mutate', 'doSync', 'doUpgrade', 'doPlanReview', 'doLaunch', 'doStop', 'upgradeConfirmText',
-    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects', 'updateJob', 'fmtBuilderModel', 'fmtReviewerModel'];
+    'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects', 'updateJob', 'fmtBuilderModel', 'fmtReviewerModel',
+    'copyText', 'buildFixPrompt', 'buildPatternPrompt', 'buildAuditPrompt', 'plainPattern', 'syncAddBtn', 'browseFolder'];
   vm.runInContext(`${APP_SCRIPT}\n;globalThis.app = { ${exported.join(', ')} };`, sandbox);
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await settle();
@@ -3515,12 +3517,14 @@ test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping bu
     offset: 0, label: 'Last 7 days', rangeLabel: 'Dec 7 – Dec 13', windowDays: 7, scope: 'window', totalRuns: 7,
     // Local PASS receipts with no merge proof: 3 branches passed, 0 verified merges (never "shipped").
     passCount: 4, uniqueBranchesPassed: 3, verifiedMerges: 0, failCount: 3, attempt1PassRate: 29, recentWins: ['Win 0', 'Win 1'],
+    // Kaizen-aligned funnel: the 3 NEEDS_HUMAN receipts carry no reviewer evidence, so they stopped before review.
+    reviewedCount: 4, approvedTry1: 2, firstTryPassRate: 50, caughtByReviewer: 0, stoppedBeforeReview: 3,
   });
   assert.deepEqual(monthly[0].recentWins, ['Win 0', 'Win 1', 'Win 2', 'Win 3', 'Win 4'], 'deduped, capped at 5, receipt order');
   assert.equal(monthly[0].uniqueBranchesPassed, 3);
   assert.equal(monthly[0].verifiedMerges, 0);
   assert.ok(weekly.every((b) => b.scope === 'window') && monthly.every((b) => b.scope === 'window'));
-  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0, verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [] });
+  assert.deepEqual(monthly[3], { offset: 3, label: 'Aug 24 – Sep 20', rangeLabel: 'Aug 24 – Sep 20', windowDays: 28, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0, verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [], reviewedCount: 0, approvedTry1: 0, firstTryPassRate: null, caughtByReviewer: 0, stoppedBeforeReview: 0 });
 
   // Half-open (start, end]: a run exactly on a boundary is counted once, in the OLDER bucket; skew only on the newest.
   const at = (ms, verdict = 'PASS') => ({ timestamp: new Date(ms).toISOString(), verdict, rounds: 1, branch: 'feat/edge' });
@@ -3579,7 +3583,10 @@ test('v2.5 state: reviews come from the full receipt log, not the 50 runs sent f
   const base = tmp();
   const env = studioEnv(base);
   const { repo } = makeProject(base, env);
-  const runs = dailyRuns(Date.now(), 60).reverse(); // runs.jsonl is oldest first
+  // Anchor to the current UTC day (newest receipt = today 00:00:01Z) so the count never depends on the
+  // wall-clock hour: `now - 1h` would land on yesterday during 00:00–00:59 UTC and push one receipt out of 8 weeks.
+  const anchor = Math.floor(Date.now() / 86400000) * 86400000 + 3600000 + 1000;
+  const runs = dailyRuns(anchor, 60).reverse(); // runs.jsonl is oldest first
   fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
   const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
   const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
@@ -3756,12 +3763,16 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   assert.equal(mode('weekly').getAttribute('aria-pressed'), 'true');
   assert.match(canvas.textContent, /Last 7 days · 7 runs/);
   assert.equal(byLabel('Newer period').disabled, true, 'Next > is disabled on the newest period');
-  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Stopped Runs']);
+  assert.deepEqual(metricKeys(), ['Approved Runs', 'First-Try Pass %', 'Caught by Reviewer'], 'Brick 1 payloads use the Kaizen-aligned labels');
   // Independent expectation: 3 distinct branches passed review, but none has merge proof — nothing is called "shipped".
   assert.match(canvas.textContent, /3 branches passed/);
   assert.doesNotMatch(canvas.textContent, /verified merge/);
-  const stopped = canvas.findAll((n) => n.classList.contains('metric')).find((m) => m.children[0].textContent === 'Stopped Runs');
-  assert.ok(stopped.classList.contains('info') && !stopped.classList.contains('warn'), 'stopped runs are a calm neutral figure, never a yellow alarm');
+  const caught = canvas.findAll((n) => n.classList.contains('metric')).find((m) => m.children[0].textContent === 'Caught by Reviewer');
+  // Independent fixture expectation: every NEEDS_HUMAN run in this window stopped before review, so the Reviewer sent
+  // nothing back — the card must be neutral info, never amber.
+  assert.ok(caught.classList.contains('info'), 'Caught by Reviewer is neutral when the Reviewer sent nothing back');
+  assert.ok(!caught.classList.contains('warn'), 'never amber without a real Reviewer send-back');
+  assert.doesNotMatch(canvas.textContent, /Stopped Runs|Passed on try 1/);
   assert.doesNotMatch(canvas.textContent, /Needs Attention/);
   assert.match(canvas.textContent, /Recorded improvements/);
   assert.doesNotMatch(canvas.textContent, /shipped/i);
@@ -3780,7 +3791,7 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   assert.deepEqual([app.S.reviewMode, app.S.reviewOffset], ['monthly', 0], 'switching mode returns to the newest period');
   assert.equal(heading(), 'Monthly Review');
   assert.match(canvas.textContent, /Last 4 Weeks \(28d\) · 28 runs/);
-  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Stopped Runs'], 'cycle missions never mix into a 28-day receipt window');
+  assert.deepEqual(metricKeys(), ['Approved Runs', 'First-Try Pass %', 'Caught by Reviewer'], 'cycle missions never mix into a 28-day receipt window');
   byLabel('Older period').click();
   byLabel('Older period').click();
   assert.match(canvas.textContent, /Sep 21 – Oct 18 · 4 runs/);
@@ -3801,7 +3812,7 @@ test('v2.5 UI (real script): Weekly | Monthly review toggle with < Prev / Next >
   // All time: the full-history bucket.
   mode('all').click();
   assert.equal(heading(), 'All-Time Review');
-  assert.deepEqual(metricKeys(), ['Runs passed', 'Passed on try 1', 'Stopped Runs']);
+  assert.deepEqual(metricKeys(), ['Approved Runs', 'First-Try Pass %', 'Caught by Reviewer']);
   assert.match(canvas.textContent, new RegExp('All time · .* · ' + reviews.allTime.totalRuns + ' runs'));
   for (const [m, label] of [['weekly', 'Last 7 days'], ['monthly', 'Last 28 days'], ['cycle', 'Selected Cycle'], ['all', 'All time']]) assert.equal(mode(m).textContent, label);
 
@@ -4483,7 +4494,7 @@ test('[Brick B] board: decisions above a collapsible Launch Engine, live PR pill
   assert.ok(card('Still broken').byText('button', 'Hide from board'));
   // Collapsed idle Launcher: one slim bar, no gears, no dead-branch prefill anywhere.
   const bar = canvas.find((n) => n.dataset.launcher === 'collapsed');
-  assert.match(bar.textContent, /Manual Launch Engine.*No fresh brief waiting/);
+  assert.match(bar.textContent, /Run Approved Brief from Antigravity.*Waiting for brief from Antigravity/);
   assert.equal(canvas.findAll((n) => n.classList.contains('gear')).length, 0);
   canvas.find((n) => n.id === 'launcher-toggle').click();
   assert.equal(canvas.findAll((n) => n.classList.contains('gear')).length, 3);
@@ -4736,9 +4747,12 @@ test('[Brick B] reviews: Selected Cycle uses its own dated full-history bucket w
   const metrics = () => Object.fromEntries(canvas.findAll((n) => n.classList.contains('metric')).map((m) => [m.children[0].textContent, m.children[1].textContent]));
   // Newest 7 days (Dec 8–14) had no runs: an honest 0, never a fallback to all time.
   assert.match(canvas.textContent, /Last 7 days · 0 runs/);
-  assert.equal(metrics()['Runs passed'], '0');
+  assert.equal(metrics()['Approved Runs'], '0');
+  assert.equal(metrics()['First-Try Pass %'], '—', 'zero reviewed runs never invent a rate');
   canvas.find((n) => n.dataset['review-mode'] === 'cycle').click();
-  assert.deepEqual(metrics(), { 'Runs passed': '1', 'Passed on try 1': '50%', 'Stopped Runs': '1', 'Cycle missions': '2 / 3' });
+  // Independent fixture expectation (not mirrored from the payload): feat/a approved on Round 1 and feat/b stopped
+  // before review → 100% first-try pass and 0 caught by the Reviewer.
+  assert.deepEqual(metrics(), { 'Approved Runs': '1', 'First-Try Pass %': '100%', 'Caught by Reviewer': '0', 'Cycle missions': '2 / 3' });
   assert.match(canvas.textContent, /December · Dec 1 – Dec 28 · 2 runs/);
   assert.match(canvas.textContent, /Recorded improvements/);
   assert.doesNotMatch(canvas.textContent, /September win/, 'September receipts never mix into a December cycle');
@@ -4804,7 +4818,7 @@ test('[Brick B] Founder View privacy: Doctor fix commands stay behind Developer 
   assert.ok(insp.byText('button', 'Sync & Clean Up'));
   assert.match(insp.textContent, /Fetches origin, switches to base branch, fast-forwards, prunes merged PASS branches, and archives confirmed closed briefs\./);
   assert.match(insp.textContent, /NEXT PRIORITY/);
-  assert.match(insp.textContent, /PROJECT SNAPSHOT/);
+  assert.match(insp.textContent, /WHERE THIS PROJECT STANDS/);
   assert.doesNotMatch(insp.textContent, /ACTIVE TASK|Sync Latest|FROM TASKS\.MD|COFFEE BRIEF/);
   assert.match(insp.textContent, /Newer than CLI/);
   for (const s of ['Antigravity Gemini', 'Single-Pass Review', 'Max 2 Attempts', 'For Gear 1 · Single Run', 'Claude Opus 5.5 · brief']) assert.ok(insp.textContent.includes(s), s);
@@ -4915,19 +4929,19 @@ test('[Brick B r2] launcher reconciles with the brief: fresh work re-opens a han
   const { app, canvas } = ui;
   const bar = () => canvas.find((n) => n.dataset.launcher === 'collapsed');
   const toggle = () => canvas.find((n) => n.id === 'launcher-toggle').click();
-  assert.match(bar().textContent, /No fresh brief waiting/);
+  assert.match(bar().textContent, /Waiting for brief from Antigravity/);
   toggle();
   toggle(); // collapsed by hand
   assert.equal(app.S.launch.expanded, false);
   st = stubState('p1', { project: { builderBriefSha256: 'f'.repeat(64), builderBriefTitle: 'New brief', builderBriefBranch: 'feat/new' } });
   await app.loadState();
   assert.equal(bar(), null, 'a fresh brief re-opens the Launcher');
-  assert.doesNotMatch(canvas.textContent, /No fresh brief waiting/);
+  assert.doesNotMatch(canvas.textContent, /Waiting for brief from Antigravity/);
   const branch = () => canvas.find((n) => n.getAttribute('aria-label') === 'Gear 1 branch name');
   assert.equal(branch().value, 'feat/new');
   branch().value = 'feat/typed-by-me';
   branch().dispatch('input');
-  // Collapsed by hand while a fresh brief is ready: the bar says so, never "No fresh brief waiting".
+  // Collapsed by hand while a fresh brief is ready: the bar says so, never "Waiting for brief from Antigravity".
   toggle();
   assert.match(bar().textContent, /Fresh brief ready: New brief/);
   // The brief runs and closes: the typed branch is dropped; nothing can launch.
@@ -4935,7 +4949,7 @@ test('[Brick B r2] launcher reconciles with the brief: fresh work re-opens a han
   await app.loadState();
   assert.equal(app.S.launch.singleBranch, '');
   assert.equal(app.effectiveBranch(app.S.state), '');
-  assert.match(bar().textContent, /No fresh brief waiting/);
+  assert.match(bar().textContent, /Waiting for brief from Antigravity/);
   // Review Queue Settings: the inspector switches to the queue batch's real crew.
   st = stubState('p1', {
     project: { briefClosedReason: 'merged' },
@@ -5202,7 +5216,8 @@ test('[Brick 1] Launch Engine: empty Gears 2–3 are blocked in render, updateJo
   canvas.find((n) => n.id === 'launcher-toggle').click();
   assert.equal(runBtn().disabled, true);
   assert.match(panel().textContent, /Ready to run once a fresh brief is prepared\./);
-  assert.match(panel().textContent, /Waiting for a brief/);
+  assert.match(panel().textContent, /Waiting for brief from Antigravity/);
+  assert.match(panel().textContent, /Approve a brief with your Architect in Antigravity, then run it here\./);
   assert.doesNotMatch(panel().textContent, /press Run|\.handoff/);
   assert.deepEqual(ui.errors, []);
 });
@@ -5378,9 +5393,12 @@ test('[Brick 1] Run Cards: Ran / Took on receipts, Updated on PR-only cards, no 
   assert.doesNotMatch(card('Hand-made PR'), /\bRan\b/);
   assert.doesNotMatch(card('Stashed work'), /\bRan\b|Took|Updated/);
   assert.match(card('Stashed work'), /Unfinished work from an earlier queue run is still parked in a local Git stash on feat\/stash-only\. Review or resolve the branch in Git to move it to History\./);
-  assert.doesNotMatch(card('Stashed work'), /Copy|git stash (apply|pop|drop)/, 'no copy-paste homework, no Git promises');
+  assert.match(card('Stashed work'), /Copy Fix Prompt for Architect/, 'a parked card hands the Architect a 1-click prompt');
+  assert.doesNotMatch(card('Stashed work'), /git stash (apply|pop|drop)/, 'no raw Git homework, no Git promises');
   const insp = ui.$('insp').textContent;
-  assert.match(insp, /PROJECT SNAPSHOT/);
+  assert.match(insp, /WHERE THIS PROJECT STANDS/);
+  assert.match(insp, /from STATUS\.md/);
+  assert.doesNotMatch(insp, /PROJECT SNAPSHOT/);
   assert.match(insp, /NEXT PRIORITY/);
   assert.doesNotMatch(insp, /COFFEE BRIEF|FROM TASKS\.MD/);
   assert.deepEqual(ui.errors, []);
@@ -5610,6 +5628,10 @@ test('studio UI (real script): Browse… shows only when supported, registers th
   btn.click();
   await until(() => /Could not add project/.test(ui.toastEl.textContent) && !btn.disabled, 'friendly validation error');
   assert.equal(ui.app.S.projects.length, 1);
+  // The picked path stays in the field and + Add is ready for a retry (never a dead button after a failed pick).
+  assert.equal(ui.$('addpath').value, path.join(base, 'does-not-exist'));
+  assert.equal(ui.$('addbtn').disabled, false);
+  assert.equal(ui.$('addbtn').title, 'Add this project folder');
 
   // Manual typing fallback still registers.
   ui.$('addpath').value = typed;
@@ -5796,5 +5818,638 @@ test('[Brick 3] split-screen CSS: Kaizen text keeps a 200px basis so badges wrap
   assert.match(sync, /Only stopped briefs archived in queue\/failed\/ count as Parked/);
   assert.match(sync, /hard stops and linked-mission failures stay in the queue/);
   assert.doesNotMatch(sync, /Stopped queue briefs are parked/);
+  assert.deepEqual(ui.errors, []);
+});
+
+// ── v2.6 Brick 1: honest allowlisted Sync reasons + Kaizen-aligned cycle metrics ──
+
+test('v2.6 sanitizedGitEnv: strips repo/index/config-injection overrides (case-insensitively), keeps hermetic config isolation', () => {
+  const out = sanitizedGitEnv({
+    PATH: '/usr/bin', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/idx', GIT_OBJECT_DIRECTORY: '/o',
+    GIT_CONFIG_PARAMETERS: "'core.pager=evil'", GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.pager', git_config_value_0: 'evil',
+    GIT_CONFIG_GLOBAL: '/hermetic/gitconfig', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Test',
+  });
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'git_config_value_0']) {
+    assert.equal(k in out, false, k);
+  }
+  assert.equal(out.GIT_CONFIG_GLOBAL, '/hermetic/gitconfig');
+  assert.equal(out.GIT_CONFIG_NOSYSTEM, '1');
+  assert.equal(out.GIT_AUTHOR_NAME, 'Test');
+  assert.equal(out.PATH, '/usr/bin');
+});
+
+test('v2.6 plainSyncReason: curated, allowlisted plain-English reasons — never raw Git text or arbitrary branch names', () => {
+  const dirty = 'ERROR: uncommitted changes exist in /Users/alice/repo. Commit/stash them before sync.';
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 1, branch: 'main' }), '1 unsaved file on main — commit or stash it first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 2, branch: 'master' }), '2 unsaved files on master — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 2, branch: 'Main' }), '2 unsaved files on your current branch — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 1, branch: 'MASTER' }), '1 unsaved file on your current branch — commit or stash it first.');
+  const secret = plainSyncReason(dirty, { dirtyFileCount: 2, branch: 'feat/secret-token-xyz' });
+  assert.equal(secret, '2 unsaved files on your current branch — commit or stash them first.');
+  assert.doesNotMatch(secret, /secret|token|xyz|alice/);
+  assert.equal(plainSyncReason(dirty), 'You have unsaved changes — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 0 }), 'You have unsaved changes — commit or stash them first.');
+  assert.equal(plainSyncReason(dirty, { dirtyFileCount: 1.5, branch: 'main' }), 'You have unsaved changes — commit or stash them first.');
+
+  assert.equal(plainSyncReason('ERROR: no local main or master branch found in /r.'), 'No local main or master branch was found in this repository.');
+  assert.equal(plainSyncReason('ERROR: git fetch --prune origin failed: fatal: unable to access'), 'Could not fetch updates from origin — check your internet connection or remote sign-in.');
+
+  assert.equal(plainSyncReason('ERROR: git checkout main failed: error: x'), 'Could not switch to main safely — check for conflicting local edits.');
+  assert.equal(plainSyncReason('ERROR: git checkout master failed: error: x'), 'Could not switch to master safely — check for conflicting local edits.');
+  assert.equal(plainSyncReason('ERROR: git checkout failed: error: x'), 'Could not switch to your base branch safely — check for conflicting local edits.');
+  assert.equal(plainSyncReason('ERROR: git checkout feat/foo failed: error: x'), 'Could not switch to your base branch safely — check for conflicting local edits.');
+
+  const pull = (b, msg) => `ERROR: git pull --ff-only origin${b ? ` ${b}` : ''} failed (diverged? nothing was reset or merged): ${msg}`;
+  const ffMain = 'Could not fast-forward main from origin — check your connection, sign-in, or Git history.';
+  assert.equal(plainSyncReason(pull('main', 'fatal: unable to access')), ffMain);
+  assert.equal(plainSyncReason(pull('master', 'fatal: unable to access')), 'Could not fast-forward master from origin — check your connection, sign-in, or Git history.');
+  assert.equal(plainSyncReason(pull('', 'fatal: unable to access')), 'Could not fast-forward your base branch from origin — check your connection, sign-in, or Git history.');
+  assert.equal(plainSyncReason(pull('main', "fatal: Authentication failed for 'https://example.com/r.git/'")), ffMain);
+  assert.equal(plainSyncReason(pull('main', 'From /projects/non-fast-forward')), ffMain, 'a remote-info first line is inconclusive — never divergence');
+  assert.equal(plainSyncReason(pull('main', '')), ffMain, 'the runner wrapper "(diverged? …)" alone never means divergence');
+  assert.equal(plainSyncReason(pull('main', 'fatal: Not possible to fast-forward, aborting.')), 'Your local main branch has diverged from origin — resolve it in Git before syncing.');
+  assert.equal(plainSyncReason(pull('', 'fatal: Not possible to fast-forward, aborting.')), 'Your local base branch has diverged from origin — resolve it in Git before syncing.');
+
+  assert.equal(plainSyncReason('ERROR: target is not inside a Git work tree: /x'), 'This folder is not a Git repository root, so Sync could not run.');
+  assert.equal(plainSyncReason('ERROR: sync requires the repository root, not a subdirectory: /x'), 'This folder is not a Git repository root, so Sync could not run.');
+  assert.equal(plainSyncReason('ERROR: target is a symlink (refusing to follow): /x'), 'This project folder is missing or is a symbolic link, so Sync did not run.');
+
+  // Timeout precedence: partial output never hides a timeout.
+  assert.equal(plainSyncReason('ERROR: uncommitted changes exist in /r', { dirtyFileCount: 1, branch: 'main' }, { error: 'timed out after 30s' }),
+    'Sync timed out before finishing — check your repository status or try again in a moment.');
+  assert.equal(plainSyncReason('', null, { error: 'spawn ENOENT' }), 'Sync could not start on this machine — open Developer View for details.');
+
+  const leaky = 'ERROR: something odd https://ghp_secret123@example.com/org/repo.git at /Users/alice/My Private Repo/file.txt';
+  const fb = plainSyncReason(leaky);
+  assert.equal(fb, 'Sync stopped before finishing — open Developer View for the full Git message.');
+  for (const s of ['ghp_secret123', 'example.com', 'alice', 'Private', 'file.txt']) assert.equal(fb.includes(s), false, s);
+});
+
+test('v2.6 studio sync (real git): honest reason for clean, dirty (distinct files), same-path delete+recreate, and a poisoned inherited GIT_INDEX_FILE', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'f\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'add f']);
+  const poisonedEnv = { ...env, GIT_INDEX_FILE: path.join(base, 'poisoned-index') };
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env: poisonedEnv });
+  const id = projectId(repo);
+  const sync = async () => {
+    const r = await call('POST', `/api/projects/${id}/sync`, { headers: MUT });
+    assert.equal(r.status, 200);
+    return r.json;
+  };
+
+  const clean = await sync();
+  assert.equal(clean.ok, true, clean.output);
+  assert.equal(clean.reason, null);
+  assert.equal(fs.existsSync(poisonedEnv.GIT_INDEX_FILE), false, 'the inherited index override is never used');
+
+  fs.mkdirSync(path.join(repo, 'sub'));
+  fs.writeFileSync(path.join(repo, 'sub', 'a.txt'), 'a\n');
+  fs.writeFileSync(path.join(repo, 'sub', 'b.txt'), 'b\n');
+  const two = await sync();
+  assert.equal(two.ok, false);
+  assert.equal(two.reason, '2 unsaved files on main — commit or stash them first.');
+  fs.rmSync(path.join(repo, 'sub'), { recursive: true });
+
+  g(['rm', '-q', 'f.txt']);
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'recreated\n');
+  const same = await sync();
+  assert.equal(same.ok, false);
+  assert.equal(same.reason, '1 unsaved file on main — commit or stash it first.', 'staged deletion + untracked re-creation is 1 file');
+  assert.equal(fs.existsSync(poisonedEnv.GIT_INDEX_FILE), false);
+
+  // Distinct branch with trailing Unicode NBSP (`main\u00A0`) must NEVER be trimmed into `main`.
+  g(['reset', '-q', '--hard', 'HEAD']);
+  g(['checkout', '-q', '-b', 'main\u00A0']);
+  fs.writeFileSync(path.join(repo, 'nbsp.txt'), 'x\n');
+  const nbsp = await sync();
+  assert.equal(nbsp.ok, false);
+  assert.equal(nbsp.reason, '1 unsaved file on your current branch — commit or stash it first.');
+});
+
+test('v2.6 studio sync: close() during failed-Sync diagnostics reaps the tracked git child', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, 'dirty.txt'), 'd\n');
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', env }).stdout.trim();
+  assert.ok(realGit, 'git on PATH');
+  const shim = path.join(base, 'shim');
+  fs.mkdirSync(shim);
+  const marker = path.join(base, 'diag-pid');
+  // Delegates to real git, except the diagnostic `status --porcelain=v1` which records its pid and hangs.
+  fake(shim, 'git', [
+    `if (args.includes('--porcelain=v1')) { require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000); }`,
+    `else { const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' }); process.exit(r.status ?? 1); }`,
+  ].join('\n'));
+  const shimEnv = { ...env, PATH: `${shim}${path.delimiter}${env.PATH}` };
+  const { studio, call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env: shimEnv });
+  const pending = call('POST', `/api/projects/${projectId(repo)}/sync`, { headers: MUT }).catch((err) => ({ error: err }));
+  let pid = 0;
+  for (const deadline = Date.now() + 20000; !pid && Date.now() < deadline; ) {
+    pid = fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) : 0;
+    if (!pid) await sleep(25);
+  }
+  assert.ok(pid > 0, 'the diagnostic git child started');
+  const t0 = Date.now();
+  await studio.close();
+  assert.ok(Date.now() - t0 < 4000, 'close() kills the diagnostic child instead of waiting for its 5 s timeout');
+  const alive = (() => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  assert.equal(alive, false, 'the diagnostic child is gone after close()');
+  const r = await pending;
+  if (!r.error && r.json) {
+    assert.equal(r.json.ok, false);
+    assert.equal(r.json.reason, 'You have unsaved changes — commit or stash them first.', 'an interrupted status run never yields a count');
+  }
+});
+
+test('v2.6 buildReviews: real NEEDS_HUMAN receipts — Studio all-time funnel matches Weekly Kaizen exactly', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const ts = (h) => new Date(Date.now() - h * 3600000).toISOString();
+  const runs = [
+    { timestamp: ts(6), branch: 'feat/a', verdict: 'PASS', rounds: 1, max_rounds: 2 },
+    { timestamp: ts(5), branch: 'feat/b', verdict: 'PASS', rounds: 2, max_rounds: 2 },
+    { timestamp: ts(4), branch: 'feat/c', verdict: 'NEEDS_HUMAN', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: missing input guard' },
+    { timestamp: ts(3), branch: 'feat/d', verdict: 'BUILDER_ERROR', rounds: 1, max_rounds: 2, issue: 'builder crashed' },
+    { timestamp: ts(2), branch: 'feat/e', verdict: 'PR_ERROR', rounds: 1, max_rounds: 2, issue: 'gh pr create failed' },
+    { timestamp: ts(1), branch: 'feat/f', verdict: 'NEEDS_HUMAN', rounds: 1, max_rounds: 2, issue: 'reviewer policy refusal (exit 0 without VERDICT)' },
+  ];
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), runs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
+  const allTime = st.reviews.allTime;
+  assert.equal(allTime.totalRuns, 6);
+  assert.equal(allTime.passCount, 2);
+  assert.equal(allTime.reviewedCount, 5);
+  assert.equal(allTime.approvedTry1, 1);
+  assert.equal(allTime.firstTryPassRate, 20);
+  assert.equal(allTime.caughtByReviewer, 1);
+  assert.equal(allTime.stoppedBeforeReview, 1);
+  const { funnel } = analyzeKaizen(repo, { all: true, env });
+  assert.equal(allTime.reviewedCount, funnel.reached_reviewer);
+  assert.equal(allTime.approvedTry1, funnel.approved_try1);
+  assert.equal(allTime.caughtByReviewer, funnel.caught_by_reviewer);
+  assert.equal(allTime.stoppedBeforeReview, funnel.stopped_before_review);
+});
+
+// ───────── v2.6 Brick 2: real Founder UX — branding, actionable cards, + Add, honest Sync, Kaizen that acts, Cycles ─────────
+const RAW_MARKERS = /RAW_|stderr|fatal:|javascript:|file:|pull\/7\b|Tier 3|dual-vendor sweep/i;
+// A fake clipboard world: async Clipboard API (ok / rejecting / missing) plus a document.body + execCommand fallback.
+function clipboardWorld(ui, { api = 'ok', exec = true } = {}) {
+  const w = { apiCalls: [], appended: [], removed: [], execCalls: [] };
+  ui.sandbox.navigator.clipboard = api === 'missing' ? undefined : {
+    writeText: (t) => { w.apiCalls.push(t); return api === 'ok' ? Promise.resolve() : Promise.reject(new Error('NotAllowedError')); },
+  };
+  ui.sandbox.document.body = exec === 'nobody' ? undefined : {
+    appendChild: (el) => { w.appended.push(el); el.remove = () => w.removed.push(el); el.select = () => {}; return el; },
+  };
+  ui.sandbox.document.execCommand = exec === 'nobody' || exec === 'missing' ? undefined : (cmd) => { w.execCalls.push(cmd); return exec === true; };
+  return w;
+}
+const buttonsBy = (root, action) => root.findAll((n) => n.tagName === 'BUTTON' && n.dataset.action === action);
+const reviewBucket = (over = {}) => ({ offset: 0, label: 'Last 7 days', rangeLabel: '', windowDays: 7, scope: 'window', totalRuns: 0, passCount: 0, uniqueBranchesPassed: 0,
+  verifiedMerges: 0, failCount: 0, attempt1PassRate: null, recentWins: [], ...over });
+
+test('[v2.6 Brick 2] standalone navbar: Mission Studio brand + active project pill + dynamic document.title; PR #65 brand seams untouched', async () => {
+  const html = renderStudioHtml();
+  assert.match(html, /<div class="brand"><span class="mark" aria-hidden="true"><svg[\s\S]*?<\/svg><\/span><span class="bname">Mission Studio<\/span><\/div>/);
+  assert.doesNotMatch(html, /<span class="bname">Project 000<\/span>|<span class="sub">· Mission Studio<\/span>/);
+  assert.match(html, /<span id="ptitle" class="projpill">Loading…<\/span><span id="pver" class="badge" hidden><\/span><span id="pbranch" class="badge mono dev-only"><\/span>/);
+  // PR #65 owns the brand mark CSS, BRAND_SVG and the static <title>: all still present here, never rewritten by this brick.
+  assert.match(html, /<title>Project 000 · Mission Studio<\/title>/);
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.match(css, /\.brand \.mark \{ width: \d+px; height: \d+px;/);
+  assert.match(css, /\.projpill \{[^}]*background: var\(--elevated\);[^}]*border-radius: 999px;[^}]*text-overflow: ellipsis;[^}]*max-width: 100%;/);
+  assert.match(css, /\.top \.brand \.sub, \.top \.brand \.bname, #toggle-rail, #osupd \{ display: none; \}/, 'narrow screens keep #ptitle, drop the brand text');
+  assert.match(css, /\.insp-h4 \.src-tag \{[^}]*color: var\(--muted\);/);
+  assert.match(css, /\.card \.foot \{ flex-wrap: wrap; \}/);
+  assert.doesNotMatch(html, /innerHTML|outerHTML|insertAdjacentHTML/);
+
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) }).impl);
+  assert.equal(ui.$('ptitle').textContent, 'Project p1');
+  assert.equal(ui.sandbox.document.title, 'Project p1 · Mission Studio');
+  const empty = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, { projects: [] }) }).impl);
+  assert.equal(empty.$('ptitle').textContent, 'No project selected');
+  assert.equal(empty.sandbox.document.title, 'Mission Studio');
+  assert.deepEqual([...ui.errors, ...empty.errors], []);
+});
+
+test('[v2.6 Brick 2] [S0] Needs Your Eye + Work Parked: Copy Fix Prompt for Architect copies curated text only (no raw issue / blockers / unvalidated links)', async () => {
+  const active = [
+    { timestamp: hoursAgo(2), branch: 'feat/eye', verdict: 'NEEDS_HUMAN', title: 'Eye run', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: RAW_ISSUE stderr fatal: boom',
+      last_blockers: 'RAW_BLOCKERS', pr_url: 'https://github.com/acme/app/pull/7', board: { mode: 'active', status: 'needs_eye', pr: { number: 9, url: null, state: 'OPEN' } } },
+    { timestamp: null, branch: 'feat/parked', verdict: null, title: 'Stashed work', issue: 'RAW_STASH_TRACE', board: { mode: 'active', status: 'parked', kind: 'stash', pr: null } },
+    { timestamp: hoursAgo(1), branch: 'feat/js', verdict: 'BUILDER_ERROR', title: 'Unsafe link run', issue: 'RAW_BUILDER fatal: x', pr_url: 'javascript:alert(1)' },
+    { timestamp: hoursAgo(1), branch: 'feat/ok', verdict: 'PASS', title: 'Ready run', pr_url: 'https://github.com/acme/app/pull/12', board: { mode: 'active', status: 'ready', pr: { number: 12, url: 'https://github.com/acme/app/pull/12', state: 'OPEN' } } },
+  ];
+  const st = stubState('p1', { activeRuns: active, historyRuns: [], runs: active, github: { status: 'ok' }, boardSummary: { activeCount: 4, needsEyeCount: 3, readyCount: 1, openPrCount: 2, historyCount: 0 } });
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl);
+  const card = (t) => cardsIn(ui.canvas).find((c) => c.textContent.includes(t));
+  for (const t of ['Eye run', 'Stashed work', 'Unsafe link run']) {
+    assert.equal(buttonsBy(card(t), 'copy-fix-prompt').length, 1, t + ': one copy button');
+    assert.match(card(t).visibleText(false), /Copy Fix Prompt for Architect/, t + ': visible in Founder View');
+    assert.match(card(t).visibleText(true), /Copy Fix Prompt for Architect/, t + ': visible in Developer View');
+    assert.equal(buttonsBy(card(t), 'copy-fix-prompt')[0].getAttribute('type'), 'button');
+  }
+  assert.equal(buttonsBy(card('Ready run'), 'copy-fix-prompt').length, 0, 'calm Ready cards carry no fix prompt');
+  assert.doesNotMatch(card('Stashed work').visibleText(false), /git stash (apply|pop|drop)/);
+
+  const w = clipboardWorld(ui);
+  buttonsBy(card('Eye run'), 'copy-fix-prompt')[0].click();
+  await ui.settle();
+  const eye = w.apiCalls[0];
+  assert.match(eye, /^Project: Project p1$/m);
+  assert.match(eye, /^Branch: feat\/eye$/m);
+  assert.match(eye, /^Status on the Mission Board: Needs Your Eye$/m);
+  assert.match(eye, /The Reviewer found problems that still need fixing\. Nothing was merged\./);
+  assert.match(eye, /Inspect this branch and latest run receipt read-only, explain the root cause in plain English, and propose the cleanest next brick or fix\./);
+  assert.doesNotMatch(eye, RAW_MARKERS, 'never the raw issue, blockers, or the OLD receipt link of a reconciled replacement PR');
+  assert.doesNotMatch(eye, /Pull request:/, 'a reconciled PR without a URL never inherits the receipt link');
+  assert.match(ui.toastEl.textContent, /Copied prompt for Architect.*Paste it into Antigravity/);
+
+  buttonsBy(card('Stashed work'), 'copy-fix-prompt')[0].click();
+  await ui.settle();
+  assert.match(w.apiCalls[1], /Unfinished work from a queue run is parked in a local Git stash on this branch\./);
+  assert.match(w.apiCalls[1], /Inspect the parked stash and branch read-only, tell me whether this work is still needed or obsolete/);
+  assert.match(w.apiCalls[1], /^Branch: feat\/parked$/m);
+  assert.doesNotMatch(w.apiCalls[1], RAW_MARKERS);
+  buttonsBy(card('Unsafe link run'), 'copy-fix-prompt')[0].click();
+  await ui.settle();
+  assert.match(w.apiCalls[2], /The Builder hit a tool problem before finishing/);
+  assert.doesNotMatch(w.apiCalls[2], RAW_MARKERS, 'a javascript: link never reaches the clipboard');
+
+  // Direct builder checks: only prOf()-validated https links; file: / javascript: dropped; validated board link kept.
+  const fp = (r) => ui.app.buildFixPrompt(r, { name: 'Acme' });
+  assert.doesNotMatch(fp({ branch: 'b', verdict: 'NEEDS_HUMAN', pr_url: 'file:///etc/passwd' }), /file:|Pull request:/);
+  assert.match(fp({ branch: 'b', verdict: 'NEEDS_HUMAN', pr_url: 'https://github.com/a/b/pull/1', board: { status: 'needs_eye', pr: { number: 3, url: 'https://github.com/a/b/pull/3', state: 'OPEN' } } }),
+    /^Pull request: https:\/\/github\.com\/a\/b\/pull\/3$/m);
+  // Whole-URL validation: embedded whitespace / newlines / trailing diagnostics never reach the clipboard.
+  for (const bad of ['https://github.com/a/b/pull/1\nRAW_DIAGNOSTIC fatal: x', 'https://github.com/a/b/pull/1 RAW_DIAGNOSTIC', 'https://github.com/a/b/pull/1\tRAW_DIAGNOSTIC',
+    'https://github.com/a/b/pull/1RAW_DIAGNOSTIC', 'https://github.com/a/b/pull/1?x=RAW_DIAGNOSTIC', 'https://gith ub.com/a/b/pull/1', 'http://github.com/a/b/pull/1']) {
+    for (const r of [{ branch: 'b', verdict: 'NEEDS_HUMAN', pr_url: bad }, { branch: 'b', verdict: 'NEEDS_HUMAN', board: { status: 'needs_eye', pr: { number: 9, url: bad, state: 'OPEN' } } }]) {
+      const out = fp(r);
+      assert.doesNotMatch(out, /RAW_DIAGNOSTIC|fatal:|Pull request:/, JSON.stringify(bad));
+      assert.equal(out.split('\n').length, 6, 'no injected lines (Project, Branch, Status, What happened, blank, ask)');
+    }
+  }
+  assert.match(fp({ branch: 'b', verdict: 'NEEDS_HUMAN', pr_url: 'https://github.com/a/b/pull/12/' }), /^Pull request: https:\/\/github\.com\/a\/b\/pull\/12\/$/m);
+  assert.match(fp({ verdict: 'NEEDS_HUMAN' }), /^Branch: \(not recorded\)$/m);
+  assert.match(ui.app.buildFixPrompt({ verdict: 'NEEDS_HUMAN' }, null), /^Project: this project$/m);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.6 Brick 2] copyText: Clipboard API success, rejection → execCommand fallback (textarea cleaned up), total failure → error toast (never silent)', async () => {
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) }).impl);
+  let w = clipboardWorld(ui, { api: 'ok' });
+  assert.equal(await ui.app.copyText('hello', 'Copied A', 'plain A'), true);
+  assert.deepEqual([w.apiCalls, w.execCalls, w.appended.length], [['hello'], [], 0]);
+  assert.match(ui.toastEl.textContent, /Copied A/);
+
+  w = clipboardWorld(ui, { api: 'reject', exec: true });
+  assert.equal(await ui.app.copyText('fallback text', 'Copied B', 'plain B'), true);
+  assert.deepEqual(w.execCalls, ['copy']);
+  assert.equal(w.appended.length, 1);
+  assert.equal(w.appended[0].tagName, 'TEXTAREA');
+  assert.equal(w.appended[0].value, 'fallback text');
+  assert.deepEqual(w.removed, w.appended, 'the temporary textarea is always removed');
+  assert.match(ui.toastEl.className, /\bok\b/);
+
+  // A sync throw from writeText is caught too, and the fallback still runs.
+  w = clipboardWorld(ui, { api: 'ok', exec: true });
+  ui.sandbox.navigator.clipboard = { writeText: () => { throw new Error('sync boom'); } };
+  assert.equal(await ui.app.copyText('x', 'Copied C', 'plain C'), true);
+  assert.deepEqual(w.execCalls, ['copy']);
+
+  for (const opts of [{ api: 'reject', exec: false }, { api: 'missing', exec: 'missing' }, { api: 'reject', exec: 'nobody' }]) {
+    w = clipboardWorld(ui, opts);
+    ui.toastEl.replaceChildren();
+    assert.equal(await ui.app.copyText('nope', 'Copied D', 'plain D'), false, JSON.stringify(opts));
+    assert.match(ui.toastEl.textContent, /Could not copy automatically.*Allow clipboard access in your browser and try again\./, JSON.stringify(opts));
+    assert.match(ui.toastEl.className, /\berr\b/);
+    assert.deepEqual(w.removed, w.appended, 'cleanup even when execCommand reports failure');
+  }
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.6 Brick 2] + Add: disabled with a helpful tooltip until a path is typed; empty Enter / submit opens Browse… or explains; failed pick keeps + Add ready', async () => {
+  // No picker (non-macOS): empty Enter focuses the field and explains, never a dead keypress.
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1')) });
+  const ui = await bootUi(fx.impl);
+  const add = ui.$('addbtn');
+  const input = ui.$('addpath');
+  assert.equal(add.disabled, true);
+  assert.equal(add.title, 'Enter a project folder path first');
+  input.value = '/some/project';
+  input.dispatch('input');
+  assert.equal(add.disabled, false);
+  assert.equal(add.title, 'Add this project folder');
+  input.value = '   ';
+  input.dispatch('input');
+  assert.equal(add.disabled, true, 'whitespace is still empty');
+  let prevented = 0;
+  let focused = 0;
+  input.focus = () => { focused++; };
+  input.dispatch('keydown', { key: 'Enter', preventDefault() { prevented++; } });
+  assert.equal(prevented, 1);
+  assert.equal(focused, 1);
+  assert.match(ui.toastEl.textContent, /Enter a project folder path.*Paste a local project folder path first, then press \+ Add\./);
+  input.dispatch('keydown', { key: 'a', preventDefault() { prevented++; } });
+  assert.equal(prevented, 1, 'only Enter on an empty field is handled');
+  ui.toastEl.replaceChildren();
+  ui.$('addform').dispatch('submit');
+  await ui.settle();
+  assert.match(ui.toastEl.textContent, /Enter a project folder path/);
+  assert.equal(fx.calls.filter((c) => c.key === 'POST /api/projects').length, 0, 'nothing is registered from an empty path');
+
+  // Picker supported: empty Enter opens Browse…; a picked folder that fails to register stays in the field, + Add enabled.
+  const fx2 = stubFetch({
+    'GET /api/projects': jsonRes(200, { ...stubProjects('p1'), pickerSupported: true }),
+    'GET /api/projects/p1/state': jsonRes(200, stubState('p1')),
+    'POST /api/browse-folder': jsonRes(200, { path: '/not/a/project' }),
+    'POST /api/projects': jsonRes(400, { error: 'not a project folder' }),
+  });
+  const ui2 = await bootUi(fx2.impl);
+  assert.equal(ui2.$('addbtn').disabled, true);
+  assert.equal(ui2.$('addbtn').title, 'Enter a project folder path first, or click Browse…');
+  ui2.$('addpath').dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  await until(() => /Could not add project/.test(ui2.toastEl.textContent), 'failed registration toast');
+  assert.deepEqual(fx2.calls.filter((c) => c.key.startsWith('POST')).map((c) => c.key), ['POST /api/browse-folder', 'POST /api/projects']);
+  assert.equal(ui2.$('addpath').value, '/not/a/project');
+  assert.equal(ui2.$('addbtn').disabled, false, 'a failed registration leaves + Add ready to retry');
+  // Empty submit with the picker → the picker again (never a dead click).
+  await ui2.settle();
+  ui2.$('addpath').value = '';
+  ui2.$('addform').dispatch('submit');
+  await until(() => fx2.calls.filter((c) => c.key === 'POST /api/browse-folder').length === 2, 'second picker request');
+  assert.deepEqual([...ui.errors, ...ui2.errors], []);
+});
+
+test('[v2.6 Brick 2] Sync stopped safely: the allowlisted plain reason shows in Founder View, raw output only in Developer View; missing reason has a fallback; stale replies dropped', async () => {
+  let reply = { ok: false, exitCode: 1, output: 'RAW_GIT fatal: refusing to merge', reason: 'You have unsaved changes in 2 files. Save or stash them, then sync again.' };
+  let gate = null;
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1', 'p2')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1')),
+    'GET /api/projects/p2/state': () => jsonRes(200, stubState('p2')),
+    'POST /api/projects/p1/sync': () => (gate ? gate.promise.then(() => jsonRes(200, reply)) : jsonRes(200, reply)),
+  });
+  const ui = await bootUi(fx.impl);
+  const sync = () => ui.$('insp').find((n) => n.tagName === 'BUTTON' && n.textContent === 'Sync & Clean Up');
+  sync().click();
+  await until(() => /Sync stopped safely/.test(ui.toastEl.textContent), 'sync toast');
+  assert.match(ui.toastEl.visibleText(false), /You have unsaved changes in 2 files\. Save or stash them, then sync again\./);
+  assert.doesNotMatch(ui.toastEl.textContent, /RAW_GIT|fatal/, 'raw Git output never enters the Founder View toast');
+
+  for (const reason of [undefined, '   ', 42]) {
+    reply = { ok: false, exitCode: 1, output: 'RAW_GIT x', ...(reason === undefined ? {} : { reason }) };
+    await ui.settle();
+    ui.toastEl.replaceChildren();
+    sync().click();
+    await until(() => /Sync stopped safely/.test(ui.toastEl.textContent), 'fallback toast');
+    assert.match(ui.toastEl.textContent, /Sync stopped before finishing — open Developer View for details\./, String(reason));
+  }
+
+  ui.setDev(true);
+  reply = { ok: false, exitCode: 1, output: 'RAW_GIT dev detail', reason: 'Sync stopped safely because the branch moved.' };
+  await ui.settle();
+  ui.toastEl.replaceChildren();
+  sync().click();
+  await until(() => /RAW_GIT dev detail/.test(ui.toastEl.textContent), 'dev toast');
+  assert.match(ui.toastEl.textContent, /the branch moved/);
+  ui.setDev(false);
+
+  // A late reply after switching projects never toasts over the new project.
+  await ui.settle();
+  gate = defer();
+  ui.toastEl.replaceChildren();
+  sync().click();
+  await ui.app.selectProject('p2');
+  gate.resolve();
+  await ui.settle();
+  assert.doesNotMatch(ui.toastEl.textContent, /Sync stopped/);
+  assert.equal(ui.app.S.activeId, 'p2');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.6 Brick 2] Kaizen Health Read: truthful plain-English reading of recorded outcomes; still exactly 3 top metrics', async () => {
+  let kz = kaizenStub('7d', 6);
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { kaizen: kz })) });
+  const ui = await bootUi(fx.impl);
+  const read = async (funnel, planner) => {
+    kz = { ...kaizenStub('7d', 6), funnel: { approved: 0, approved_try1: 0, stopped_before_review: 0, caught_by_reviewer: 0, ...funnel }, planner: { total_reviews: 0, approved: 0, revised: 0, traps_caught: 0, errors: 0, ...planner } };
+    await ui.app.loadState();
+    ui.app.goTab('kaizen');
+    const el = ui.canvas.find((n) => n.dataset['health-read'] === 'true');
+    assert.ok(el, 'health read banner rendered');
+    assert.equal(ui.canvas.findAll((n) => n.classList.contains('metric')).length, 3, 'exactly the 3 top Kaizen metrics');
+    assert.equal(el.findAll((n) => n.classList.contains('metric')).length, 0);
+    return el.visibleText(false);
+  };
+
+  // Low first-try rate with review stops (incl. reviewer timeouts / integrity stops) + unresolved pre-build blockers.
+  let t = await read({ reached_reviewer: 5, approved_try1: 2, caught_by_reviewer: 3 }, { total_reviews: 3, traps_caught: 2, revised: 2 });
+  assert.match(t, /How to read your crew health/);
+  assert.match(t, /2 pre-build blockers flagged before coding across 3 plan reviews\./);
+  assert.match(t, /First-Try Pass is 40% \(2\/5 reviewed\) with 3 runs not passing review — lower first-try rates with active review stops show review gates halting runs before approval, while Repeated Mistakes below shows which brief rules to tighten\./);
+  assert.match(t, /First-Try Pass % = approved on Round 1 · Caught by Reviewer = reviewed runs that did not pass \(fails, timeouts, or review stops\) · Pre-Build Plan Reviews = blockers flagged before coding\./);
+  assert.doesNotMatch(t, /prevent|fixed before|saved you|blocked a merge/i, 'never claims unverified fixes or prevented merges');
+  t = await read({ reached_reviewer: 1, approved_try1: 0, caught_by_reviewer: 1 }, { total_reviews: 1, traps_caught: 1 });
+  assert.match(t, /1 pre-build blocker flagged before coding across 1 plan review\./);
+  assert.match(t, /with 1 run not passing review/);
+  t = await read({ reached_reviewer: 4, approved_try1: 3, caught_by_reviewer: 1 }, {});
+  assert.match(t, /First-Try Pass is 75% \(3\/4 reviewed\) — most reviewed runs passed on Round 1\./);
+  assert.doesNotMatch(t, /pre-build blocker/);
+  // Low rate but nothing caught (post-approval failures / policy refusals): neutral sentence, no review-stop story.
+  t = await read({ reached_reviewer: 2, approved_try1: 1, caught_by_reviewer: 0 }, {});
+  assert.match(t, /First-Try Pass is 50% \(1\/2 reviewed\)\./);
+  assert.doesNotMatch(t, /review gates/);
+  t = await read({ reached_reviewer: 0 }, {});
+  assert.match(t, /No reviewed Gear runs in this window yet — run a task to populate first-try pass rate and review-stop telemetry\./);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.6 Brick 2] [S0] Repeated Mistakes + Milestone Audit: curated Copy Prompt for Antigravity in both views; 4 honest audit states; no Tier 3 jargon in Founder View', async () => {
+  let ma = null;
+  const patterns = [
+    { key: 'reviewer_fail:missing guard', label: 'Reviewer FAIL: RAW_LABEL_R stderr', count: 2, runs: [
+      { timestamp: '2026-12-09T10:00:00.000Z', branch: 'feat/r2', summary: 'reviewer FAIL: RAW_SUMMARY_TWO' },
+      { timestamp: '2026-12-08T10:00:00.000Z', branch: 'feat/r1', summary: 'reviewer FAIL: RAW_SUMMARY_ONE' }] },
+    { key: 'builder_error', label: 'Builder CLI / tool error RAW_LABEL_B', count: 3, runs: [{ timestamp: '2026-12-07T10:00:00.000Z', branch: 'feat/b1', summary: 'RAW_SUMMARY_B fatal:' }] },
+    { key: 'never_seen_before', label: 'RAW_LABEL_U fatal: weird', count: 2, runs: [] },
+  ];
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { kaizen: { ...kaizenStub('7d', 4), repeated_patterns: patterns, milestone_audit: ma } })) });
+  const ui = await bootUi(fx.impl);
+  const show = async () => { await ui.app.loadState(); ui.app.goTab('kaizen'); };
+  await show();
+  const w = clipboardWorld(ui);
+
+  // plainPattern is a strict allowlist: unknown keys never fall back to the raw label.
+  const pp = (key) => ui.app.plainPattern({ key, label: 'RAW_LABEL' });
+  assert.equal(pp('local_test_fail'), 'Local tests failed before review');
+  assert.equal(pp('check_fail'), 'Project rules check failed');
+  assert.equal(pp('builder_error'), 'Builder stopped with an error');
+  assert.equal(pp('reviewer_timeout'), 'Reviewer timed out');
+  assert.equal(pp('reviewer_error'), 'Reviewer CLI error');
+  assert.equal(pp('reviewer_refusal'), 'Reviewer declined to answer');
+  assert.equal(pp('secret_guard'), 'Secret guard blocked the run');
+  assert.equal(pp('tamper'), 'Working tree changed unexpectedly');
+  assert.equal(pp('legacy_stop'), 'Earlier run stopped before passing');
+  assert.equal(pp('reviewer_fail:x'), 'The Reviewer flagged the same kind of problem');
+  for (const k of ['other:x', 'zzz', '', 'constructor', '__proto__', 'toString']) assert.equal(pp(k), 'The same stop reason came up again', k);
+  assert.equal(ui.app.plainPattern(null), 'The same stop reason came up again');
+
+  const copyBtns = buttonsBy(ui.canvas, 'copy-pattern-prompt');
+  assert.equal(copyBtns.length, 3);
+  for (const b of copyBtns) {
+    assert.equal(b.textContent, 'Copy Prompt for Antigravity');
+    assert.equal(b.getAttribute('type'), 'button');
+    assert.ok(!b.parent.className.includes('dev-only') && !b.parent.className.includes('plain-only'), 'visible in both views');
+  }
+  let stopped = 0;
+  let prevented = 0;
+  for (const b of copyBtns) b.dispatch('click', { stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+  await ui.settle();
+  assert.deepEqual([stopped, prevented], [3, 3], 'a click inside <summary> never toggles the run list');
+  assert.equal(w.apiCalls.length, 3);
+  const [pr, pb, pu] = w.apiCalls;
+  assert.match(pr, /^Project: Project p1$/m);
+  assert.match(pr, /^Repeated mistake: The Reviewer flagged the same kind of problem \(2 times\)$/m);
+  assert.match(pr, /feat\/r2/);
+  assert.match(pr, /feat\/r1/);
+  assert.match(pr, /Inspect \.handoff\/runs\.jsonl read-only for these runs, diagnose the shared root cause/);
+  assert.match(pr, /one crisp rule .* or an automated check/);
+  assert.match(pb, /Builder stopped with an error \(3 times\)/);
+  assert.match(pu, /The same stop reason came up again \(2 times\)/);
+  for (const p of w.apiCalls) assert.doesNotMatch(p, RAW_MARKERS, 'never raw p.label or x.summary');
+  assert.ok(ui.toastEl.textContent.includes('Copied prompt for Antigravity'));
+
+  const founderAudit = () => ui.canvas.find((n) => n.dataset['founder-audit'] === 'true');
+  const founderText = () => ui.canvas.visibleText(false);
+  const JARGON = /Tier 3|dual-vendor|commits on HEAD|estimated from commit history/i;
+  // 1) unavailable
+  assert.match(founderAudit().visibleText(false), /Not available/);
+  assert.equal(buttonsBy(founderAudit(), 'copy-audit-prompt').length, 0);
+  assert.doesNotMatch(founderText(), JARGON);
+  // 2) absent
+  ma = { commits: 4, threshold: 15, due: false, last_audit: null };
+  await show();
+  assert.match(founderAudit().visibleText(false), /On track[\s\S]*No full project review recorded yet — 4 \/ 15 commits so far/);
+  assert.doesNotMatch(founderText(), JARGON);
+  // 3) inferred from a commit
+  ma = { commits: 15, threshold: 15, due: true, last_audit: { source: 'commit', sha: 'abc1234', subject: 'docs: sweep', date: '2026-12-01T00:00:00.000Z' } };
+  await show();
+  assert.match(founderAudit().visibleText(false), /Due[\s\S]*15 \/ 15 commits since the last inferred full review/);
+  assert.equal(founderAudit().find((n) => n.dataset['audit-due'] === 'true').textContent, 'A deeper whole-project review is due before your next release.');
+  assert.doesNotMatch(founderText(), JARGON);
+  assert.match(ui.canvas.visibleText(true), /Tier 3 Milestone Audit[\s\S]*estimated from commit history/, 'Developer View keeps the technical row');
+  // 4) recorded in audits.jsonl (and legacy 'log' tolerated)
+  for (const source of ['audits.jsonl', 'log']) {
+    ma = { commits: 3, threshold: 15, due: false, last_audit: { source, sha: 'def5678', date: '2026-12-10T00:00:00.000Z' } };
+    await show();
+    assert.match(founderAudit().visibleText(false), /3 \/ 15 commits since last recorded full review/, source);
+    assert.equal(founderAudit().find((n) => n.dataset['audit-due'] === 'true'), null);
+    assert.doesNotMatch(founderText(), JARGON);
+  }
+  // Copy Prompt for Antigravity: in Founder View AND on the Developer View Tier 3 row.
+  const auditBtns = buttonsBy(ui.canvas, 'copy-audit-prompt');
+  assert.equal(auditBtns.length, 2);
+  assert.match(founderAudit().visibleText(false), /Copy Prompt for Antigravity/);
+  w.apiCalls.length = 0;
+  for (const b of auditBtns) b.click();
+  await ui.settle();
+  assert.equal(w.apiCalls.length, 2);
+  assert.equal(w.apiCalls[0], w.apiCalls[1]);
+  assert.match(w.apiCalls[0], /^Project: Project p1$/m);
+  assert.match(w.apiCalls[0], /3 \/ 15/);
+  assert.match(w.apiCalls[0], /read-only whole-project Milestone Dual-Vendor Audit \(GPT-6\.3 Astra \+ Claude Fable 5\.2\)/);
+  assert.match(w.apiCalls[0], /one prioritized consolidation plan/);
+  assert.doesNotMatch(w.apiCalls[0], /def5678|RAW_/);
+  // The copied prompt keeps the absent / inferred / recorded evidence distinction (never implies a review that isn't recorded).
+  const ap = (last_audit, due = false) => ui.app.buildAuditPrompt({ commits: 7, threshold: 15, due, last_audit }, { name: 'Acme' });
+  const absent = ap(null);
+  const inferred = ap({ source: 'commit', sha: 'abc1234', subject: 'RAW_SUBJECT' }, true);
+  const recorded = ap({ source: 'audits.jsonl', sha: 'def5678' });
+  assert.match(absent, /^Review history: no full project review recorded yet — 7 \/ 15 commits so far$/m);
+  assert.doesNotMatch(absent, /since the last/);
+  assert.match(inferred, /^Review history: no recorded full review; the last one is inferred from commit history — 7 \/ 15 commits since then \(due now\)$/m);
+  assert.doesNotMatch(inferred, /recorded full project review|RAW_|abc1234/);
+  assert.match(recorded, /^Review history: 7 \/ 15 commits since the last recorded full project review$/m);
+  assert.equal(new Set([absent, inferred, recorded]).size, 3, 'the three evidence states never collapse into one sentence');
+  assert.match(ap({ source: 'log' }), /since the last recorded full project review/, 'legacy log source counts as recorded');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.6 Brick 2] Cycles: North Star banner tops the cycle card; aligned review metrics (zero reviewed, post-approval failures, refusals) + legacy fallback; inspector + launcher framing', async () => {
+  const reviews = {
+    // Zero reviewed runs: every run stopped before review.
+    weekly: [reviewBucket({ totalRuns: 2, failCount: 2, reviewedCount: 0, approvedTry1: 0, firstTryPassRate: null, caughtByReviewer: 0, stoppedBeforeReview: 2 })],
+    // 4 reviewed: 1 approved on try 1, 1 post-approval PR failure, 1 policy refusal, 1 sent back → Caught by Reviewer = 1.
+    monthly: [reviewBucket({ label: 'Last 4 Weeks (28d)', windowDays: 28, totalRuns: 4, passCount: 1, uniqueBranchesPassed: 1, failCount: 3, attempt1PassRate: 25,
+      reviewedCount: 4, approvedTry1: 1, firstTryPassRate: 25, caughtByReviewer: 1, stoppedBeforeReview: 0 })],
+    // Legacy server payload: no Kaizen-aligned fields.
+    allTime: reviewBucket({ label: 'All time', totalRuns: 3, passCount: 1, failCount: 2, attempt1PassRate: 33 }),
+    byCycle: {},
+  };
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { reviews, project: { hasBuilderBrief: false, builderBriefBranch: null, builderBriefTitle: null } })) });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+
+  // Inspector heading + the board's resting launcher bar.
+  const h4 = ui.$('insp').find((n) => n.classList.contains('insp-h4'));
+  assert.equal(h4.children.map((c) => c.textContent).join('|'), 'WHERE THIS PROJECT STANDS|from STATUS.md');
+  assert.ok(h4.children[1].classList.contains('src-tag'));
+  assert.doesNotMatch(ui.$('insp').textContent, /PROJECT SNAPSHOT/);
+  const bar = canvas.find((n) => n.dataset.launcher === 'collapsed');
+  assert.match(bar.textContent, /^Run Approved Brief from Antigravity· Waiting for brief from Antigravity/);
+  assert.doesNotMatch(canvas.textContent, /Manual Launch Engine/);
+  canvas.find((n) => n.id === 'launcher-toggle').click();
+  const panel = canvas.find((n) => n.dataset.launcher === 'expanded');
+  assert.equal(panel.find((n) => n.tagName === 'STRONG').textContent, 'Run Approved Brief from Antigravity');
+  assert.match(panel.find((n) => n.dataset.nextrun === 'single').textContent, /^Waiting for brief from AntigravityApprove a brief with your Architect in Antigravity, then run it here\.$/);
+
+  app.goTab('cycles');
+  const ids = canvas.findAll((n) => n.id === 'cy-northstar' || n.id === 'cy-title').map((n) => n.id);
+  assert.deepEqual(ids, ['cy-northstar', 'cy-title'], 'North Star sits above the cycle title');
+  const ns = canvas.find((n) => n.id === 'cy-northstar');
+  const banner = ns.parent;
+  assert.ok(banner.classList.contains('nsbanner'));
+  assert.equal(banner.parent.children[0], banner, 'the banner is the first thing in the cycle card');
+  assert.ok(banner.parent.classList.contains('panel'));
+  assert.equal(banner.children[0].textContent, 'NORTH STAR');
+  assert.equal(ns.tagName, 'TEXTAREA');
+  assert.deepEqual([ns.getAttribute('rows'), ns.getAttribute('maxlength'), ns.getAttribute('aria-label'), ns.className], ['2', '300', 'North Star', 'field nsarea']);
+  const css = renderStudioHtml().match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.match(css, /\.nsbanner textarea\.field\.nsarea \{ display: block; width: 100%;/);
+  assert.match(css, /\.nsbanner \{[^}]*padding: 0 0 12px;/, 'no side padding: the textarea spans the full panel width');
+
+  const metrics = () => canvas.findAll((n) => n.classList.contains('metric')).map((m) => [m.children[0].textContent, m.children[1].textContent, m.children[2]?.textContent ?? '', m.className]);
+  assert.deepEqual(metrics(), [
+    ['Approved Runs', '0', '0 branches passed', 'metric ok'],
+    ['First-Try Pass %', '—', 'No reviewed runs', 'metric info'],
+    ['Caught by Reviewer', '0', '2 stopped before review', 'metric info'],
+  ]);
+  canvas.find((n) => n.dataset['review-mode'] === 'monthly').click();
+  assert.deepEqual(metrics(), [
+    ['Approved Runs', '1', '1 branch passed', 'metric ok'],
+    ['First-Try Pass %', '25%', '1 / 4 reviewed', 'metric info'],
+    ['Caught by Reviewer', '1', 'Sent back by Reviewer', 'metric warn'],
+  ], 'post-approval failures and refusals are never counted as caught');
+  canvas.find((n) => n.dataset['review-mode'] === 'all').click();
+  assert.deepEqual(metrics().map((m) => m.slice(0, 2)), [['Runs passed', '1'], ['Passed on try 1', '33%'], ['Stopped Runs', '2']], 'legacy payloads keep honest legacy labels');
+  assert.doesNotMatch(canvas.textContent, /Caught by Reviewer/);
   assert.deepEqual(ui.errors, []);
 });
