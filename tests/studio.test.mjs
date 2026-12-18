@@ -281,7 +281,7 @@ class FakeEl extends FakeNode {
 }
 
 const APP_SCRIPT = renderStudioHtml().match(/<script type="module">([\s\S]*?)<\/script>/)[1];
-const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'ptitle', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath', 'browsebtn', 'addbtn'];
+const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'plogo', 'ptitle', 'guidebtn', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath', 'browsebtn', 'addbtn'];
 const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 
 // Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
@@ -337,7 +337,9 @@ async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false
   const $ = (id) => rootEl.find((n) => n.id === id);
   const stopTimers = () => { for (const t of liveTimers) clearTimeout(t); liveTimers.clear(); };
   return { app: sandbox.app, root: rootEl, canvas: $('canvas'), toastEl: $('toast'), $, settle, confirms, errors, sandbox, store, stopTimers,
-    setDev: (on) => { rootEl.dataset.dev = on ? 'true' : 'false'; } };
+    setDev: (on) => { rootEl.dataset.dev = on ? 'true' : 'false'; },
+    // Switches Founder / Developer View the way the founder does: a real click on #devbtn (re-renders + tab reconciliation).
+    useDev: (on) => { if ((rootEl.dataset.dev === 'true') !== Boolean(on)) $('devbtn').click(); } };
 }
 
 // fetch → the real Studio server (in-memory or loopback), so the page script is exercised end to end.
@@ -1670,7 +1672,8 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   const founder = () => canvas.visibleText(false);
   const developer = () => canvas.visibleText(true);
 
-  // Every tab renders real server data without a single page error.
+  // Every tab renders real server data without a single page error (Developer View: the Queue tab is Developer-only).
+  ui.useDev(true);
   const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates', guide: 'Mission Studio Guide' };
   for (const tab of UI_TABS) {
     app.goTab(tab);
@@ -1729,7 +1732,8 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   // History shows it all (superseded, paused, dismissed); Restore brings back exactly the dismissed run.
   canvas.byText('button', 'History & Archive (3)').click();
   assert.equal(cardsIn(canvas).length, 3);
-  assert.match(founder(), /Older attempt/);
+  // The superseded FAIL on feat/x was fixed by the newer PASS on the same branch: server-proven red → green (✓ Resolved).
+  assert.match(founder(), /✓ Resolved/);
   assert.match(founder(), /Newer run exists on this branch/);
   assert.doesNotMatch(founder(), /Superseded|Replaced by a newer run/, 'one calm label, never a double badge');
   assert.match(founder(), /Hidden/);
@@ -1764,6 +1768,7 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
   assert.equal(canvas.findAll((n) => n.classList.contains('metric')).length, 3);
 
   // Job-finish toast: plain English in Founder View; raw log lines exist only while Developer View is on.
+  ui.useDev(false);
   const finished = { jobId: 'j1', mode: 'single', branch: 'feat/t', dryRun: false, pr: true, status: 'failed', stage: 'failed', exitCode: 1, startedAt: hoursAgo(0), finishedAt: hoursAgo(0), cancelled: false, stopping: false, forcedKill: false, cleanupWarning: null, planVerdict: null, planSaved: false, prUrl: null, logTail: ['REVIEW  codex', 'reviewer FAIL: RAW_TOAST_TRACE'] };
   jobReply = finished;
   app.S.job = { ...finished, status: 'running', stage: 'review' };
@@ -1930,6 +1935,8 @@ test('studio UI (real script): upgrade buttons confirm with the 5-file list befo
   assert.ok(upgrades().every((c) => !('force' in c.body)));
 
   // A12-5: the branch box follows the brief until the user types; the badge follows the EFFECTIVE branch live.
+  // (The Launch Engine is a Developer View panel.)
+  ui.useDev(true);
   app.goTab('board');
   const branchInput = () => canvas.find((n) => n.tagName === 'INPUT' && n.getAttribute('aria-label') === 'Gear 1 branch name');
   const planText = () => canvas.find((n) => n.id === 'planbox').visibleText(false);
@@ -2259,7 +2266,8 @@ test('studio UI (real script): when the active project disappears, its canvas an
     'POST /api/projects/a/plan-review': jsonRes(202, { ok: true, job: null }),
     'POST /api/projects/b/plan-review': jsonRes(202, { ok: true, job: null }),
   });
-  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'a' } });
+  // Developer View: the Launch Engine (Check Plan First) is a Developer View panel.
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'a' }, dev: true });
   const { app, canvas } = ui;
   const buttons = (el) => el.findAll((n) => n.tagName === 'BUTTON' || n.tagName === 'A');
   assert.equal(ui.$('ptitle').textContent, 'Project a');
@@ -2471,8 +2479,9 @@ test('studio UI v2.4.0 markup: Kaizen tab, pinned grid tracks (A12-1), upgrade b
   const links = html.match(/<link\b[^>]*>/gi) ?? [];
   assert.equal(links.length, 1, 'only the inline SVG favicon <link> is present');
   assert.match(links[0], /^<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,[^"]+">$/);
-  assert.doesNotMatch(decodeURIComponent(links[0]), /url\((?!#p0_)|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'favicon has no external URLs');
-  assert.doesNotMatch(html.replace(links[0], ''), /url\((?!#p0_)|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'no external URLs anywhere in the page');
+  // The only url(#…) references are the Mission Studio emblem's own local gradients (ms_*).
+  assert.doesNotMatch(decodeURIComponent(links[0]), /url\((?!#ms_)|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'favicon has no external URLs');
+  assert.doesNotMatch(html.replace(links[0], ''), /url\((?!#ms_)|@import|https?:\/\/(?!www\.w3\.org\/2000\/svg)/, 'no external URLs anywhere in the page');
 });
 
 // A `git` on PATH (plus gh / claude probes) that takes ~350 ms per call, then behaves like the real thing.
@@ -2753,7 +2762,8 @@ test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashe
   assert.equal(st.reviews.weekly[0].verifiedMerges, 1);
   assert.equal(st.reviews.weekly[0].uniqueBranchesPassed, 3);
 
-  const ui = await bootUi(fetchVia(call));
+  // Developer View board (Active / History & Archive switcher); the Founder board is covered by the v2.7 tests.
+  const ui = await bootUi(fetchVia(call), { dev: true });
   const { app, canvas } = ui;
   await until(() => app.S.state, 'state');
   const founder = () => canvas.visibleText(false);
@@ -2778,7 +2788,9 @@ test('studio v2.5 (real git): merged / pruned branches leave the Board; a stashe
   assert.ok(cards.every((c) => !c.textContent.includes('Shipped')));
   assert.equal(statusOf(cardOf('Local pass then deleted')), 'Branch no longer local', 'a PASS with no PR link is never called shipped');
   assert.doesNotMatch(cardOf('Local pass then deleted').textContent, /Merged into/, 'absence alone never claims a merge');
-  assert.equal(statusOf(cardOf('Pruned failure')), 'Branch no longer local');
+  // A failure whose branch is gone is server-proven resolved (board.resolved): a calm green pill, never a failure badge.
+  assert.equal(statusOf(cardOf('Pruned failure')), '✓ Resolved');
+  assert.ok(cardOf('Pruned failure').find((n) => n.classList.contains('status')).classList.contains('ok'));
   assert.equal(cards.reduce((n, c) => n + c.findAll((x) => x.classList.contains('badge') && x.classList.contains('warn')).length, 0), 0, 'zero warn badges in History');
   assert.equal(cards.filter((c) => c.classList.contains('warn')).length, 0, 'zero warn cards in History');
   assert.ok(cards.every((c) => !c.textContent.includes('Needs Your Eye')));
@@ -2828,7 +2840,7 @@ test('studio v2.5 (real git): a closed prior brief shows "Merged / Archived"; a 
   assert.deepEqual(st.crew, { builderSlug: 'fable', builderLabel: 'Claude Fable 5.2', builderSource: 'brief', reviewerSlug: 'review-model-y', reviewerLabel: 'review-model-y', reviewerSource: 'env' });
   assert.deepEqual(st.doctor.env, { model_build: 'build-model-x', model_review: 'review-model-y' }, 'doctor env is untouched');
 
-  const ui = await bootUi(fetchVia(call));
+  const ui = await bootUi(fetchVia(call), { dev: true }); // the plan box lives in the Developer View Launch Engine
   const { app, canvas } = ui;
   await until(() => app.S.state, 'state');
   const planText = () => canvas.find((n) => n.id === 'planbox').visibleText(false);
@@ -2901,7 +2913,7 @@ test('studio v2.5 (real git): a checked-out merged feature branch that shares it
   const st = (await call('GET', `/api/projects/${projectId(repo)}/state`)).json;
   assert.equal(st.git.branch, 'feat/example', 'exact branch name, never heads/feat/example');
   assert.ok(st.git.mergedBranches.includes('feat/example'));
-  const ui = await bootUi(fetchVia(call));
+  const ui = await bootUi(fetchVia(call), { dev: true });
   await until(() => ui.app.S.state, 'state');
   assert.ok(ui.canvas.byText('button', 'Active (1)'), 'the checked-out branch stays Active even though it is merged');
   assert.deepEqual(ui.errors, []);
@@ -2934,7 +2946,7 @@ test('studio v2.5 (real git): Sync keeps an unresolved stashed branch at base HE
   assert.ok(fs.existsSync(path.join(repo, '.handoff', 'builder.md')), 'the unresolved brief is not archived');
   const st = (await call('GET', `/api/projects/${id}/state`)).json;
   assert.equal(st.project.briefClosedReason, null);
-  const ui = await bootUi(fetchVia(call));
+  const ui = await bootUi(fetchVia(call), { dev: true });
   await until(() => ui.app.S.state, 'state');
   assert.ok(ui.canvas.byText('button', 'Active (1)'), ui.canvas.visibleText(false));
   assert.match(ui.canvas.visibleText(false), /Stashed failure/);
@@ -3863,7 +3875,7 @@ test('[S1] an unresolved branch beyond receipt #50 stays Active on the Board and
   const list = (await call('GET', '/api/projects')).json.projects.find((p) => p.id === id);
   assert.deepEqual([list.activeCount, list.needsEyeCount, list.readyCount, list.openPrCount, list.runningJobId, list.runningMode], [1, 1, 0, 0, null, null]);
 
-  const ui = await bootUi(fetchVia(call));
+  const ui = await bootUi(fetchVia(call), { dev: true });
   await until(() => ui.app.S.state, 'state');
   assert.ok(ui.canvas.byText('button', 'Active (1)'), ui.canvas.visibleText(false));
   assert.match(ui.canvas.visibleText(false), /Old failure/);
@@ -4038,8 +4050,8 @@ test('[S1-06] crewByGear: Gear 1 reads builder.md; Gears 2/3 resolve ONLY the se
   assert.deepEqual({ ...st.queue.lastDigestMeta }, { finishedAt: '2026-12-13T23:42:00.000Z', queueId: 'q-77', mode: 'queue', remainingUnqueued: 3 });
   assert.equal(parseDigestMeta('- **Mode:** linked mission (`feat/m`)\n').mode, 'mission');
 
-  // Inspector shows the crew of the SELECTED gear.
-  const ui = await bootUi(fetchVia(call));
+  // Inspector shows the crew of the SELECTED gear (gears live in the Developer View Launch Engine).
+  const ui = await bootUi(fetchVia(call), { dev: true });
   await until(() => ui.app.S.state, 'state');
   assert.match(ui.$('insp').visibleText(false), /Claude Code · Claude Fable 5\.2 · brief/);
   ui.canvas.find((n) => n.tagName === 'BUTTON' && n.classList.contains('gear') && n.textContent.startsWith('Gear 2')).click();
@@ -4176,9 +4188,9 @@ if (args[0] !== 'pr') {
     assert.match(ui.canvas.visibleText(false), /PR #2 Open · Not the Reviewed Code/);
     assert.doesNotMatch(ui.canvas.visibleText(false), /Ready to Merge|Ready for Decision/);
     const links = ui.canvas.findAll((n) => n.tagName === 'A' && /pull\//.test(n.getAttribute('href') ?? ''));
-    // The PR pill and the "Open PR ↗" button both point at the reconciled PR.
+    // The PR pill and the "Open PR on GitHub ↗" button both point at the reconciled PR.
     assert.deepEqual([...new Set(links.map((n) => n.getAttribute('href')))], ['https://github.com/example/repo/pull/2'], 'links the reconciled PR, never the stale receipt link');
-    assert.deepEqual(links.map((n) => n.textContent), ['PR #2', 'Open PR ↗']);
+    assert.deepEqual(links.map((n) => n.textContent), ['PR #2', 'Open PR on GitHub ↗']);
     await until(() => !ui.app.S.state.doctor.checks.find((c) => c.id === 'gh').pending, 'background gh doctor check');
 
     // A new PR appears; the founder presses the real Refresh button and does nothing else.
@@ -4274,10 +4286,10 @@ test('[S1] briefs too large for Studio to verify are never launched unbound or s
   assert.match(queue.json.error, /too large .* to verify its models/);
   assert.equal(buildLaunchArgv(repo, { mode: 'queue', modelBuild: 'opus', modelReview: 'gpt-6.3-astra' }).error, undefined, 'both models named: nothing is guessed');
 
-  const ui = await bootUi(fetchVia(call));
+  const ui = await bootUi(fetchVia(call), { dev: true }); // Run buttons live in the Developer View Launch Engine
   await until(() => ui.app.S.state, 'state');
   assert.equal(ui.$('runbtn').disabled, true, 'Gear 1 run disabled');
-  assert.match(ui.canvas.visibleText(false), /too large for Studio to verify/);
+  assert.match(ui.canvas.visibleText(true), /too large for Studio to verify/);
   ui.canvas.find((n) => n.tagName === 'BUTTON' && n.classList.contains('gear') && n.textContent.startsWith('Gear 2')).click();
   assert.equal(ui.$('runbtn').disabled, true, 'Gear 2 run disabled');
   assert.match(ui.$('insp').visibleText(false), /Unknown \(brief too large to verify\)/);
@@ -4354,13 +4366,19 @@ test('[S1] Brick A Round-2 closes: QUEUE_BRIEF_CHANGED never merges, mismatched 
 test('[Brick B] markup: inline SVG brand emblem, readable native controls in Day + Dark, WCAG tokens, button nav, #ptitle kept at narrow widths', () => {
   const html = renderStudioHtml();
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
-  // Brand: official inline Tri-Lab Zero Ribbon vector inside the 24×24 badge + inline SVG favicon (zero external images).
+  // Brand: Mission Studio's OWN geometric cockpit-compass emblem inside the 24×24 badge + inline SVG favicon (zero
+  // external images) — distinct from Project 000's Tri-Lab Zero Ribbon.
   const markHtml = html.match(/<span class="mark"[\s\S]*?<\/span>/)[0];
-  assert.match(markHtml, /<span class="mark" aria-hidden="true"><svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 100 100"[^>]*>[\s\S]*id="p0_go"[\s\S]*id="p0_gm"[\s\S]*id="p0_cl"[\s\S]*id="p0_as"[\s\S]*id="p0_cp"[\s\S]*<\/svg><\/span>/);
-  assert.doesNotMatch(markHtml, /https?:\/\/(?!www\.w3\.org\/2000\/svg)|url\((?!#p0_)|href/i, 'brand mark has no external reference');
+  assert.match(markHtml, /<span class="mark" aria-hidden="true"><svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 100 100"[^>]*>[\s\S]*id="ms_ring"[\s\S]*id="ms_needle"[\s\S]*<circle[\s\S]*<\/svg><\/span>/);
+  assert.doesNotMatch(markHtml, /p0_|https?:\/\/(?!www\.w3\.org\/2000\/svg)|url\((?!#ms_)|href/i, 'brand mark: own emblem, no external reference');
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+  assert.doesNotMatch(decodeURIComponent(html.match(/<link rel="icon"[^>]*>/)[0]), /p0_/, 'the favicon is the Mission Studio emblem too');
   assert.match(css, /\.brand \.mark \{ width: 24px; height: 24px;/);
+  // Images: no static <img>/<image>/xlink in the markup; the ONLY image the script ever creates is the local, same-origin
+  // repo logo route (/api/projects/<encodeURIComponent(id)>/logo) on an <img class="repo-logo">.
   assert.doesNotMatch(html, /<img|xlink:href|<image/i);
+  assert.deepEqual(APP_SCRIPT.match(/h\('img'[^\n]*/g), ["h('img', { class: 'repo-logo', src: '/api/projects/' + encodeURIComponent(p.id) + '/logo', alt: '', 'aria-hidden': 'true', decoding: 'async' });"]);
+  assert.doesNotMatch(APP_SCRIPT, /createElement\('img'\)|\.src\s*=/, 'no other image source is ever assigned');
   assert.match(html, /book: \['M4 19\.5A2\.5/, 'Encyclopedia book emblem');
   // Native controls inherit the theme text color, and the browser is told which scheme is active.
   assert.match(css, /button, a\.btn, input, select, textarea \{ font: inherit; color: var\(--text\); \}/);
@@ -4382,9 +4400,12 @@ test('[Brick B] markup: inline SVG brand emblem, readable native controls in Day
   const narrow = css.split('@media (max-width: 760px)')[1];
   assert.doesNotMatch(narrow, /\.top \.title[^{}]*\{\s*display: none/);
   assert.match(narrow, /\.top \.brand \.sub, \.top \.brand \.bname, #toggle-rail, #osupd \{ display: none; \}/);
-  assert.match(css, /\.top \.title #ptitle \{ overflow: hidden; text-overflow: ellipsis;/);
+  assert.match(css, /\.top \.title #ptitle \{ margin: 0; overflow: hidden; text-overflow: ellipsis;/);
   // Every nav item is a keyboard-reachable native button (inside an <li>), with a visible focus ring.
-  for (const t of ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide']) assert.match(html, new RegExp(`<li><button type="button" class="tab" data-tab="${t}">`), t);
+  // Queue and the sidebar Guide entry are Developer View only (Founder View reaches the Guide through the top-bar #guidebtn).
+  for (const t of ['board', 'cycles', 'workbooks', 'kaizen', 'setup']) assert.match(html, new RegExp(`<li><button type="button" class="tab" data-tab="${t}">`), t);
+  for (const t of ['queue', 'guide']) assert.match(html, new RegExp(`<li><button type="button" class="tab dev-only" data-tab="${t}">`), t);
+  assert.match(html, /<button id="guidebtn" type="button" class="pill" aria-label="Open Mission Studio Guide" title="Mission Studio Guide">\?<\/button>/);
   assert.doesNotMatch(html, /<li class="(tab|pitem)"/);
   assert.match(css, /button:focus-visible[^{]*\{\s*outline: 2px solid var\(--accent\)/);
   assert.match(css, /\.plist li:hover \.rm, \.plist \.rm:focus-visible \{ opacity: 1; \}/);
@@ -4441,6 +4462,7 @@ test('[Brick B] rail: button items with aria-current, open-decision badge (never
   help.click();
   assert.equal(ui.app.S.tab, 'guide');
   assert.ok(ui.canvas.find((n) => n.id === 'guide-board'));
+  ui.useDev(true); // the Queue tab is Developer View only
   for (const [tab, section] of [['cycles', 'cycles'], ['queue', 'launch'], ['kaizen', 'cycles']]) {
     ui.app.goTab(tab);
     if (tab === 'kaizen') continue; // Kaizen's "?" sits in its header, shown once the report loads
@@ -4471,7 +4493,7 @@ test('[Brick B] board: decisions above a collapsible Launch Engine, live PR pill
     github: { status: 'ok' }, runs: [...active, ...history],
   });
   const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
-  const ui = await bootUi(fx.impl);
+  const ui = await bootUi(fx.impl, { dev: true }); // Developer View board: Active / History switcher + Launch Engine
   const { app, canvas } = ui;
   const founder = () => canvas.visibleText(false);
   const metricOf = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label))?.textContent;
@@ -4498,7 +4520,9 @@ test('[Brick B] board: decisions above a collapsible Launch Engine, live PR pill
   assert.equal(canvas.findAll((n) => n.classList.contains('gear')).length, 0);
   canvas.find((n) => n.id === 'launcher-toggle').click();
   assert.equal(canvas.findAll((n) => n.classList.contains('gear')).length, 3);
-  assert.match(founder(), /Antigravity runs this automatically after GO — use this panel to launch or stop briefs manually\./);
+  // The Launch Engine is a Developer View panel: its copy is read with Developer View visibility.
+  assert.match(canvas.visibleText(true), /Antigravity runs this automatically after GO — use this panel to launch or stop briefs manually\./);
+  assert.doesNotMatch(founder(), /Antigravity runs this automatically after GO/, 'hidden in Founder View');
   const branch = canvas.find((n) => n.getAttribute('aria-label') === 'Gear 1 branch name');
   assert.deepEqual([branch.value, branch.getAttribute('placeholder')], ['', 'feat/my-next-task'], 'a closed brief never pre-fills its dead branch');
   assert.equal(canvas.find((n) => n.id === 'runbtn').disabled, true);
@@ -4534,7 +4558,7 @@ test('[Brick B] launch settings are isolated per project; Gear 1 and Gear 3 keep
     'POST /api/projects/p1/job/cancel': () => jsonRes(200, { job: { ...job, cancelled: true } }),
     'GET /api/projects/p1/job': () => jsonRes(200, { job: { ...job, status: 'done', stage: 'done', exitCode: 0 } }),
   });
-  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' }, dev: true }); // Launch Engine: Developer View
   const { app, canvas } = ui;
   await until(() => app.S.state, 'state');
   // p1: Open PR on PASS + Dry Run + model overrides + Gear 3 with its own mission branch.
@@ -4572,6 +4596,7 @@ test('[Brick B] launch settings are isolated per project; Gear 1 and Gear 3 keep
   // A refused launch: plain English for the founder, the raw server text only in Developer View.
   launchReply = jsonRes(409, { error: 'RAW_SERVER_TEXT: a job is already running (pid 123)' });
   app.S.job = null;
+  ui.setDev(false);
   await app.doLaunch();
   assert.match(ui.toastEl.textContent, /Could not launch.*already in progress/);
   assert.doesNotMatch(ui.toastEl.textContent, /RAW_SERVER_TEXT/);
@@ -4603,7 +4628,7 @@ test('[Brick B] queue: one Queue Now strip, a disabled Review button at 0 waitin
   const queue = { pending: [], doneCount: 3, failedCount: 1, lastDigest: digest, lastDigestMeta: { finishedAt: '2026-12-01T09:30:00.000Z' }, warnings: [] };
   let st = stubState('p1', { queue });
   const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
-  const ui = await bootUi(fx.impl);
+  const ui = await bootUi(fx.impl, { dev: true }); // the Queue tab is Developer View only
   const { app, canvas } = ui;
   app.goTab('queue');
   const founder = () => canvas.visibleText(false);
@@ -4868,7 +4893,8 @@ test('[Brick B r2] board: an updated PR card drops the stale failure text; Hide 
       board: { mode: 'active', status: 'pr_open', kind: 'pr', pr: { number: 60, url: 'https://github.com/acme/app/pull/60', state: 'OPEN' } } },
   ];
   const stOf = () => stubState('p1', { activeRuns: active, historyRuns: [], boardSummary: { activeCount: 2, needsEyeCount: 0, readyCount: 0, openPrCount: 2, historyCount: 0 }, github: { status: 'ok' }, runs: active });
-  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stOf()) }).impl);
+  // Developer View board (Active / History & Archive switcher with Hide / Restore).
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stOf()) }).impl, { dev: true });
   const { canvas } = ui;
   const card = (t) => cardsIn(canvas).find((c) => c.textContent.includes(t));
   assert.doesNotMatch(card('Fixed by hand').visibleText(false), /Nothing was merged|Reviewer found problems/);
@@ -4925,7 +4951,8 @@ test('[Brick B r2] rail: a launched job stays visible after switching projects, 
 
 test('[Brick B r2] launcher reconciles with the brief: fresh work re-opens a hand-collapsed bar; closure drops a typed branch; Review Queue Settings shows the queue crew', async () => {
   let st = stubState('p1', { project: { hasBuilderBrief: false, builderBriefBranch: null, builderBriefTitle: null } });
-  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl);
+  // The Launch Engine is a Developer View panel.
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl, { dev: true });
   const { app, canvas } = ui;
   const bar = () => canvas.find((n) => n.dataset.launcher === 'collapsed');
   const toggle = () => canvas.find((n) => n.id === 'launcher-toggle').click();
@@ -5076,7 +5103,7 @@ test('[Brick B r2] cycles: Retry merges only my edits onto the latest copy; an u
 const queueOf = (pending, extra = {}) => ({ pending, doneCount: 0, failedCount: 0, lastDigest: null, warnings: [], maxItems: 5, ...extra });
 const qBrief = (i, over = {}) => ({ file: `0${i}-step.md`, title: `Step ${i}`, branch: `feat/step-${i}`, eligible: true, previewed: true, ...over });
 
-test('[Brick 1] Mission Board metrics are native buttons: Open PRs / Needs Your Eye scroll to the exact Active target; Queued Next opens the Queue tab', async () => {
+test('[Brick 1] Developer View Mission Board metrics are native buttons: Open PRs / Needs Your Eye scroll to the exact Active target; Queued Next opens the Queue tab', async () => {
   const scrolled = [];
   FakeEl.prototype.scrollIntoView = function () { scrolled.push(this); };
   try {
@@ -5089,7 +5116,8 @@ test('[Brick 1] Mission Board metrics are native buttons: Open PRs / Needs Your 
     const history = [{ timestamp: hoursAgo(40), branch: 'feat/gone', verdict: 'PASS', title: 'Gone', board: { mode: 'closed', closedReason: 'closed_local', verifiedMerge: false } }];
     const st = stubState('p1', { activeRuns: active, historyRuns: history, runs: [...active, ...history], github: { status: 'ok' },
       boardSummary: { activeCount: 3, needsEyeCount: 2, readyCount: 0, openPrCount: 1, historyCount: 1 }, queue: queueOf([qBrief(1)]) });
-    const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl);
+    // Developer View keeps the clickable metrics (Founder View shows calm read-only counters — see the v2.7 tests).
+    const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl, { dev: true });
     const { app, canvas } = ui;
     const metricBtn = (label) => canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label));
     for (const label of ['Open PRs / Ready', 'Needs Your Eye', 'Queued Next']) {
@@ -5120,7 +5148,7 @@ test('[Brick 1] Mission Board metrics are native buttons: Open PRs / Needs Your 
     assert.deepEqual(ui.errors, []);
 
     // Keyboard: each metric is reachable by Tab (no tabindex=-1, not disabled) and Enter / Space activate it.
-    const kb = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl, { storage: { 'p000-tab': 'board' } });
+    const kb = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl, { storage: { 'p000-tab': 'board' }, dev: true });
     const kbBtn = (label) => kb.canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label));
     for (const label of ['Open PRs / Ready', 'Needs Your Eye', 'Queued Next']) {
       assert.notEqual(kbBtn(label).getAttribute('tabindex'), '-1', label + ' stays in the Tab order');
@@ -5159,7 +5187,7 @@ test('[Brick 1] Mission Board metrics are native buttons: Open PRs / Needs Your 
 
     // Empty board: both Board metrics fall back to the Active / History switcher.
     const empty = stubState('p2', { activeRuns: [], historyRuns: [], runs: [], github: { status: 'ok' }, boardSummary: { activeCount: 0, needsEyeCount: 0, readyCount: 0, openPrCount: 0, historyCount: 0 } });
-    const ui2 = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p2')), 'GET /api/projects/p2/state': () => jsonRes(200, empty) }).impl, { storage: { 'p000-tab': 'board' } });
+    const ui2 = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p2')), 'GET /api/projects/p2/state': () => jsonRes(200, empty) }).impl, { storage: { 'p000-tab': 'board' }, dev: true });
     const m2 = (label) => ui2.canvas.find((n) => n.classList.contains('metric') && n.textContent.startsWith(label));
     m2('Needs Your Eye').click();
     assert.ok(scrolled.at(-1).classList.contains('seg'));
@@ -5179,7 +5207,7 @@ test('[Brick 1] Launch Engine: empty Gears 2–3 are blocked in render, updateJo
   let st = stubState('p1', { queue: queueOf([]) });
   const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st),
     'POST /api/projects/p1/launch': () => jsonRes(200, { job: { jobId: 'j1', mode: 'single', status: 'running', stage: 'sync', startedAt: hoursAgo(0), logTail: [] } }) });
-  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' }, dev: true }); // Launch Engine: Developer View
   const { app, canvas } = ui;
   await until(() => app.S.state, 'state');
   const runBtn = () => canvas.find((n) => n.id === 'runbtn');
@@ -5225,7 +5253,7 @@ test('[Brick 1] Launch Engine: empty Gears 2–3 are blocked in render, updateJo
 test('[Brick 1] Launch Engine preview for Gears 2–3 follows the runner contract: 5-brief cap, refused queue, malformed brief inside vs. beyond the batch', async () => {
   let st = stubState('p1', { queue: queueOf([1, 2, 3, 4, 5, 6, 7].map((i) => qBrief(i))) });
   const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
-  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' }, dev: true }); // Launch Engine: Developer View
   const { app, canvas } = ui;
   await until(() => app.S.state, 'state');
   const preview = () => canvas.find((n) => n.classList.contains('nextrun'));
@@ -5261,7 +5289,7 @@ test('[Brick 1] Launch Engine never advertises a batch the runner rejects: refus
   const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, st),
     'POST /api/projects/p1/launch': () => jsonRes(200, { job: { jobId: 'j1', mode: 'queue', status: 'running', stage: 'sync', startedAt: hoursAgo(0), logTail: [] } }) });
   st = stubState('p1', { queue: queueOf([]) });
-  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' } });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-project': 'p1' }, dev: true }); // Launch Engine: Developer View
   const { app, canvas } = ui;
   await until(() => app.S.state, 'state');
   const preview = () => canvas.find((n) => n.classList.contains('nextrun'));
@@ -5393,7 +5421,9 @@ test('[Brick 1] Run Cards: Ran / Took on receipts, Updated on PR-only cards, no 
   assert.doesNotMatch(card('Hand-made PR'), /\bRan\b/);
   assert.doesNotMatch(card('Stashed work'), /\bRan\b|Took|Updated/);
   assert.match(card('Stashed work'), /Unfinished work from an earlier queue run is still parked in a local Git stash on feat\/stash-only\. Review or resolve the branch in Git to move it to History\./);
-  assert.match(card('Stashed work'), /Copy Fix Prompt for Architect/, 'a parked card hands the Architect a 1-click prompt');
+  // v2.7: the 1-click Architect prompt is a Developer View power tool — Founder View stays calm.
+  assert.doesNotMatch(card('Stashed work'), /Copy Fix Prompt for Architect/, 'Founder View hides the fix-prompt button');
+  assert.match(cardsIn(ui.canvas).find((c) => c.textContent.includes('Stashed work')).visibleText(true), /Copy Fix Prompt for Architect/, 'Developer View: a parked card hands the Architect a 1-click prompt');
   assert.doesNotMatch(card('Stashed work'), /git stash (apply|pop|drop)/, 'no raw Git homework, no Git promises');
   const insp = ui.$('insp').textContent;
   assert.match(insp, /WHERE THIS PROJECT STANDS/);
@@ -5765,7 +5795,7 @@ test('[Brick 3] real server: Kaizen counts post-approval failures and pre-review
   fs.writeFileSync(path.join(repo, '.handoff', 'queue', 'failed', '03-stopped.md'), '# Stopped brief\n');
   assert.equal(g(['stash', 'list']), '', 'no stash exists');
   const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
-  const ui = await bootUi(fetchVia(call));
+  const ui = await bootUi(fetchVia(call), { dev: true }); // the Queue tab is Developer View only
   const { app, canvas } = ui;
   await until(() => app.S.state, 'first state load');
   const metrics = () => Object.fromEntries(canvas.findAll((n) => n.classList.contains('metric')).map((x) => [x.children[0].textContent, x.children[1].textContent]));
@@ -6026,7 +6056,7 @@ test('[v2.6 Brick 2] standalone navbar: Mission Studio brand + active project pi
   const html = renderStudioHtml();
   assert.match(html, /<div class="brand"><span class="mark" aria-hidden="true"><svg[\s\S]*?<\/svg><\/span><span class="bname">Mission Studio<\/span><\/div>/);
   assert.doesNotMatch(html, /<span class="bname">Project 000<\/span>|<span class="sub">· Mission Studio<\/span>/);
-  assert.match(html, /<span id="ptitle" class="projpill">Loading…<\/span><span id="pver" class="badge" hidden><\/span><span id="pbranch" class="badge mono dev-only"><\/span>/);
+  assert.match(html, /<h1 id="ptitle" class="projpill">Loading…<\/h1><span id="pver" class="badge" hidden><\/span><span id="pbranch" class="badge mono dev-only"><\/span>/);
   // PR #65 owns the brand mark CSS, BRAND_SVG and the static <title>: all still present here, never rewritten by this brick.
   assert.match(html, /<title>Project 000 · Mission Studio<\/title>/);
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
@@ -6059,7 +6089,9 @@ test('[v2.6 Brick 2] [S0] Needs Your Eye + Work Parked: Copy Fix Prompt for Arch
   const card = (t) => cardsIn(ui.canvas).find((c) => c.textContent.includes(t));
   for (const t of ['Eye run', 'Stashed work', 'Unsafe link run']) {
     assert.equal(buttonsBy(card(t), 'copy-fix-prompt').length, 1, t + ': one copy button');
-    assert.match(card(t).visibleText(false), /Copy Fix Prompt for Architect/, t + ': visible in Founder View');
+    // v2.7 Calm Cockpit: a Developer View power tool — hidden in Founder View, still one click away in Developer View.
+    assert.doesNotMatch(card(t).visibleText(false), /Copy Fix Prompt for Architect/, t + ': hidden in Founder View');
+    assert.ok(buttonsBy(card(t), 'copy-fix-prompt')[0].classList.contains('dev-only'), t + ': marked dev-only');
     assert.match(card(t).visibleText(true), /Copy Fix Prompt for Architect/, t + ': visible in Developer View');
     assert.equal(buttonsBy(card(t), 'copy-fix-prompt')[0].getAttribute('type'), 'button');
   }
@@ -6405,7 +6437,7 @@ test('[v2.6 Brick 2] Cycles: North Star banner tops the cycle card; aligned revi
   };
   const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')),
     'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { reviews, project: { hasBuilderBrief: false, builderBriefBranch: null, builderBriefTitle: null } })) });
-  const ui = await bootUi(fx.impl);
+  const ui = await bootUi(fx.impl, { dev: true }); // the launcher bar is a Developer View panel
   const { app, canvas } = ui;
 
   // Inspector heading + the board's resting launcher bar.
@@ -6764,4 +6796,334 @@ test('[S1] v2.7 classifyBoardRuns: additive board.resolved on archived failures;
   assert.deepEqual([sh['Old brief reject'].mode, sh['Old brief reject'].resolved, sh['Old brief reject'].resolvedLabel], ['superseded', false, null], 'brief rejection never resolved');
   assert.deepEqual([sh['Old review fail'].mode, sh['Old review fail'].resolved, sh['Old review fail'].resolvedLabel], ['superseded', true, 'Resolved']);
   assert.deepEqual(Object.keys(superseded.boardSummary), ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount']);
+});
+
+// ───────── v2.7 Calm Cockpit (Brick 2): own emblem, per-repo logo, Present · Future · Past board, Founder View guards ─────────
+const cockpitState = (over = {}) => stubState('p1', {
+  github: { status: 'ok' }, git: { branch: 'main', statusOk: true }, activeRuns: [], historyRuns: [], runs: [],
+  boardSummary: { activeCount: 0, needsEyeCount: 0, readyCount: 0, openPrCount: 0, historyCount: 0 }, ...over,
+  project: { statusOk: true, ...(over.project ?? {}) },
+});
+const cockpitUi = (st, opts = {}) => bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, { projects: [st.project] }), 'GET /api/projects/p1/state': () => jsonRes(200, st) }).impl, opts);
+const sectionOf = (el, id) => el.find((n) => n.getAttribute?.('data-board-section') === id);
+
+test('[v2.7 Brick 2] (a) #ptitle holds the project name ALONE; the sibling #plogo shows the local repo logo or a 2-letter monogram', async () => {
+  const html = renderStudioHtml();
+  assert.match(html, /<div class="title"><span id="plogo" class="plogo" aria-hidden="true"><\/span><h1 id="ptitle" class="projpill">Loading…<\/h1>/, '#plogo sits right before the <h1> #ptitle');
+  assert.match(renderStudioHtml().match(/<style>([\s\S]*?)<\/style>/)[1], /\.top \.title #ptitle \{ margin: 0;/, 'the heading keeps the pill look (no default <h1> margin)');
+  // A repo WITH assets/logo.svg: a same-origin <img class="repo-logo"> on the encoded local logo route, nothing else.
+  const withLogo = cockpitState({ project: { id: 'p 1/x', name: 'Acme Rocket', hasLogo: true } });
+  const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, { projects: [withLogo.project] }), [`GET /api/projects/${encodeURIComponent('p 1/x')}/state`]: () => jsonRes(200, withLogo) }).impl);
+  assert.equal(ui.$('ptitle').textContent, 'Acme Rocket', 'no logo text, initials or emoji ever leak into #ptitle');
+  const img = ui.$('plogo').children[0];
+  assert.equal(img.tagName, 'IMG');
+  assert.equal(img.className, 'repo-logo');
+  assert.equal(img.getAttribute('src'), '/api/projects/p%201%2Fx/logo');
+  assert.equal(img.getAttribute('alt'), '');
+  const railImg = ui.$('plist').find((n) => n.tagName === 'IMG');
+  assert.equal(railImg.getAttribute('src'), '/api/projects/p%201%2Fx/logo', 'the rail shows the same local logo');
+  assert.equal(ui.$('plist').find((n) => n.classList.contains('name')).textContent, 'Acme Rocket');
+  // A repo WITHOUT a logo: a calm monogram, never an <img>.
+  const noLogo = cockpitState({ project: { name: 'mission control', hasLogo: false } });
+  const ui2 = await cockpitUi(noLogo);
+  assert.equal(ui2.$('ptitle').textContent, 'mission control');
+  const mono = ui2.$('plogo').children[0];
+  assert.deepEqual([mono.tagName, mono.className, mono.textContent], ['SPAN', 'repo-mono', 'MC']);
+  assert.equal(ui2.$('plist').find((n) => n.tagName === 'IMG'), null);
+  assert.equal(ui2.$('plist').find((n) => n.classList.contains('repo-mono')).textContent, 'MC');
+  // No project at all: #plogo is empty, #ptitle says so plainly.
+  const empty = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, { projects: [] }) }).impl);
+  assert.equal(empty.$('ptitle').textContent, 'No project selected');
+  assert.equal(empty.$('plogo').children.length, 0);
+  assert.deepEqual([...ui.errors, ...ui2.errors, ...empty.errors], []);
+});
+
+test('[v2.7 Brick 2] (b) Founder View never stays on the Developer-only Queue tab: goTab, a stored tab, and switching views all land on the board', async () => {
+  const st = cockpitState();
+  // A stored 'queue' tab restored in Founder View → board.
+  const stored = await cockpitUi(st, { storage: { 'p000-tab': 'queue' } });
+  assert.equal(stored.app.S.tab, 'board');
+  assert.equal(stored.canvas.find((n) => n.tagName === 'H2').textContent, 'Mission Board');
+  // goTab('queue') in Founder View → board (and the board, not the queue, is remembered).
+  stored.app.goTab('queue');
+  assert.equal(stored.app.S.tab, 'board');
+  assert.equal(stored.store.get('p000-tab'), 'board');
+  // Developer View on the Queue tab, then switch to Founder View with the real #devbtn → board, never stranded.
+  const ui = await cockpitUi(st, { dev: true });
+  ui.app.goTab('queue');
+  assert.equal(ui.canvas.find((n) => n.tagName === 'H2').textContent, 'Queue');
+  ui.useDev(false);
+  assert.equal(ui.root.dataset.dev, 'false');
+  assert.equal(ui.app.S.tab, 'board');
+  assert.equal(ui.store.get('p000-tab'), 'board');
+  assert.equal(ui.canvas.find((n) => n.tagName === 'H2').textContent, 'Mission Board');
+  assert.ok(sectionOf(ui.canvas, 'present'), 'the Founder board is rendered at once');
+  // Back to Developer View: the full board (Active / History switcher + Launch Engine) returns on the same tab.
+  ui.useDev(true);
+  assert.equal(ui.app.S.tab, 'board');
+  assert.ok(ui.canvas.byText('button', 'Active (0)'));
+  assert.ok(ui.canvas.find((n) => n.classList.contains('launcher-panel')));
+  // Markup: Queue and the sidebar Guide entry are dev-only; Launch Engine and Copy Fix Prompt are dev-only too.
+  const html = renderStudioHtml();
+  assert.match(html, /class="tab dev-only" data-tab="queue"/);
+  assert.match(html, /class="tab dev-only" data-tab="guide"/);
+  assert.match(APP_SCRIPT, /class: 'panel launcher-panel collapsed dev-only'/);
+  assert.match(APP_SCRIPT, /class: 'panel launcher-panel dev-only'/);
+  assert.match(APP_SCRIPT, /class: 'btn dev-only', 'data-action': 'copy-fix-prompt'/);
+  assert.deepEqual([...stored.errors, ...ui.errors], []);
+});
+
+test('[v2.7 Brick 2] (c) the top-bar ? button (#guidebtn) opens the Guide in Founder View', async () => {
+  const ui = await cockpitUi(cockpitState());
+  assert.equal(ui.app.S.tab, 'board');
+  ui.$('guidebtn').click();
+  assert.equal(ui.app.S.tab, 'guide');
+  assert.equal(ui.canvas.find((n) => n.tagName === 'H2').textContent, 'Mission Studio Guide');
+  assert.equal(ui.canvas.findAll((n) => n.classList.contains('guide-card')).length, 6);
+  assert.match(renderStudioHtml(), /<button id="guidebtn" type="button" class="pill" aria-label="Open Mission Studio Guide"/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.7 Brick 2] (d) Past: a server-resolved history item wears a green "✓ Resolved" pill (with its PR label), never a failure badge', async () => {
+  const history = [
+    { timestamp: hoursAgo(30), branch: 'feat/fixed', verdict: 'NEEDS_HUMAN', title: 'Fixed later', issue: 'reviewer FAIL: RAW',
+      board: { mode: 'closed', status: 'merged', closedReason: 'merged', verifiedMerge: true, resolved: true, resolvedLabel: 'Resolved · PR #12' } },
+    { timestamp: hoursAgo(40), branch: 'feat/old', verdict: 'NEEDS_HUMAN', title: 'Old attempt fixed', issue: 'reviewer FAIL: RAW',
+      board: { mode: 'superseded', status: 'superseded', resolved: true, resolvedLabel: null } },
+    { timestamp: hoursAgo(50), branch: 'feat/shipped', verdict: 'PASS', title: 'Shipped one', learning: { what: 'W', how: 'H', why: 'Y', watch: 'X' },
+      board: { mode: 'closed', status: 'merged', closedReason: 'merged', verifiedMerge: true, resolved: false, resolvedLabel: null } },
+  ];
+  const st = cockpitState({ historyRuns: history, runs: history, boardSummary: { activeCount: 0, needsEyeCount: 0, readyCount: 0, openPrCount: 0, historyCount: 3 } });
+  const ui = await cockpitUi(st);
+  const past = sectionOf(ui.canvas, 'past');
+  assert.ok(past, 'a Past section');
+  const box = past.find((n) => n.tagName === 'DETAILS');
+  assert.ok(box && box.classList.contains('pastbox'), 'Past is collapsible');
+  assert.match(box.find((n) => n.tagName === 'SUMMARY').textContent, /Recently shipped & archived \(3\)/);
+  const status = (t) => cardsIn(past).find((c) => c.textContent.includes(t)).find((n) => n.classList.contains('status'));
+  assert.equal(status('Fixed later').textContent, '✓ Resolved · PR #12');
+  assert.equal(status('Old attempt fixed').textContent, '✓ Resolved', 'falls back to "Resolved"');
+  for (const t of ['Fixed later', 'Old attempt fixed']) {
+    const s = status(t);
+    assert.ok(s.classList.contains('ok') && s.classList.contains('resolved'), t + ': green resolved pill');
+    assert.equal(s.getAttribute('data-resolved'), 'true');
+    assert.ok(!s.classList.contains('warn') && !s.classList.contains('err'));
+  }
+  assert.equal(status('Shipped one').textContent, 'Merged', 'an unresolved history item keeps its own label');
+  assert.ok(cardsIn(past).find((c) => c.textContent.includes('Shipped one')).find((n) => n.classList.contains('learn')), 'Learning Card on shipped runs');
+  assert.doesNotMatch(past.visibleText(false), /RAW|Needs Your Eye/);
+  const css = renderStudioHtml().match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.match(css, /\.badge\.resolved \{ color: var\(--ok\);/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.7 Brick 2] (e) truthful all-clear: only when every source agrees — dirty tree, unknown Git status, GitHub refreshing / down, an OS update, open work or a running job each block it', async () => {
+  const clearText = /All clear on main — nothing waiting on you\./;
+  const clear = await cockpitUi(cockpitState());
+  const present = sectionOf(clear.canvas, 'present');
+  assert.match(present.visibleText(false), clearText);
+  assert.ok(present.find((n) => n.getAttribute?.('data-all-clear') === 'true'));
+  const blocked = [
+    ['dirty working tree', { project: { dirtyCount: 3 } }, /3 uncommitted changes on main — not saved to Git yet\./],
+    ['git status unknown (project)', { project: { statusOk: false } }, /could not read Git status/],
+    ['git status unknown (git)', { git: { branch: 'main', statusOk: false } }, /could not read Git status/],
+    ['GitHub refreshing', { github: { status: 'ok', refreshing: true } }, /Checking GitHub for live pull requests…/],
+    ['GitHub loading', { github: { status: 'loading' } }, /Checking GitHub for live pull requests…/],
+    ['GitHub unavailable', { github: { status: 'unavailable' } }, /Live GitHub status is not available/],
+    ['OS update due', { project: { osUpdate: { updateAvailable: true, repoVersion: '2.4.0', cliVersion: '2.7.0', pendingReleases: [] } } }, /Project 000 v2\.7\.0 is ready for this project\./],
+  ];
+  for (const [why, over, note] of blocked) {
+    const ui = await cockpitUi(cockpitState(over));
+    const text = sectionOf(ui.canvas, 'present').visibleText(false);
+    assert.doesNotMatch(text, /All clear/, why + ': never a false all-clear');
+    assert.match(text, note, why + ': says why');
+    assert.deepEqual(ui.errors, [], why);
+  }
+  // An open receipt-free GitHub PR is live work: "Open PR on GitHub ↗", no invented Learning Card, no all-clear.
+  const prOnly = { timestamp: hoursAgo(1), branch: 'feat/by-hand', verdict: null, title: 'Hand-made PR', pr_url: 'https://github.com/acme/app/pull/60',
+    learning: { what: 'INVENTED', how: 'x', why: 'y', watch: 'z' },
+    board: { mode: 'active', status: 'pr_open', kind: 'pr', pr: { number: 60, url: 'https://github.com/acme/app/pull/60', state: 'OPEN' } } };
+  const pr = await cockpitUi(cockpitState({ activeRuns: [prOnly], runs: [prOnly], boardSummary: { activeCount: 1, needsEyeCount: 0, readyCount: 0, openPrCount: 1, historyCount: 0 } }));
+  const prSect = sectionOf(pr.canvas, 'present');
+  assert.doesNotMatch(prSect.visibleText(false), /All clear/);
+  const link = prSect.byText('a', 'Open PR on GitHub ↗');
+  assert.equal(link.getAttribute('href'), 'https://github.com/acme/app/pull/60');
+  assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(prSect.find((n) => n.classList.contains('learn')), null, 'no Learning Card on a receipt-free PR');
+  assert.doesNotMatch(prSect.textContent, /INVENTED/);
+  // A dismissed (hidden) card is still open work on the server: no all-clear while it exists.
+  const hidden = await cockpitUi(cockpitState({ activeRuns: [prOnly], runs: [prOnly] }), { storage: { 'p000-dismissed-p1': JSON.stringify(['pr|https://github.com/acme/app/pull/60']) } });
+  assert.doesNotMatch(sectionOf(hidden.canvas, 'present').visibleText(false), /All clear/);
+  // A running job blocks it and shows its progress rail on the Founder board.
+  const running = await cockpitUi(cockpitState({ job: { jobId: 'j', mode: 'single', branch: 'feat/x', dryRun: false, pr: false, status: 'running', stage: 'build', startedAt: hoursAgo(0), cancelled: false, logTail: [] } }));
+  const runSect = sectionOf(running.canvas, 'present');
+  assert.doesNotMatch(runSect.visibleText(false), /All clear/);
+  assert.ok(runSect.find((n) => n.id === 'founderjob' && n.find((x) => x.classList.contains('steps'))));
+  assert.deepEqual([...clear.errors, ...pr.errors, ...hidden.errors, ...running.errors], []);
+});
+
+test('[v2.7 Brick 2] (e2) no false all-clear while a launch turns into a running job, or while a worker cleanup is unconfirmed (live and after reload)', async () => {
+  const queue = { pending: [{ file: '01-step.md', title: 'Step one', branch: null, eligible: true, previewed: true }], doneCount: 0, failedCount: 0, lastDigest: null, warnings: [], maxItems: 5 };
+  const job = { jobId: 'j-7', mode: 'queue', branch: 'feat/q', dryRun: false, pr: false, status: 'running', stage: 'build', startedAt: hoursAgo(0), cancelled: false, logTail: [] };
+  let pollReply = { ...job };
+  const st = cockpitState({ queue });
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, { projects: [st.project] }), 'GET /api/projects/p1/state': () => jsonRes(200, st),
+    'POST /api/projects/p1/launch': () => jsonRes(200, { job }), 'GET /api/projects/p1/job': () => jsonRes(200, { job: pollReply }),
+  });
+  const ui = await bootUi(fx.impl, { dev: true });
+  const { app } = ui;
+  await until(() => app.S.state, 'state');
+  app.S.gear = 'queue';
+  ui.useDev(false); // the founder switches to Founder View while the launch request is still on its way
+  const present = () => sectionOf(ui.canvas, 'present');
+  assert.match(present().visibleText(false), /All clear/, 'clear before the launch');
+  await app.doLaunch();
+  assert.equal(fx.calls.filter((c) => c.key === 'POST /api/projects/p1/launch').length, 1);
+  assert.equal(app.S.job.status, 'running');
+  assert.doesNotMatch(present().visibleText(false), /All clear/, 'a running job is never "all clear"');
+  assert.ok(present().find((n) => n.id === 'founderjob' && n.find((x) => x.classList.contains('steps'))), 'the progress rail appears at once');
+  // The run ends with a forced kill: the warning replaces the rail, still no all-clear.
+  pollReply = { ...job, status: 'failed', stage: 'failed', exitCode: 1, cancelled: true, forcedKill: true };
+  app.S.job = pollReply;
+  app.updateJob();
+  assert.doesNotMatch(present().visibleText(false), /All clear/);
+  assert.match(present().visibleText(false), /forced kill/);
+  // Reload with an outstanding cleanup warning: Founder View shows the same warning Developer View shows.
+  const warn = 'Worker cleanup could not be confirmed — a background process may still be running; check active processes before retrying.';
+  for (const over of [{ forcedKill: true }, { cleanupWarning: warn }]) {
+    const stale = { ...job, status: 'failed', stage: 'failed', exitCode: 1, cancelled: true, ...over };
+    const founder = await cockpitUi(cockpitState({ job: stale }));
+    const text = sectionOf(founder.canvas, 'present').visibleText(false);
+    assert.doesNotMatch(text, /All clear/, JSON.stringify(over));
+    assert.match(text, /forced kill|could not be confirmed/, JSON.stringify(over));
+    assert.ok(sectionOf(founder.canvas, 'present').find((n) => n.classList.contains('note') && n.classList.contains('err')), 'the same prominent warning banner');
+    assert.deepEqual(founder.errors, []);
+  }
+  // A cleanly finished job is not live work: the board is clear again.
+  const done = await cockpitUi(cockpitState({ job: { ...job, status: 'done', stage: 'done', exitCode: 0 } }));
+  assert.match(sectionOf(done.canvas, 'present').visibleText(false), /All clear/);
+  assert.deepEqual([...ui.errors, ...done.errors], []);
+});
+
+test('[v2.7 Brick 2] (e3) no false all-clear after a failed run while fresh post-run state is still loading (including overlapping older state replies)', async () => {
+  const queue = { pending: [{ file: '01-step.md', title: 'Step one', branch: null, eligible: true, previewed: true }], doneCount: 0, failedCount: 0, lastDigest: null, warnings: [], maxItems: 5 };
+  const runningJob = { jobId: 'j-8', mode: 'queue', branch: 'feat/q', dryRun: false, pr: false, status: 'running', stage: 'build', startedAt: hoursAgo(0), cancelled: false, logTail: [] };
+  const failedJob = { ...runningJob, status: 'failed', stage: 'failed', exitCode: 1 };
+  const failedRun = { timestamp: hoursAgo(0), branch: 'feat/q', verdict: 'NEEDS_HUMAN', title: 'Step one', issue: 'reviewer FAIL', board: { mode: 'active', status: 'needs_eye', pr: null } };
+  const preState = cockpitState({ queue });
+  const postState = cockpitState({ queue, job: failedJob, activeRuns: [failedRun], runs: [failedRun], boardSummary: { activeCount: 1, needsEyeCount: 1, readyCount: 0, openPrCount: 0, historyCount: 0 } });
+  let listCalls = 0;
+  let stateCalls = 0;
+  let resolveOldState;
+  let resolveRail;
+  let resolvePostState;
+  const fx = stubFetch({
+    'GET /api/projects': () => {
+      listCalls++;
+      if (listCalls === 1) return jsonRes(200, { projects: [preState.project] });
+      return new Promise((r) => { resolveRail = () => r(jsonRes(200, { projects: [preState.project] })); });
+    },
+    'GET /api/projects/p1/state': () => {
+      stateCalls++;
+      if (stateCalls === 1) return jsonRes(200, preState);
+      if (stateCalls === 2) return new Promise((r) => { resolveOldState = () => r(jsonRes(200, preState)); });
+      return new Promise((r) => { resolvePostState = () => r(jsonRes(200, postState)); });
+    },
+    'POST /api/projects/p1/launch': () => jsonRes(200, { job: runningJob }),
+    'GET /api/projects/p1/job': () => jsonRes(200, { job: failedJob }),
+  });
+  const ui = await bootUi(fx.impl, { dev: true });
+  const { app } = ui;
+  await until(() => app.S.state, 'initial state');
+  // Start a pre-completion state fetch that will resolve late (while pollJob is awaiting loadProjects).
+  const overlappingOld = app.loadState();
+  await until(() => typeof resolveOldState === 'function', 'pre-completion state fetch in flight');
+  app.S.gear = 'queue';
+  ui.useDev(false);
+  await app.doLaunch();
+  const present = () => sectionOf(ui.canvas, 'present');
+  assert.doesNotMatch(present().visibleText(false), /All clear/, 'running job blocks all-clear');
+
+  // Poll sees the job failed and awaits loadProjects(): an older pre-completion state reply arriving now MUST be dropped.
+  const pollPromise = app.pollJob();
+  await until(() => typeof resolveRail === 'function', 'post-run rail refresh started');
+  assert.match(ui.$('toast').textContent, /Run needs your eye/);
+  resolveOldState();
+  await overlappingOld;
+  assert.equal(app.S.jobRefreshPending, true, 'pre-completion state reply must NOT clear jobRefreshPending');
+  assert.doesNotMatch(present().visibleText(false), /All clear/, 'never flash "All clear" when older state arrives');
+  assert.match(present().visibleText(false), /Refreshing latest run status…/);
+
+  // Rail finishes and fresh post-run state request starts: still suppressed until fresh state arrives.
+  resolveRail();
+  await until(() => typeof resolvePostState === 'function', 'post-run state fetch started');
+  assert.doesNotMatch(present().visibleText(false), /All clear/, 'still suppressed while fresh state is pending');
+
+  // Once fresh state arrives, the real Needs Your Eye card appears and All clear stays suppressed.
+  resolvePostState();
+  await pollPromise;
+  assert.equal(app.S.jobRefreshPending, false);
+  assert.doesNotMatch(present().visibleText(false), /All clear/);
+  assert.match(present().visibleText(false), /Step one/);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[v2.7 Brick 2] Future never shows an archived cycle as the active North Star', async () => {
+  const archived = { id: 'c-1', cycleTitle: 'Old Cycle', northStar: 'ARCHIVED STAR', status: 'archived', startedAt: '2026-01-01', endedAt: '2026-02-01', reflection: '', weeks: [] };
+  // Zero active cycles while the server keeps the archived cycle's id.
+  const none = await cockpitUi(cockpitState({ activeTask: null, futureTasks: { open: [], done: [] }, cycles: { schemaVersion: 2, activeCycleId: 'c-1', cycles: [archived] } }));
+  const text = sectionOf(none.canvas, 'future').visibleText(false);
+  assert.doesNotMatch(text, /ARCHIVED STAR|OLD CYCLE/);
+  assert.match(text, /Nothing planned yet/);
+  // A stale id pointing at an archived cycle, with a real active one elsewhere: the active one wins.
+  const live = { ...archived, id: 'c-2', cycleTitle: 'Now', northStar: 'LIVE STAR', status: 'active', endedAt: null };
+  const both = await cockpitUi(cockpitState({ cycles: { schemaVersion: 2, activeCycleId: 'c-1', cycles: [archived, live] } }));
+  const t2 = sectionOf(both.canvas, 'future').visibleText(false);
+  assert.match(t2, /NORTH STAR · NOW/);
+  assert.match(t2, /LIVE STAR/);
+  assert.doesNotMatch(t2, /ARCHIVED STAR/);
+  assert.deepEqual([...none.errors, ...both.errors], []);
+});
+
+test('[v2.7 Brick 2] Founder board: Present · Future · Past in order, calm read-only metrics, North Star + next priority + TASKS.md checklist, no Launch Engine', async () => {
+  const eye = { timestamp: hoursAgo(2), branch: 'feat/eye', verdict: 'NEEDS_HUMAN', title: 'Eye run', issue: 'reviewer FAIL: RAW_ISSUE', board: { mode: 'active', status: 'needs_eye', pr: null } };
+  const st = cockpitState({
+    activeRuns: [eye], runs: [eye], boardSummary: { activeCount: 1, needsEyeCount: 1, readyCount: 0, openPrCount: 0, historyCount: 0 },
+    activeTask: 'Next Up · Ship the cockpit', futureTasks: { open: ['Polish the **board**', 'Write the guide'], done: ['Done item'] },
+    cycles: v2Doc({ cycleTitle: 'Cycle 7', northStar: 'Calm cockpit for every founder', weeks: [] }),
+  });
+  const ui = await cockpitUi(st);
+  const { canvas } = ui;
+  const order = canvas.children.map((n) => n.getAttribute?.('data-board-section')).filter(Boolean);
+  assert.deepEqual(order, ['present', 'future', 'past']);
+  assert.deepEqual(['present', 'future', 'past'].map((id) => sectionOf(canvas, id).find((n) => n.tagName === 'H3').textContent), ['Present', 'Future', 'Past']);
+  // Metrics: three calm read-only counters (not buttons) in Founder View.
+  const metrics = canvas.findAll((n) => n.classList.contains('metric'));
+  assert.equal(metrics.length, 3);
+  assert.ok(metrics.every((m) => m.tagName === 'DIV' && !m.classList.contains('metric-btn')), 'read-only in Founder View');
+  // Present: the card, plain English only, no fix-prompt button, no Launch Engine anywhere.
+  const present = sectionOf(canvas, 'present');
+  assert.match(present.visibleText(false), /Eye run/);
+  assert.doesNotMatch(present.visibleText(false), /RAW_ISSUE|Copy Fix Prompt/);
+  assert.equal(canvas.find((n) => n.classList.contains('launcher-panel')), null);
+  assert.equal(canvas.find((n) => n.classList.contains('seg')), null, 'no Active / History switcher in Founder View');
+  // Future: North Star of the active cycle, next priority, open TASKS.md items (text only).
+  const future = sectionOf(canvas, 'future').visibleText(false);
+  assert.match(future, /NORTH STAR · CYCLE 7/);
+  assert.match(future, /Calm cockpit for every founder/);
+  assert.match(future, /Next Up · Ship the cockpit/);
+  assert.match(future, /Polish the board/, 'markdown emphasis is stripped to plain text');
+  assert.match(future, /Write the guide/);
+  assert.doesNotMatch(future, /Done item/);
+  assert.equal(sectionOf(canvas, 'future').find((n) => n.tagName === 'UL').getAttribute('data-future-tasks'), '2');
+  // Nothing planned: a plain hint instead of an empty box.
+  const bare = await cockpitUi(cockpitState({ activeTask: null, futureTasks: { open: [], done: [] }, cycles: v2Doc({ cycleTitle: 'C', northStar: '', weeks: [] }) }));
+  assert.match(sectionOf(bare.canvas, 'future').visibleText(false), /Nothing planned yet/);
+  // CSS: calm, wrapping sections in both themes (theme tokens only).
+  const css = renderStudioHtml().match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.match(css, /\.allclear \{[^}]*color: var\(--ok\);/);
+  assert.match(css, /\.bnote \{[^}]*flex-wrap: wrap;/);
+  assert.match(css, /\.future li \{ overflow-wrap: anywhere; \}/);
+  assert.deepEqual([...ui.errors, ...bare.errors], []);
 });

@@ -12,7 +12,7 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
-  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, PAGE_TITLE_JS, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, PAGE_TITLE_JS, PAGE_BOARD_JS, judgeFounderBoard, judgeBoardContrast, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
 } from '../lib/ui-check.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
@@ -43,6 +43,49 @@ function gearGeometry(vw, clip = null) {
   if (clip === 'viewport') { panel.right = vw + 1; gears[2].right = vw + 1; }
   if (clip === 'text') Object.assign(gears[2], { scrollWidth: 151, clientWidth: 150 });
   return { vw, panel, gears };
+}
+// Runs the REAL PAGE_BOARD_JS expression against a tiny fake DOM (no browser). Every field defaults to a healthy Founder
+// View board; override one to inject a defect:
+// { dev, sections: [{ id, heading?, headingHidden?, hidden? }], devLeak, queueNav, guide: { shown, label },
+//   plogo: { sibling, ariaHidden, shown, mark: 'img'|'mono'|null, monoText, imgLoaded }, title, titleTag }
+function runBoardProbe(spec = {}) {
+  const VIS = { display: 'block', visibility: 'visible', opacity: '1' };
+  const HID = { display: 'none', visibility: 'visible', opacity: '1' };
+  const el = (tag, o = {}) => {
+    const e = {
+      tagName: tag.toUpperCase(), textContent: o.text ?? '', parentElement: o.parent ?? null, style: o.hidden ? HID : VIS,
+      attrs: o.attrs ?? {}, kids: {}, complete: o.complete ?? true, naturalWidth: o.naturalWidth ?? 0,
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+      getBoundingClientRect: () => (o.hidden || o.empty ? { width: 0, height: 0 } : { width: o.w ?? 100, height: 20 }),
+      querySelector(sel) { return this.kids[sel] ?? null; },
+      querySelectorAll(sel) { return this.kids[sel] ?? []; },
+    };
+    return e;
+  };
+  const html = el('html');
+  html.dataset = { dev: spec.dev ?? 'false' };
+  const body = el('body', { parent: html });
+  const canvas = el('div', { parent: body });
+  canvas.kids['[data-board-section]'] = (spec.sections ?? [{ id: 'present' }, { id: 'future' }, { id: 'past' }]).map((x) => {
+    const sec = el('section', { parent: canvas, hidden: x.hidden, attrs: { 'data-board-section': x.id } });
+    const heading = x.heading === undefined ? x.id[0].toUpperCase() + x.id.slice(1) : x.heading;
+    if (heading !== null) sec.kids['h2, h3'] = el('h3', { parent: sec, text: heading, hidden: x.headingHidden, empty: heading === '' });
+    return sec;
+  });
+  canvas.kids['.dev-only, .launcher-panel, [data-action="copy-fix-prompt"]'] = spec.devLeak ? [el('button', { parent: canvas })] : [el('button', { parent: canvas, hidden: true })];
+  const top = el('div', { parent: body });
+  const pl = { sibling: true, ariaHidden: true, shown: true, mark: 'mono', monoText: 'FC', imgLoaded: true, ...(spec.plogo ?? {}) };
+  const plogo = el('span', { parent: top, hidden: !pl.shown, empty: !pl.mark, attrs: pl.ariaHidden ? { 'aria-hidden': 'true' } : {} });
+  if (pl.mark === 'img') plogo.kids['img.repo-logo'] = el('img', { parent: plogo, complete: true, naturalWidth: pl.imgLoaded ? 20 : 0, empty: !pl.imgLoaded });
+  if (pl.mark === 'mono') plogo.kids['.repo-mono'] = el('span', { parent: plogo, text: pl.monoText, empty: !pl.monoText });
+  const ptitle = el(spec.titleTag ?? 'h1', { parent: top, text: spec.title ?? 'Fixture Cockpit' });
+  plogo.nextElementSibling = pl.sibling ? ptitle : null;
+  const g = { shown: true, label: 'Open Mission Studio Guide', ...(spec.guide ?? {}) };
+  const guide = el('button', { parent: top, hidden: !g.shown, attrs: { 'aria-label': g.label } });
+  const queueTab = el('button', { parent: body, hidden: !spec.queueNav });
+  const ids = { '#canvas': canvas, '#plogo': plogo, '#ptitle': ptitle, '#guidebtn': guide, '.tab[data-tab="queue"]': queueTab };
+  const document = { documentElement: html, querySelector: (sel) => ids[sel] ?? null };
+  return new Function('document', 'getComputedStyle', `return (${PAGE_BOARD_JS});`)(document, (e) => e.style);
 }
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
 const NODE = process.execPath;
@@ -448,7 +491,8 @@ test('terminateProcessGroup: escalates to SIGKILL when SIGTERM is ignored', { sk
 function makeMock(opts = {}) {
   const calls = [];
   const handlers = new Map();
-  const page = { theme: 'light', rail: 'open', insp: 'open', tab: 'board', menuOpen: false };
+  // dev: data-dev on <html> — a fresh Chrome profile opens in Founder View ('false').
+  const page = { theme: 'light', rail: 'open', insp: 'open', tab: 'board', menuOpen: false, dev: 'false' };
   let vp = { width: 1440, height: 900 };
   const closed = { cdp: false, chrome: false, target: false };
   const launched = { chrome: 0 };
@@ -465,17 +509,31 @@ function makeMock(opts = {}) {
   };
   const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
   const stateVal = () => ({
-    href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, activeTab: page.tab, menuOpen: page.menuOpen,
+    href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, dev: page.dev, activeTab: page.tab, menuOpen: page.menuOpen,
     title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
     cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, ...TABS[page.tab],
   });
   // Contrast probe result for the Cycles tab: opts.badContrast = { theme, width? } injects one unreadable <select>.
   const contrastVal = () => {
-    const hit = opts.badContrast && page.theme === opts.badContrast.theme && (opts.badContrast.width === undefined || opts.badContrast.width === vp.width);
+    // The unreadable <select> lives on Cycles & Weeks; opts.badBoardContrast injects an unreadable Founder board badge.
+    const hit = opts.badContrast && page.tab === 'cycles' && page.theme === opts.badContrast.theme && (opts.badContrast.width === undefined || opts.badContrast.width === vp.width);
+    if (opts.badBoardContrast && page.tab === 'board' && page.theme === opts.badBoardContrast.theme && opts.badBoardContrast.width === vp.width) {
+      return { checked: 4, kinds: { select: 0, textarea: 0, badge: 3, disabled: 0, input: 0, text: 1 }, bad: ['badge "✓ Resolved" 2.10:1'], scheme: page.theme };
+    }
+    if (page.tab === 'board') return { checked: 5, kinds: { select: 0, textarea: 0, badge: 2, disabled: 0, input: 0, text: 3 }, bad: [], scheme: page.theme };
     return { checked: 6, kinds: { select: 1, textarea: 2, badge: 2, disabled: opts.noDisabled ? 0 : 1, input: 1 }, bad: hit ? ['select "Cycle 1" 1.21:1'] : [], scheme: page.theme };
   };
   // #ptitle probe: opts.titleHiddenAt = width at which the active project name disappears.
   const titleVal = () => ({ exists: true, visible: opts.titleHiddenAt !== vp.width, width: opts.titleHiddenAt === vp.width ? 0 : 120, text: 'Fixture Cockpit' });
+  // Founder View board probe: opts.boardMissing = a section to drop; opts.devLeak = a visible Developer-only control.
+  // The REAL probe runs against a fake DOM built from the simulated page (see runBoardProbe).
+  const boardVal = () => {
+    const founderBoard = page.tab === 'board' && page.dev === 'false';
+    return runBoardProbe({
+      dev: page.dev, sections: founderBoard ? ['present', 'future', 'past'].filter((x) => x !== opts.boardMissing).map((id) => ({ id })) : [],
+      devLeak: founderBoard && opts.devLeak, queueNav: page.dev === 'true', guide: { shown: !opts.noGuideBtn }, plogo: opts.noPlogo ? { sibling: false } : {},
+    });
+  };
   // overflowOn / collapseOn: defects that only exist on one tab at one viewport (e.g. { tab: 'kaizen', narrow: true }).
   const onlyOn = (spec) => Boolean(spec) && page.tab === spec.tab && narrow() === Boolean(spec.narrow) && (spec.rail === undefined || page.rail === spec.rail);
   const measureVal = () => {
@@ -496,9 +554,14 @@ function makeMock(opts = {}) {
     else if (sel === '#themebtn' && !opts.deadTheme) page.theme = page.theme === 'light' ? 'dark' : 'light';
     else if (sel === '#menu' && !opts.deadMenu) page.menuOpen = !page.menuOpen;
     else if (sel === '#launcher-toggle') { if (!opts.collapsedLauncher) return false; page.launcherOpen = !page.launcherOpen; }
+    else if (sel === '#devbtn' && !opts.deadDev) {
+      page.dev = page.dev === 'true' ? 'false' : 'true';
+      if (page.dev === 'false' && page.tab === 'queue') page.tab = 'board'; // Founder View never stays on the Queue tab
+    } else if (sel === '#guidebtn') { if (!opts.noGuideBtn) page.tab = 'guide'; }
     else if (sel.startsWith('.tab[')) {
       const tabName = sel.match(/data-tab="(\w+)"/)[1];
-      if (!(opts.deadTabs ?? []).includes(tabName)) page.tab = tabName;
+      // Founder View reconciles the Developer-only Queue tab back to the board, exactly like the real page.
+      if (!(opts.deadTabs ?? []).includes(tabName)) page.tab = tabName === 'queue' && page.dev !== 'true' ? 'board' : tabName;
     }
     return !(opts.missing ?? []).includes(sel);
   };
@@ -524,13 +587,15 @@ function makeMock(opts = {}) {
           if (e.includes('p000:measure')) return { result: { value: measureVal() } };
           // The real probe expression is executed against simulated geometry; a 1px fault is injected at 842px only.
           if (e.includes('p000:gears')) {
-            if (opts.collapsedLauncher && !page.launcherOpen) return { result: { value: { gears: 0, bad: [], scrollWidth: vp.width, innerWidth: vp.width } } };
+            // The Launch Engine is a Developer View panel: in Founder View there are no gears at all.
+            if (page.dev !== 'true' || (opts.collapsedLauncher && !page.launcherOpen)) return { result: { value: { gears: 0, bad: [], scrollWidth: vp.width, innerWidth: vp.width } } };
             const geo = gearGeometry(vp.width, opts.gearClip && vp.width === 842 && (!opts.gearClipTheme || opts.gearClipTheme === page.theme) ? opts.gearClip : null);
             if (opts.twoGears) geo.gears = geo.gears.slice(0, 2);
             return { result: { value: runGearsProbe(geo) } };
           }
           if (e.includes('p000:contrast')) return { result: { value: contrastVal() } };
           if (e.includes('p000:title')) return { result: { value: titleVal() } };
+          if (e.includes('p000:board')) return { result: { value: boardVal() } };
           const m = e.match(/p000:click:([^*]*)\*\//);
           if (m) return { result: { value: click(decodeURIComponent(m[1])) } };
           return { result: { value: null } };
@@ -650,6 +715,103 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
     assert.ok(result.checks.some((c) => c.name === `split/light: ${name}` && c.ok), `split/light: ${name}`);
   }
   assert.ok(!result.screenshots.some((s) => /split/.test(s.name)), 'no split-screen screenshot');
+  // v2.7 Founder View Mission Board: Present · Future · Past, no Developer-only controls, #guidebtn + #plogo + exact
+  // #ptitle, readable text — at 1440px, 680px, 842px and 600px, in BOTH Day and Dark.
+  for (const vp of ['desktop', 'narrow', 'intermediate', 'split']) {
+    for (const theme of ['light', 'dark']) {
+      for (const name of ['Founder View Mission Board shows Present · Future · Past', 'Founder View hides Developer-only controls',
+        'top bar shows #guidebtn and #plogo beside an exact #ptitle', 'Founder View Mission Board text & badges contrast >= 4.5:1']) {
+        assert.ok(result.checks.some((c) => c.name === `${vp}/${theme}: ${name}` && c.ok), `${vp}/${theme}: ${name}`);
+      }
+    }
+  }
+  for (const theme of ['light', 'dark']) {
+    for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons']) assert.ok(result.checks.some((c) => c.name === `split/${theme}: ${name}` && c.ok), `split/${theme}: ${name}`);
+  }
+  // The Developer-only Queue tab is visited in Developer View (switched on with #devbtn, then Founder View restored);
+  // the 842px Launch Engine gears are measured the same way; Founder View reaches the Guide through #guidebtn.
+  for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) {
+    for (const name of ['Developer View on for tab queue', 'Founder View restored after tab queue']) assert.ok(result.checks.some((c) => c.name === `${p}: ${name}` && c.ok), `${p}: ${name}`);
+  }
+  for (const theme of ['light', 'dark']) {
+    for (const name of ['Developer View on for the Launch Engine', 'Founder View restored after the Launch Engine']) assert.ok(result.checks.some((c) => c.name === `intermediate/${theme}: ${name}` && c.ok), `intermediate/${theme}: ${name}`);
+  }
+  const clicks = m.calls.filter((c) => c.method === 'Runtime.evaluate' && /p000:click:/.test(c.params.expression)).map((c) => decodeURIComponent(c.params.expression.match(/p000:click:([^*]*)\*\//)[1]));
+  assert.ok(clicks.includes('#guidebtn'), 'the Guide is opened from the top-bar ? button');
+  assert.ok(!clicks.includes('.tab[data-tab="guide"]'), 'never through the Developer-only sidebar Guide entry while in Founder View');
+  assert.equal(m.page.dev, 'false', 'the run ends in Founder View');
+});
+
+test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clear diagnostic — a missing section, a leaked Developer control, a missing ? button, unreadable board text, a dead Developer View toggle', async () => {
+  const missing = await runMock({ boardMissing: 'future' });
+  assert.equal(missing.result.ok, false);
+  const boardFails = missing.result.failures.filter((f) => /Founder View Mission Board shows Present · Future · Past/.test(f));
+  assert.equal(boardFails.length, 8, '1440px, 680px, 842px and 600px × Day and Dark');
+  assert.ok(boardFails.every((f) => f.endsWith('visible sections [present "Present", past "Past"]')), boardFails.join('\n'));
+  assert.equal(missing.result.failures.length, 8);
+
+  const leak = await runMock({ devLeak: true });
+  assert.equal(leak.result.failures.length, 8);
+  assert.ok(leak.result.failures.every((f) => /Founder View hides Developer-only controls: 1 Developer-only control\(s\) visible$/.test(f)));
+
+  const noBtn = await runMock({ noGuideBtn: true });
+  assert.ok(failed(noBtn.result, /^desktop\/light: top bar shows #guidebtn and #plogo beside an exact #ptitle: #guidebtn missing or hidden$/));
+  assert.ok(failed(noBtn.result, /^narrow\/dark: tab guide becomes active: expected "guide" after clicking #guidebtn$/), 'the Founder View Guide path really depends on #guidebtn');
+  const noLogo = await runMock({ noPlogo: true });
+  assert.ok(failed(noLogo.result, /^split\/dark: top bar shows #guidebtn and #plogo beside an exact #ptitle: #plogo is not #ptitle's aria-hidden previous sibling$/));
+
+  const pale = await runMock({ badBoardContrast: { theme: 'dark', width: 600 } });
+  assert.deepEqual(pale.result.failures, ['split/dark: Founder View Mission Board text & badges contrast >= 4.5:1: badge "✓ Resolved" 2.10:1']);
+
+  const deadDev = await runMock({ deadDev: true });
+  assert.equal(deadDev.result.ok, false);
+  assert.ok(failed(deadDev.result, /^desktop\/light: Developer View on for tab queue: expected "true" after clicking #devbtn$/));
+  assert.ok(failed(deadDev.result, /^intermediate\/light: Launch Engine gears fit inside panel and viewport: no \.gear buttons found$/), 'no Developer View → no gears measured → fail, never a silent pass');
+  assert.ok(!deadDev.result.checks.some((c) => c.name === 'desktop/light: tab queue shows loaded content' && c.ok), 'the Queue tab is never "verified" from Founder View');
+});
+
+test('PAGE_BOARD_JS + verdicts (real probe on a fake DOM): a hidden/empty logo, sections without visible headings, a padded or non-<h1> title, and a contrast pass that measured nothing all FAIL', () => {
+  const NAME = 'Fixture Cockpit';
+  const verdict = (spec) => Object.fromEntries(judgeFounderBoard(runBoardProbe(spec), NAME).map((v) => [v.key, v]));
+  // Healthy board: monogram or a loaded logo both pass.
+  for (const plogo of [{}, { mark: 'img' }]) {
+    const v = verdict({ plogo });
+    assert.ok(v.sections.ok && v.dev.ok && v.top.ok, JSON.stringify(v));
+  }
+  // An empty, hidden logo container (correctly placed and aria-hidden) is NOT a visible mark.
+  for (const plogo of [{ mark: null }, { shown: false }, { mark: 'mono', monoText: '' }, { mark: 'img', imgLoaded: false }]) {
+    const v = verdict({ plogo });
+    assert.equal(v.top.ok, false, JSON.stringify(plogo));
+    assert.match(v.top.detail, /#plogo shows no visible logo or monogram/);
+  }
+  // Sections without headings, with hidden headings, or with the wrong heading text.
+  for (const [sections, want] of [
+    [[{ id: 'present', heading: null }, { id: 'future' }, { id: 'past' }], /present \(no visible heading\)/],
+    [[{ id: 'present' }, { id: 'future', headingHidden: true }, { id: 'past' }], /future \(no visible heading\)/],
+    [[{ id: 'present' }, { id: 'future' }, { id: 'past', heading: '' }], /past \(no visible heading\)/],
+    [[{ id: 'present' }, { id: 'future', heading: 'Later' }, { id: 'past' }], /future "Later"/],
+  ]) {
+    const v = verdict({ sections });
+    assert.equal(v.sections.ok, false, JSON.stringify(sections));
+    assert.match(v.sections.detail, want);
+  }
+  // A whitespace-padded title, a leaked glyph, or a non-heading element.
+  for (const [spec, want] of [[{ title: '  Fixture Cockpit ' }, /#ptitle shows "  Fixture Cockpit "/], [{ title: 'FC Fixture Cockpit' }, /#ptitle shows "FC Fixture Cockpit"/], [{ titleTag: 'span' }, /#ptitle is <span>, not <h1>/]]) {
+    const v = verdict(spec);
+    assert.equal(v.top.ok, false, JSON.stringify(spec));
+    assert.match(v.top.detail, want);
+  }
+  // No measurement at all fails every verdict.
+  assert.ok(judgeFounderBoard(null, NAME).every((v) => !v.ok && v.detail === 'no measurement'));
+  // Contrast: zero measurements (or no board text measured) never passes.
+  assert.equal(judgeBoardContrast({ checked: 4, kinds: { text: 2 }, bad: [], scheme: 'dark' }, 'dark').ok, true);
+  for (const c of [{ checked: 0, kinds: { text: 0 }, bad: [], scheme: 'dark' }, { checked: 3, kinds: { badge: 3, text: 0 }, bad: [], scheme: 'dark' }, { checked: 3, bad: [], scheme: 'dark' }]) {
+    const r = judgeBoardContrast(c, 'dark');
+    assert.equal(r.ok, false, JSON.stringify(c));
+    assert.match(r.detail, /nothing measured/);
+  }
+  assert.equal(judgeBoardContrast(null, 'dark').ok, false);
+  assert.match(judgeBoardContrast({ checked: 4, kinds: { text: 2 }, bad: [], scheme: 'light' }, 'dark').detail, /color-scheme "light" is not dark/);
 });
 
 test('verifyUi (mock CDP): split-screen 600px — a Kaizen text/badge collision, unpopulated rows, or a squeezed North Star each fail with a clear diagnostic', async () => {
@@ -742,7 +904,8 @@ function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(2
     const el = {
       tagName: s.tag.toUpperCase(), parentElement: canvas, textContent: s.text ?? '', value: s.value ?? '',
       getAttribute: () => null, getBoundingClientRect: () => ({ width: 50, height: 20 }),
-      matches: (sel) => sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled),
+      // boardText: a Founder View Mission Board text node (e.g. the .allclear strip) matched by the probe's board selector.
+      matches: (sel) => (sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled)) || (Boolean(s.boardText) && sel.includes('.allclear')),
     };
     styles.set(el, { color: s.color, backgroundColor: s.bg ?? 'rgba(0, 0, 0, 0)', visibility: 'visible', display: 'inline-flex', opacity: s.opacity ?? '1' });
     return el;
@@ -762,8 +925,16 @@ test('PAGE_CONTRAST_JS (real expression): readable Day/Dark controls pass; black
     { tag: 'button', disabled: true, color: 'rgb(75, 85, 99)', bg: 'rgb(243, 244, 246)', text: '< Prev' },
   ]);
   assert.deepEqual(day.bad, []);
-  assert.deepEqual(day.kinds, { select: 1, textarea: 1, badge: 1, disabled: 1, input: 0 });
+  assert.deepEqual(day.kinds, { select: 1, textarea: 1, badge: 1, disabled: 1, input: 0, text: 0 });
   assert.equal(day.scheme, 'light');
+  // Founder View board text: the calm green all-clear strip (#065F46 on an 8% tint) passes; a pale green one fails.
+  const board = runContrastProbe([
+    { tag: 'div', boardText: true, color: 'rgb(6, 95, 70)', bg: 'color(srgb 0.023529 0.372549 0.27451 / 0.08)', text: 'All clear on main' },
+    { tag: 'div', boardText: true, color: 'rgb(110, 231, 183)', bg: 'rgb(255, 255, 255)', text: 'All clear pale' },
+  ]);
+  assert.deepEqual(board.kinds, { select: 0, textarea: 0, badge: 0, disabled: 0, input: 0, text: 2 });
+  assert.equal(board.bad.length, 1);
+  assert.match(board.bad[0], /^text "All clear pale" 1\.\d\d:1$/);
   // Dark: a native <select> left with the UA's black text on the dark surface is caught.
   const dark = runContrastProbe([
     { tag: 'select', color: 'rgb(0, 0, 0)', bg: 'rgb(30, 31, 32)', text: 'Cycle 1' },
