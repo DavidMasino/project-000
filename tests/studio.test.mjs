@@ -6453,3 +6453,315 @@ test('[v2.6 Brick 2] Cycles: North Star banner tops the cycle card; aligned revi
   assert.doesNotMatch(canvas.textContent, /Caught by Reviewer/);
   assert.deepEqual(ui.errors, []);
 });
+
+// ── Mission Studio v2.7 backend data (Brick 1): logo, future tasks, statusOk, resolved history ──────────────────────
+
+test('[S0] v2.7 logo API: 200 inert SVG with CSP sandbox / nosniff / no-store, hasLogo on list + state', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>\n';
+  fs.mkdirSync(path.join(repo, 'assets'));
+  fs.writeFileSync(path.join(repo, 'assets', 'logo.svg'), svg);
+  const configPath = path.join(base, 'cfg', 'studio-projects.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const id = projectId(repo);
+
+  const logo = await call('GET', `/api/projects/${id}/logo`);
+  assert.equal(logo.status, 200);
+  assert.equal(logo.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.equal(logo.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(logo.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(logo.headers.get('cache-control'), 'no-store');
+  assert.equal(logo.buf.toString('utf8'), svg, 'raw bytes, unmodified');
+
+  const list = await call('GET', '/api/projects');
+  assert.equal(list.json.projects[0].hasLogo, true);
+  const st = await call('GET', `/api/projects/${id}/state`);
+  assert.equal(st.json.project.hasLogo, true);
+  assert.equal((await call('GET', '/api/projects/ffffffffffff/logo')).status, 404, 'unknown project id');
+});
+
+test('[S0] v2.7 logo API fails closed: missing, symlinked dir/file, hard link, FIFO, oversized, swap races → 404 + hasLogo false', async (t) => {
+  const { safeRepoLogo, MAX_LOGO_BYTES } = await import('../lib/studio.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const assets = path.join(repo, 'assets');
+  const logoPath = path.join(assets, 'logo.svg');
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  const configPath = path.join(base, 'cfg', 'studio-projects.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const id = projectId(repo);
+  const expect404 = async (why) => {
+    const r = await call('GET', `/api/projects/${id}/logo`);
+    assert.equal(r.status, 404, why);
+    assert.match(r.headers.get('content-type'), /^application\/json/, why);
+    assert.equal(r.json.error, 'logo not found', why);
+    assert.equal(r.headers.get('content-security-policy'), null, `${why}: no SVG headers on 404`);
+    assert.equal((await call('GET', '/api/projects')).json.projects[0].hasLogo, false, why);
+    assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.hasLogo, false, why);
+  };
+  const reset = () => fs.rmSync(assets, { recursive: true, force: true });
+
+  await expect404('no assets/ directory');
+  fs.mkdirSync(assets);
+  await expect404('assets/ without logo.svg');
+
+  // Symlinked assets/ pointing outside the repo.
+  reset();
+  const outside = path.join(base, 'outside-assets');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'logo.svg'), svg);
+  fs.symlinkSync(outside, assets);
+  await expect404('symlinked assets/ directory');
+
+  // Symlinked logo.svg (even to a file inside the repo).
+  reset();
+  fs.mkdirSync(assets);
+  fs.writeFileSync(path.join(assets, 'real.svg'), svg);
+  fs.symlinkSync(path.join(assets, 'real.svg'), logoPath);
+  await expect404('symlinked logo.svg');
+
+  // Hard link (nlink > 1): the bytes could be another file anywhere on the same volume.
+  reset();
+  fs.mkdirSync(assets);
+  fs.writeFileSync(path.join(base, 'secret.svg'), svg);
+  fs.linkSync(path.join(base, 'secret.svg'), logoPath);
+  assert.ok(fs.statSync(logoPath).nlink > 1);
+  await expect404('hard-linked logo.svg');
+
+  // logo.svg is a directory (non-regular).
+  reset();
+  fs.mkdirSync(logoPath, { recursive: true });
+  await expect404('logo.svg is a directory');
+
+  // FIFO: never blocks the server (pre-open lstat rejects it; O_NONBLOCK is the second line of defence).
+  reset();
+  fs.mkdirSync(assets);
+  const fifo = spawnSync('mkfifo', [logoPath]);
+  if (fifo.status === 0) {
+    const started = Date.now();
+    await expect404('FIFO logo.svg');
+    assert.ok(Date.now() - started < 5000, 'FIFO never blocks the request');
+  } else t.diagnostic('mkfifo unavailable: FIFO case skipped');
+
+  // Size cap: exactly 64 KiB is served, 64 KiB + 1 is refused.
+  reset();
+  fs.mkdirSync(assets);
+  const fill = (n) => Buffer.concat([Buffer.from('<svg>'), Buffer.alloc(n - 11, 0x20), Buffer.from('</svg>')]);
+  fs.writeFileSync(logoPath, fill(MAX_LOGO_BYTES));
+  assert.equal(fs.statSync(logoPath).size, 64 * 1024);
+  assert.equal((await call('GET', `/api/projects/${id}/logo`)).status, 200, 'exactly 64 KiB is allowed');
+  fs.writeFileSync(logoPath, fill(MAX_LOGO_BYTES + 1));
+  await expect404('64 KiB + 1 byte');
+
+  // Replacement races: each safeRepoLogo call lstat's assets/ and logo.svg exactly twice (pre-open check, then the
+  // post-open re-check). Reporting a different dev/ino on one of those calls simulates a swap at that moment ⇒ null,
+  // never bytes, and the HTTP surface stays fail-closed (logo 404 + hasLogo false on BOTH the list and state).
+  fs.writeFileSync(logoPath, svg);
+  assert.equal(safeRepoLogo(repo)?.toString(), svg, 'baseline: readable');
+  const ok = await call('GET', `/api/projects/${id}/logo`);
+  assert.deepEqual([ok.status, ok.buf.toString('utf8')], [200, svg], 'baseline: served');
+  assert.equal((await call('GET', '/api/projects')).json.projects[0].hasLogo, true, 'baseline: list hasLogo');
+  assert.equal((await call('GET', `/api/projects/${id}/state`)).json.project.hasLogo, true, 'baseline: state hasLogo');
+  const realLstat = fs.lstatSync;
+  // phase 1 swaps the pre-open lstat (odd calls); phase 0 swaps the post-open re-check (even calls) of `target`.
+  const swapAt = (target, phase) => {
+    let n = 0;
+    return (p, ...rest) => {
+      const st = realLstat(p, ...rest);
+      if (path.resolve(String(p)) !== target || ++n % 2 !== phase) return st;
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: st.ino + 1 });
+    };
+  };
+  const races = [
+    [assets, 0, 'assets/ directory replaced after open'],
+    [logoPath, 0, 'logo.svg replaced after open'],
+    [logoPath, 1, 'logo.svg replaced between the pre-open check and open (opened fd ≠ checked file)'],
+  ];
+  for (const [target, phase, why] of races) {
+    const m = t.mock.method(fs, 'lstatSync', swapAt(target, phase));
+    try {
+      assert.equal(safeRepoLogo(repo), null, why);
+      await expect404(why);
+    } finally {
+      m.mock.restore();
+    }
+  }
+  assert.equal(safeRepoLogo(repo)?.toString(), svg, 'restored: readable again');
+  assert.equal((await call('GET', `/api/projects/${id}/logo`)).status, 200, 'restored: served again');
+  assert.equal(safeRepoLogo(path.join(base, 'does-not-exist')), null);
+  assert.equal(safeRepoLogo(''), null);
+});
+
+test('v2.7 parseFutureTasks: active section only, indented items, Markdown stripped, 8 / 4 / 160-char caps, missing file', async () => {
+  const { parseFutureTasks } = await import('../lib/studio.mjs');
+  const repo = tmp();
+  assert.deepEqual(parseFutureTasks(repo), { open: [], done: [] }, 'missing TASKS.md');
+  const long = 'x'.repeat(300);
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), [
+    '# Tasks',
+    '- [ ] preamble item is not in a section',
+    '',
+    '## Active · v2.7 Calm Cockpit',
+    '- [ ] Ship the `logo` endpoint',
+    '  - [ ] Indented template item with [a link](https://example.com/x)',
+    '    - [x] Deeply indented **done** item',
+    '- [X] Upper-case done',
+    '- not a checkbox',
+    `- [ ] ${long}`,
+    ...Array.from({ length: 10 }, (_, i) => `- [ ] open ${i}`),
+    ...Array.from({ length: 6 }, (_, i) => `- [x] done ${i}`),
+    '## Backlog',
+    '- [ ] backlog item must never appear',
+    '- [x] backlog done must never appear',
+  ].join('\n'));
+  const ft = parseFutureTasks(repo);
+  assert.equal(ft.open.length, 8, 'capped at 8 open');
+  assert.equal(ft.done.length, 4, 'capped at 4 done');
+  assert.equal(ft.open[0], 'Ship the logo endpoint', 'backticks stripped');
+  assert.equal(ft.open[1], 'Indented template item with a link', '[text](url) → text');
+  assert.equal(ft.done[0], 'Deeply indented **done** item');
+  assert.equal(ft.done[1], 'Upper-case done');
+  assert.ok(ft.open[2].length <= 160 && ft.open[2].startsWith('xxx'), '160-char cap');
+  assert.ok([...ft.open, ...ft.done].every((s) => !/\n|`|\]\(|backlog|preamble/.test(s)));
+
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), '# Tasks\n\n## Next Up\n\n## Later\n- [ ] later\n');
+  assert.deepEqual(parseFutureTasks(repo), { open: [], done: [] }, 'an empty active section never borrows the next one');
+
+  const elsewhere = tmp();
+  fs.writeFileSync(path.join(elsewhere, 'TASKS.md'), '## Leak\n- [ ] outside item\n');
+  fs.rmSync(path.join(repo, 'TASKS.md'));
+  fs.symlinkSync(path.join(elsewhere, 'TASKS.md'), path.join(repo, 'TASKS.md'));
+  assert.deepEqual(parseFutureTasks(repo), { open: [], done: [] }, 'a symlinked TASKS.md is never followed');
+
+  // ReDoS regression: pathological unmatched `[` and `[a](` 64 KiB checklist lines stay linear O(n) and never freeze Studio.
+  fs.rmSync(path.join(repo, 'TASKS.md'));
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), [
+    '## Active',
+    `- [ ] ${'['.repeat(64 * 1024)}`,
+    `- [ ] ${'[x]('.repeat(16 * 1024)}`,
+    `- [ ] Keep [Link A](https://a.test) and [Link B](https://b.test) clean`,
+  ].join('\n'));
+  const t0 = performance.now();
+  const fast = parseFutureTasks(repo);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 150, `64 KiB pathological checklist must parse linearly (took ${elapsedMs.toFixed(1)}ms)`);
+  assert.equal(fast.open.length, 3);
+  assert.equal(fast.open[0].length, 160);
+  assert.equal(fast.open[1].length, 160);
+  assert.equal(fast.open[2], 'Keep Link A and Link B clean');
+});
+
+test('v2.7 state API: futureTasks from the live TASKS.md and a truthful git.statusOk', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), '# Tasks\n\n## Now\n- [ ] first `thing`\n- [x] shipped\n\n## Later\n- [ ] nope\n');
+  const configPath = path.join(base, 'cfg', 'studio-projects.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const st = await call('GET', `/api/projects/${projectId(repo)}/state`);
+  assert.deepEqual(st.json.futureTasks, { open: ['first thing'], done: ['shipped'] });
+  assert.equal(st.json.git.statusOk, true);
+  assert.equal(st.json.project.statusOk, true);
+  assert.equal(st.json.activeTask, 'Now', 'existing activeTask unchanged');
+  assert.equal((await call('GET', '/api/projects')).json.projects[0].statusOk, true);
+});
+
+test('v2.7 gitInfoAsync.statusOk: true on a real repo, false when git status fails or the repo is never validated', async () => {
+  const { gitInfoAsync } = await import('../lib/studio.mjs');
+  const { gitAsync } = await import('../lib/runner.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const root = fs.realpathSync(repo);
+  fs.writeFileSync(path.join(repo, 'dirty.txt'), 'x');
+  const real = await gitInfoAsync(root, env);
+  assert.equal(real.statusOk, true);
+  assert.equal(real.dirtyCount, 1);
+  const failStatus = (cwd, args, opts) => (args[0] === 'status'
+    ? Promise.resolve({ status: 128, stdout: '', stderr: 'fatal: simulated' })
+    : gitAsync(cwd, args, opts));
+  const failed = await gitInfoAsync(root, env, failStatus);
+  assert.equal(failed.statusOk, false, 'a failed status is never a clean tree');
+  assert.equal(failed.dirtyCount, 0);
+  const errored = await gitInfoAsync(root, env, (cwd, args, opts) => (args[0] === 'status'
+    ? Promise.resolve({ error: new Error('spawn timeout'), status: null, stdout: '', stderr: '' })
+    : gitAsync(cwd, args, opts)));
+  assert.equal(errored.statusOk, false);
+  const notRepo = await gitInfoAsync(tmp(), env);
+  assert.equal(notRepo.statusOk, false, 'early validation return');
+  assert.equal(notRepo.branch, null);
+});
+
+test('[S1] v2.7 classifyBoardRuns: additive board.resolved on archived failures; routing + boardSummary keys unchanged', () => {
+  const sha = 'abc1234def';
+  const head = `${sha}${'0'.repeat(30)}`;
+  const gh = {
+    status: 'ok',
+    openPrs: [],
+    closedPrs: [
+      { number: 5, headRefName: 'feat/merged-fail', url: 'https://github.com/x/y/pull/5', state: 'MERGED', mergedAt: '2026-12-11T10:00:00Z', updatedAt: '2026-12-11T10:00:00Z', headRefOid: head },
+      // Newer closed-but-unmerged PR sharing the head commit: board.pr points here, the label must NOT.
+      { number: 9, headRefName: 'feat/merged-fail', url: 'https://github.com/x/y/pull/9', state: 'CLOSED', mergedAt: null, updatedAt: '2026-12-15T10:00:00Z', headRefOid: head },
+    ],
+  };
+  const git = {
+    localBranches: ['main', 'feat/merged-fail', 'feat/red', 'feat/still-red'], baseBranch: 'main', branch: 'main',
+    stashedBranches: [], mergedBranches: [], atBaseBranches: [], baseCommits: new Set(),
+  };
+  const runs = [
+    { timestamp: '2026-12-14T10:00:00Z', branch: 'feat/red', verdict: 'PASS', title: 'Red then green' },
+    { timestamp: '2026-12-13T10:00:00Z', branch: 'feat/still-red', verdict: 'NEEDS_HUMAN', title: 'Still red' },
+    { timestamp: '2026-12-12T10:00:00Z', branch: 'feat/gone-fail', verdict: 'REVIEW_FAIL', title: 'Pruned failure' },
+    { timestamp: '2026-12-12T09:00:00Z', branch: 'feat/brief-changed', verdict: 'QUEUE_BRIEF_CHANGED', title: 'Brief changed' },
+    { timestamp: '2026-12-12T08:00:00Z', branch: 'feat/stopped', verdict: 'STOPPED', title: 'Stopped' },
+    { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/merged-fail', verdict: 'NEEDS_HUMAN', commit_sha: sha, title: 'Merged after failure' },
+    { timestamp: '2026-12-09T10:00:00Z', branch: 'feat/red', verdict: 'REVIEW_FAIL', title: 'Old red' },
+    { timestamp: '2026-12-08T10:00:00Z', branch: 'feat/still-red', verdict: 'REVIEW_FAIL', title: 'Old still red' },
+    { timestamp: '2026-12-07T10:00:00Z', branch: 'feat/red', verdict: 'STOPPED', title: 'Old stopped' },
+  ];
+  const out = classifyBoardRuns(runs, git, gh);
+  const h = Object.fromEntries(out.historyRuns.map((r) => [r.title, r]));
+  const a = Object.fromEntries(out.activeRuns.map((r) => [r.title, r]));
+
+  // Routing unchanged.
+  assert.deepEqual(Object.keys(a).sort(), ['Red then green', 'Still red']);
+  assert.deepEqual(Object.keys(h).sort(), ['Brief changed', 'Merged after failure', 'Old red', 'Old still red', 'Old stopped', 'Pruned failure', 'Stopped']);
+  assert.deepEqual(Object.keys(out.boardSummary), ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount']);
+  assert.deepEqual({ ...out.boardSummary }, { activeCount: 2, needsEyeCount: 1, readyCount: 0, openPrCount: 0, historyCount: 7 });
+
+  const m = h['Merged after failure'].board;
+  assert.deepEqual([m.closedReason, m.verifiedMerge, m.pr.number], ['merged', true, 9], 'board.pr is the newer closed PR');
+  assert.deepEqual([m.resolved, m.resolvedLabel], [true, 'Resolved · PR #5'], 'label binds only to the MERGED PR that proved the merge');
+  const pruned = h['Pruned failure'].board;
+  assert.deepEqual([pruned.closedReason, pruned.resolved, pruned.resolvedLabel], ['closed_local', true, 'Resolved']);
+  const brief = h['Brief changed'].board;
+  assert.deepEqual([brief.closedReason, brief.resolved, brief.resolvedLabel], ['closed_local', false, null], 'a preflight rejection on an absent branch is never resolved');
+  assert.deepEqual([h.Stopped.board.status, h.Stopped.board.resolved], ['paused', false]);
+  assert.deepEqual([h['Old red'].board.mode, h['Old red'].board.resolved, h['Old red'].board.resolvedLabel], ['superseded', true, 'Resolved'], 'superseded by a PASS');
+  assert.deepEqual([h['Old still red'].board.mode, h['Old still red'].board.resolved, h['Old still red'].board.resolvedLabel], ['superseded', false, null], 'newest run still failing');
+  assert.equal(h['Old stopped'].board.resolved, false, 'paused verdicts are never "resolved"');
+  for (const r of out.activeRuns) assert.equal('resolved' in r.board, false, 'Active items are untouched');
+
+  // A merged PASS (proven locally, commit on base) is not a red → green story.
+  const localGit = { ...git, baseCommits: new Set([head]) };
+  const pass = { timestamp: '2026-12-10T10:00:00Z', branch: 'feat/merged-fail', verdict: 'PASS', commit_sha: sha };
+  const passOut = classifyBoardRuns([pass], localGit, {}).historyRuns[0].board;
+  assert.deepEqual([passOut.closedReason, passOut.resolved, passOut.resolvedLabel], ['merged', false, null]);
+  // Without GitHub the merged failure is unprovable: it stays Active (routing unchanged, nothing marked resolved).
+  assert.equal(classifyBoardRuns([runs[5]], git, { status: 'unavailable' }).activeRuns[0].board.status, 'needs_eye');
+
+  // A superseded QUEUE_BRIEF_CHANGED preflight rejection is never "resolved", even when a later run on the same (now
+  // absent) branch PASSed; an ordinary superseded failure in the same situation still is.
+  const superseded = classifyBoardRuns([
+    { timestamp: '2026-12-16T10:00:00Z', branch: 'feat/brief-later', verdict: 'PASS', title: 'Later green' },
+    { timestamp: '2026-12-15T10:00:00Z', branch: 'feat/brief-later', verdict: 'QUEUE_BRIEF_CHANGED', title: 'Old brief reject' },
+    { timestamp: '2026-12-14T10:00:00Z', branch: 'feat/brief-later', verdict: 'REVIEW_FAIL', title: 'Old review fail' },
+  ], git, gh);
+  const sh = Object.fromEntries(superseded.historyRuns.map((r) => [r.title, r.board]));
+  assert.deepEqual([sh['Old brief reject'].mode, sh['Old brief reject'].resolved, sh['Old brief reject'].resolvedLabel], ['superseded', false, null], 'brief rejection never resolved');
+  assert.deepEqual([sh['Old review fail'].mode, sh['Old review fail'].resolved, sh['Old review fail'].resolvedLabel], ['superseded', true, 'Resolved']);
+  assert.deepEqual(Object.keys(superseded.boardSummary), ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount']);
+});
