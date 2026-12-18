@@ -7385,3 +7385,31 @@ test('v2.7 Live Engine tab: safe-DOM circuit, mission rail, shield, feedback arc
   assert.equal(names[1], '__proto__');
   assert.deepEqual(ui.errors, []);
 });
+
+test('studio plan-review job: Reviewer blocker prose mentioning WATCHDOG_CLEANUP_FAILED never raises a cleanup warning; real cleanup lines still do', () => {
+  const mk = () => ({ jobId: 'p', mode: 'plan-review', branch: 'feat/x', dryRun: false, pr: false, status: 'running', stage: 'sync', exitCode: null, startedAt: 't', finishedAt: null, cancelled: false, logLines: [], killTimer: null, child: { pid: 1 }, cleanupWarning: null });
+  const feed = (job, ...lines) => { for (const l of lines) noteJobLine(job, l); return job; };
+  const card = [
+    '15-Second Plan Check Card',
+    '  Verdict      REVISE',
+    '  Core idea    Guard WATCHDOG_CLEANUP_FAILED handling in the runner.',
+    '  Blind spots  A stray worker process could survive.',
+    '  Scope gaps   None',
+    'Acceptance Rubric (Fail-Closed)',
+    '  - Exit 70 maps to WATCHDOG_CLEANUP_FAILED.',
+    'Blockers',
+    `  1. [S1] ${'x'.repeat(450)} then the runner must print WATCHDOG_CLEANUP_FAILED when the process group still alive.`,
+    'Saved: .handoff/plan-review.md',
+  ];
+  const job = feed(mk(), ...card);
+  assert.equal(job.planVerdict, 'REVISE');
+  assert.equal(job.planSaved, true);
+  assert.equal(job.cleanupWarning, null);
+  for (const line of ['  Verdict      WATCHDOG_CLEANUP_FAILED', 'ISSUE  watchdog cancel could not confirm process group termination', 'WARN   process group still alive', 'ERROR  WATCHDOG_CLEANUP_FAILED']) {
+    const j = feed(mk(), line);
+    assert.match(j.cleanupWarning ?? '', /cleanup could not be confirmed/i, line);
+  }
+  // Other modes are unchanged: an indented line still counts outside plan-review.
+  const single = feed({ ...mk(), mode: 'single' }, '  1. WATCHDOG_CLEANUP_FAILED');
+  assert.match(single.cleanupWarning ?? '', /cleanup could not be confirmed/i);
+});
