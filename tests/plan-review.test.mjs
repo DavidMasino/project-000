@@ -12,6 +12,7 @@ import {
 } from '../lib/plan-review.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { assertSafeProjectCodexConfig, buildCodexReviewerArgs, scrubbedReviewerEnv } from '../lib/sandbox.mjs';
+import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -66,6 +67,12 @@ fs.writeFileSync(path.join(STATE, 'codex-' + n + '.env'), JSON.stringify({
   keys: Object.keys(process.env).sort(),
   synthetic: Object.fromEntries(Object.entries(SYNTHETIC_ENV).map(([k, v]) => [k, process.env[k] === v])),
 }));
+// Sleep-guard tests: block until the caffeinate stub has recorded its launch (its SIGTERM handler is then installed).
+if (FAKE.FAKE_GUARD_DIR) {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const end = Date.now() + 10000;
+  while (Date.now() < end && !fs.readdirSync(FAKE.FAKE_GUARD_DIR).some((f) => /^launch-\\d+\\.json$/.test(f))) Atomics.wait(cell, 0, 0, 25);
+}
 if (FAKE.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
 if (FAKE.FAKE_UNIGNORE) fs.writeFileSync(path.join(process.cwd(), '.gitignore'), '.env\\n');
 // A concurrent Live Engine pulse (another run / Studio) rewriting the ignored live-state file mid-review.
@@ -928,8 +935,12 @@ test('PR53 e2e: plan-review Reviewer gets the strict allowlist env and fails clo
 // Live behavioral proof against the real Codex CLI (zero network / spend: dummy key, an unroutable base URL, and every
 // allowlisted proxy variable pointed at a dead local port — Codex also calls hosts outside OPENAI_BASE_URL — so the turn
 // fails right after session startup). A user-level MCP server writes a marker the moment Codex starts it.
-// Skip ONLY on genuine binary absence (ENOENT) — any other probe failure (EACCES, a broken install) runs the test and fails.
-const codexAvailable = spawnSync('codex', ['--version'], { encoding: 'utf8' }).error?.code !== 'ENOENT';
+// Skip ONLY on genuine binary absence — any other probe failure (EACCES, a broken install) runs the test and fails.
+// Absence = ENOENT, or an EPERM/EACCES path-lookup failure (an OS sandbox denying some PATH dir) while no `codex` file
+// exists in any PATH dir: a present-but-unrunnable binary still runs the test and fails.
+const codexOnPath = () => (process.env.PATH || '').split(path.delimiter).filter(Boolean).some((d) => fs.existsSync(path.join(d, 'codex')));
+const codexProbe = spawnSync('codex', ['--version'], { encoding: 'utf8' }).error?.code;
+const codexAvailable = !(codexProbe === 'ENOENT' || ((codexProbe === 'EPERM' || codexProbe === 'EACCES') && !codexOnPath()));
 test('v2.4.1 live codex: user MCP server starts without isolation and never starts with Reviewer isolation', { skip: !codexAvailable || process.platform === 'win32', timeout: 300000 }, async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'p000-live-codex-'));
   tmpDirs.push(base);
@@ -1194,4 +1205,79 @@ test('v2.4.3 brief-size preflight NOTE: exact 150/151 boundary (trailing newline
   assert.equal(json.status, 0, json.stdout + json.stderr);
   assert.equal(JSON.parse(json.stdout).verdict, 'APPROVE');
   assert.ok(!(dryJson.stdout + dryJson.stderr + json.stdout + json.stderr).includes('NOTE'), '--json never carries the NOTE');
+});
+
+// ── Brick A: macOS sleep guard around the Codex plan review only ─────────────────────────────────────────────────
+test('plan-review sleep guard: 0 launches on --dry-run and a REVISE loop-breaker refusal; exactly 1 per real APPROVE / REVISE run', async () => {
+  const s = setup();
+  const stub = makeSleepGuardStub(tmpDirs);
+  armSleepGuardStub(s.env, stub);
+  if (GUARDED) s.env.FAKE_GUARD_DIR = stub.dir; // the fake Reviewer waits until the guard is really up (no start/stop race)
+  const check = async (res, label) => {
+    const l = await stub.waitFor((x) => x.length >= 1 && x.every((e) => e.exit !== null));
+    if (!GUARDED) {
+      assert.deepEqual(l, [], `${label}: no sleep guard off macOS`);
+      return;
+    }
+    assert.equal(l.length, 1, `${label}: ${JSON.stringify(l)}`);
+    assert.deepEqual(l[0].args, ['-ims', '-w', String(res.pid)]);
+    assert.equal(l[0].term, 'SIGTERM');
+    assert.equal(l[0].exit, '0');
+    assert.equal(l[0].orphan, null, `${label}: released by plan-review itself, not by the watched pid exiting`);
+    for (const f of fs.readdirSync(stub.dir)) if (f.startsWith('launch-')) fs.rmSync(path.join(stub.dir, f));
+  };
+
+  const dry = s.cli(s.repo, '--dry-run');
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  assert.equal(s.count(), 0);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(stub.launches(), [], '--dry-run never starts the sleep guard');
+
+  s.env.FAKE_REVIEW = APPROVE;
+  const ok = s.cli(s.repo);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  await check(ok, 'APPROVE');
+
+  s.env.FAKE_REVIEW = reviseWith(2);
+  for (let i = 0; i < 3; i++) {
+    const r = s.cli(s.repo, '--json');
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.equal(JSON.parse(r.stdout).verdict, 'REVISE');
+    await check(r, `REVISE #${i + 1}`);
+  }
+  const blocked = s.cli(s.repo, '--json');
+  assert.equal(JSON.parse(blocked.stdout).verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(s.count(), 4);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(stub.launches(), [], 'a loop-breaker refusal never starts the sleep guard');
+});
+
+test('human blockers: full text up to 2000 chars on stdout; --json, plan-reviews.jsonl and plan-review.md stay capped at 400', () => {
+  const s = setup();
+  const long = `[S1] Long blocker ${'z'.repeat(550 - 18)}`;
+  assert.equal(long.length, 550);
+  const huge = `[S1] Huge blocker ${'h'.repeat(2500 - 18)}`;
+  s.env.FAKE_REVIEW = `VERDICT: REVISE\nPLAN_CORE_IDEA: Idea.\nPLAN_BLIND_SPOTS: None\nPLAN_SCOPE_GAPS: None\nBLOCKERS:\n1. ${long}\n2. ${huge}`;
+
+  const human = s.cli(s.repo, '--force');
+  assert.equal(human.status, 1, human.stdout + human.stderr);
+  assert.ok(human.stdout.includes(`\n  1. ${long}\n`), 'the 550-char blocker prints untruncated');
+  const line2 = human.stdout.split('\n').find((l) => l.startsWith('  2. '));
+  assert.equal(line2.length - 5, 2000);
+  assert.ok(line2.endsWith('…') && line2.startsWith('  2. [S1] Huge blocker hhh'));
+  const md = fs.readFileSync(s.md, 'utf8');
+  const mdBlockers = md.split('## Blockers\n')[1].split('\n## ')[0];
+  const mdLine = mdBlockers.split('\n').find((l) => l.startsWith('1. '));
+  assert.equal(mdLine.length - 3, 400);
+  assert.ok(mdLine.endsWith('…'));
+  assert.equal(mdBlockers.split('\n').find((l) => l.startsWith('2. ')).length - 3, 400);
+
+  const json = s.cli(s.repo, '--json', '--force');
+  const obj = JSON.parse(json.stdout);
+  assert.deepEqual(obj.blockers.map((b) => b.length), [400, 400]);
+  assert.ok(obj.blockers.every((b) => b.endsWith('…')));
+  for (const rec of s.reviews()) {
+    assert.deepEqual(rec.blockers.map((b) => b.length), [400, 400]);
+    assert.ok(rec.blockers[0].endsWith('…'));
+  }
 });

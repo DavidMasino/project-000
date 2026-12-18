@@ -1,15 +1,16 @@
 # Project 000 — Active Task
 
-## Overnight Reliability, Live Mission Studio Walkthrough #2 & `T06.8` Public Launch
-- **Status:** Active — PRs #65–#66 merged (Official Tri-Lab Zero Ribbon Brand Logo, Mission Studio `v2.6` Real Founder Upgrade); Hardening FROZEN except overnight reliability
+## Mission Studio `v2.7` Polish & `T06.8` Public Launch
+- **Status:** Active — PRs #67–#73 merged (Overnight Reliability, Inspector Calibration, Encyclopedia & Visuals Sync, Per-Brief Queue Rubrics, Studio `v2.7` Calm Cockpit); Hardening FROZEN
 - **Owner:** Antigravity Gemini (Architect) · David (Boss) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Make overnight runs reliable, walk Mission Studio `v2.6` live on real repos, then ship the `T06.8` launch video & X posts.
+- **Goal:** Polish Mission Studio `v2.7` live on real repos, then ship the `T06.8` launch video & X posts.
 - [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests
 - [x] **Front-Page Sync** to `main` @ `71b6c8f` (`README.md`, `STATUS.md`, `TASKS.md`)
-- [ ] Ship **Overnight-Reliability OS Fixes** (`caffeinate` keep-awake, `GH_PROMPT_DISABLED=1`, `plan-review` consecutive-`REVISE` cap)
-- [ ] Refresh `assets/studio-light.png` & `assets/studio-dark.png` + run **Live Mission Studio Walkthrough #2** across real repos
-- [ ] Decide deferred Studio `stash/drop` (Option A atomic sole-stash guard vs. park)
+- [x] Ship **Overnight-Reliability OS Fixes** (`caffeinate` keep-awake, `GH_PROMPT_DISABLED=1`, `plan-review` consecutive-`REVISE` cap)
+- [x] Refresh `assets/studio-light.png` & `assets/studio-dark.png` + `v2.4.2` README banner
+- [ ] Polish **Mission Studio `v2.7` Calm Cockpit** (PR #73) live across real repos (Live Engine tab, Mission Board)
 - [ ] Build **Isometric Remotion 4-Seat Cockpit Explainer Video** (`T06.8`; separate local repo `~/code/project-000-launch-video` so `project-000` stays 0-dependency; capped 1-scene prototype first, €0 local Mac render) & publish remaining **X Shelf Posts** (`.agents/skills/x-craft/SKILL.md` §4)
+- [ ] Decide deferred Studio `stash/drop` (Option A atomic sole-stash guard vs. park)
 
 ## Next Up (v2.6+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
 - **Mission Studio `v3.0` Living Mirror (Local MCP Bridge + Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave after Walkthrough #2 & launch.*
@@ -17,6 +18,7 @@
 - **Swappable Seats / Local Open-Weight Models, Parallel Gear 2 Worktrees (`arXiv:2604.03551`), & Mission Studio Pro/Cloud (`P000-v2-007`):** *Revisit only when external demand (≥50 stars / ≥10 active users) or >30m queues trigger them.*
 
 ## Done
+- **PR #67–#72 · `v2.4.2` Overnight Reliability, Inspector Calibration & Queue Rubrics:** macOS `caffeinate` sleep guard + non-interactive `gh` + `plan-review --max-revise` breaker, Inspector-not-Planner calibration & triage receipt, `v2.6` screenshots & banner, `WORKBOOK.md` sync, per-brief queue rubrics & brief-size NOTE.
 - **PR #65–#66 · Official Brand Logo & Mission Studio `v2.6` Real Founder Upgrade:** Tri-Lab Zero Ribbon `assets/logo.svg`, refreshed hero banner & Studio icon; standalone Studio branding, actionable `Needs Your Eye` / `Work Parked` cards with `Copy Fix Prompt for Architect`, honest allowlisted sync notices, Kaizen Health Read & Architect prompts, North Star Cycles, Inspector polish.
 - **PR #60–#62 · Mission Studio Calm Mirror (Bricks 1–3) & Dual-Gate Banner:** Clickable Mission Board metrics, honest Launch Engine, `"Older attempt"` calm run cards, `PROJECT SNAPSHOT` / `NEXT PRIORITY`, native macOS Finder `Browse...` folder picker, 600px split-screen fix + populated `ui-check`, clean Founder View model labels, and refreshed `2560×800` `assets/banner.png`.
 - **PR #58–#59 · `T06.6` Live Path B Stranger-Onboarding & Frontmatter Fix:** Cold GitHub-Mode walkthrough on `crew-inventory` (Checkpoints 1–4 `10/10 PASS`), 10 stranger UX fixes in `ONBOARDING.md`, and YAML frontmatter quoted-value `unquote()` fix.
