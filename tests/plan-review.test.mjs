@@ -68,6 +68,8 @@ fs.writeFileSync(path.join(STATE, 'codex-' + n + '.env'), JSON.stringify({
 }));
 if (FAKE.FAKE_TAMPER) fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'tamper\\n');
 if (FAKE.FAKE_UNIGNORE) fs.writeFileSync(path.join(process.cwd(), '.gitignore'), '.env\\n');
+// A concurrent Live Engine pulse (another run / Studio) rewriting the ignored live-state file mid-review.
+if (FAKE.FAKE_LIVE) fs.writeFileSync(path.join(process.cwd(), '.handoff', 'live-state.json'), '{"schema":1,"active":true,"phase":"build","stream":["concurrent"]}\\n');
 if (FAKE.FAKE_STDERR) process.stderr.write(FAKE.FAKE_STDERR);
 fs.writeFileSync(args[args.indexOf('-o') + 1], FAKE.FAKE_REVIEW ?? '');
 process.exit(Number(FAKE.FAKE_EXIT ?? 0));
@@ -350,6 +352,39 @@ test('REVIEWER_TAMPER: codex un-ignoring .handoff/ mid-review → tamper detecte
   assert.match(res.stderr, /WARN[\s\S]*changed during review/);
   assert.equal(fs.existsSync(s.md), false);
   assert.equal(fs.existsSync(s.log), false);
+});
+
+test('v2.7 live pulse: plan_audit → terminal APPROVE in .handoff/live-state.json (0600), and a mid-review live-state rewrite never trips REVIEWER_TAMPER', () => {
+  const s = setup();
+  const liveFile = path.join(s.repo, '.handoff', 'live-state.json');
+  s.env.FAKE_LIVE = '1';
+  const res = s.cli(s.repo, '--json');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(JSON.parse(res.stdout).verdict, 'APPROVE', 'a concurrent live pulse is an allowed handoff output, not tamper');
+  const live = JSON.parse(fs.readFileSync(liveFile, 'utf8'));
+  assert.equal(live.schema, 1);
+  assert.equal(live.active, false);
+  assert.equal(live.phase, 'plan_audit');
+  assert.equal(live.verdict, 'APPROVE');
+  assert.equal(live.branch, 'feat/planned');
+  assert.equal(live.brief, 'Planned Brief');
+  assert.match(live.stream.join('\n'), /plan review APPROVE/);
+  assert.equal(fs.statSync(liveFile).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(path.join(s.repo, '.handoff')).filter((f) => f.endsWith('.tmp')), [], 'no temp file left behind');
+
+  // REVISE → needs_human with the verdict; the pulse is overwritten atomically, not appended.
+  s.env.FAKE_LIVE = '';
+  s.env.FAKE_REVIEW = REVISE;
+  assert.equal(s.cli(s.repo, '--json').status, 1);
+  const revised = JSON.parse(fs.readFileSync(liveFile, 'utf8'));
+  assert.equal(revised.phase, 'needs_human');
+  assert.equal(revised.verdict, 'REVISE');
+});
+
+test('v2.7 live pulse: an un-ignored .handoff/ never receives live-state.json (fail-closed handoff guard)', () => {
+  const s = setup({ ignoreHandoff: false });
+  s.cli(s.repo, '--json');
+  assert.equal(fs.existsSync(path.join(s.repo, '.handoff', 'live-state.json')), false);
 });
 
 test('PLAN_REVIEW_ERROR: garbage output or non-zero codex exit fails closed (exit 1)', () => {

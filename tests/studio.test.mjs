@@ -14,7 +14,7 @@ import vm from 'node:vm';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
-  runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv,
+  runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { renderStudioHtml } from '../lib/studio-ui.mjs';
@@ -282,7 +282,7 @@ class FakeEl extends FakeNode {
 
 const APP_SCRIPT = renderStudioHtml().match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 const STATIC_IDS = ['toast', 'plist', 'canvas', 'insp', 'plogo', 'ptitle', 'guidebtn', 'pver', 'pbranch', 'osupd', 'devbtn', 'themebtn', 'refresh', 'toggle-rail', 'toggle-insp', 'menu', 'rail', 'addform', 'addpath', 'browsebtn', 'addbtn'];
-const UI_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
+const UI_TABS = ['board', 'engine', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 
 // Boots the real page script against a fake document. `fetchImpl(url, opts)` answers every request.
 // realTimers: page timers (polling, GitHub follow-ups, toasts) really fire; call stopTimers() before the test ends.
@@ -1674,7 +1674,7 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
 
   // Every tab renders real server data without a single page error (Developer View: the Queue tab is Developer-only).
   ui.useDev(true);
-  const expectH2 = { board: 'Mission Board', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates', guide: 'Mission Studio Guide' };
+  const expectH2 = { board: 'Mission Board', engine: 'Live Engine', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates', guide: 'Mission Studio Guide' };
   for (const tab of UI_TABS) {
     app.goTab(tab);
     assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, expectH2[tab], tab);
@@ -2450,7 +2450,7 @@ test('studio UI (real script): a failed upgrade says exactly what was changed �
 test('studio UI v2.4.0 markup: Kaizen tab, pinned grid tracks (A12-1), upgrade banner, zero external resources', () => {
   const html = renderStudioHtml();
   assert.match(html, /<li><button type="button" class="tab" data-tab="kaizen">Kaizen<\/button><\/li>/);
-  assert.match(html, /const TABS = \['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'\];/);
+  assert.match(html, /const TABS = \['board', 'engine', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'\];/);
   assert.match(html, /kaizen: \['M3 3v18h18'/, 'ICONS.kaizen');
   assert.match(html, /h\('h2', \{ text: 'Weekly Kaizen' \}\)/);
   for (const label of ['Last 7 days', 'Last 30 days', 'All time', 'Model Track Record', 'Pre-Build Plan Reviews', 'Drift Alerts', 'Repeated Mistakes (2+×)', 'Rules Checkup', 'Tier 3 Milestone Audit', 'Tony Bui renewal rule']) {
@@ -4403,7 +4403,7 @@ test('[Brick B] markup: inline SVG brand emblem, readable native controls in Day
   assert.match(css, /\.top \.title #ptitle \{ margin: 0; overflow: hidden; text-overflow: ellipsis;/);
   // Every nav item is a keyboard-reachable native button (inside an <li>), with a visible focus ring.
   // Queue and the sidebar Guide entry are Developer View only (Founder View reaches the Guide through the top-bar #guidebtn).
-  for (const t of ['board', 'cycles', 'workbooks', 'kaizen', 'setup']) assert.match(html, new RegExp(`<li><button type="button" class="tab" data-tab="${t}">`), t);
+  for (const t of ['board', 'engine', 'cycles', 'workbooks', 'kaizen', 'setup']) assert.match(html, new RegExp(`<li><button type="button" class="tab" data-tab="${t}">`), t);
   for (const t of ['queue', 'guide']) assert.match(html, new RegExp(`<li><button type="button" class="tab dev-only" data-tab="${t}">`), t);
   assert.match(html, /<button id="guidebtn" type="button" class="pill" aria-label="Open Mission Studio Guide" title="Mission Studio Guide">\?<\/button>/);
   assert.doesNotMatch(html, /<li class="(tab|pitem)"/);
@@ -7126,4 +7126,262 @@ test('[v2.7 Brick 2] Founder board: Present · Future · Past in order, calm rea
   assert.match(css, /\.bnote \{[^}]*flex-wrap: wrap;/);
   assert.match(css, /\.future li \{ overflow-wrap: anywhere; \}/);
   assert.deepEqual([...ui.errors, ...bare.errors], []);
+});
+
+// ───────── v2.7 Live Engine: fail-closed reader, loopback SSE, safe-DOM tab ─────────
+const livePulse = (over = {}) => ({
+  schema: 1, active: true, phase: 'sandbox_verify', branch: 'feat/live', brief: 'Live Brick', brief_lines: 12, round: 2, max_rounds: 2,
+  model_build: 'opus', model_review: 'gpt-6.3-astra', sandbox: 'srt', sandbox_checks: { check: true, tests: null },
+  started_at: new Date(Date.now() - 65_000).toISOString(), updated_at: new Date().toISOString(), verdict: null, pr_url: null,
+  queue: { index: 2, total: 3, items: [{ name: 'One', status: 'done' }, { name: 'Two', status: 'running' }, { name: 'Three', status: 'pending' }] },
+  stream: ['BUILD   claude -p (round 2/2)', 'leaked OPENAI_API_KEY=sk-abcdefghijklmnop and ghp_ABCDEFGHIJKLMNOP1234'],
+  ...over,
+});
+const writePulse = (repo, obj) => fs.writeFileSync(path.join(repo, '.handoff', 'live-state.json'), typeof obj === 'string' || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj));
+
+test('v2.7 readLiveState: normalized + re-scrubbed, fail-closed on symlink / > 128 KB / invalid UTF-8 / bad JSON, stale after 65 min', () => {
+  const base = tmp();
+  const repo = path.join(base, 'r');
+  fs.mkdirSync(path.join(repo, '.handoff'), { recursive: true });
+  assert.equal(readLiveState(repo), null, 'absent file → null');
+  writePulse(repo, livePulse());
+  const ok = readLiveState(repo);
+  assert.equal(ok.active, true);
+  assert.equal(ok.phase, 'sandbox_verify');
+  assert.equal(ok.stale, false);
+  assert.deepEqual(ok.queue.items.map((i) => i.status), ['done', 'running', 'pending']);
+  const text = ok.stream.join('\n');
+  assert.doesNotMatch(text, /sk-abcdefghijklmnop|ghp_ABCDEFGHIJKLMNOP1234/, 'a hand-edited file can never leak a token to the UI');
+  assert.match(text, /OPENAI_API_KEY=\*\*\*/);
+
+  // Stale: an active pulse not refreshed for > 65 minutes is reported inactive.
+  writePulse(repo, livePulse({ updated_at: new Date(Date.now() - 66 * 60_000).toISOString() }));
+  const stale = readLiveState(repo);
+  assert.equal(stale.active, false);
+  assert.equal(stale.stale, true);
+  writePulse(repo, livePulse({ updated_at: new Date(Date.now() - 64 * 60_000).toISOString() }));
+  assert.equal(readLiveState(repo).active, true, '64 minutes is still live');
+
+  // > 128 KB, invalid UTF-8, malformed JSON, wrong schema, non-object → null.
+  writePulse(repo, JSON.stringify(livePulse({ stream: ['x'.repeat(MAX_LIVE_STATE_BYTES)] })));
+  assert.equal(readLiveState(repo), null, '> 128 KB');
+  writePulse(repo, Buffer.concat([Buffer.from('{"schema":1,"brief":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}')]));
+  assert.equal(readLiveState(repo), null, 'invalid UTF-8');
+  writePulse(repo, '{"schema":1,');
+  assert.equal(readLiveState(repo), null, 'malformed JSON');
+  writePulse(repo, JSON.stringify({ ...livePulse(), schema: 2 }));
+  assert.equal(readLiveState(repo), null, 'unknown schema');
+  writePulse(repo, '[1,2]');
+  assert.equal(readLiveState(repo), null, 'non-object');
+
+  // Symlinked file, then a symlinked .handoff/ directory.
+  const outside = path.join(base, 'outside.json');
+  fs.writeFileSync(outside, JSON.stringify(livePulse()));
+  fs.rmSync(path.join(repo, '.handoff', 'live-state.json'));
+  fs.symlinkSync(outside, path.join(repo, '.handoff', 'live-state.json'));
+  assert.equal(readLiveState(repo), null, 'symlinked live-state.json');
+  const repo2 = path.join(base, 'r2');
+  fs.mkdirSync(repo2);
+  const realHandoff = path.join(base, 'real-handoff');
+  fs.mkdirSync(realHandoff);
+  fs.writeFileSync(path.join(realHandoff, 'live-state.json'), JSON.stringify(livePulse()));
+  fs.symlinkSync(realHandoff, path.join(repo2, '.handoff'));
+  assert.equal(readLiveState(repo2), null, 'symlinked .handoff/');
+});
+
+test('v2.7 GET /api/projects/:id/live: text/event-stream, initial + on-change events, state carries liveState, clean close on shutdown', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  writePulse(repo, livePulse());
+  const configPath = path.join(base, 'cfg', 'studio-projects.json');
+  const { studio, port, listening, call } = await startStudio({ projects: [repo], configPath, env });
+  const id = projectId(repo);
+
+  const st = await call('GET', `/api/projects/${id}/state`);
+  assert.equal(st.json.liveState.phase, 'sandbox_verify');
+  assert.doesNotMatch(JSON.stringify(st.json.liveState), /sk-abcdefghijklmnop/);
+
+  const connect = () => {
+    const [client, srv] = memSocketPair();
+    studio.server.emit('connection', srv);
+    return client;
+  };
+  let body = '';
+  let ended = false;
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET', path: `/api/projects/${id}/live`, ...(listening ? {} : { createConnection: connect }) }, resolve);
+    req.on('error', reject);
+    req.end();
+  });
+  res.setEncoding('utf8');
+  res.on('data', (c) => { body += c; });
+  res.on('end', () => { ended = true; });
+  res.on('close', () => { ended = true; });
+  assert.equal(res.statusCode, 200);
+  assert.match(res.headers['content-type'], /^text\/event-stream/);
+  assert.equal(res.headers['cache-control'], 'no-store');
+  await until(() => /event: live\ndata: \{/.test(body), 'initial live event');
+  const first = JSON.parse(body.match(/data: (.*)\n\n/)[1]);
+  assert.equal(first.phase, 'sandbox_verify');
+  assert.doesNotMatch(body, /ghp_ABCDEFGHIJKLMNOP1234/);
+  assert.equal(studio.liveStreamCount(), 1);
+
+  writePulse(repo, livePulse({ active: false, phase: 'passed', verdict: 'PASS', pr_url: 'https://github.com/example/repo/pull/9' }));
+  await until(() => (body.match(/event: live/g) ?? []).length >= 2, 'on-change live event', 5000);
+  assert.match(body, /"phase":"passed"/);
+  const count = (body.match(/event: live/g) ?? []).length;
+  await sleep(1300);
+  assert.equal((body.match(/event: live/g) ?? []).length, count, 'an unchanged pulse is never re-sent');
+
+  await studio.close();
+  await until(() => ended, 'SSE response ended by server close()', 5000);
+  assert.equal(studio.liveStreamCount(), 0, 'every stream (and its timers) is released on shutdown');
+});
+
+test('v2.7 live SSE re-authorizes every poll: project removal or a root swapped for a symlink ends the stream before another read', async () => {
+  for (const mode of ['remove', 'symlink']) {
+    const base = tmp();
+    const env = studioEnv(base);
+    const { repo } = makeProject(base, env);
+    writePulse(repo, livePulse());
+    const configPath = path.join(base, 'cfg', 'studio-projects.json');
+    const { studio, port, listening, call } = await startStudio({ projects: [repo], configPath, env });
+    const id = projectId(repo);
+    const connect = () => {
+      const [client, srv] = memSocketPair();
+      studio.server.emit('connection', srv);
+      return client;
+    };
+    let body = '';
+    let ended = false;
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'GET', path: `/api/projects/${id}/live`, ...(listening ? {} : { createConnection: connect }) }, resolve);
+      req.on('error', reject);
+      req.end();
+    });
+    res.setEncoding('utf8');
+    res.on('data', (c) => { body += c; });
+    res.on('end', () => { ended = true; });
+    res.on('close', () => { ended = true; });
+    await until(() => /event: live/.test(body), 'initial live event');
+    if (mode === 'remove') {
+      assert.equal((await call('DELETE', `/api/projects/${id}`, { headers: MUT })).status, 200);
+    } else {
+      // Swap the registered root for a symlink to another directory carrying its own (foreign) pulse.
+      const other = path.join(base, 'other');
+      fs.mkdirSync(path.join(other, '.handoff'), { recursive: true });
+      writePulse(other, livePulse({ brief: 'FOREIGN DIRECTORY DATA' }));
+      fs.renameSync(repo, path.join(base, 'moved-away'));
+      fs.symlinkSync(other, repo);
+    }
+    await until(() => ended, `${mode}: stream ended on the next poll`, 5000);
+    assert.doesNotMatch(body, /FOREIGN DIRECTORY DATA/);
+    assert.equal(studio.liveStreamCount(), 0);
+    await studio.close();
+  }
+});
+
+test('v2.7 Live Engine tab: safe-DOM circuit, mission rail, shield, feedback arc, collapsed X-Ray, EventSource lifecycle', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  writePulse(repo, livePulse());
+  const configPath = path.join(base, 'cfg', 'studio-projects.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const ui = await bootUi(fetchVia(call));
+  const { app, canvas } = ui;
+  await until(() => app.S.state, 'state');
+  const sources = [];
+  ui.sandbox.EventSource = class {
+    constructor(url) { this.url = url; this.listeners = {}; this.closed = false; sources.push(this); }
+    addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); }
+    close() { this.closed = true; }
+    emit(obj) { for (const fn of this.listeners.live ?? []) fn({ data: JSON.stringify(obj) }); }
+  };
+  app.goTab('engine');
+  assert.equal(canvas.find((n) => n.tagName === 'H2')?.textContent, 'Live Engine');
+  const nodes = canvas.findAll((n) => n.classList.contains('enode'));
+  assert.equal(nodes.length, 5);
+  assert.deepEqual(nodes.map((n) => n.dataset.node), ['01', '02', '03', '04', '05']);
+  assert.ok(nodes[2].classList.contains('active'), 'Builder node is live during sandbox_verify');
+  assert.ok(nodes[0].classList.contains('done') && nodes[1].classList.contains('done'));
+  assert.ok(canvas.find((n) => n.classList.contains('engine-circuit')));
+  assert.ok(canvas.find((n) => n.classList.contains('eshield') && n.classList.contains('lit')), 'SawStop shield lit during sandbox_verify');
+  assert.match(canvas.textContent, /Self-healing feedback/);
+  assert.equal(canvas.find((n) => n.classList.contains('earc')).hidden, false, 'feedback arc shown on round 2');
+  assert.match(canvas.textContent, /Brick 1 ✓.*Brick 2 ●.*Brick 3 ○/s);
+  const toggle = canvas.find((n) => n.id === 'xray-toggle');
+  const drawer = () => canvas.find((n) => n.id === 'xray-drawer');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer().hidden, true, 'X-Ray is collapsed by default');
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].url, `/api/projects/${encodeURIComponent(projectId(repo))}/live`);
+
+  // Clicking any node opens the scrubbed terminal.
+  nodes[3].click();
+  assert.equal(drawer().hidden, false);
+  const term = canvas.find((n) => n.id === 'xray-term').textContent;
+  assert.match(term, /BUILD {3}claude -p/);
+  assert.doesNotMatch(term, /sk-abcdefghijklmnop|ghp_ABCDEFGHIJKLMNOP1234/);
+
+  // A pushed PASS pulse: emerald surge on node 05 and the PR button unlock; the arc calms down.
+  sources[0].emit(livePulse({ active: false, phase: 'passed', verdict: 'PASS', round: 1, pr_url: 'https://github.com/example/repo/pull/9', stream: ['DONE    PASS'] }));
+  const surged = canvas.findAll((n) => n.classList.contains('enode'));
+  assert.ok(surged[4].classList.contains('surge'));
+  const prLink = canvas.find((n) => n.tagName === 'A' && n.textContent === 'Open PR on GitHub ↗');
+  assert.equal(prLink.getAttribute('href'), 'https://github.com/example/repo/pull/9');
+  assert.equal(prLink.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(canvas.find((n) => n.classList.contains('earc')).hidden, true);
+  assert.equal(sources.length, 1, 'one stream per project, not one per repaint');
+
+  // Leaving the tab closes the stream; coming back opens a fresh one.
+  app.goTab('board');
+  assert.equal(sources[0].closed, true);
+  app.goTab('engine');
+  assert.equal(sources.length, 2);
+  assert.equal(canvas.find((n) => n.id === 'xray-drawer').hidden, false, 'X-Ray stays where the founder left it');
+
+  // Idle / Replay: with no live pulse the newest run receipt drives the circuit.
+  app.S.liveState = null;
+  app.S.state.liveState = null;
+  app.renderCanvas();
+  assert.match(canvas.find((n) => n.id === 'engine-status').textContent, /^Idle · last run/);
+  assert.ok(canvas.find((n) => n.id === 'engine-replay'));
+  assert.deepEqual(ui.errors, []);
+  assert.doesNotMatch(APP_SCRIPT, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+
+  // Untrusted PR destinations never become an "Open PR on GitHub" button.
+  for (const bad of ['https://example.invalid/fake', 'https://github.com.evil.test/a/b/pull/1', 'https://github.com/a/b/issues/3']) {
+    sources.at(-1).emit(livePulse({ active: false, phase: 'passed', verdict: 'PASS', pr_url: bad }));
+    assert.ok(!canvas.find((n) => n.tagName === 'A' && /Open PR/.test(n.textContent)), bad);
+  }
+
+  // The shield never claims srt protection the run did not have.
+  sources.at(-1).emit(livePulse({ sandbox: 'none' }));
+  const shield = canvas.find((n) => n.classList.contains('eshield'));
+  assert.equal(shield.classList.contains('lit'), false, 'never lit for --sandbox none');
+  assert.ok(shield.classList.contains('off'));
+  assert.match(shield.textContent, /No sandbox \(none\)/);
+  assert.doesNotMatch(shield.textContent, /srt/);
+  assert.doesNotMatch(shield.getAttribute('title'), /run inside the srt/);
+
+  // Only the node that actually stopped a needs_human run is failed.
+  const statesFor = (over) => {
+    sources.at(-1).emit(livePulse({ active: false, phase: 'needs_human', round: 1, ...over }));
+    return canvas.findAll((n) => n.classList.contains('enode')).map((n) => ['done', 'fail', 'pending', 'active', 'surge'].find((c) => n.classList.contains(c)));
+  };
+  assert.deepEqual(statesFor({ verdict: 'BUILDER_ERROR', stage: 'build' }), ['done', 'done', 'fail', 'pending', 'pending']);
+  assert.deepEqual(statesFor({ verdict: 'BUILDER_GIT_TAMPER', stage: 'diff_audit' }), ['done', 'done', 'fail', 'pending', 'pending']);
+  assert.deepEqual(statesFor({ verdict: 'PR_ERROR', stage: 'diff_audit' }), ['done', 'done', 'done', 'done', 'fail']);
+  assert.deepEqual(statesFor({ verdict: 'NEEDS_HUMAN', stage: 'diff_audit' }), ['done', 'done', 'done', 'fail', 'pending']);
+  assert.deepEqual(statesFor({ verdict: 'ERROR', stage: 'architect_handoff' }), ['fail', 'pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(statesFor({ verdict: 'REVISE' }), ['done', 'fail', 'pending', 'pending', 'pending']);
+
+  // Valid JSON naming inherited object properties as models never crashes the renderer.
+  sources.at(-1).emit(livePulse({ model_build: 'constructor', model_review: '__proto__' }));
+  const names = canvas.findAll((n) => n.classList.contains('ename')).map((n) => n.textContent);
+  assert.equal(names[2], 'constructor');
+  assert.equal(names[1], '__proto__');
+  assert.deepEqual(ui.errors, []);
 });

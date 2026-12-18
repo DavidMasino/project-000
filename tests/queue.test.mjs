@@ -598,6 +598,34 @@ test('linked mission happy path: step 2 builds on step 1 commit; one push + ONE 
   assert.match(digest, new RegExp(`\\| 02-consumer\\.md \\| feat/mission-ab \\| PASS \\| 1/2 \\| commit ${tip} · ${url} \\|`));
   assert.match(digest, /PASS 2 · FAIL\/NEEDS_HUMAN 0 · SKIPPED 0/);
   assert.match(digest, /\*\*NEXT:\*\* Review combined PR/);
+
+  // Live Engine: the final pulse publishes the mission outcome — no brick left `running`, the combined PR link shown.
+  const live = readLive(s);
+  assert.equal(live.active, false);
+  assert.equal(live.phase, 'passed');
+  assert.equal(live.verdict, 'PASS');
+  assert.equal(live.pr_url, url);
+  assert.equal(live.branch, b);
+  assert.deepEqual(live.queue.items.map((i) => i.status), ['done', 'done']);
+  assert.match(live.stream.at(-1), /^MISSION all 2 brick\(s\) passed · combined PR /);
+});
+
+function readLive(s) {
+  return JSON.parse(fs.readFileSync(path.join(s.repo, '.handoff', 'live-state.json'), 'utf8'));
+}
+
+test('linked mission whose combined PR fails: the final live pulse is needs_human / PR_ERROR with no PR link (never a stale "passed")', () => {
+  const s = setup({ remote: true, gh: `process.stderr.write('gh: boom\\n'); process.exit(1);` });
+  s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-prfail', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const live = readLive(s);
+  assert.equal(live.active, false);
+  assert.equal(live.phase, 'needs_human');
+  assert.equal(live.verdict, 'PR_ERROR');
+  assert.equal(live.pr_url, null);
+  assert.deepEqual(live.queue.items.map((i) => i.status), ['done', 'done']);
+  assert.match(live.stream.at(-1), /^MISSION combined PR not opened/);
 });
 
 test('linked mission mid-chain failure: step 1 commit kept, step 2 WIP kept, step 3 SKIPPED, zero push/PR, exit 1', () => {
@@ -622,6 +650,13 @@ test('linked mission mid-chain failure: step 1 commit kept, step 2 WIP kept, ste
   assert.match(digest, /\| 02-fail\.md \| feat\/mission-stop \| NEEDS_HUMAN \| 1\/1 \| reviewer FAIL: 1\. BLOCKER-MID: nope \|/);
   assert.match(digest, /\| 03-after\.md \| feat\/mission-stop \| SKIPPED \| - \| SKIPPED: queue halted at 02-fail\.md \(NEEDS_HUMAN\) \|/);
   assert.match(digest, /\*\*NEXT:\*\* Mission stopped at 02-fail\.md \(NEEDS_HUMAN\) on feat\/mission-stop/);
+  const live = readLive(s);
+  assert.equal(live.active, false);
+  assert.equal(live.phase, 'needs_human');
+  assert.equal(live.verdict, 'NEEDS_HUMAN');
+  assert.equal(live.stage, 'diff_audit', 'the Diff Gate stopped brick 2');
+  assert.equal(live.pr_url, null);
+  assert.deepEqual(live.queue.items.map((i) => i.status), ['done', 'failed', 'skipped']);
 });
 
 test('linked mission: a stale 0-ahead local mission branch is recreated from the latest main before step 1', () => {
@@ -946,6 +981,11 @@ test('S-04: a linked mission cut short by --max-items commits its batch but open
   assert.match(digest, /PASS 1 · FAIL\/NEEDS_HUMAN 0 · SKIPPED 0 · remaining unqueued 1/);
   assert.match(digest, /\*\*NEXT:\*\* 1 step\(s\) committed on feat\/mission-part, but 1 queued brief\(s\) remain beyond --max-items/);
   assert.doesNotMatch(digest, /Review combined PR/);
+  const live = readLive(s);
+  assert.equal(live.phase, 'needs_human');
+  assert.equal(live.verdict, 'MISSION_INCOMPLETE');
+  assert.equal(live.pr_url, null);
+  assert.deepEqual(live.queue.items.map((i) => i.status), ['done']);
 });
 
 test('S-05: a no-op PASSing mission step gets no commit receipt (never the pre-existing HEAD) in the digest, PR body, or NEXT line', () => {

@@ -507,11 +507,11 @@ function makeMock(opts = {}) {
     // <= 1100px (the real CSS breakpoint): the inspector drops below the canvas, so only the rail takes width.
     return vp.width - (page.rail === 'open' ? 240 : 0) - (vp.width > 1100 && page.insp === 'open' ? 300 : 0);
   };
-  const TABS = { board: { h2: 'Mission Board', cards: 2 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, engine: { h2: 'Live Engine', engineCircuits: opts.noEngineCircuit ? 0 : 1, xrayToggle: opts.noXray ? 0 : 1 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Encyclopedia', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
   const stateVal = () => ({
     href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, dev: page.dev, activeTab: page.tab, menuOpen: page.menuOpen,
     title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
-    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, ...TABS[page.tab],
+    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, engineCircuits: 0, xrayToggle: 0, ...TABS[page.tab],
   });
   // Contrast probe result for the Cycles tab: opts.badContrast = { theme, width? } injects one unreadable <select>.
   const contrastVal = () => {
@@ -635,7 +635,7 @@ async function runMock(opts = {}, vopts = {}) {
   return { m, result, dir };
 }
 const failed = (r, re) => r.failures.some((f) => re.test(f));
-const ALL_TABS = ['board', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
+const ALL_TABS = ['board', 'engine', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
 // Every tab must have PASSED its content check and all 3 geometry checks at desktop AND narrow, in light AND dark.
 function assertAllTabsVerified(r) {
   const ok = (name) => r.checks.some((c) => c.name === name && c.ok);
@@ -673,6 +673,12 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   const names = result.checks.map((c) => c.name).join('\n');
   // All 6 tabs are verified (loaded content + geometry) at BOTH viewports in BOTH themes.
   assertAllTabsVerified(result);
+  // Live Engine at the 600px split width in BOTH Day and Dark: loaded circuit + X-Ray toggle, zero overflow / clipping.
+  for (const theme of ['light', 'dark']) {
+    for (const name of ['tab engine shows loaded content', 'tab engine: no horizontal overflow', 'tab engine: no clipped buttons']) {
+      assert.ok(result.checks.some((c) => c.name === `split/${theme}: ${name}` && c.ok), `split/${theme}: ${name}`);
+    }
+  }
   assert.match(names, /desktop\/light: tab kaizen with left rail closed: \.canvas visible with width >= 320/);
   assert.match(names, /desktop\/dark: tab kaizen with left rail closed: no clipped buttons/);
   assert.match(names, /narrow\/light: #menu opens rail for tab kaizen/);
@@ -1035,6 +1041,10 @@ test('verifyUi (mock CDP): fails cleanly on each defect class', async () => {
     ['local HTTP 500', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'r3', request: { url: 'http://127.0.0.1:9/api' }, responseStatusCode: 500 }, 'S1'); await tick(); } }, /HTTP 500/],
     ['main-frame HTTP 404', { onNavigate: async ({ emit }) => emit('Network.responseReceived', { type: 'Document', frameId: 'F1', response: { status: 404, url: 'http://127.0.0.1:9/' } }, 'S1') }, /main-frame HTTP 404/],
     ['disconnected Mission Board tab handler', { deadTabs: ['board'] }, /tab board becomes active/],
+    ['disconnected Live Engine tab handler', { deadTabs: ['engine'] }, /tab engine becomes active/],
+    ['Live Engine without its circuit', { noEngineCircuit: true }, /tab engine shows loaded content/],
+    ['Live Engine without the X-Ray toggle', { noXray: true }, /tab engine shows loaded content/],
+    ['Live Engine overflowing at 600px', { overflowOn: { tab: 'engine', narrow: true } }, /split\/(light|dark): tab engine: no horizontal overflow/],
     ['favicon HTTP 500', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'fv', request: { url: 'http://127.0.0.1:9/favicon.ico' }, responseStatusCode: 500 }, 'S1'); await tick(); } }, /HTTP 500 on http:\/\/127\.0\.0\.1:9\/favicon\.ico/],
     ['favicon network error', { onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'fe', request: { url: 'http://127.0.0.1:9/favicon.ico' }, responseErrorReason: 'ConnectionReset' }, 'S1'); await tick(); } }, /network response error \(ConnectionReset\)/],
     ['rejected Fetch.continueRequest', { rejectMethods: ['Fetch.continueRequest'], onNavigate: async ({ emit, tick }) => { emit('Fetch.requestPaused', { requestId: 'cr', request: { url: 'http://127.0.0.1:9/x' } }, 'S1'); await tick(); } }, /containment command failed \(Fetch\.continueRequest/],
@@ -1348,6 +1358,128 @@ test('setupContainment: rejected interception commands are reported and drain() 
   await d;
   assert.equal(errs.length, 1);
   assert.match(errs[0], /Fetch\.continueRequest.*Invalid InterceptionId/);
+});
+
+test('setupContainment: client-cancelled open 2xx stream passes only when loadingFailed confirms canceled net::ERR_ABORTED; real mid-stream/unconfirmed failures still fail', async () => {
+  const emit = (handlers, m, p, s = 'P') => handlers.get(m)?.(p, s);
+  const runCase = async (fn) => {
+    const handlers = new Map();
+    const v = [];
+    const e = [];
+    const errs = [];
+    let rejectNextContinue = null;
+    const cdp = {
+      on: (m, fn) => handlers.set(m, fn),
+      send: async (m) => {
+        if (m === 'Fetch.continueResponse' && rejectNextContinue) {
+          const msg = rejectNextContinue;
+          rejectNextContinue = null;
+          throw new Error(msg);
+        }
+        return {};
+      },
+    };
+    const c = await setupContainment(cdp, 'P', { onViolation: (x) => v.push(x), onHttpError: (x) => e.push(x), onError: (x) => errs.push(x) });
+    await fn({ handlers, setRejectNext: (msg) => { rejectNextContinue = msg; }, drain: () => c.drain() });
+    await c.drain();
+    return { v, e, errs };
+  };
+
+  // 1. Real EventSource.close() / AbortController.abort() after 200: loadingFailed arrives right after Fetch.requestPaused.
+  const okAfter = await runCase(async ({ handlers, setRejectNext }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-1', networkId: 'n1', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    setRejectNext('Fetch.continueResponse: Invalid InterceptionId.');
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-1', networkId: 'n1', request: { url }, responseErrorReason: 'Failed' });
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n1', canceled: true, errorText: 'net::ERR_ABORTED' });
+  });
+  assert.deepEqual(okAfter, { v: [], e: [], errs: [] });
+
+  // 2. Same clean cancel when loadingFailed arrives asynchronously a few ms after Fetch.continueResponse rejects.
+  const okDelayed = await runCase(async ({ handlers, setRejectNext }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-2', networkId: 'n2', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    setRejectNext('Invalid InterceptionId');
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-2', networkId: 'n2', request: { url }, responseErrorReason: 'Failed' });
+    setTimeout(() => emit(handlers, 'Network.loadingFailed', { requestId: 'n2', canceled: true, errorText: 'net::ERR_ABORTED' }), 15);
+  });
+  assert.deepEqual(okDelayed, { v: [], e: [], errs: [] });
+
+  // 3. Server drops socket mid-stream (canceled: false, ERR_INCOMPLETE_CHUNKED_ENCODING) MUST fail.
+  const midDrop = await runCase(async ({ handlers }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-3', networkId: 'n3', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-3', networkId: 'n3', request: { url }, responseErrorReason: 'Failed' });
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n3', canceled: false, errorText: 'net::ERR_INCOMPLETE_CHUNKED_ENCODING' });
+  });
+  assert.equal(midDrop.e.length, 1);
+  assert.match(midDrop.e[0], /network response error \(Failed\)/);
+
+  // 4. Invalid InterceptionId without confirmed client cancel (e.g. missing loadingFailed or non-Invalid-ID error) MUST fail.
+  const unconfirmed = await runCase(async ({ handlers, setRejectNext }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-4', networkId: 'n4', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    setRejectNext('Invalid InterceptionId');
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-4', networkId: 'n4', request: { url }, responseErrorReason: 'Failed' });
+  });
+  assert.equal(unconfirmed.errs.length, 1);
+  assert.match(unconfirmed.errs[0], /Invalid InterceptionId/);
+  assert.equal(unconfirmed.e.length, 1);
+
+  const nonInvalidErr = await runCase(async ({ handlers, setRejectNext }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-5', networkId: 'n5', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    setRejectNext('CDP WebSocket closed');
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-5', networkId: 'n5', request: { url }, responseErrorReason: 'Failed' });
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n5', canceled: true, errorText: 'net::ERR_ABORTED' });
+  });
+  assert.equal(nonInvalidErr.errs.length, 1);
+  assert.match(nonInvalidErr.errs[0], /CDP WebSocket closed/);
+
+  // 5. 3xx redirect never qualifies as an opened 2xx stream; second-hop failure MUST still fail.
+  const afterRedirect = await runCase(async ({ handlers }) => {
+    const url = 'http://127.0.0.1:1/go';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-6', networkId: 'n6', request: { url }, responseStatusCode: 302, responseHeaders: [{ name: 'location', value: '/next' }] });
+    await new Promise((r) => setImmediate(r));
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-6', networkId: 'n6', request: { url }, responseErrorReason: 'Failed' });
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n6', canceled: true, errorText: 'net::ERR_ABORTED' });
+  });
+  assert.equal(afterRedirect.e.length, 1);
+
+  // 6. Standalone server drop reported only by Network.loadingFailed (both after and in the same turn as
+  // Fetch.continueResponse ack, before entry.ready flips) MUST fail, and post-2xx ConnectionReset MUST report once.
+  const standaloneDrop = await runCase(async ({ handlers }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-7', networkId: 'n7', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n7', canceled: false, errorText: 'net::ERR_INCOMPLETE_CHUNKED_ENCODING' });
+  });
+  assert.equal(standaloneDrop.e.length, 1);
+  assert.match(standaloneDrop.e[0], /network response error \(net::ERR_INCOMPLETE_CHUNKED_ENCODING\)/);
+
+  const sameTurnDrop = await runCase(async ({ handlers }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-7b', networkId: 'n7b', request: { url }, responseStatusCode: 200 });
+    // Emit loadingFailed synchronously before Fetch.continueResponse's promise microtask resolves.
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n7b', canceled: false, errorText: 'net::ERR_INCOMPLETE_CHUNKED_ENCODING' });
+  });
+  assert.equal(sameTurnDrop.e.length, 1);
+  assert.match(sameTurnDrop.e[0], /network response error \(net::ERR_INCOMPLETE_CHUNKED_ENCODING\)/);
+
+  const connReset = await runCase(async ({ handlers }) => {
+    const url = 'http://127.0.0.1:1/api/projects/p1/live';
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-8', networkId: 'n8', request: { url }, responseStatusCode: 200 });
+    await new Promise((r) => setImmediate(r));
+    emit(handlers, 'Fetch.requestPaused', { requestId: 'job-8', networkId: 'n8', request: { url }, responseErrorReason: 'ConnectionReset' });
+    emit(handlers, 'Network.loadingFailed', { requestId: 'n8', canceled: false, errorText: 'net::ERR_CONNECTION_RESET' });
+  });
+  assert.equal(connReset.e.length, 1);
+  assert.match(connReset.e[0], /network response error \(ConnectionReset\)/);
 });
 
 test('createCdpClient: loopback-only endpoint, sessions, events, request/response correlation', async () => {
