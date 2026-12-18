@@ -19,6 +19,7 @@ import {
   buildClaudeSettings, clipHead, handoffWriteBlocker, gitMetaHash, isSecurityRulePath, hardenedGitArgs, hardenedGitEnv,
   archiveClosedBriefWithOps, syncRunLog, queueStashBranches, receiptMatchesBrief,
   hardenedGhEnv, startSleepGuard, withSleepGuard,
+  scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -4581,4 +4582,178 @@ test('v2.4.3 queue rubric e2e: run injects the earlier brief\'s APPROVE criteria
   assert.ok(rp.includes(`## Locked Acceptance Rubric (Fail-Closed)\n1. ${BRIEF1_CRITERIA[0]}\n2. ${BRIEF1_CRITERIA[1]}\n`), rp);
   assert.doesNotMatch(rp, /Brief two criterion/);
   assert.equal(s.runs()[0].rubric_items, 2);
+});
+
+// ───────── v2.7 Live Engine pulse (.handoff/live-state.json) ─────────
+const FAKE_SECRETS = ['sk-ant-abcdefghijklmnop123', 'ghp_ABCDEFGHIJKLMNOPqrst12', 'gho_ABCDEFGHIJKLMNOPqrst12', 'AIzaSyA1234567890abcdefghij', 'eyJhbGciOiJIUzI1NiJ9.payload.sig', 'hunter2-db-pass', 'tok-123456789'];
+
+test('v2.7 scrubLiveLine: strips ANSI / control chars, masks sk- / ghp_ / gho_ / AIza / Bearer / *_KEY= / *_TOKEN= / *_SECRET=, caps 200 chars', () => {
+  const line = `\x1b[31mERR\x1b[0m\x07 key ${FAKE_SECRETS[0]} gh ${FAKE_SECRETS[1]} ${FAKE_SECRETS[2]} g ${FAKE_SECRETS[3]} Authorization: Bearer ${FAKE_SECRETS[4]} DB_SECRET=${FAKE_SECRETS[5]} GH_TOKEN='${FAKE_SECRETS[6]}' OPENAI_API_KEY=x`;
+  const out = scrubLiveLine(line);
+  for (const secret of FAKE_SECRETS) assert.ok(!out.includes(secret), `${secret} masked: ${out}`);
+  assert.doesNotMatch(out, /\x1b|\x07/);
+  // A secret-named assignment (here `Authorization:`) masks everything after it, so the later ones go with it.
+  assert.match(out, /^ERR key sk-\*\*\* gh ghp_\*\*\* gho_\*\*\* g AIza\*\*\* Authorization: \*\*\*$/);
+  assert.equal(scrubLiveLine(`Bearer ${FAKE_SECRETS[4]} ok`), 'Bearer *** ok');
+  assert.equal(scrubLiveLine(`DB_SECRET=${FAKE_SECRETS[5]}`), 'DB_SECRET=***');
+  assert.equal(scrubLiveLine(`GH_TOKEN='${FAKE_SECRETS[6]}'`), 'GH_TOKEN=***');
+  assert.equal(scrubLiveLine('OPENAI_API_KEY=x'), 'OPENAI_API_KEY=***');
+  assert.equal(scrubLiveLine('PASS    project000 check (srt) · task-runner ok'), 'PASS    project000 check (srt) · task-runner ok', 'ordinary text untouched');
+  assert.equal(scrubLiveLine('b'.repeat(500)).length, 200);
+  const long = scrubLiveLine(`${'a'.repeat(195)} ${FAKE_SECRETS[0]}`);
+  assert.equal(long.length, 200);
+  assert.ok(!long.includes('sk-ant'), 'masking runs before the cap, so a cut secret prefix never survives');
+  const n = normalizeLiveState({ phase: 'nope', stream: Array.from({ length: 300 }, (_, i) => `line ${i}`), queue: { index: 1, total: 1, items: [{ name: 'x', status: 'weird' }] }, extra: 'dropped' });
+  assert.equal(n.phase, 'idle');
+  assert.equal(n.stream.length, LIVE_STREAM_MAX_LINES);
+  assert.equal(n.stream.at(-1), 'line 299');
+  assert.equal(n.queue.items[0].status, 'pending');
+  assert.equal('extra' in n, false);
+});
+
+test('v2.7 scrubLiveLine fail-closed: no word boundaries, no minimum lengths, secret assignments masked to end of line', () => {
+  const gh = `ghp_${'A1b2'.repeat(9)}`;
+  const cases = [
+    [`see _${gh}_ in **bold**`, gh],
+    ['Authorization: Bearer ab', 'ab'],
+    ['curl -H "authorization: bearer x"', 'bearer x'],
+    ['DB_SECRET=\\"hunter two\\" trailing', 'hunter'],
+    ['DB_SECRET=\\"hunter two\\" trailing', 'two'],
+    ['{"DB_SECRET": "hunter two", "next": 1}', 'hunter'],
+    ['{\\"DB_SECRET\\": \\"hunter two\\"}', 'two'],
+    ['x-ghp_abc and -sk-q and :AIzaQ', 'abc'],
+    ['x-ghp_abc and -sk-q and :AIzaQ', 'sk-q'],
+    ['x-ghp_abc and -sk-q and :AIzaQ', 'AIzaQ'],
+    ['export password = p4ss', 'p4ss'],
+    ['DB_SECRET=fake_value\u2028next', 'fake_value'],
+    ['DB_SECRET=fake_value\u2028next', 'next'],
+    ['DB_SECRET=fake_value\u2029next', 'fake_value'],
+    ['DB_SECRET=fake_value\u2029next', 'next'],
+    ['DB_SECRET=fake_value\u0085next', 'fake_value'],
+  ];
+  for (const [line, secret] of cases) {
+    const once = scrubLiveLine(line);
+    assert.ok(!once.includes(secret), `${JSON.stringify(secret)} survives in ${JSON.stringify(once)}`);
+    assert.equal(scrubLiveLine(once), once, 'scrubbing is idempotent');
+    assert.ok(!/[\u0085\u2028\u2029]/.test(once), 'Unicode line separators are normalized');
+  }
+  const normalized = normalizeLiveState({ stream: ['DB_SECRET=fake_value\u2028next', 'DB_SECRET=fake_value\u2029next'] });
+  assert.deepEqual(normalized.stream, ['DB_SECRET=***', 'DB_SECRET=***']);
+  for (const benign of ['task-list ok', 'high_score: 9', 'tokens used: 5', 'PASS    project000 check (srt) · round 1/2']) {
+    assert.equal(scrubLiveLine(benign), benign, `${benign} untouched`);
+  }
+});
+
+test('v2.7 normalizeLiveState: pr_url must be a github.com pull-request page; stage is a known working phase', () => {
+  const ok = 'https://github.com/example/repo/pull/12';
+  assert.equal(normalizeLiveState({ pr_url: ok }).pr_url, ok);
+  for (const bad of ['https://example.invalid/fake', 'https://github.com.evil.test/a/b/pull/1', 'https://github.com/a/b/issues/1',
+    'http://github.com/a/b/pull/1', 'https://github.com/a/b/pull/1?x=1', 'javascript:alert(1)']) {
+    assert.equal(normalizeLiveState({ pr_url: bad }).pr_url, null, bad);
+  }
+  assert.equal(normalizeLiveState({ stage: 'build' }).stage, 'build');
+  assert.equal(normalizeLiveState({ stage: 'passed' }).stage, null);
+  assert.equal(normalizeLiveState({ stage: '__proto__' }).stage, null);
+});
+
+test('v2.7 writeLiveState: atomic 0600 write only into an ignored, untracked, non-symlink .handoff/; fail-closed otherwise; never part of the tamper hash', () => {
+  const s = setup();
+  const live = path.join(s.repo, '.handoff', 'live-state.json');
+  assert.ok(CONCURRENT_HANDOFF_OUTPUTS.has('.handoff/live-state.json'));
+  const before = gitStatusAndDiffHash(s.repo);
+  assert.equal(writeLiveState(s.repo, { active: true, phase: 'build', stream: [`token ${FAKE_SECRETS[1]}`] }), true);
+  assert.equal(fs.statSync(live).mode & 0o777, 0o600);
+  const v = JSON.parse(fs.readFileSync(live, 'utf8'));
+  assert.equal(v.schema, 1);
+  assert.equal(v.phase, 'build');
+  assert.match(v.updated_at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.doesNotMatch(fs.readFileSync(live, 'utf8'), /ghp_ABCDEFGHIJKLMNOPqrst12/);
+  assert.equal(writeLiveState(s.repo, { active: true, phase: 'diff_audit', stream: ['again'] }), true);
+  assert.equal(gitStatusAndDiffHash(s.repo), before, 'live pulses never change the tamper snapshot');
+  assert.deepEqual(fs.readdirSync(path.join(s.repo, '.handoff')).filter((f) => f.endsWith('.tmp')), [], 'no temp file left behind');
+
+  // A symlinked destination is refused and its target is never touched.
+  const outside = path.join(s.base, 'outside.json');
+  fs.writeFileSync(outside, 'ORIGINAL');
+  fs.rmSync(live);
+  fs.symlinkSync(outside, live);
+  assert.equal(writeLiveState(s.repo, { phase: 'build' }), false);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'ORIGINAL');
+  fs.rmSync(live);
+
+  // Tracked (force-added) live-state.json is refused.
+  fs.writeFileSync(live, '{}\n');
+  s.g(['add', '-f', '.handoff/live-state.json']);
+  assert.equal(writeLiveState(s.repo, { phase: 'build' }), false);
+  assert.equal(fs.readFileSync(live, 'utf8'), '{}\n');
+  s.g(['rm', '-q', '--cached', '.handoff/live-state.json']);
+
+  // Un-ignored .handoff/ is refused.
+  const s2 = setup();
+  fs.writeFileSync(path.join(s2.repo, '.gitignore'), '.env\n');
+  assert.equal(writeLiveState(s2.repo, { phase: 'build' }), false);
+  assert.equal(fs.existsSync(path.join(s2.repo, '.handoff', 'live-state.json')), false);
+
+  // Symlinked .handoff/ is refused (even with skipGitCheck), and skipGitCheck never creates a missing .handoff/.
+  const s3 = setup();
+  const realDir = path.join(s3.base, 'elsewhere');
+  fs.rmSync(path.join(s3.repo, '.handoff'), { recursive: true, force: true });
+  fs.mkdirSync(realDir);
+  assert.equal(writeLiveState(s3.repo, { phase: 'build' }, { skipGitCheck: true }), false, 'missing .handoff + skipGitCheck');
+  fs.symlinkSync(realDir, path.join(s3.repo, '.handoff'));
+  assert.equal(writeLiveState(s3.repo, { phase: 'build' }), false);
+  assert.equal(writeLiveState(s3.repo, { phase: 'build' }, { skipGitCheck: true }), false);
+  assert.equal(fs.existsSync(path.join(realDir, 'live-state.json')), false);
+});
+
+test('v2.7 run --pr: live pulses end in a scrubbed "passed" state with the PR link; a mid-review live-state rewrite never trips REVIEWER_TAMPER or APPROVED_STATE_CHANGED', () => {
+  const s = setup({
+    claude: `${BODIES.claudeEdit}\nconsole.log('Builder done. Used OPENAI_API_KEY=${FAKE_SECRETS[0]} and Bearer ${FAKE_SECRETS[4]} and ${FAKE_SECRETS[1]}');`,
+    codex: `${BODIES.codex(['VERDICT: PASS'])}\nfs.writeFileSync(path.join(process.cwd(), '.handoff', 'live-state.json'), '{"schema":1,"active":true,"phase":"build"}\\n');`,
+  });
+  s.addRemote();
+  s.env.PROJECT000_LIVE_QUEUE_JSON = JSON.stringify({ index: 2, total: 2, items: [{ name: 'Brick one', status: 'done' }, { name: 'Brick two', status: 'running' }] });
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/live-pulse', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal(s.count('gh'), 1, 'PR opened: the approved-state binding still held');
+  const liveFile = path.join(s.repo, '.handoff', 'live-state.json');
+  const raw = fs.readFileSync(liveFile, 'utf8');
+  for (const secret of FAKE_SECRETS.slice(0, 2).concat(FAKE_SECRETS[4])) assert.ok(!raw.includes(secret), `${secret} never reaches the live file`);
+  const live = JSON.parse(raw);
+  assert.equal(live.active, false);
+  assert.equal(live.phase, 'passed');
+  assert.equal(live.verdict, 'PASS');
+  assert.equal(live.pr_url, 'https://github.com/example/repo/pull/1');
+  assert.equal(live.branch, 'feat/live-pulse');
+  assert.equal(live.brief, 'Test Brief');
+  assert.equal(live.round, 1);
+  assert.equal(live.sandbox, 'none');
+  assert.deepEqual(live.queue.items.map((i) => i.status), ['done', 'done'], 'the terminal pulse settles this run\'s own brick');
+  assert.equal(live.stage, 'diff_audit');
+  const stream = live.stream.join('\n');
+  assert.match(stream, /^START/m);
+  assert.match(stream, /^VERIFY/m);
+  assert.match(stream, /^REVIEW/m);
+  assert.match(stream, /^DONE {4}PASS/m);
+  assert.match(stream, /OPENAI_API_KEY=\*\*\*/);
+  assert.equal(fs.statSync(liveFile).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(path.join(s.repo, '.handoff')).filter((f) => f.endsWith('.tmp')), []);
+  assert.equal(s.g(['ls-files', '--', '.handoff']), '', 'never committed');
+});
+
+test('v2.7 BUILDER_GIT_TAMPER: the terminal live pulse is written with zero git calls (needs_human, inactive)', { skip: process.platform === 'win32' }, () => {
+  const s = setup();
+  const gl = gitCallLog(s);
+  writeMock(s.binDir, 'claude', `fs.appendFileSync('.git/config', '\\n[alias]\\n\\tinjected = status\\n');\n${BODIES.claudeEdit}\n${gl.mark('BUILDER_DONE')}`);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/live-tamper', '--sandbox', 'none');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /BUILDER_GIT_TAMPER/);
+  assert.deepEqual(gl.callsAfter('BUILDER_DONE'), GIT_TAMPER_DETECTION_CALLS, 'zero host git calls beyond the tamper detection');
+  const live = JSON.parse(fs.readFileSync(path.join(s.repo, '.handoff', 'live-state.json'), 'utf8'));
+  assert.equal(live.active, false);
+  assert.equal(live.phase, 'needs_human');
+  assert.equal(live.verdict, 'BUILDER_GIT_TAMPER');
+  assert.match(live.stream.at(-1), /^FAIL {4}BUILDER_GIT_TAMPER/);
 });
