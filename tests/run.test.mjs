@@ -4757,3 +4757,77 @@ test('v2.7 BUILDER_GIT_TAMPER: the terminal live pulse is written with zero git 
   assert.equal(live.verdict, 'BUILDER_GIT_TAMPER');
   assert.match(live.stream.at(-1), /^FAIL {4}BUILDER_GIT_TAMPER/);
 });
+
+// Brick 1A (Gear 3): `queue --mission-branch` passes the brief's own frontmatter branch (or null = branchless) as an extra
+// allowed branch; the exact Brief SHA-256 stays the binding key, and the latest entry across allowed branches wins.
+test('Brick 1A extraBranches: APPROVE under the brief frontmatter branch or branchless (null / — card) loads only with a matching hash', () => {
+  const mission = 'feat/mission';
+  // (a) log-only APPROVE under the brief's own branch (card is foreign: another brief).
+  const byBriefBranch = queueRubricRoot([planLogLine('feat/brief-1', H1, 'APPROVE', BRIEF1_CRITERIA)]);
+  assert.deepEqual(loadMatchingAcceptanceRubric(byBriefBranch, mission, H1), [], 'mission branch alone misses it (old behavior)');
+  assert.deepEqual(loadMatchingAcceptanceRubric(byBriefBranch, mission, H1, { extraBranches: ['feat/brief-1'] }), BRIEF1_CRITERIA);
+  assert.deepEqual(loadMatchingAcceptanceRubric(byBriefBranch, mission, H1, { extraBranches: [' feat/brief-1 '] }), BRIEF1_CRITERIA, 'trimmed');
+  assert.deepEqual(loadMatchingAcceptanceRubric(byBriefBranch, mission, H1, { extraBranches: ['feat/other', null] }), [], 'not an allowed branch');
+  // (a) branchless: `branch: null` in the log, and a `—` card on disk.
+  const nullLog = queueRubricRoot([planLogLine(null, H1, 'APPROVE', BRIEF1_CRITERIA)]);
+  assert.deepEqual(loadMatchingAcceptanceRubric(nullLog, mission, H1), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(nullLog, mission, H1, { extraBranches: [null] }), BRIEF1_CRITERIA);
+  const dashCard = queueRubricRoot(null, { md: planReviewMd('—', BRIEF2_CRITERIA, { hash: H2 }) });
+  assert.deepEqual(loadMatchingAcceptanceRubric(dashCard, mission, H2), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(dashCard, mission, H2, { extraBranches: [null] }), BRIEF2_CRITERIA, 'branchless card accepted');
+  assert.deepEqual(loadMatchingAcceptanceRubric(dashCard, mission, H2, { extraBranches: ['feat/brief-2'] }), [], 'a — card needs null allowed');
+  const fmCard = queueRubricRoot(null, { md: planReviewMd('feat/brief-2', BRIEF2_CRITERIA, { hash: H2 }) });
+  assert.deepEqual(loadMatchingAcceptanceRubric(fmCard, mission, H2, { extraBranches: ['feat/brief-2'] }), BRIEF2_CRITERIA, 'frontmatter card accepted');
+  // (b) no expected hash → extraBranches are ignored entirely (card or log).
+  assert.deepEqual(loadMatchingAcceptanceRubric(fmCard, mission, null, { extraBranches: ['feat/brief-2'] }), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(fmCard, mission, '', { extraBranches: ['feat/brief-2'] }), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(dashCard, mission, undefined, { extraBranches: [null] }), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(fmCard, 'feat/brief-2'), BRIEF2_CRITERIA, '2-arg callers unchanged');
+  // (d) a 1-byte brief hash mismatch never loads, whatever the allowed branches.
+  const oneOff = `${H1.slice(0, -1)}b`;
+  assert.deepEqual(loadMatchingAcceptanceRubric(byBriefBranch, mission, oneOff, { extraBranches: ['feat/brief-1'] }), []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(fmCard, mission, `${H2.slice(0, -1)}c`, { extraBranches: ['feat/brief-2'] }), []);
+});
+
+test('Brick 1A extraBranches fail-closed: the latest entry across allowed branches wins (later REVISE either way), damaged log → []', () => {
+  const mission = 'feat/mission';
+  const opts = { extraBranches: ['feat/brief-1'] };
+  // (c) APPROVE under the brief branch, later REVISE under the mission branch.
+  const laterMissionRevise = queueRubricRoot([
+    planLogLine('feat/brief-1', H1, 'APPROVE', BRIEF1_CRITERIA),
+    planLogLine(mission, H1, 'REVISE'),
+  ]);
+  const a = captureRubricLog(() => loadMatchingAcceptanceRubric(laterMissionRevise, mission, H1, opts));
+  assert.deepEqual(a.result, []);
+  assert.match(a.logs, /latest \.handoff\/plan-reviews\.jsonl entry for feat\/mission is not VERDICT: APPROVE \(found: REVISE\)/);
+  // (c) vice versa: APPROVE under the mission branch, later REVISE under the brief branch.
+  const laterBriefRevise = queueRubricRoot([
+    planLogLine(mission, H1, 'APPROVE', BRIEF1_CRITERIA),
+    planLogLine('feat/brief-1', H1, 'REVISE'),
+  ]);
+  assert.deepEqual(captureRubricLog(() => loadMatchingAcceptanceRubric(laterBriefRevise, mission, H1, opts)).result, []);
+  assert.deepEqual(loadMatchingAcceptanceRubric(laterBriefRevise, mission, H1), BRIEF1_CRITERIA, 'without extras the brief-branch REVISE is unseen');
+  // A later REVISE in the log also overrides a matching APPROVE card recorded under the brief branch.
+  const cardThenRevise = queueRubricRoot([planLogLine(mission, H1, 'REVISE')], { md: planReviewMd('feat/brief-1', BRIEF1_CRITERIA, { hash: H1 }) });
+  assert.deepEqual(captureRubricLog(() => loadMatchingAcceptanceRubric(cardThenRevise, mission, H1, opts)).result, []);
+  // A REVISE card under the brief branch is never loaded.
+  const reviseCard = queueRubricRoot(null, { md: planReviewMd('feat/brief-1', BRIEF1_CRITERIA, { verdict: 'REVISE', hash: H1 }) });
+  assert.deepEqual(captureRubricLog(() => loadMatchingAcceptanceRubric(reviseCard, mission, H1, opts)).result, []);
+  // (d) damaged log (malformed line) fails closed even with an APPROVE for the brief branch.
+  const damaged = queueRubricRoot([planLogLine('feat/brief-1', H1, 'APPROVE', BRIEF1_CRITERIA), '{not json'], {
+    md: planReviewMd('feat/brief-1', BRIEF1_CRITERIA, { hash: H1 }),
+  });
+  const d = captureRubricLog(() => loadMatchingAcceptanceRubric(damaged, mission, H1, opts));
+  assert.deepEqual(d.result, []);
+  assert.match(d.logs, /plan-reviews\.jsonl is a symlink, not a regular file, > 2 MiB, unreadable, or damaged/);
+  // Literal '—' branch log + card must never collide with a branchless (null) mission step (alone or mixed with null).
+  const literalDash = queueRubricRoot([planLogLine('—', H1, 'APPROVE', BRIEF1_CRITERIA)], {
+    md: planReviewMd('—', BRIEF1_CRITERIA, { hash: H1 }),
+  });
+  assert.deepEqual(loadMatchingAcceptanceRubric(literalDash, mission, H1, { extraBranches: [null] }), []);
+  const mixedDash = queueRubricRoot([
+    planLogLine(null, H1, 'APPROVE', ['branchless only']),
+    planLogLine('—', H1, 'APPROVE', ['literal only']),
+  ], { md: planReviewMd('—', ['literal only'], { hash: H1 }) });
+  assert.deepEqual(loadMatchingAcceptanceRubric(mixedDash, mission, H1, { extraBranches: [null] }), ['branchless only']);
+});
