@@ -7,7 +7,8 @@
     "project000": "./bin/project000.mjs"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:sandbox": "node --test --test-skip-pattern='^v2\\.4\\.0 live srt:' tests/*.test.mjs"
   },
   "engines": {
     "node": ">=22"
