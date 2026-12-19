@@ -8,9 +8,11 @@
 - [x] **Front-Page Sync** to `main` @ `71b6c8f` (`README.md`, `STATUS.md`, `TASKS.md`)
 - [x] Ship **Overnight-Reliability OS Fixes** (`caffeinate` keep-awake, `GH_PROMPT_DISABLED=1`, `plan-review` consecutive-`REVISE` cap)
 - [x] Refresh `assets/studio-light.png` & `assets/studio-dark.png` + `v2.4.2` README banner
-- [ ] Polish **Mission Studio `v2.7` Calm Cockpit** (PR #73) live across real repos (Live Engine tab, Mission Board)
-- [ ] Build **Isometric Remotion 4-Seat Cockpit Explainer Video** (`T06.8`; separate local repo `~/code/project-000-launch-video` so `project-000` stays 0-dependency; capped 1-scene prototype first, €0 local Mac render) & publish remaining **X Shelf Posts** (`.agents/skills/x-craft/SKILL.md` §4)
-- [ ] Decide deferred Studio `stash/drop` (Option A atomic sole-stash guard vs. park)
+- **Locked sequence:**
+- [ ] 1. **OS Upgrade A → Z:** Brick 1A (Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Peak-RAM rule) + Brick 1B (Universal Whitepaper/Workbook style + `v2.4.3` release stamp)
+- [ ] 2. **Weekly X Machine:** publish Flagship Article #12 + schedule 1-week batch via native X Scheduler (Saturday 2h batch)
+- [ ] 3. **Mission Studio core polish** (everything except `Live Engine`) + Local MCP bridge & daily dogfooding
+- [ ] 4. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` Remotion launch video together (separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
 
 ## Next Up (v2.6+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
 - **Mission Studio `v3.0` Living Mirror (Local MCP Bridge + Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave after Walkthrough #2 & launch.*

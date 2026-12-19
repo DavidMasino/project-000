@@ -1281,3 +1281,56 @@ test('human blockers: full text up to 2000 chars on stdout; --json, plan-reviews
     assert.ok(rec.blockers[0].endsWith('…'));
   }
 });
+
+test('Brick 1A --branch: overrides frontmatter branch in dry-run, prompt, plan-review.md, plan-reviews.jsonl, --json, and the REVISE breaker', () => {
+  const s = setup();
+  // Human dry-run shows the effective branch (frontmatter by default, --branch when given); --json keeps exactly 4 keys.
+  assert.match(s.cli(s.repo, '--dry-run').stdout, /^ {2}branch {6}feat\/planned$/m);
+  const dry = s.cli(s.repo, '--dry-run', '--branch', ' feat/mission ');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /^ {2}branch {6}feat\/mission$/m);
+  const dryJson = s.cli(s.repo, '--dry-run', '--json', '--branch', 'feat/mission');
+  assert.equal(dryJson.status, 0, dryJson.stderr);
+  assert.deepEqual(Object.keys(JSON.parse(dryJson.stdout)), ['dry_run', 'target', 'brief', 'model_review']);
+  assert.equal(s.count(), 0);
+
+  const r = s.cli(s.repo, '--json', '--branch', 'feat/mission');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).branch, 'feat/mission');
+  assert.match(s.stdinOf(1), /^- Planned branch: feat\/mission$/m);
+  assert.match(fs.readFileSync(s.md, 'utf8'), /^- \*\*Branch:\*\* feat\/mission$/m);
+  assert.equal(s.reviews().at(-1).branch, 'feat/mission');
+  const briefSha = s.reviews().at(-1).brief_sha256;
+  assert.deepEqual(loadMatchingAcceptanceRubric(s.repo, 'feat/mission', briefSha), ['README.md gains the planned thing.']);
+  assert.deepEqual(loadMatchingAcceptanceRubric(s.repo, 'feat/planned', briefSha), [], 'recorded under --branch, not frontmatter');
+
+  // REVISE loop breaker counts the --branch streak, not the frontmatter branch.
+  s.env.FAKE_REVIEW = reviseWith(2);
+  for (let i = 0; i < 3; i++) assert.equal(s.cli(s.repo, '--branch', 'feat/mission').status, 1);
+  assert.equal(s.count(), 4);
+  const blocked = s.cli(s.repo, '--json', '--branch', 'feat/mission');
+  assert.equal(blocked.status, 1);
+  const out = JSON.parse(blocked.stdout);
+  assert.equal(out.verdict, 'PLAN_REVIEW_LOOP_BLOCKED');
+  assert.equal(out.branch, 'feat/mission');
+  assert.match(out.issue, /3\/3 on branch feat\/mission/);
+  assert.equal(s.count(), 4, 'breaker refuses before codex');
+  // The frontmatter branch has no REVISE streak, so it still reaches Codex.
+  assert.equal(JSON.parse(s.cli(s.repo, '--json').stdout).verdict, 'REVISE');
+  assert.equal(s.count(), 5);
+});
+
+test('Brick 1A --branch: empty / main / master / HEAD / whitespace / .. / leading - fail closed before --dry-run and before Codex', () => {
+  const s = setup();
+  const before = fs.readdirSync(path.join(s.repo, '.handoff')).sort();
+  for (const bad of ['', '   ', 'main', 'master', 'HEAD', 'bad name', 'feat/a..b', '-feat', '—']) {
+    for (const extra of [['--dry-run'], ['--dry-run', '--json'], []]) {
+      const r = s.cli(s.repo, ...extra, `--branch=${bad}`);
+      assert.equal(r.status, 1, `--branch ${JSON.stringify(bad)} ${extra.join(' ')}: ${r.stdout}`);
+      assert.match(r.stderr, /^ERROR {2}(?:--branch requires a non-empty|--branch .* is forbidden|invalid --branch name)/m, r.stderr);
+      assert.equal(r.stdout, '', 'nothing printed to stdout (no dry-run plan, no JSON)');
+    }
+  }
+  assert.equal(s.count(), 0, 'codex never ran');
+  assert.deepEqual(fs.readdirSync(path.join(s.repo, '.handoff')).sort(), before, 'zero .handoff writes');
+});

@@ -50,7 +50,7 @@ Usage:
   project000 init <target-dir> --name "<Project Name>" [--owner "<Owner Name>"] [--dry-run] [--force] [--github] [--repo <slug>]
   project000 check [target-dir] [--strict]
   project000 run [target-dir] [--brief <file>] [--branch <feat/...>] [options]
-  project000 plan-review [target-dir] [--brief <file>] [--model-review <m>] [--json] [--dry-run] [--max-revise <1-10>] [--force]
+  project000 plan-review [target-dir] [--brief <file>] [--branch <feat/...>] [--model-review <m>] [--json] [--dry-run] [--max-revise <1-10>] [--force]
   project000 queue <target-dir> [options]
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
@@ -114,6 +114,8 @@ Commands:
           blocker, zero S2/S3 nitpicks) and saves it with the Brief SHA-256 to gitignored .handoff/plan-review.md +
           .handoff/plan-reviews.jsonl (never runs.jsonl). run loads its rubric only for APPROVE + same branch + same hash.
           --brief <file>          Brief to review (default <target-dir>/.handoff/builder.md).
+          --branch <feat/...>     Record the review under this feature branch (overrides brief branch:; main/master,
+                                  HEAD, and invalid refs fail closed before --dry-run).
           --model-review <model>  Overrides brief model_review / env PROJECT000_MODEL_REVIEW (auto omits -m: Codex
                                   CLI default, ~/.codex/config.toml stays ignored).
           --json                  Print a single JSON object.
@@ -143,6 +145,8 @@ Commands:
                                   fresh from main/master; each PASS is committed before the next step starts, any
                                   failure stops the chain (WIP left in place). With --pr: one push + ONE combined PR
                                   with every step's Learning Card. Ignores brief branch:; refuses --on-fail stash.
+                                  Pre-approved per-brief Brief SHA-256 rubrics load automatically whether reviewed
+                                  with plan-review --branch <mission> or under the brief's own frontmatter branch.
           --dry-run               Print the batch plan only: zero Git/file writes, zero claude/codex/gh calls.
   logs    Print the last runs from <target-dir>/.handoff/runs.jsonl as a table (--limit, default 20).
           --verbose, -v           Also print ISSUE + BLOCKERS detail for runs that recorded them.

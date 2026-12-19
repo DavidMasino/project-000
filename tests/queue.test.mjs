@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseQueueBrief, NEEDS_HUMAN_VERDICTS, HARD_STOP_VERDICTS } from '../lib/queue.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
@@ -1228,4 +1229,49 @@ ${BODIES.gh}`,
   assert.equal(l[0].term, 'SIGTERM');
   assert.equal(l[0].exit, '0');
   assert.equal(l[0].orphan, null, 'released by queue, not by the watched pid exiting');
+});
+
+// Brick 1A (Gear 3): briefs plan-reviewed under their OWN frontmatter branch (or with no branch:) still lock their
+// SHA-256-bound rubric into each mission step's Reviewer prompt; the latest entry across allowed branches wins.
+const RUBRIC_BRIEFS = {
+  '01-step-one.md': '---\nbranch: feat/step-one\n---\n# Step One\n\n## Objective\nCreate one new file.\n',
+  '02-step-two.md': '# Step Two\n\n## Objective\nCreate another new file.\n',
+};
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+const rubricLogLine = (branch, text, verdict, criteria = []) => JSON.stringify({
+  timestamp: '2026-12-19T00:00:00.000Z', brief: 'x.md', brief_sha256: sha256(text), branch, verdict, acceptance_criteria: criteria,
+});
+const reviewerPrompt = (s, n) => fs.readFileSync(path.join(s.state, `codex-${n}.stdin`), 'utf8');
+
+test('Brick 1A linked mission: per-brief SHA-256 rubrics approved under the brief frontmatter branch or branch: null load into each Reviewer prompt', () => {
+  const s = setup();
+  s.writeBriefs(RUBRIC_BRIEFS);
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-reviews.jsonl'), `${[
+    rubricLogLine('feat/step-one', RUBRIC_BRIEFS['01-step-one.md'], 'APPROVE', ['Step one rubric item.']),
+    rubricLogLine(null, RUBRIC_BRIEFS['02-step-two.md'], 'APPROVE', ['Step two rubric item.']),
+  ].join('\n')}\n`);
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 2);
+  assert.match(reviewerPrompt(s, 1), /## Locked Acceptance Rubric \(Fail-Closed\)\n1\. Step one rubric item\.\n/);
+  assert.doesNotMatch(reviewerPrompt(s, 1), /Step two rubric item/);
+  assert.match(reviewerPrompt(s, 2), /## Locked Acceptance Rubric \(Fail-Closed\)\n1\. Step two rubric item\.\n/);
+  assert.doesNotMatch(reviewerPrompt(s, 2), /Step one rubric item/);
+  assert.deepEqual(s.runs().map((e) => [e.branch, e.verdict, e.rubric_items]), [['feat/mission', 'PASS', 1], ['feat/mission', 'PASS', 1]]);
+});
+
+test('Brick 1A linked mission: a later REVISE on the mission branch overrides an earlier frontmatter-branch APPROVE (rubric refused)', () => {
+  const s = setup();
+  s.writeBriefs(RUBRIC_BRIEFS);
+  fs.writeFileSync(path.join(s.repo, '.handoff', 'plan-reviews.jsonl'), `${[
+    rubricLogLine('feat/step-one', RUBRIC_BRIEFS['01-step-one.md'], 'APPROVE', ['Step one rubric item.']),
+    rubricLogLine('feat/mission', RUBRIC_BRIEFS['01-step-one.md'], 'REVISE'),
+    rubricLogLine(null, RUBRIC_BRIEFS['02-step-two.md'], 'APPROVE', ['Step two rubric item.']),
+  ].join('\n')}\n`);
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /latest \.handoff\/plan-reviews\.jsonl entry for feat\/mission is not VERDICT: APPROVE \(found: REVISE\)/);
+  assert.doesNotMatch(reviewerPrompt(s, 1), /Locked Acceptance Rubric|Step one rubric item/);
+  assert.match(reviewerPrompt(s, 2), /1\. Step two rubric item\./, 'step 2 is unaffected');
+  assert.deepEqual(s.runs().map((e) => 'rubric_items' in e), [false, true]);
 });
