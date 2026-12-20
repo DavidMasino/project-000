@@ -958,7 +958,7 @@ test('init --github on an existing repo refuses to push protected files in HEAD 
   assert.equal(calls().length, 0, 'gh must never be invoked');
 });
 
-test('S2: init stamps neutral Human Owner by default (or --owner), never David Masino; --version & --help report v2.4.2', () => {
+test('S2: init stamps neutral Human Owner by default (or --owner), never David Masino; --version & --help report v2.4.3', () => {
   const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   const ver = run('--version');
   assert.equal(ver.status, 0, ver.stderr);

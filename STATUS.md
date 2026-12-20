@@ -1,14 +1,14 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-18
-**Phase:** `v2.4.2` CLI + Overnight Reliability (PR #67), Inspector Calibration (PR #69), Encyclopedia & Visuals Sync (PRs #70–#71) & Per-Brief Queue Rubrics (PR #72) Shipped on `main` · Mission Studio `v2.7` Calm Cockpit merged (PR #73) · **Hardening FROZEN** → Active: Studio `v2.7` Live Polish → `T06.8` Remotion Video & X Launch
+**Last Updated:** 2026-12-20
+**Phase:** `v2.4.3` CLI + Mission Studio `v2.7` Shipped on `main` (PRs #73–#77: Calm Cockpit & Live Engine, `plan-review` sleep guard & `--branch`, Gear 3 shared rubrics, `0.01s` Test-Skip Radar, Master-Teacher Whitepaper engine) · **Hardening FROZEN** → Active: `upgrade --all` rollout → Weekly X → Studio polish → `T06.8` video
 
 ## 2-Sentence Coffee Brief
-Project 000 now ships a `v2.4.2` zero-dependency CLI that stays awake and non-interactive through overnight runs, reviews plans as an Inspector (not a Planner) with per-brief queue rubrics, and a calm Mission Studio `v2.7` cockpit with a Live Engine tab now merged on `main`. Next up: polishing Studio `v2.7` on real repos, then shipping the public launch video and remaining X posts.
+Project 000 now ships a `v2.4.3` zero-dependency CLI that catches AI test-skipping in 0.01s, shares locked rubrics across linked missions, and compiles a clickable Master-Teacher Project Whitepaper, alongside the calm Mission Studio `v2.7` cockpit. Next up: `project000 upgrade --all` across all 3 repos, then the Weekly X batch, Studio core polish, and the `T06.8` 3D/Remotion X-Ray launch video.
 
 ## Scope Fence
-- **In scope now:** Mission Studio `v2.7` live polish → `T06.8` Remotion video & remaining X launch articles → deferred Studio `stash/drop` decision.
-- **Next:** Local MCP Bridge, Google Stitch `v3.0` Studio refresh & 1–2 week dogfooding trial.
+- **In scope now:** `project000 upgrade --all` across all 3 repos → Weekly X batch & reply hunt → Mission Studio core polish → `T06.8` 3D/Remotion X-Ray video.
+- **Next:** Local MCP Bridge, Google Stitch `v3.0` Studio refresh & 1–2 week dogfooding trial; deferred Studio `stash/drop` decision.
 - **Not now:** Further CLI/Studio hardening passes (Hardening Freeze active), Swappable Seats / Local Open-Weight Models, Mission Studio Cloud/Pro.
 
 ## Ecosystem Map
