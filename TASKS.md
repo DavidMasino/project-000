@@ -3,18 +3,21 @@
 ## `v2.4.3` Release & Weekly X / Studio Polish
 - **Status:** Active — `v2.4.3` shipped (PRs #73–#77 merged + Brick 1B-2 release stamp); Hardening FROZEN
 - **Owner:** Antigravity Gemini (Architect) · David (Boss) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Roll `v2.4.3` out to every repo, run the Weekly X machine, polish Mission Studio `v2.7`, then ship the `T06.8` launch video.
+- **Goal:** Ship `v2.5` CS Context Engine (Brick A) + Local MCP & Antigravity Plugin (Brick B), polish Mission Studio `v2.7` on top of it, add Quant-Grade Kaizen (CUSUM + Wilson), then ship the `T06.8` 3D/Remotion launch video.
 - [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests; (6) Dec 20 Article #14
 - [x] **OS Upgrade Brick 1A** (Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Peak-RAM rule · PRs #74–#75)
-- [x] **OS Upgrade Brick 1B** (Test-Skip Radar PR #76, Master-Teacher Whitepaper engine PR #77, unified `v2.4.3` release stamp & docs sync)
+- [x] **OS Upgrade Brick 1B** (Test-Skip Radar PR #76, Master-Teacher Whitepaper engine PR #77, unified `v2.4.3` release stamp PR #78)
 - **Locked sequence:**
-- [ ] 1. **Rollout:** `project000 upgrade --all` across all 3 repos
-- [ ] 2. **Weekly X Machine:** schedule 1-week batch via native X Scheduler (Saturday 2h batch) + reply hunt
-- [ ] 3. **Mission Studio core polish** (everything except `Live Engine`) + Local MCP bridge & daily dogfooding
-- [ ] 4. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` 3D/Remotion X-Ray launch video (exploded-view storyboard of the 4 seats & Steel Doors; separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
+- [ ] 1. **Rollout:** `project000 upgrade --all` across remaining repos on their next clean `main` (`project-000` live on `v2.4.3`)
+- [x] 2. **Weekly X Machine (Dec 21–26):** 5 weekday posts scheduled in native X Scheduler + Thu Dec 24 Article #12 saved in X Drafts + Reply Hunt done *(next: Brick A Graph + BM25 X Article & Sun Dec 27 Article #15)*
+- [ ] 3. **Brick A (`v2.5.0` · Zero-Dep CS Context Engine):** 1-Hop Import-Graph Seam Mapper + Function-Level BM25 (`project000 map` + auto-wired into `plan-review`) + teaching X Article
+- [ ] 4. **Brick B (`v2.5.1` · Local MCP Bridge + Antigravity Plugin):** Native structured tools connecting Antigravity App/`agy` ↔ `project000` + Mission Studio (zero extra API billing, 1-click plugin)
+- [ ] 5. **Brick C · Mission Studio core polish** (everything except `Live Engine`, powered by live MCP + Kyle `@kyleryan`'s 4-step data-grain check with credit) & daily dogfooding
+- [ ] 6. **Brick D (`v2.5.2` · Quant-Grade Kaizen):** CUSUM change-point drift detector + Wilson Score confidence intervals in `lib/kaizen.mjs` (surfaced cleanly in polished Mission Studio)
+- [ ] 7. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` 3D/Remotion X-Ray launch video (exploded-view storyboard of the 4 seats & Steel Doors; separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
 
 ## Next Up (v2.6+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
-- **Mission Studio `v3.0` Living Mirror (Local MCP Bridge + Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave after Walkthrough #2 & launch.*
+- **Mission Studio `v3.0` Living Mirror (Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave after Walkthrough #2 & launch.*
 - **Optional `project000 audit`, Bi-Weekly Lab Radar, Tony Bui Hit Clock & Async Registry Lock:** *Revisit after public launch / when triggered.*
 - **Swappable Seats / Local Open-Weight Models, Parallel Gear 2 Worktrees (`arXiv:2604.03551`), & Mission Studio Pro/Cloud (`P000-v2-007`):** *Revisit only when external demand (≥50 stars / ≥10 active users) or >30m queues trigger them.*
 
