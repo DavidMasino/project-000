@@ -46,15 +46,19 @@ Only two kinds of box exist. Everything else is clean text.
 
 **Cover:** eyebrow (project), title, one-sentence promise under a thin blue rule, the North Star in an "In short" box, then a plain four-row table (Prepared for / Version and source revision / Status / As of), then a "Where it stands" box with the checklist: `[x]` only for what a file, fingerprint or receipt proves, `[ ]` for open work; last line always "A tick means a file or a receipt proves it; an empty box is work, not a wish." The first page says what the document is, who it is for, its status and the next action.
 
-**Contents:** part numbers in blue, titles in ink. No page numbers needed.
+**Contents:** part numbers in blue, titles in ink. No page numbers needed. Every entry is a native, clickable Word link that jumps to its chapter (each top-level `## ` heading carries a bookmark). Entries stay together as one block; only the last entry may end a page.
+
+**Navigation:** the title and every `#`, `##`, `###` heading of the book itself carry Word outline levels (1, 2, 3), so Word's Navigation Pane shows the whole book as a clickable outline. Headings inside "In short" or "Where it stands" boxes stay out of the outline.
+
+**Links:** a Markdown link to an `https://` (or `http://`) address becomes a real clickable link in Word, blue and underlined, opening in the browser. Each address is stored once even when it appears many times. Any other kind of address (`javascript:`, `data:`, `file:`, or a relative path) is shown as plain text and never becomes clickable.
 
 **The one-page part:** two or three short paragraphs, then four plain lines (Core idea / Main user / Main output / Success signal), then "Decided." and "Waits." as two separate bold-lead paragraphs. This is the only place for a "Plain explanation": one everyday comparison (a kitchen, a workshop, a library). Never from the owner's chat metaphor world (no boats or yachts in a board document), and never inside a picture. The parts themselves stay literal.
 
 **Every part, in this order:** eyebrow "PART n" → Georgia title → muted one-line subtitle with a thin grey rule → "In short" box → the picture → "How to read it." (small, muted, right under its picture) → short paragraphs, each opening with a few bold words → "Example." from the project's own field (a real case first) → "Built with." only in documents builders will read → "Where it stands" box.
 
-**Pictures:** taken from the locked Claude Doc. The title inside the picture states the finding, not the topic. Full text width (16.6 cm); a tall picture may be up to 23 cm; never shrink a picture below 85 % of its natural size or below 10 cm. Caption under it: `<what it is> · <one detail>`, 8 pt italic muted. Light edition: the light picture; dark edition: the same picture made dark (lightness flipped, every colour keeps its hue).
+**Pictures:** taken from the locked Claude Doc. The title inside the picture states the finding, not the topic. Full text width (16.6 cm) and at most 16.5 cm tall, so the picture, its caption and its "How to read it." line fit on one A4 page; the aspect ratio is always kept. Width follows the container: a picture inside an "In short" or "Where it stands" box shrinks to the box's inner width instead of overflowing it. Never shrink a picture below 85 % of its natural size or below 10 cm. Caption under it: `<what it is> · <one detail>`, 8 pt italic muted. A paragraph right after the picture that starts with **How to read it.** is set small and muted (9 pt, bold lead-in in navy) and is glued to the picture and caption so they never split across pages. A picture with nothing to glue to (no caption, no "How to read it.") does not drag the next paragraph with it. Light edition: the light picture; dark edition: the same picture made dark (lightness flipped, every colour keeps its hue).
 
-**Tables:** only for a real comparison or a lookup. Navy header row with white bold text, alternating light rows, thin grey lines, header row repeats on a new page, rows never split.
+**Tables:** only for a real comparison or a lookup. Navy header row with white bold text, alternating light rows, thin grey lines, header row repeats on a new page, rows never split, and the text of a cell never breaks across pages. A compact table (six body rows or fewer) is glued together and moves to the next page as one piece instead of leaving an orphan row behind; a longer table may split between rows, but its header row always stays with the first row. The last row never pulls the following paragraph along. The cover's four-row table is always kept in one piece.
 
 **Code or workflow blocks:** navy background, Courier New 9 pt, white text.
 
@@ -62,17 +66,24 @@ Only two kinds of box exist. Everything else is clean text.
 
 ## 6. Page flow: the 80 % rule (David, 25 Nov 2026)
 
-- Every page except the last is at least 80 % full. A page holding one small box is a failure.
-- Parts do not start on a new page. Only the cover ends with a page break; everything else flows.
-- A part may split across pages, but smoothly: eyebrow, title and subtitle stay with their "In short"; a picture stays with its caption; "How to read it" stays with its picture.
+- Every page except the last page of a chapter is at least 80 % full. A page holding one small box is a failure.
+- In a multi-chapter book (cover + Contents), every top-level `## ` chapter starts on a fresh page through Word's own "page break before" setting on the chapter title. The cover ends with the book's only manual page break; there are zero manual blank pages or empty paragraphs used as spacers. Inside a chapter everything flows.
+- A single-flow document (one chapter, or exported without a cover) never forces chapter page breaks; it flows from top to bottom.
+- A part may split across pages, but smoothly: eyebrow, title and subtitle stay with their "In short"; a picture stays with its caption; "How to read it" stays with its picture; a compact table stays in one piece; the Contents stay together.
 - When a picture would leave a hole: (a) shrink it to the space left, only if it stays above its minimum size; (b) otherwise let one to three short paragraphs of the part come before it; (c) never pad with empty lines and never shrink text or margins.
 - Check it, do not guess it: render to PDF, measure each page, fix, render again. LibreOffice uses Gelasio for Georgia and Inter for Aptos, so Word on a Mac breaks pages almost, not exactly, the same: leave a small margin and say so. Judge the final flow in Word itself.
 
-## 7. Writing (the house voice)
+## 7. Writing (the house voice: Master-Teacher Voice Standard)
+
+The Word book speaks in the Master-Teacher Voice Standard of `01_Claude_Doc_Style_v1.1.md` (Part C): a patient teacher explaining the project to a smart friend at the kitchen table.
 
 - Result first, then the proof, then one next action. Explain why before what.
-- Plain words for someone with no technical background; a special word gets a short explanation the first time.
-- Short sentences, paragraphs of three sentences at most.
+- Plain words for someone with no technical background; a special word gets a short explanation the first time, and again in the closing glossary.
+- One plain-English kitchen-table analogy per idea (a kitchen, a workshop, a post office), then the literal facts straight after.
+- Short sentences; breathable paragraphs of three to five short lines, each opening with a few bold words.
+- Every chapter, the status chapter included, opens with a `> **In short.**` callout; in the status chapter the "Where it stands" box follows right after it. Reading only those lines tells the whole story.
+- The story follows the arc **3 Problems → 4 Layers**: the problem chapter names three problems (daily pain, broken workaround, hidden risk); the answer chapter names four layers (Input, Engine, Proof, Human control), each pointing back to the problem it solves. Keep the counts honest when a project differs.
+- The workflow chapter carries one concrete, end-to-end **Worked walkthrough example**: one item followed through every step, with the receipt for each. A real case first; an invented one is marked as invented before it starts.
 - A number always carries what it counts and where it comes from.
 - Roles: who builds, who reviews, who decides; the owner decides. A document shown outside the project is reviewed first.
 - **Project add-ons:** a project may add its own rules in a short add-on kept with the project. Example, the crypto research projects: every coin named carries its contract address and a DexScreener link; research only, no trading, no keys, no personal advice.

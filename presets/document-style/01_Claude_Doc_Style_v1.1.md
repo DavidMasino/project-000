@@ -2,7 +2,7 @@
 
 The house style for every Claude Doc made for David, in any project. Locked by David on 26 November 2026 at 02:19, together with the Word Premium Style v3.1. Paste this into the chat that makes or owns a Claude Doc.
 
-Part A is David's style prompt of 25 November 2026, unchanged. Part B adds refinements learned from the first full production document restyled in this format.
+Part A is David's style prompt of 25 November 2026, unchanged. Part B adds refinements learned from the first full production document restyled in this format. Part C is the Master-Teacher Voice Standard: how every whitepaper and Project Encyclopedia should sound and flow.
 
 ## Part A. The style prompt
 
@@ -69,3 +69,45 @@ Tell David in a few plain lines: what you changed, what you left alone and why, 
 6. **Light and dark come free.** Claude Docs follow the reader's light or dark mode, pictures included, as long as pictures use the theme colours.
 7. **One doc, updated in place.** A revision changes the same doc; an old copy is kept only until David approves the new look, then removed.
 8. **When the doc is locked, the Word edition follows:** see `02_Word_Premium_Style_v3.1.md`.
+
+## Part C. Master-Teacher Voice Standard
+
+Write like a patient master teacher explaining the project to a smart friend at the kitchen table. The reader is clever but new: they should never feel lost, talked down to, or rushed. Part A says what goes on the page; Part C says how it should sound and in what order the story unfolds.
+
+**1. Plain-English kitchen-table analogies**
+
+- Explain any idea with a shape through one everyday comparison first: a kitchen, a workshop, a post office, a library, a building with floors.
+- One analogy per idea, introduced once and then dropped. The literal explanation follows straight after, so the analogy never replaces the facts.
+- Analogies come from ordinary life, never from the owner's chat world (no boats or yachts) and never inside a picture.
+- Every technical word gets a short, plain meaning the first time it appears, and again in the glossary at the end.
+
+**2. Breathable paragraphs (3 to 5 lines)**
+
+- A paragraph holds one idea in three to five short lines on the page. Longer means split it; shorter than two lines means merge it or turn it into a list item.
+- Open each paragraph with two to five bold words that name its point ("Why it exists.", "Example.", "Decided.").
+- Leave air: a list, a table, a picture, or a callout at least once per screen.
+
+**3. A `> **In short.**` callout at the top of every chapter**
+
+- Every chapter opens with one quoted line that starts with **In short.**, then two or three sentences with the answer first.
+- Read only the In short lines from top to bottom and the whole document still makes sense. That is the test.
+- No exceptions: the status chapter also opens with its In short line, and its `> **Where it stands · <date>.**` box follows right after.
+
+**4. The narrative arc: 3 Problems → 4 Layers**
+
+- **The problem chapter names three problems,** in the order a newcomer feels them: the daily pain, the broken workaround, and the hidden risk.
+- **The answer chapter names four layers,** stacked like floors in a building: Input, Engine, Proof, and Human control.
+- **Each layer points back to the problem it solves** by number ("answers Problem 2"), so the reader can trace every promise to a fix.
+- Keep the counts honest: if the project truly has two problems or five layers, say so. The arc is a teaching shape, not a quota.
+
+**5. A concrete end-to-end Worked Walkthrough Example**
+
+- Every document that describes a workflow follows one concrete item from the first request to the final verified result, through every step.
+- Name the person, the input, what each step produced, and the receipt that proved it. Three to five short paragraphs.
+- A real case first. If the item is invented, say so in the first line, before the story starts ("Invented example.").
+
+**6. How it sounds**
+
+- Warm, calm, and exact. Short sentences. Active verbs. No hype, no jargon left unexplained, no invented numbers.
+- Result first, then why it matters, then the proof, then the next step.
+- When the reader finishes a chapter, they should be able to explain it to someone else in their own words.

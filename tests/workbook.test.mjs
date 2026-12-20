@@ -139,9 +139,9 @@ test('parseInline handles bold, italic, code (literal stars), and safe links onl
     { text: 'a **stars** b', code: true },
     { text: '.' },
   ]);
-  assert.deepEqual(parseInline('[GitHub](https://github.com)'), [{ text: 'GitHub', link: true }]);
-  const unsafe = parseInline('[click](javascript:alert(1)) [x](data:text/html,hi) [f](file:///etc/passwd)');
-  assert.ok(unsafe.every((r) => !r.link));
+  assert.deepEqual(parseInline('[GitHub](https://github.com)'), [{ text: 'GitHub', link: true, url: 'https://github.com' }]);
+  const unsafe = parseInline('[click](javascript:alert(1)) [x](data:text/html,hi) [f](file:///etc/passwd) [rel](docs/a.md)');
+  assert.ok(unsafe.every((r) => !r.link && !r.url));
   const joined = unsafe.map((r) => r.text).join('');
   assert.ok(!/javascript:|data:|file:/i.test(joined), joined);
 });
@@ -630,10 +630,12 @@ test('PNG diagrams embed natively with exact aspect ratio, keepNext, caption, an
   assert.ok(doc.includes('<a:blip r:embed="rId4"/>'));
   assert.ok(doc.includes('<wp:docPr id="1" name="Diagram 1" descr="Architecture diagram"/>'));
   assert.match(doc, /<\/w:drawing><\/w:r><\/w:p><w:p><w:pPr><w:spacing w:before="40" w:after="180"[^>]*\/><w:jc w:val="center"\/><\/w:pPr><w:r><w:rPr><w:rFonts[^>]*\/><w:i\/><w:iCs\/><w:color w:val="6B7280"\/><w:sz w:val="17"\/><w:szCs w:val="17"\/><\/w:rPr><w:t xml:space="preserve">Architecture diagram<\/w:t>/);
-  // Tall diagrams are capped at 21 cm and scaled proportionally.
+  // Tall diagrams are capped at 16.5 cm and scaled proportionally.
   fs.writeFileSync(path.join(d, 'diagrams', 'tall.png'), makePng(100, 400));
   const tall = readZipEntries(buildDocx('![](diagrams/tall.png)', { baseDir: d }))['word/document.xml'];
-  assert.ok(tall.includes('<wp:extent cx="1890000" cy="7560000"/>'));
+  assert.ok(tall.includes('<wp:extent cx="1485000" cy="5940000"/>'));
+  // An uncaptioned image at EOF has nothing to glue to: no dangling keepNext.
+  assert.match(tall, /<w:p><w:pPr><w:spacing w:before="120" w:after="180"[^>]*\/><w:jc w:val="center"\/><\/w:pPr><w:r><w:drawing>/);
   // No images → no png content type.
   assert.ok(!readZipEntries(buildDocx(SAMPLE))['[Content_Types].xml'].includes('png'));
 });
@@ -684,4 +686,162 @@ test('diagram security guards reject escapes, URLs, symlinks, and corrupt PNGs',
   const { d } = diagramProject();
   fs.symlinkSync(path.join(outside, 'real.png'), path.join(d, 'diagrams', 'arch_dark.png'));
   assert.doesNotThrow(() => buildDocx(DIAGRAM_MD, { baseDir: d }));
+});
+
+// 10. Brick 1B-1: publication-grade layout & navigation (strict ECMA-376 child order)
+function hyperlinkBodies(doc) {
+  return [...doc.matchAll(/<w:hyperlink [^>]*>(.*?)<\/w:hyperlink>/g)].map((m) => m[1]);
+}
+
+test('1B-1: multi-chapter ## headings start on a new page via pageBreakBefore and carry Word Navigation outline levels', () => {
+  const md = `${MULTI}\n### Sub\nSub body.\n\n> **In short.** Boxed.\n> ## Boxed H2\n> ### Boxed H3\n`;
+  const doc = readZipEntries(buildDocx(md))['word/document.xml'];
+  assert.equal(doc.split('<w:br w:type="page"/>').length, 2, 'still exactly one manual page break (the cover)');
+  // Exact CT_PPr order: keepNext → pageBreakBefore → pBdr → spacing → outlineLvl.
+  assert.match(doc, /<w:pPr><w:keepNext\/><w:pageBreakBefore\/><w:pBdr><w:bottom [^>]*\/><\/w:pBdr><w:spacing w:before="0" w:after="100" w:line="240" w:lineRule="auto"\/><w:outlineLvl w:val="1"\/><\/w:pPr><w:bookmarkStart w:id="1" w:name="sec_1"\/>/);
+  assert.equal((doc.match(/<w:pageBreakBefore\/>/g) ?? []).length, 2, 'one per top-level ## chapter');
+  assert.match(paraWith(doc, 'Demo Lab — Project Workbook'), /<w:outlineLvl w:val="0"\/>$/, 'cover H1 → level 0');
+  assert.match(paraWith(doc, 'Sub'), /<w:outlineLvl w:val="2"\/>$/, 'top-level H3 → level 2');
+  for (const t of ['Boxed H2', 'Boxed H3']) {
+    const pPr = paraWith(doc, t);
+    assert.ok(!pPr.includes('<w:outlineLvl') && !pPr.includes('<w:pageBreakBefore/>'), `${t}: callout headings stay out of the outline`);
+  }
+  assert.ok(!doc.includes('w:name="sec_3"'), 'boxed H2 gets no TOC bookmark');
+
+  // Single-flow (cover: false) keeps the flowing layout: no chapter breaks, before=280, but outline levels stay.
+  const flow = readZipEntries(buildDocx(md, { cover: false }))['word/document.xml'];
+  assert.ok(!flow.includes('<w:pageBreakBefore/>') && !flow.includes('<w:br w:type="page"/>'));
+  assert.ok(!flow.includes('<w:bookmarkStart'), 'no bookmarks without a TOC');
+  assert.match(paraWith(flow, '1. Alpha'), /^<w:pPr><w:keepNext\/><w:pBdr>.*<w:spacing w:before="280" w:after="100"[^>]*\/><w:outlineLvl w:val="1"\/>$/);
+  assert.match(paraWith(flow, 'Demo Lab — Project Workbook'), /<w:outlineLvl w:val="0"\/>$/, 'single-flow H1 → level 0');
+});
+
+test('1B-1: compact tables (<= 6 rows) glue row to row; long and header-only tables never leave a dangling keepNext', () => {
+  const table = (n, tag) => `| H${tag} | V |\n| :--- | :--- |\n${Array.from({ length: n }, (_, i) => `| ${tag}r${i + 1} | v |`).join('\n')}\n`;
+  const doc = readZipEntries(buildDocx(`# T\n\n${table(3, 'c')}\n${table(7, 'l')}\n${table(0, 'z')}`, { cover: false }))['word/document.xml'];
+  const GLUE = '<w:pPr><w:keepNext/><w:keepLines/><w:spacing';
+  const LINES = '<w:pPr><w:keepLines/><w:spacing';
+  assert.ok(paraWith(doc, 'Hc').startsWith(GLUE), 'compact header');
+  assert.ok(paraWith(doc, 'cr1').startsWith(GLUE) && paraWith(doc, 'cr2').startsWith(GLUE), 'compact body rows');
+  assert.ok(paraWith(doc, 'cr3').startsWith(LINES), 'compact last row: keepLines only');
+  assert.ok(paraWith(doc, 'Hl').startsWith(GLUE), 'long-table header still glues to row 1');
+  for (let n = 1; n <= 7; n++) assert.ok(paraWith(doc, `lr${n}`).startsWith(LINES), `long table row ${n}: no keepNext`);
+  assert.ok(paraWith(doc, 'Hz').startsWith(LINES), 'header-only table: no keepNext');
+  assert.equal((doc.match(/<w:trPr><w:tblHeader\/><w:cantSplit\/><\/w:trPr>/g) ?? []).length, 3, 'repeating header rows intact');
+  assert.equal((doc.match(/<w:trPr><w:cantSplit\/><\/w:trPr>/g) ?? []).length, 10, 'body rows never split');
+
+  // Cover metadata table: rows 0..2 glue, the last row (As of) does not.
+  const cover = readZipEntries(buildDocx(MULTI))['word/document.xml'];
+  for (const k of ['Prepared for', 'Version', 'OS Version']) assert.ok(paraWith(cover, k).startsWith(GLUE), k);
+  assert.ok(paraWith(cover, 'As of').startsWith(LINES), 'As of');
+});
+
+test('1B-1: Contents entries are clickable links to bookmarked ## headings, glued except the last', () => {
+  const doc = readZipEntries(buildDocx(MULTI))['word/document.xml'];
+  const sec = (n) => `<w:bookmarkStart w:id="${n}" w:name="sec_${n}"/>`;
+  assert.ok(doc.includes(sec(1)) && doc.includes(sec(2)) && !doc.includes('sec_3'), 'one bookmark per top-level ##');
+  assert.match(doc, /<w:bookmarkStart w:id="1" w:name="sec_1"\/><w:r>(?:(?!<\/w:p>).)*>1\. Alpha<\/w:t><\/w:r><w:bookmarkEnd w:id="1"\/><\/w:p>/);
+  assert.match(doc, /<w:bookmarkStart w:id="2" w:name="sec_2"\/><w:r>(?:(?!<\/w:p>).)*>Beta<\/w:t><\/w:r><w:bookmarkEnd w:id="2"\/><\/w:p>/);
+  assert.match(doc, /<w:pPr><w:keepNext\/><w:keepLines\/><w:spacing w:before="0" w:after="50"[^>]*\/><\/w:pPr><w:hyperlink w:anchor="sec_1" w:history="1"><w:r>(?:(?!<\/w:p>).)*>01<\/w:t><\/w:r><w:r>(?:(?!<\/w:p>).)*>  Alpha<\/w:t><\/w:r><\/w:hyperlink><\/w:p>/);
+  assert.match(doc, /<w:pPr><w:keepLines\/><w:spacing w:before="0" w:after="50"[^>]*\/><\/w:pPr><w:hyperlink w:anchor="sec_2" w:history="1"><w:r>(?:(?!<\/w:p>).)*>02<\/w:t><\/w:r><w:r>(?:(?!<\/w:p>).)*>  Beta<\/w:t><\/w:r><\/w:hyperlink><\/w:p>/);
+  // A linked chapter title still yields plain TOC text: hyperlinks never nest.
+  const linked = readZipEntries(buildDocx(MULTI.replace('## Beta', '## [Beta](https://beta.dev)')))['word/document.xml'];
+  for (const inner of hyperlinkBodies(linked)) assert.ok(!inner.includes('<w:hyperlink'), 'no nested hyperlink');
+  assert.match(linked, /<w:hyperlink w:anchor="sec_2" w:history="1">(?:(?!<\/w:p>).)*>  Beta<\/w:t><\/w:r><\/w:hyperlink>/);
+});
+
+test('1B-1: safe https:// links become clickable external hyperlinks (escaped, deduplicated, grouped); unsafe schemes stay plain', () => {
+  const U = 'https://ex.com/a?x=1&y=2';
+  const md = [
+    '# T', '',
+    `See [Docs](${U}) and [**bold** docs](${U}) and [Other](https://other.dev).`, '',
+    `- [List](${U})`, '',
+    '| L |', '| :--- |', '| [Cell](https://cell.dev) |', '',
+    '> **In short.** [Box](https://box.dev)', '',
+    'Bad [js](javascript:alert(1)) [d](data:text/html,hi) [f](file:///etc/passwd) [rel](docs/x.md)', '',
+  ].join('\n');
+  const e = readZipEntries(buildDocx(md, { cover: false }));
+  const rels = e['word/_rels/document.xml.rels'];
+  const H = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink';
+  assert.ok(rels.includes(`<Relationship Id="rIdH1" Type="${H}" Target="https://ex.com/a?x=1&amp;y=2" TargetMode="External"/>`), 'escaped & + dedup');
+  assert.ok(rels.includes(`<Relationship Id="rIdH2" Type="${H}" Target="https://other.dev" TargetMode="External"/>`));
+  assert.ok(rels.includes(`<Relationship Id="rIdH3" Type="${H}" Target="https://cell.dev" TargetMode="External"/>`), 'table cell link');
+  assert.ok(rels.includes(`<Relationship Id="rIdH4" Type="${H}" Target="https://box.dev" TargetMode="External"/>`), 'callout link');
+  assert.equal((rels.match(/\/hyperlink"/g) ?? []).length, 4, 'one relationship per distinct URL');
+  assert.ok(!/javascript:|data:|file:|docs\/x\.md/.test(rels), 'unsafe or relative targets never reach the package');
+  const doc = e['word/document.xml'];
+  assert.equal((doc.match(/<w:hyperlink r:id="rIdH1" w:history="1">/g) ?? []).length, 3, 'paragraph ×2 + list item');
+  assert.equal((doc.match(/<w:hyperlink r:id="/g) ?? []).length, 6);
+  // Exact CT_RPr order: color → sz/szCs → u.
+  assert.match(doc, /<w:hyperlink r:id="rIdH1" w:history="1"><w:r><w:rPr><w:rFonts[^>]*\/><w:color w:val="1D4ED8"\/><w:sz w:val="21"\/><w:szCs w:val="21"\/><w:u w:val="single"\/><\/w:rPr><w:t xml:space="preserve">Docs<\/w:t><\/w:r><\/w:hyperlink>/);
+  const grouped = hyperlinkBodies(doc).find((b) => b.includes('>bold</w:t>'));
+  assert.equal((grouped.match(/<w:r>/g) ?? []).length, 2, 'bold + plain runs of one link share one hyperlink');
+  assert.ok(grouped.includes('> docs</w:t>'));
+  assert.ok(!doc.slice(doc.indexOf('>Bad </w:t>')).includes('<w:hyperlink'), 'unsafe links render as plain text');
+  for (const t of ['js', 'd', 'f', 'rel']) assert.ok(doc.includes(`>${t}</w:t>`), t);
+});
+
+test('1B-1: link URLs with balanced parentheses stay whole, and linked code runs use the link colour in both editions', () => {
+  assert.deepEqual(parseInline('[Page](https://example.org/wiki/Item_(topic)) end'), [
+    { text: 'Page', link: true, url: 'https://example.org/wiki/Item_(topic)' },
+    { text: ' end' },
+  ]);
+  const md = '# T\n\nSee [Page](https://example.org/wiki/Item_(topic)) now.\n\nRun [the `init` cmd](https://x.dev) today.\n';
+  for (const [theme, link] of [['light', '1D4ED8'], ['dark', '60A5FA']]) {
+    const e = readZipEntries(buildDocx(md, { cover: false, theme }));
+    const rels = e['word/_rels/document.xml.rels'];
+    assert.ok(rels.includes('Target="https://example.org/wiki/Item_(topic)" TargetMode="External"'), `${theme}: full URL`);
+    const doc = e['word/document.xml'];
+    assert.ok(doc.includes('<w:t xml:space="preserve"> now.</w:t>'), `${theme}: no stray parenthesis`);
+    assert.ok(!doc.includes('>) now.</w:t>'), `${theme}: no stray parenthesis`);
+    const body = hyperlinkBodies(doc).find((b) => b.includes('>init</w:t>'));
+    const colors = [...body.matchAll(/<w:color w:val="([0-9A-F]{6})"\/>/g)].map((m) => m[1]);
+    assert.equal(colors.length, 3, `${theme}: text + code + text runs`);
+    assert.ok(colors.every((c) => c === link), `${theme}: every linked run uses ${link}, got ${colors}`);
+  }
+});
+
+test('1B-1: external links coexist with diagrams: img1.png keeps rId4 and links dedupe across cover and chapters', () => {
+  const md = '# Demo Lab — Project Workbook\n\n> **In short.** See [site](https://a.dev).\n\n## One\n\n[Again](https://a.dev)\n\n![Arch](diagrams/arch.png)\n\n## Two\n\n[B](https://b.dev)\n';
+  const { d } = diagramProject(md);
+  const e = readZipEntries(buildDocx(md, { baseDir: d }));
+  const rels = e['word/_rels/document.xml.rels'];
+  const ids = [...rels.matchAll(/Id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(ids, ['rId1', 'rId2', 'rId3', 'rId4', 'rIdH1', 'rIdH2']);
+  assert.match(rels, /Id="rId4" Type="[^"]*\/image" Target="media\/img1\.png"/);
+  assert.match(rels, /Id="rIdH1" Type="[^"]*\/hyperlink" Target="https:\/\/a\.dev" TargetMode="External"/);
+  const doc = e['word/document.xml'];
+  assert.ok(doc.includes('<a:blip r:embed="rId4"/>'));
+  assert.equal((doc.match(/<w:hyperlink r:id="rIdH1"/g) ?? []).length, 2, 'cover + chapter share one relationship');
+});
+
+test('1B-1: diagrams inside callout boxes shrink to the box width; top-level diagrams keep the full 16.6 cm', () => {
+  const md = '# T\n\n![Top](diagrams/arch.png)\n\nText.\n\n> **In short.** Look.\n>\n> ![Boxed](diagrams/arch.png)\n';
+  const { d } = diagramProject(md);
+  const doc = readZipEntries(buildDocx(md, { baseDir: d, cover: false }))['word/document.xml'];
+  assert.ok(doc.includes('<wp:extent cx="5976000" cy="2988000"/>'), 'top-level 9412 dxa → 5976000 EMU');
+  assert.ok(doc.includes('<wp:extent cx="5722620" cy="2861310"/>'), 'box 9012 dxa → 5722620 EMU');
+});
+
+test('1B-1: "How to read it." glues under its diagram and caption in muted helper style', () => {
+  const md = '# Demo Lab — Project Workbook\n\n## Architecture\n\n![Architecture diagram](diagrams/arch.png)\n\n**How to read it.** Left to right.\n\nAfter.\n';
+  const { d } = diagramProject(md);
+  const doc = readZipEntries(buildDocx(md, { baseDir: d }))['word/document.xml'];
+  assert.match(doc, /<w:pPr><w:keepNext\/><w:spacing w:before="120" w:after="0"[^>]*\/><w:jc w:val="center"\/><\/w:pPr><w:r><w:drawing>/, 'image → caption');
+  assert.ok(paraWith(doc, 'Architecture diagram').startsWith('<w:pPr><w:keepNext/><w:spacing w:before="40" w:after="80"'), 'caption → How to read it');
+  assert.equal(paraWith(doc, 'How to read it.'), '<w:pPr><w:spacing w:before="0" w:after="120" w:line="288" w:lineRule="auto"/>');
+  assert.match(doc, /<w:b\/><w:bCs\/><w:color w:val="0B1220"\/><w:sz w:val="18"\/><w:szCs w:val="18"\/><\/w:rPr><w:t xml:space="preserve">How to read it\.<\/w:t>/);
+  assert.match(doc, /<w:color w:val="6B7280"\/><w:sz w:val="18"\/><w:szCs w:val="18"\/><\/w:rPr><w:t xml:space="preserve"> Left to right\.<\/w:t>/);
+  assert.match(doc, /<w:sz w:val="21"\/><w:szCs w:val="21"\/><\/w:rPr><w:t xml:space="preserve">After\.<\/w:t>/, 'normal prose after it is untouched');
+
+  // Uncaptioned diagram + case-insensitive lead-in without the dot: the image itself glues.
+  const md2 = '# T\n\n![](diagrams/arch.png)\n\n**HOW TO READ IT** Top down.\n';
+  const { d: d2 } = diagramProject(md2);
+  const doc2 = readZipEntries(buildDocx(md2, { baseDir: d2, cover: false }))['word/document.xml'];
+  assert.match(doc2, /<w:pPr><w:keepNext\/><w:spacing w:before="120" w:after="180"[^>]*\/><w:jc w:val="center"\/><\/w:pPr><w:r><w:drawing>/);
+  assert.match(doc2, /<w:sz w:val="18"\/><w:szCs w:val="18"\/><\/w:rPr><w:t xml:space="preserve">HOW TO READ IT<\/w:t>/);
+
+  // Not right after an image: ordinary body paragraph.
+  const doc3 = readZipEntries(buildDocx('# T\n\nIntro.\n\n**How to read it.** Plain.\n', { cover: false }))['word/document.xml'];
+  assert.match(doc3, /<w:sz w:val="21"\/><w:szCs w:val="21"\/><\/w:rPr><w:t xml:space="preserve">How to read it\.<\/w:t>/);
 });
