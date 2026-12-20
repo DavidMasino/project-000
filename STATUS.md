@@ -1,14 +1,14 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-20
-**Phase:** `v2.4.3` CLI + Mission Studio `v2.7` Shipped on `main` (PRs #73–#77: Calm Cockpit & Live Engine, `plan-review` sleep guard & `--branch`, Gear 3 shared rubrics, `0.01s` Test-Skip Radar, Master-Teacher Whitepaper engine) · **Hardening FROZEN** → Active: `upgrade --all` rollout → Weekly X → Studio polish → `T06.8` video
+**Last Updated:** 2026-12-21
+**Phase:** `v2.4.3` CLI + Mission Studio `v2.7` Shipped on `main` (PRs #73–#78) · **Hardening FROZEN** · Active wave: `v2.5` (live queue in `TASKS.md`)
 
 ## 2-Sentence Coffee Brief
-Project 000 now ships a `v2.4.3` zero-dependency CLI that catches AI test-skipping in 0.01s, shares locked rubrics across linked missions, and compiles a clickable Master-Teacher Project Whitepaper, alongside the calm Mission Studio `v2.7` cockpit. Next up: `project000 upgrade --all` across all 3 repos, then the Weekly X batch, Studio core polish, and the `T06.8` 3D/Remotion X-Ray launch video.
+Project 000 ships a `v2.4.3` zero-dependency CLI (`0.01s` Test-Skip Radar, shared Gear 3 rubrics, Master-Teacher Project Whitepaper) alongside the calm Mission Studio `v2.7` cockpit. Active wave: `v2.5` intelligence, MCP & cockpit polish — see `TASKS.md` for the live ordered queue.
 
 ## Scope Fence
-- **In scope now:** `project000 upgrade --all` across all 3 repos → Weekly X batch & reply hunt → Mission Studio core polish → `T06.8` 3D/Remotion X-Ray video.
-- **Next:** Local MCP Bridge, Google Stitch `v3.0` Studio refresh & 1–2 week dogfooding trial; deferred Studio `stash/drop` decision.
+- **In scope now:** `v2.5` core wave (exact brick order owned exclusively by `TASKS.md`) & finishing `v2.4.3` repo upgrades on clean `main`.
+- **Next:** Launch craft sprint (`Live Engine` motion + `T06.8` 3D/Remotion video) & Google Stitch `v3.0` refresh.
 - **Not now:** Further CLI/Studio hardening passes (Hardening Freeze active), Swappable Seats / Local Open-Weight Models, Mission Studio Cloud/Pro.
 
 ## Ecosystem Map
