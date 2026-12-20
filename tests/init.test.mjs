@@ -454,6 +454,36 @@ test('fresh WORKBOOK.md is a 9-chapter investor-grade Project Encyclopedia with 
     assert.ok(glossary.includes(term), `glossary term ${term}`);
   }
 
+  // Master-Teacher Voice Standard: every chapter, the status chapter included, opens with an "In short." callout.
+  const chapters = workbook.split(/^## /m).slice(1);
+  assert.equal(chapters.length, 9);
+  chapters.forEach((ch, n) => {
+    const firstBlock = ch.split('\n').slice(1).find((l) => l.trim());
+    assert.match(firstBlock, /^> \*\*In short\.\*\* \S/, `Chapter ${n + 1} opens with an "In short." callout`);
+  });
+  // Chapter 7 keeps its status box right after the In short callout.
+  assert.match(chapters[6], /^> \*\*In short\.\*\* [^\n]+\n\n> \*\*Where it stands · /m, 'Chapter 7 status box follows its In short');
+  // 3 Problems (Chapter 2) → 4 Layers (Chapter 3), each layer pointing back to a problem.
+  for (const n of [1, 2, 3]) assert.ok(chapters[1].includes(`**Problem ${n} — `), `Chapter 2 Problem ${n}`);
+  const layerLines = chapters[2].split('\n').filter((l) => /\*\*Layer \d+ — /.test(l));
+  assert.equal(layerLines.length, 4, 'Chapter 3 has all 4 layers');
+  layerLines.forEach((line, i) => {
+    assert.ok(line.includes(`**Layer ${i + 1} — `), `Chapter 3 Layer ${i + 1}`);
+    assert.match(line, /\(answers Problems? [1-3]/, `Layer ${i + 1} points back to a problem`);
+  });
+  for (const n of [1, 2, 3]) assert.ok(chapters[2].includes(`(answers Problem ${n})`), `Layer answers Problem ${n}`);
+  assert.ok(chapters[4].includes('**Worked walkthrough example.**'), 'Chapter 5 worked walkthrough');
+  // The walkthrough is an actual worked story, not an instruction to write one: it follows one item through every step.
+  const walk = chapters[4].slice(chapters[4].indexOf('**Worked walkthrough example.**'));
+  for (const step of ['**Input.**', '**Process and check.**', '**Approve.**', '**Output and receipt.**']) {
+    assert.ok(walk.includes(step), `walkthrough step ${step}`);
+  }
+  assert.match(walk, /Maya/, 'walkthrough names a concrete person');
+  assert.match(walk, /\b42\b/, 'walkthrough uses concrete numbers');
+  assert.doesNotMatch(walk, /^\*\*Worked walkthrough example\.\*\* Pick /m, 'walkthrough is not a bare instruction');
+  assert.match(chapters[0], /kitchen-table analogy/, 'plain-English kitchen-table analogy guidance');
+  assert.match(chapters[0], /three to five short lines/, 'breathable paragraph guidance');
+
   const res = run('workbook', dir, '--both');
   assert.equal(res.status, 0, res.stderr);
   for (const file of ['Test_Project_Workbook.docx', 'Test_Project_Workbook_dark.docx']) {
