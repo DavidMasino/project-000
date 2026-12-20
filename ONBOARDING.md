@@ -1,6 +1,6 @@
 # Project 000 — Day-1 Onboarding Guide
 
-**Version:** Project 000 `v2.4.2`
+**Version:** Project 000 `v2.4.3`
 
 **Tested on macOS (Apple Silicon).** The `project000` tool is plain Node.js, so it also works on Linux and Windows — the commands below are the macOS versions.
 
@@ -115,7 +115,7 @@ gh auth login && gh auth setup-git
 
 ### Step 3 · Create Your Tidy `~/code/` Home & Download Project 000
 
-**Already installed?** Run `project000 --version` — if it prints `v2.4.2` (or higher), **skip Step 3** (running `git clone` again just stops harmlessly with `already exists`).
+**Already installed?** Run `project000 --version` — if it prints `v2.4.3` (or higher), **skip Step 3** (running `git clone` again just stops harmlessly with `already exists`).
 
 Otherwise, run these 3 lines in Terminal:
 

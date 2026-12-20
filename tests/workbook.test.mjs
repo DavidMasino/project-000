@@ -453,7 +453,7 @@ test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
   const light = assertValidDocx(lightFile);
   const dark = assertValidDocx(darkFile);
   const doc = light['word/document.xml'];
-  for (const s of ['Project 000 — The Zero Layer', 'Investor-grade Project Encyclopedia · One human in command of AI crews.', '>Contents</w:t>', '<w:br w:type="page"/>', 'PROJECT ENCYCLOPEDIA']) assert.ok(doc.includes(s), s);
+  for (const s of ['Project 000 — The Zero Layer', 'Master-Teacher Whitepaper · One human in command of AI crews.', '>Contents</w:t>', '<w:br w:type="page"/>', 'PROJECT ENCYCLOPEDIA']) assert.ok(doc.includes(s), s);
   const ch13 = doc.slice(doc.lastIndexOf('Plain-English Tech Stack'));
   assert.ok(doc.includes('Plain-English Tech Stack &amp; Glossary'), 'Chapter 13 heading');
   for (const term of ['Plain-English Tech Stack', 'Rubric', 'Sandbox', 'SHA-256']) assert.ok(ch13.includes(term), `Chapter 13 term ${term}`);
@@ -461,7 +461,7 @@ test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
     const num = String(n).padStart(2, '0');
     assert.ok(doc.includes(`<w:t xml:space="preserve">${num}</w:t>`), `TOC ${num}`);
   }
-  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.4\.2 · \d{4}-\d{2}-\d{2} · Page /);
+  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.4\.3 · \d{4}-\d{2}-\d{2} · Page /);
   assert.ok(dark['word/document.xml'].includes('<w:background w:color="0E1117"/>'));
   // All 3 diagrams embed in both editions; dark swaps to the byte-identical *_dark.png siblings.
   const lightMedia = readZipEntries(fs.readFileSync(lightFile), true);

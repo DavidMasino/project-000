@@ -1,18 +1,17 @@
 # Project 000 — Active Task
 
-## Mission Studio `v2.7` Polish & `T06.8` Public Launch
-- **Status:** Active — PRs #67–#73 merged (Overnight Reliability, Inspector Calibration, Encyclopedia & Visuals Sync, Per-Brief Queue Rubrics, Studio `v2.7` Calm Cockpit); Hardening FROZEN
+## `v2.4.3` Release & Weekly X / Studio Polish
+- **Status:** Active — `v2.4.3` shipped (PRs #73–#77 merged + Brick 1B-2 release stamp); Hardening FROZEN
 - **Owner:** Antigravity Gemini (Architect) · David (Boss) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Polish Mission Studio `v2.7` live on real repos, then ship the `T06.8` launch video & X posts.
-- [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests
-- [x] **Front-Page Sync** to `main` @ `71b6c8f` (`README.md`, `STATUS.md`, `TASKS.md`)
-- [x] Ship **Overnight-Reliability OS Fixes** (`caffeinate` keep-awake, `GH_PROMPT_DISABLED=1`, `plan-review` consecutive-`REVISE` cap)
-- [x] Refresh `assets/studio-light.png` & `assets/studio-dark.png` + `v2.4.2` README banner
+- **Goal:** Roll `v2.4.3` out to every repo, run the Weekly X machine, polish Mission Studio `v2.7`, then ship the `T06.8` launch video.
+- [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests; (6) Dec 20 Article #14
+- [x] **OS Upgrade Brick 1A** (Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Peak-RAM rule · PRs #74–#75)
+- [x] **OS Upgrade Brick 1B** (Test-Skip Radar PR #76, Master-Teacher Whitepaper engine PR #77, unified `v2.4.3` release stamp & docs sync)
 - **Locked sequence:**
-- [ ] 1. **OS Upgrade A → Z:** Brick 1A (Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Peak-RAM rule) + Brick 1B (Universal Whitepaper/Workbook style + `v2.4.3` release stamp)
-- [ ] 2. **Weekly X Machine:** publish Flagship Article #12 + schedule 1-week batch via native X Scheduler (Saturday 2h batch)
+- [ ] 1. **Rollout:** `project000 upgrade --all` across all 3 repos
+- [ ] 2. **Weekly X Machine:** schedule 1-week batch via native X Scheduler (Saturday 2h batch) + reply hunt
 - [ ] 3. **Mission Studio core polish** (everything except `Live Engine`) + Local MCP bridge & daily dogfooding
-- [ ] 4. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` Remotion launch video together (separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
+- [ ] 4. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` 3D/Remotion X-Ray launch video (exploded-view storyboard of the 4 seats & Steel Doors; separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
 
 ## Next Up (v2.6+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
 - **Mission Studio `v3.0` Living Mirror (Local MCP Bridge + Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave after Walkthrough #2 & launch.*
@@ -20,6 +19,7 @@
 - **Swappable Seats / Local Open-Weight Models, Parallel Gear 2 Worktrees (`arXiv:2604.03551`), & Mission Studio Pro/Cloud (`P000-v2-007`):** *Revisit only when external demand (≥50 stars / ≥10 active users) or >30m queues trigger them.*
 
 ## Done
+- **PR #73–#77 · `v2.4.3` Radar, Gear 3 Rubrics, Master-Teacher Whitepaper & Studio `v2.7`:** Calm Cockpit + Live Engine, `plan-review` sleep guard & `--branch`, Gear 3 shared rubrics, `0.01s` Test-Skip Radar + `test:sandbox`, clickable Master-Teacher `.docx` engine.
 - **PR #67–#72 · `v2.4.2` Overnight Reliability, Inspector Calibration & Queue Rubrics:** macOS `caffeinate` sleep guard + non-interactive `gh` + `plan-review --max-revise` breaker, Inspector-not-Planner calibration & triage receipt, `v2.6` screenshots & banner, `WORKBOOK.md` sync, per-brief queue rubrics & brief-size NOTE.
 - **PR #65–#66 · Official Brand Logo & Mission Studio `v2.6` Real Founder Upgrade:** Tri-Lab Zero Ribbon `assets/logo.svg`, refreshed hero banner & Studio icon; standalone Studio branding, actionable `Needs Your Eye` / `Work Parked` cards with `Copy Fix Prompt for Architect`, honest allowlisted sync notices, Kaizen Health Read & Architect prompts, North Star Cycles, Inspector polish.
 - **PR #60–#62 · Mission Studio Calm Mirror (Bricks 1–3) & Dual-Gate Banner:** Clickable Mission Board metrics, honest Launch Engine, `"Older attempt"` calm run cards, `PROJECT SNAPSHOT` / `NEXT PRIORITY`, native macOS Finder `Browse...` folder picker, 600px split-screen fix + populated `ui-check`, clean Founder View model labels, and refreshed `2560×800` `assets/banner.png`.
