@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
-  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
+  classifyBoardRuns, activeCardsOf, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, crewByGearFor,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
@@ -330,7 +330,8 @@ async function bootUi(fetchImpl, { dev = false, storage = {}, realTimers = false
   const exported = ['S', 'setActiveProject', 'splitRuns', 'runKey', 'verdictLabel', 'plainIssueSummary', 'humanTitle', 'jobView', 'planBadge', 'renderCanvas',
     'loadState', 'loadKaizen', 'selectProject', 'refresh', 'goTab', 'pollJob', 'saveCycles', 'mutate', 'doSync', 'doUpgrade', 'doPlanReview', 'doLaunch', 'doStop', 'upgradeConfirmText',
     'digestCounts', 'digestPanel', 'upgradeFailure', 'effectiveBranch', 'renderKaizen', 'loadProjects', 'openGuide', 'mergeCyclesDoc', 'renderProjects', 'updateJob', 'fmtBuilderModel', 'fmtReviewerModel',
-    'copyText', 'buildFixPrompt', 'buildPatternPrompt', 'buildAuditPrompt', 'plainPattern', 'syncAddBtn', 'browseFolder'];
+    'copyText', 'buildFixPrompt', 'buildPatternPrompt', 'buildAuditPrompt', 'plainPattern', 'syncAddBtn', 'browseFolder',
+    'visibleBoardCounts', 'dismissalDeltas', 'boardAllClear', 'reviewSubtitle', 'currentWeekIndex', 'syncRailJob', 'setDismissed', 'dismissedSet'];
   vm.runInContext(`${APP_SCRIPT}\n;globalThis.app = { ${exported.join(', ')} };`, sandbox);
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await settle();
@@ -1674,7 +1675,7 @@ test('studio UI (real script): all 6 tabs render from the real server; Founder V
 
   // Every tab renders real server data without a single page error (Developer View: the Queue tab is Developer-only).
   ui.useDev(true);
-  const expectH2 = { board: 'Mission Board', engine: 'Live Engine', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Encyclopedia', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates', guide: 'Mission Studio Guide' };
+  const expectH2 = { board: 'Mission Board', engine: 'Live Engine', cycles: 'Cycles & Weeks', queue: 'Queue', workbooks: 'Project Whitepaper', kaizen: 'Weekly Kaizen', setup: 'Setup & Updates', guide: 'Mission Studio Guide' };
   for (const tab of UI_TABS) {
     app.goTab(tab);
     assert.equal(canvas.find((n) => n.tagName === 'H2').textContent, expectH2[tab], tab);
@@ -3977,6 +3978,8 @@ if (args[0] !== 'pr') {
   const cold = (await call('GET', `/api/projects/${id}/state`)).json;
   assert.ok(Date.now() - t0 < 2000, `cold GET /state returned in ${Date.now() - t0} ms while every gh command (incl. Doctor's auth probe) sleeps 2.5 s`);
   assert.equal(cold.github.status, 'loading', 'cold state answered before gh finished (never awaited)');
+  assert.equal(cold.github.incompleteClosed, false, 'a cold cache never claims the closed list was capped');
+  assert.ok(Array.isArray(list.activeCards) && list.activeCards.length === cold.activeRuns.length, 'GET /api/projects exposes activeCards matching cold activeRuns');
   assert.equal(cold.doctor.checks.find((c) => c.id === 'gh').pending, true, "Doctor's gh probe runs in the background too");
   assert.deepEqual(cold.activeRuns.map((r) => r.branch).sort(), ['feat/pushed', 'feat/reused', 'feat/titled'], 'without GitHub: local evidence only');
 
@@ -3984,6 +3987,7 @@ if (args[0] !== 'pr') {
   const st = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
   assert.equal(st.github.status, 'ok', JSON.stringify(st.github.error));
   assert.equal(st.github.openPrs.length, 3);
+  assert.equal(st.github.incompleteClosed, false, '42 closed PRs stay under the 50-PR cap');
   const by = Object.fromEntries([...st.activeRuns, ...st.historyRuns].map((r) => [r.branch, r]));
   assert.equal(by['feat/no-receipt'].board.status, 'pr_draft', 'an open PR with no receipt is live work (found despite 40+ closed PRs)');
   assert.equal(by['feat/no-receipt'].board.kind, 'pr');
@@ -4001,8 +4005,12 @@ if (args[0] !== 'pr') {
   const cached = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
   assert.equal(cached.github.openPrs.length, 3);
   assert.equal(calls().length, n, 'no gh call inside the cache window');
+  // [Brick C1] A full 50-PR closed page is flagged as possibly incomplete (older merges may be past the cap).
+  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify([...closed, ...Array.from({ length: 8 }, (_, i) => pr(200 + i, `feat/pad-${i}`, { state: 'MERGED', headRefOid: 'a'.repeat(40), mergedAt: hoursAgo(200 + i), updatedAt: hoursAgo(200 + i) }))]));
   const fresh = (await call('GET', `/api/projects/${id}/state?refresh=1&awaitGh=1`)).json;
   assert.equal(fresh.github.openPrs.length, 4);
+  assert.equal(fresh.github.closedPrs.length, 50);
+  assert.equal(fresh.github.incompleteClosed, true, 'closed list hit GH_CLOSED_LIMIT');
   assert.ok(fresh.activeRuns.some((r) => r.branch === 'feat/brand-new' && r.board.status === 'pr_open'));
 
   // UI: a title-only PR edit is never presented as new code.
@@ -7438,4 +7446,218 @@ test('studio plan-review job: Reviewer blocker prose mentioning WATCHDOG_CLEANUP
   // Other modes are unchanged: an indented line still counts outside plan-review.
   const single = feed({ ...mk(), mode: 'single' }, '  1. WATCHDOG_CLEANUP_FAILED');
   assert.match(single.cleanupWarning ?? '', /cleanup could not be confirmed/i);
+});
+
+// ───────── Brick C1: data-grain fixes (open-PR grain, Wilson CI, UTC review ranges, merge cap, dismissal sync) ─────────
+test('[Brick C1] classifyBoardRuns: boardSummary.openPrCount counts only open PRs with a renderable headRefName; keys unchanged', () => {
+  const pr = (number, extra) => ({ number, title: `PR ${number}`, url: `https://github.com/acme/app/pull/${number}`, state: 'OPEN', isDraft: false, updatedAt: hoursAgo(1), ...extra });
+  const out = classifyBoardRuns([], { localBranches: ['main'], baseBranch: 'main', branch: 'main', stashedBranches: [] },
+    { status: 'ok', openPrs: [pr(1, { headRefName: 'feat/a' }), pr(2, { headRefName: '' }), pr(3, {}), pr(4, { headRefName: 42 }), null], closedPrs: [] });
+  assert.deepEqual(Object.keys(out.boardSummary), ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount']);
+  assert.equal(out.boardSummary.openPrCount, 1, 'only feat/a has a card, so only it is counted');
+  assert.equal(out.activeRuns.filter((r) => r.board.kind === 'pr').length, 1);
+});
+
+test('[Brick C1] Kaizen UI: Model Track Record shows the Wilson 95% CI when present, degrades on legacy payloads, and names the rolling window', async () => {
+  const pairings = [
+    { model: 'claude-opus-5-5 → r', runs: 10, pass: 4, round1_pass: 4, round1_rate: 40, round1_ci: { low_pct: 16.8, high_pct: 68.7 }, hard_stops: 0, median_duration_ms: 60000 },
+    { model: 'b → r', runs: 1, pass: 1, round1_pass: 1, round1_rate: 100, hard_stops: 0, median_duration_ms: 60000 },
+  ];
+  const fx = stubFetch({
+    'GET /api/projects': jsonRes(200, stubProjects('p1')),
+    'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { kaizen: { ...kaizenStub('7d', 11), pairings } })),
+    'GET /api/projects/p1/kaizen?window=30d': () => jsonRes(200, { ok: true, kaizen: { ...kaizenStub('30d', 11), pairings } }),
+    'GET /api/projects/p1/kaizen?window=all': () => jsonRes(200, { ok: true, kaizen: { ...kaizenStub('all', 11), pairings } }),
+  });
+  const ui = await bootUi(fx.impl);
+  const { app, canvas } = ui;
+  app.goTab('kaizen');
+  const note = () => canvas.find((n) => n.getAttribute?.('data-kaizen-window-note') === 'true')?.textContent;
+  assert.equal(note(), 'Rolling 7×24h window (+24h clock-skew tolerance); Cycles Review groups by UTC calendar days.');
+  const badges = canvas.findAll((n) => n.classList.contains('badge')).map((n) => n.textContent);
+  assert.ok(badges.includes('40% first try (95% CI 16.8–68.7%)'), badges.join(' | '));
+  assert.ok(badges.includes('100% first try'), 'legacy row without round1_ci shows the bare rate');
+  assert.ok(!badges.some((t) => /100% first try \(/.test(t)));
+  const ci = canvas.find((n) => n.getAttribute?.('data-kaizen-ci') === 'true');
+  assert.equal(ci.getAttribute('title'), 'Wilson 95% confidence interval across 10 reviewed runs: 16.8%–68.7%.');
+  await app.loadKaizen('30d');
+  await ui.settle();
+  assert.equal(note(), 'Rolling 30×24h window (+24h clock-skew tolerance); Cycles Review groups by UTC calendar days.');
+  await app.loadKaizen('all');
+  await ui.settle();
+  assert.equal(note(), 'All recorded runs in .handoff/runs.jsonl.');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick C1] Cycles Review: UTC range on the current period, branch + merge grain together, honest 50-PR cap disclosure, UTC week index', async () => {
+  const reviews = buildReviews(dailyRuns(NOW_FIXED), NOW_FIXED);
+  const ui0 = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1')) }).impl);
+  const sub = ui0.app.reviewSubtitle;
+  assert.equal(sub(reviews.weekly[0], 'weekly'), 'Last 7 days · 7 runs · Dec 7 – Dec 13 (UTC)');
+  assert.equal(sub(reviews.monthly[0], 'monthly'), 'Last 4 Weeks (28d) · 28 runs · Nov 16 – Dec 13 (UTC)');
+  assert.equal(sub(reviews.weekly[1], 'weekly'), 'Nov 30 – Dec 6 · 7 runs', 'older periods are unchanged');
+  assert.equal(sub({ ...reviews.weekly[0], scope: 'all_time' }, 'weekly'), 'All time (no runs in last 7d) · 7 runs', 'all-time fallback gets no window range');
+  assert.equal(sub({ ...reviews.weekly[0], rangeLabel: '' }, 'weekly'), 'Last 7 days · 7 runs', 'legacy bucket without a range');
+
+  // UTC week index: started 2026-12-14 (UTC), now 2026-12-21T03:00Z → 7d 3h elapsed = Week 2 in every time zone.
+  const prevTz = process.env.TZ;
+  const ctxDate = vm.runInContext('Date', ui0.sandbox);
+  const realNow = ctxDate.now;
+  try {
+    process.env.TZ = 'America/Los_Angeles'; // a local-midnight parse would start 8 h later (6d 19h elapsed → Week 1)
+    ctxDate.now = () => Date.parse('2026-12-21T03:00:00Z');
+    const weeks = [1, 2, 3, 4].map((n) => ({ id: 'w' + n, label: 'Week ' + n, items: [] }));
+    assert.equal(ui0.app.currentWeekIndex({ status: 'active', startedAt: '2026-12-14', weeks }), 1);
+    assert.equal(ui0.app.currentWeekIndex({ status: 'active', startedAt: null, weeks }), 0);
+    assert.equal(ui0.app.currentWeekIndex({ status: 'archived', startedAt: '2026-12-14', weeks }), -1);
+  } finally {
+    ctxDate.now = realNow;
+    if (prevTz === undefined) delete process.env.TZ; else process.env.TZ = prevTz;
+  }
+
+  const boot = async (github, merges) => {
+    const rv = structuredClone(reviews);
+    rv.weekly[0].verifiedMerges = merges;
+    const ui = await bootUi(stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': () => jsonRes(200, stubState('p1', { reviews: rv, github })) }).impl);
+    ui.app.goTab('cycles');
+    const scope = ui.canvas.find((n) => n.getAttribute?.('data-review-scope') === 'true').textContent;
+    return { text: ui.canvas.textContent, scope, ui };
+  };
+  const capped = await boot({ status: 'ok', incompleteClosed: true }, 1);
+  assert.match(capped.text, /Last 7 days · 7 runs · Dec 7 – Dec 13 \(UTC\)/);
+  assert.match(capped.text, /3 branches passed · 1\+ verified merge(?!s)/, 'branch grain stays visible; merges are a floor under the cap');
+  assert.ok(capped.scope.startsWith('Totals count CLI-logged Gear runs only — not every GitHub pull request.'));
+  assert.match(capped.scope, /Verified merges check the newest 50 closed GitHub PRs plus local Git ancestry/);
+  const full = await boot({ status: 'ok', incompleteClosed: false }, 3);
+  assert.match(full.text, /3 branches passed · 3 verified merges/);
+  assert.doesNotMatch(full.text, /3\+ verified/, 'no "+" when the cap was not hit');
+  assert.equal(full.scope, 'Totals count CLI-logged Gear runs only — not every GitHub pull request.');
+  const none = await boot({ status: 'ok', incompleteClosed: true }, 0);
+  assert.match(none.text, /3 branches passed/);
+  assert.doesNotMatch(none.text, /verified merge/, 'zero merges are never mentioned as merges');
+  for (const u of [ui0, capped.ui, full.ui, none.ui]) assert.deepEqual(u.errors, []);
+});
+
+test('[Brick C1] Board dismissal: metrics and the active project rail move together, fresh server counts survive loadProjects, All clear stays fail-closed', async () => {
+  const prUrl = 'https://github.com/acme/app/pull/70';
+  const active = [
+    { timestamp: hoursAgo(3), branch: 'feat/eye', verdict: 'NEEDS_HUMAN', title: 'Eye run', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: RAW', board: { mode: 'active', status: 'needs_eye', pr: null } },
+    { timestamp: hoursAgo(2), branch: 'feat/ready', verdict: 'PASS', title: 'Ready run', rounds: 1, max_rounds: 2, pr_url: prUrl, board: { mode: 'active', status: 'ready', pr: { number: 70, url: prUrl, state: 'OPEN' } } },
+    { timestamp: hoursAgo(1), branch: 'feat/pr-only', verdict: null, title: 'Hand-made PR', board: { mode: 'active', status: 'pr_open', kind: 'pr', pr: { number: 71, url: 'https://github.com/acme/app/pull/71', state: 'OPEN' } } },
+  ];
+  // openPrCount 3: one more open PR has no card in this list — it must never be subtracted by a dismissal.
+  const summary = { activeCount: 3, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 0 };
+  const st = stubState('p1', { activeRuns: active, historyRuns: [], runs: active, github: { status: 'ok' }, boardSummary: summary });
+  let server = { ...st.project, ...summary, runningJobId: null, runningMode: null };
+  const fx = stubFetch({ 'GET /api/projects': () => jsonRes(200, { projects: [{ ...server }] }), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
+  const ui = await bootUi(fx.impl, { dev: true });
+  const { app, canvas } = ui;
+  const metricV = (k) => canvas.findAll((n) => n.classList.contains('metric')).find((m) => m.children[0].textContent === k).children[1].textContent;
+  const rail = () => { const p = app.S.projects.find((x) => x.id === 'p1'); return [p.activeCount, p.needsEyeCount, p.readyCount, p.openPrCount]; };
+  assert.equal(metricV('Open PRs / Ready'), '3 / 1');
+  assert.equal(metricV('Needs Your Eye'), '1');
+  assert.deepEqual(rail(), [3, 1, 1, 3]);
+
+  // Pure helper: no double subtraction on the server count; legacy payloads count visible cards only.
+  const hideReady = new Set([app.runKey(active[1])]);
+  assert.deepEqual({ ...app.visibleBoardCounts(st, hideReady) }, { activeCount: 2, readyCount: 0, needsEyeCount: 1, openPrCount: 2 });
+  const legacy = { ...st, activeRuns: undefined, historyRuns: undefined, boardSummary: undefined };
+  assert.equal(app.visibleBoardCounts(legacy, new Set()).openPrCount, 2, 'legacy: open PR cards on the board');
+  assert.equal(app.visibleBoardCounts(legacy, hideReady).openPrCount, 1, 'legacy: a dismissed card is subtracted exactly once');
+  assert.deepEqual({ ...app.dismissalDeltas(st, hideReady) }, { active: 1, needsEye: 0, ready: 1, openPr: 1 });
+
+  // Dismiss the Ready PR card, then the Needs-Your-Eye card: Board metrics and the rail agree at once.
+  app.setDismissed(active[1], true);
+  assert.equal(metricV('Open PRs / Ready'), '2 / 0');
+  assert.deepEqual(rail(), [2, 1, 0, 2]);
+  app.setDismissed(active[0], true);
+  assert.equal(metricV('Needs Your Eye'), '0');
+  assert.deepEqual(rail(), [1, 0, 0, 2]);
+  assert.equal(app.boardAllClear(st, []), false, 'locally hidden cards never make the board All clear');
+
+  // Same server snapshot re-read by the project list: local dismissals stay applied, the running job comes through.
+  server = { ...server, runningJobId: 'job-8', runningMode: 'single' };
+  await app.loadProjects();
+  assert.deepEqual(rail(), [1, 0, 0, 2], 'unchanged server snapshot keeps this browser’s dismissals');
+  assert.equal(app.S.projects.find((x) => x.id === 'p1').runningJobId, 'job-8');
+
+  // The server reports a NEW unresolved run and a running job alongside the existing cards: local dismissals stay
+  // applied to the 2 hidden cards while the new unresolved run surfaces immediately and the fresh running job wins.
+  const baseCards = [
+    { key: app.runKey(active[0]), needsEye: true, ready: false, openPrKey: '' },
+    { key: app.runKey(active[1]), needsEye: false, ready: true, openPrKey: active[1].board.pr.url },
+    { key: app.runKey(active[2]), needsEye: false, ready: false, openPrKey: active[2].board.pr.url },
+  ];
+  const addedCard = { key: 'feat/new-fail|' + hoursAgo(0), needsEye: true, ready: false, openPrKey: '' };
+  server = { ...server, activeCount: 4, needsEyeCount: 2, readyCount: 1, openPrCount: 3, activeCards: [...baseCards, addedCard], runningJobId: 'job-9', runningMode: 'single' };
+  await app.loadProjects();
+  const p = () => app.S.projects.find((x) => x.id === 'p1');
+  assert.deepEqual(rail(), [2, 1, 0, 2], 'local dismissals stay applied while the new unresolved run surfaces');
+  assert.equal(p().runningJobId, 'job-9', 'cached job never overwrites the fresh running job');
+  assert.equal(p().runningMode, 'single');
+
+  // Restore both cards: Board metrics come back; the rail keeps the fresher server counts AND the running job.
+  app.setDismissed(active[0], false);
+  app.setDismissed(active[1], false);
+  assert.equal(metricV('Open PRs / Ready'), '3 / 1');
+  assert.equal(metricV('Needs Your Eye'), '1');
+  assert.deepEqual(rail(), [4, 2, 1, 3], 'restoring never rolls the rail back to the stale state’s counts');
+  assert.equal(p().runningJobId, 'job-9', 'restoring never clears the fresh running job');
+  assert.equal(p().runningMode, 'single');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick C1] Rail: activeCards keeps dismissals across unrelated PR edits AND surfaces superseding runs', async () => {
+  const oldFail = { timestamp: hoursAgo(3), branch: 'feat/x', verdict: 'NEEDS_HUMAN', title: 'Old fail', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: RAW' };
+  const prOld = { headRefName: 'feat/pr-only', url: 'https://github.com/o/r/pull/99', number: 99, state: 'OPEN', isDraft: false, title: 'Old PR title', updatedAt: hoursAgo(4) };
+  const board1 = classifyBoardRuns([oldFail], {}, { status: 'ok', openPrs: [prOld], closedPrs: [] });
+  const st = stubState('p1', { activeRuns: board1.activeRuns, historyRuns: board1.historyRuns, runs: [oldFail], github: { status: 'ok' }, boardSummary: board1.boardSummary });
+  const snap = (board) => ({ ...st.project, ...board.boardSummary, activeCards: activeCardsOf(board), runningJobId: null, runningMode: null });
+  let server = snap(board1);
+  const fx = stubFetch({ 'GET /api/projects': () => jsonRes(200, { projects: [{ ...server }] }), 'GET /api/projects/p1/state': () => jsonRes(200, st) });
+  const ui = await bootUi(fx.impl, { dev: true });
+  const { app } = ui;
+  const rail = () => { const p = app.S.projects.find((x) => x.id === 'p1'); return [p.activeCount, p.needsEyeCount]; };
+  app.setDismissed(board1.activeRuns.find((r) => r.branch === 'feat/x'), true);
+  assert.deepEqual(rail(), [1, 0]);
+  await app.loadProjects();
+  assert.deepEqual(rail(), [1, 0], 'dismissed failure stays hidden while unrelated open PR remains active');
+
+  // Edit the unrelated PR title & bump updatedAt past oldFail so classifyBoardRuns reorders the cards.
+  const prEdited = { ...prOld, title: 'Edited PR title', updatedAt: hoursAgo(1) };
+  const board2 = classifyBoardRuns([oldFail], {}, { status: 'ok', openPrs: [prEdited], closedPrs: [] });
+  assert.notEqual(board2.activeRuns[0].branch, board1.activeRuns[0].branch, 'newer PR updatedAt genuinely reorders activeRuns');
+  server = snap(board2);
+  assert.deepEqual(server.activeCards.map((c) => c.key), ['pr|https://github.com/o/r/pull/99', 'feat/x|' + oldFail.timestamp]);
+  await app.loadProjects();
+  assert.deepEqual(rail(), [1, 0], 'unrelated PR edit & card reorder never flashes dismissed card back as needing attention');
+
+  // A NEW, undismissed failure on the same branch supersedes the dismissed run (new timestamp -> new key from activeCardsOf).
+  const newFail = { ...oldFail, timestamp: hoursAgo(0), title: 'New fail' };
+  const board3 = classifyBoardRuns([newFail, oldFail], {}, { status: 'ok', openPrs: [prEdited], closedPrs: [] });
+  server = snap(board3);
+  await app.loadProjects();
+  assert.deepEqual(rail(), [2, 1], 'superseding run on the same branch immediately surfaces in the rail');
+  assert.equal(app.S.projects.find((x) => x.id === 'p1').needsEyeCount, 1);
+
+  Object.assign(st, { activeRuns: board3.activeRuns, historyRuns: board3.historyRuns, runs: [newFail, oldFail], boardSummary: board3.boardSummary });
+  await app.loadState();
+  assert.deepEqual(rail(), [2, 1], 'the superseding run stays visible after the state reload');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('[Brick C1] boardAllClear stays false when a card is dismissed locally on current AND legacy payloads', async () => {
+  const run = { timestamp: hoursAgo(2), branch: 'feat/eye', verdict: 'NEEDS_HUMAN', title: 'Eye run', rounds: 2, max_rounds: 2, issue: 'reviewer FAIL: RAW' };
+  const clear = cockpitState();
+  const ui = await cockpitUi(clear);
+  const { app } = ui;
+  assert.equal(app.boardAllClear(clear, []), true, 'control: a truly empty board is All clear');
+  const current = cockpitState({ activeRuns: [{ ...run, board: { mode: 'active', status: 'needs_eye', pr: null } }], runs: [run], boardSummary: { activeCount: 1, needsEyeCount: 1, readyCount: 0, openPrCount: 0, historyCount: 0 } });
+  assert.equal(app.boardAllClear(current, []), false, 'current payload: the server still has an active card');
+  const legacy = cockpitState({ runs: [run] });
+  delete legacy.activeRuns;
+  delete legacy.historyRuns;
+  delete legacy.boardSummary;
+  assert.equal(app.boardAllClear(legacy, []), false, 'legacy payload: a re-split without dismissals still finds the card');
+  assert.deepEqual(ui.errors, []);
 });

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeKaizen, analyzeKaizenAsync, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence, wilsonInterval, detectCusumDrift, WILSON_Z_95, CUSUM_MIN_RUNS, CUSUM_MIN_BASELINE, CUSUM_DEFAULT_K, CUSUM_DEFAULT_H } from '../lib/kaizen.mjs';
+import { analyzeKaizen, analyzeKaizenAsync, canonicalModelId, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence, wilsonInterval, detectCusumDrift, WILSON_Z_95, CUSUM_MIN_RUNS, CUSUM_MIN_BASELINE, CUSUM_DEFAULT_K, CUSUM_DEFAULT_H } from '../lib/kaizen.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -714,4 +714,53 @@ test('[Brick D] kaizen: an isolated 1-off failure never raises a CUSUM alert', (
   assert.deepEqual(report.cusum_alerts, []);
   assert.deepEqual(report.drift_alerts, []);
   assert.match(formatKaizenReport(report), /None — no model shifted/);
+});
+
+test('[Brick C1] canonicalModelId: builder alias slugs map to canonical IDs; blanks collapse; prototype keys never resolve', () => {
+  assert.equal(canonicalModelId('opus', 'builder'), 'claude-opus-5-5');
+  assert.equal(canonicalModelId('fable', 'builder'), 'claude-fable-5-2');
+  assert.equal(canonicalModelId(' Fable ', 'builder'), 'claude-fable-5-2');
+  assert.equal(canonicalModelId('opus'), 'claude-opus-5-5', 'builder is the default seat');
+  assert.equal(canonicalModelId('opus', 'reviewer'), 'opus', 'aliases apply to the builder seat only');
+  for (const id of ['claude-opus-5-5', 'claude-fable-5-2', 'sonnet', 'gpt-6.3-astra', 'b', 'r']) assert.equal(canonicalModelId(id, 'builder'), id);
+  for (const k of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    assert.equal(canonicalModelId(k, 'builder'), k, `${k} is returned unchanged, never an Object.prototype member`);
+  }
+  for (const blank of [undefined, null, 42, {}, '', '   ', '(not recorded)', ' (NOT RECORDED) ']) {
+    assert.equal(canonicalModelId(blank, 'builder'), '(not recorded)');
+    assert.equal(canonicalModelId(blank, 'reviewer'), '(not recorded)');
+  }
+  assert.equal(canonicalModelId('  r  ', 'reviewer'), 'r');
+});
+
+test('[Brick C1] kaizen: "opus" and "claude-opus-5-5" builder logs merge into one row (n, Wilson CI, CUSUM stream) with sync/async parity', async () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-10T12:00:00Z');
+  const T = iso(nowMs - DAY);
+  // Alternate the alias and the canonical ID: this Brick D CUSUM shape only alarms if both halves are ONE stream.
+  let k = 0;
+  const m = () => { k++; return { model_build: k % 2 ? 'opus' : 'claude-opus-5-5', model_review: k % 3 ? 'r' : ' r ' }; };
+  const pass = (timestamp) => ({ timestamp, ...m(), verdict: 'PASS', rounds: 1, duration_ms: 1000 });
+  const fail = (timestamp) => ({ timestamp, ...m(), verdict: 'NEEDS_HUMAN', rounds: 2, duration_ms: 1000, issue: 'reviewer FAIL: missing guard' });
+  writeRuns(repo, [pass(T), pass(T), pass(T), fail(T), fail(T), fail(T), fail(T), pass(iso(nowMs - 2 * DAY))]);
+  fs.writeFileSync(path.join(repo, '.handoff', 'plan-reviews.jsonl'), [
+    { timestamp: T, model_review: 'r', verdict: 'APPROVE', blockers: [] },
+    { timestamp: T, model_review: '  r ', verdict: 'REVISE', blockers: ['x'] },
+    { timestamp: T, model_review: '(not recorded)', verdict: 'APPROVE', blockers: [] },
+    { timestamp: T, model_review: '   ', verdict: 'APPROVE', blockers: [] },
+  ].map((x) => JSON.stringify(x)).join('\n') + '\n');
+  const report = analyzeKaizen(repo, { nowMs, all: true });
+  const asyncReport = await analyzeKaizenAsync(repo, { nowMs, all: true });
+  for (const key of ['pairings', 'models', 'drift_alerts', 'cusum_alerts', 'planner']) assert.deepEqual(asyncReport[key], report[key], `${key}: sync/async parity`);
+
+  assert.deepEqual(report.pairings.map((p) => p.model), ['claude-opus-5-5 → r']);
+  const pair = report.pairings[0];
+  assert.equal(pair.runs, 8);
+  assert.equal(pair.round1_pass, 4);
+  assert.deepEqual(pair.round1_ci, wilsonInterval(4, 8));
+  assert.deepEqual(report.models.builder.map((r) => [r.model, r.runs]), [['claude-opus-5-5', 8]]);
+  assert.deepEqual(report.models.reviewer.map((r) => [r.model, r.runs]), [['r', 8]]);
+  assert.deepEqual(report.cusum_alerts.map((c) => [c.seat, c.model, c.runs]), [['builder', 'claude-opus-5-5', 8], ['reviewer', 'r', 8]]);
+  assert.ok(report.drift_alerts.every((a) => !/\(opus\)/.test(a)), 'no drift alert names the bare alias');
+  assert.deepEqual(report.planner.by_model.map((r) => [r.model, r.reviews]), [['(not recorded)', 2], ['r', 2]]);
 });
