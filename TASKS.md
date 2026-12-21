@@ -1,22 +1,23 @@
 # Project 000 — Active Task
 
 ## `v2.5` Wave — CS Engine, Local MCP, Quant Kaizen & Studio Polish
-- **Status:** Active — Bricks A, B & D merged on `main` (PRs #79–#81; `v2.4.3` release stamp live, `v2.5` release stamp pending Brick C); Hardening FROZEN
+- **Status:** Shipped on `main` (`v2.5.0` · Bricks A, B, C & D merged in PRs #79–#83; local `antigravity-plugin/` linked) · Hardening FROZEN
 - **Owner:** Antigravity Gemini (Architect) · David (Boss) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Finish Brick C (Mission Studio core polish + Kyle `@kyleryan` 4-step data-grain check + local MCP plugin install), ship unified `v2.5` release stamp & Brick A X Teaching Pack, then ship the `T06.8` 3D/Remotion launch video.
+- **Goal:** Upgrade downstream repos to `v2.5.0`, polish Mission Studio (`Live Engine` + 3-LLM Crew Scorecard + `v3.0` Stitch refresh), ship Test-Skip Radar v2 & `T06.8` 3D/Remotion launch video.
 - [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests; (6) Dec 20 Article #14
 - [x] **OS Upgrade Brick 1A & 1B** (`v2.4.3` · PRs #74–#78: Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Test-Skip Radar, Master-Teacher Whitepaper engine & release stamp)
 - **Locked sequence:**
-- [ ] 1. **Rollout:** `project000 upgrade --all` across remaining repos on their next clean `main` (`project-000` live on `v2.4.3`)
+- [ ] 1. **Rollout:** `project000 upgrade --all` across remaining repos on their next clean `main` (`project-000` live on `v2.5.0`)
 - [x] 2. **Weekly X Machine (Dec 21–26):** 5 weekday posts scheduled in native X Scheduler + Thu Dec 24 Article #12 saved in X Drafts + Brick A X Teaching Pack drafted & Codex fact-checked in `.handoff/x-drafts/`
 - [x] 3. **Brick A (`v2.5` · Zero-Dep CS Context Engine · PR #79):** 1-Hop Import-Graph Seam Mapper + Function-Level BM25 (`lib/map.mjs`, `project000 map` + auto-wired into `plan-review`) + Codex fact-checked X drafts
 - [x] 4. **Brick B (`v2.5` · Local MCP Bridge + Antigravity Plugin · PR #81):** Zero-dep offline stdio MCP server (`lib/mcp.mjs`, `project000 mcp`, Antigravity Architect ONLY) + portable `antigravity-plugin/` bundle
-- [ ] 5. **Brick C · Mission Studio core polish** (install local `antigravity-plugin/`, polish everything except `Live Engine` + apply Kyle `@kyleryan`'s 4-step data-grain check with credit + unified `v2.5` release stamp & `WORKBOOK.md` sync)
+- [x] 5. **Brick C (`v2.5.0` · Studio Data-Grain Polish, Local Plugin & Release Stamp · PRs #82–#83):** Kyle `@kyleryan` 4-step data-grain fixes + Wilson CI badges + `Project Whitepaper` rename, local `antigravity-plugin/` link & unified `v2.5.0` release stamp across all 17 commands & `WORKBOOK.md`
 - [x] 6. **Brick D (`v2.5` · Quant-Grade Kaizen · PR #80):** Wilson Score 95% confidence intervals + Page's CUSUM change-point drift detector in `lib/kaizen.mjs` + Mission Studio Founder View parity
 - [ ] 7. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` 3D/Remotion X-Ray launch video (exploded-view storyboard of the 4 seats & Steel Doors; separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
 
 ## Next Up (v2.6+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
-- **Mission Studio `v3.0` Living Mirror (Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave after Walkthrough #2 & launch.*
+- **Mission Studio `v3.0` Living Mirror (3-LLM Crew Scorecard from `.handoff/scorecards.jsonl` + Google Stitch visual refresh + Guided Spotlight Tour + 1–2 Week Dogfooding Trial):** *Next major Studio wave.*
+- **Test-Skip Radar v2 (Adversarial Red-Team Upgrades):** *Hard non-zero exit (with opt-in allowlist), config/conftest skip checks (`--deselect`), and `(runner, opt-in flags)` executed test-count delta guard (credit `@skyloslabs` & `@bloatedaislop`).*
 - **Optional `project000 audit`, Bi-Weekly Lab Radar, Tony Bui Hit Clock & Async Registry Lock:** *Revisit after public launch / when triggered.*
 - **Swappable Seats / Local Open-Weight Models, Parallel Gear 2 Worktrees (`arXiv:2604.03551`), & Mission Studio Pro/Cloud (`P000-v2-007`):** *Revisit only when external demand (≥50 stars / ≥10 active users) or >30m queues trigger them.*
 
