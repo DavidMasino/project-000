@@ -112,13 +112,17 @@ test('deriveSlug strips "Project Workbook" suffix and sanitizes', () => {
   assert.equal(deriveSlug('# Project Workbook', '!!!'), 'Project');
 });
 
-test('deriveSlug strips a separated "Project Encyclopedia" suffix but never an unseparated one', () => {
+test('deriveSlug strips a separated "Project Encyclopedia" or "Project Whitepaper" suffix but never an unseparated one', () => {
   assert.equal(deriveSlug('# Demo Lab — Project Encyclopedia\n', 'x'), 'Demo_Lab');
   assert.equal(deriveSlug('# Demo Lab – Project Encyclopedia', 'x'), 'Demo_Lab');
   assert.equal(deriveSlug('# Demo Lab - Project Encyclopedia', 'x'), 'Demo_Lab');
+  assert.equal(deriveSlug('# Demo Lab — Project Whitepaper\n', 'x'), 'Demo_Lab');
+  assert.equal(deriveSlug('# Demo Lab – Project Whitepaper', 'x'), 'Demo_Lab');
+  assert.equal(deriveSlug('# Demo Lab - Project Whitepaper', 'x'), 'Demo_Lab');
   assert.equal(deriveSlug('# Demo Lab — Project Workbook', 'x'), 'Demo_Lab');
   // No separator: an ordinary title, kept verbatim, so it never collides with "# Demo Lab".
   assert.equal(deriveSlug('# Demo Lab Project Encyclopedia', 'x'), 'Demo_Lab_Project_Encyclopedia');
+  assert.equal(deriveSlug('# Demo Lab Project Whitepaper', 'x'), 'Demo_Lab_Project_Whitepaper');
   assert.notEqual(deriveSlug('# Demo Lab Project Encyclopedia', 'x'), deriveSlug('# Demo Lab', 'x'));
 });
 
@@ -461,7 +465,8 @@ test('real project-000 WORKBOOK.md exports valid light & dark editions', () => {
     const num = String(n).padStart(2, '0');
     assert.ok(doc.includes(`<w:t xml:space="preserve">${num}</w:t>`), `TOC ${num}`);
   }
-  assert.match(light['word/footer1.xml'], /Project 000 — The Zero Layer · v2\.4\.3 · \d{4}-\d{2}-\d{2} · Page /);
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(light['word/footer1.xml'], new RegExp(`Project 000 — The Zero Layer · v${pkgVer} · \\d{4}-\\d{2}-\\d{2} · Page `));
   assert.ok(dark['word/document.xml'].includes('<w:background w:color="0E1117"/>'));
   // All 3 diagrams embed in both editions; dark swaps to the byte-identical *_dark.png siblings.
   const lightMedia = readZipEntries(fs.readFileSync(lightFile), true);

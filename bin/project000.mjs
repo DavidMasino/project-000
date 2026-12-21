@@ -29,9 +29,9 @@ const TEMPLATE_MANIFEST = [
 ];
 function readCliVersion() {
   try {
-    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.4.3';
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '2.5.0';
   } catch (err) {
-    if (err.code === 'ENOENT') return '2.4.3';
+    if (err.code === 'ENOENT') return '2.5.0';
     throw err;
   }
 }
@@ -137,7 +137,7 @@ Commands:
           status). Zero disk writes, zero Git mutations, zero network; doctor never executes gh/codex/claude. In server
           mode stdout carries JSON-RPC frames only (diagnostics on stderr). See antigravity-plugin/README.md.
           --root <dir>            Pin every tool call to this repository root (other targets are refused).
-  queueGear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
+  queue   Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
           Writes a Morning Coffee Digest to <target-dir>/.handoff/queue-last.md.
@@ -169,7 +169,7 @@ Commands:
   sync    Post-merge cleanup at the repo root: fetch origin, switch to main/master, fast-forward it (never
           force/merge), and safely delete (git branch -d) merged local branches. Refuses dirty trees.
           --no-prune              Skip deleting merged local branches.
-  workbook  Compile <target-dir>/WORKBOOK.md into a native Word (.docx) Project Encyclopedia in Word Premium Style
+  workbook  Compile <target-dir>/WORKBOOK.md into a native Word (.docx) Project Whitepaper in Word Premium Style
           v3.1 (zero dependencies, cross-platform). Default: <target-dir>/exports/<Slug>_Workbook.docx.
           --out <path>            Exact output path (with --both, the dark edition gets a _dark sibling).
           --dark                  Dark edition only.   --both   Light + dark editions.
@@ -184,8 +184,8 @@ Commands:
           --days <1-3650>         Analysis window in days (default 7).
           --all                   Analyze every logged run (cannot be combined with --days).
           --json                  Print a single JSON object.
-  studio  Mission Studio (v2.3 Brick 1): local visual founder cockpit served ONLY on http://127.0.0.1 (zero deps).
-          Mission Board (Learning Cards), Queue, Project Encyclopedia (.docx download), Kaizen, Setup Check, 1-click sync.
+  studio  Mission Studio: local visual founder cockpit served ONLY on http://127.0.0.1 (zero deps).
+          Mission Board (Learning Cards), Queue, Project Whitepaper (.docx download), Kaizen, Setup Check, 1-click sync.
           [project-dir...]        Register projects (saved to ~/.project000/studio-projects.json, or
                                   env PROJECT000_STUDIO_CONFIG). Default: "." when nothing is registered yet.
           --port <n>              Port 0..65535 (default 4310).

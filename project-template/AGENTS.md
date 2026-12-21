@@ -1,7 +1,7 @@
 # <Project Name> — Operating Rules
 
 **OS Version:** v2.2
-**OS Revision:** 2.4.3
+**OS Revision:** 2.5.0
 **Source of Truth:** This Git repository.
 **Final Approver:** Human Owner.
 **Parent OS:** Project 000 (`AGENTS.md` two-layer model).
@@ -33,7 +33,7 @@ If `project000 check` or `project000 doctor` prints an OS update notice, flag it
 - **3-Line Neighbor Seam & Invariant Check:** Every risky brief and review names (1) callers/consumers 1 hop away, (2) the invariant / leakage boundary that must hold, and (3) the seam proof (the test or command that exercises it).
 - **`S0`–`S3` Severity Rubric & Audit Stopping Law:** `S0` stop-ship (secrets, unreviewed push, silent data loss, temporal leakage) · `S1` real bug / broken seam / weakened tests · `S2` polish · `S3` sci-fi paranoia. Per-PR Max 2 Attempts block on `S0`/`S1` only; Milestone Dual-Vendor Sweep → 1 consolidation PR → STOP & SHIP — never a 3rd consecutive hardening pass without shipping features; Red-lane Milestone Audits targeting a constrained VM or large offline dataset include a lightweight Peak-RAM / Scale Gate (e.g., `tracemalloc` or a synthetic batch-size smoke check) so cross-module memory spikes fail before live runs.
 - Every run: Builder → sandboxed `check`/tests (with watchdog) → Codex Single-Pass Build Review (Max 2 Attempts) → PR with a **30-Second Learning Card** (on `VERDICT: PASS` only).
-- **Diagnostics, Sync & Setup:** Run `project000 logs --failures` for saved blockers, `project000 kaizen` for weekly model/mistake reflection, `project000 doctor` to verify tools, `project000 sync` after merges, and `project000 workbook --both` for Word `.docx` exports.
+- **Diagnostics, Sync & Setup:** Run `project000 logs --failures` for saved blockers, `project000 kaizen` for weekly model/mistake reflection, `project000 doctor` to verify tools, `project000 map` for code context, `project000 mcp` for a read-only AI-tool bridge, `project000 sync` after merges, and `project000 workbook --both` for Word `.docx` exports.
 
 ## Boundaries
 - Follow `SECURITY.md` unweakened (zero secrets, human-only purchases, explicit metered spend gate, OS sandboxing).

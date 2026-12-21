@@ -110,7 +110,7 @@ test('init on an empty dir creates every manifest file with placeholders substit
   assert.match(agents, /^\*\*OS Version:\*\* v2\.2$/m);
   assert.match(fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'), new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY}`));
   const workbook = fs.readFileSync(path.join(dir, 'WORKBOOK.md'), 'utf8');
-  assert.match(workbook, /^# Acme Rocket — Project Encyclopedia/);
+  assert.match(workbook, /^# Acme Rocket — Project Whitepaper/);
   assert.match(workbook, new RegExp(`\\*\\*Last Updated:\\*\\* ${TODAY} · \\*\\*OS Version:\\*\\* v2\\.2`));
   assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /^exports\/$/m);
 });
@@ -418,10 +418,10 @@ function docxDocumentXml(file) {
   assert.fail(`${file}: word/document.xml missing`);
 }
 
-test('fresh WORKBOOK.md is a 9-chapter investor-grade Project Encyclopedia with zero leftover placeholders that exports to valid .docx', () => {
+test('fresh WORKBOOK.md is a 9-chapter investor-grade Project Whitepaper with zero leftover placeholders that exports to valid .docx', () => {
   const dir = freshProject();
   const workbook = fs.readFileSync(path.join(dir, 'WORKBOOK.md'), 'utf8');
-  assert.match(workbook, /^# Test Project — Project Encyclopedia\n\n[^\n#*>]+\n\n\*\*Version:\*\* v1\.0 · /);
+  assert.match(workbook, /^# Test Project — Project Whitepaper\n\n[^\n#*>]+\n\n\*\*Version:\*\* v1\.0 · /);
   assert.match(workbook, /^> \*\*In short\.\*\* /m);
   assert.ok(!workbook.includes('<Project Name>'), 'leftover <Project Name>');
   assert.ok(!workbook.includes('YYYY-MM-DD'), 'leftover YYYY-MM-DD');
@@ -488,7 +488,7 @@ test('fresh WORKBOOK.md is a 9-chapter investor-grade Project Encyclopedia with 
   assert.equal(res.status, 0, res.stderr);
   for (const file of ['Test_Project_Workbook.docx', 'Test_Project_Workbook_dark.docx']) {
     const xml = docxDocumentXml(path.join(dir, 'exports', file));
-    for (const s of ['Test Project — Project Encyclopedia', 'PROJECT ENCYCLOPEDIA', 'The Problem We Solve', 'Plain-English Tech Stack &amp; Glossary', 'Safety, Guardrails &amp; Boundaries', 'Roadmap']) {
+    for (const s of ['Test Project — Project Whitepaper', 'TEST PROJECT · PROJECT ENCYCLOPEDIA', 'The Problem We Solve', 'Plain-English Tech Stack &amp; Glossary', 'Safety, Guardrails &amp; Boundaries', 'Roadmap']) {
       assert.ok(xml.includes(s), `${file} missing "${s}"`);
     }
   }
@@ -958,7 +958,7 @@ test('init --github on an existing repo refuses to push protected files in HEAD 
   assert.equal(calls().length, 0, 'gh must never be invoked');
 });
 
-test('S2: init stamps neutral Human Owner by default (or --owner), never David Masino; --version & --help report v2.4.3', () => {
+test('S2: init stamps neutral Human Owner by default (or --owner), never David Masino; --version & --help report v2.5.0', () => {
   const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   const ver = run('--version');
   assert.equal(ver.status, 0, ver.stderr);
