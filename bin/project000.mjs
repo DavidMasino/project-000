@@ -53,6 +53,7 @@ Usage:
   project000 plan-review [target-dir] [--brief <file>] [--branch <feat/...>] [--model-review <m>] [--json] [--dry-run] [--max-revise <1-10>] [--force]
   project000 queue <target-dir> [options]
   project000 map [target-dir] [--seams <path>...] [--query <text>] [--top <1-50>] [--json]
+  project000 mcp [--root <dir>]
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
@@ -131,6 +132,11 @@ Commands:
           --query <text>          Function-level Okapi BM25 lexical search over tracked source chunks.
           --top <1-50>            Max --query hits (default 10).
           --json                  Print a single JSON object.
+  mcp     Local MCP Bridge for the Antigravity Architect seat ONLY: a zero-dep stdio Model Context Protocol (2025-03-26)
+          JSON-RPC 2.0 server exposing 5 strictly read-only, offline, zero-LLM tools (map overview/seams/search, doctor,
+          status). Zero disk writes, zero Git mutations, zero network; doctor never executes gh/codex/claude. In server
+          mode stdout carries JSON-RPC frames only (diagnostics on stderr). See antigravity-plugin/README.md.
+          --root <dir>            Pin every tool call to this repository root (other targets are refused).
   queueGear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
@@ -780,6 +786,7 @@ const VALUE_FLAGS = new Set([
   '--ui-cmd', '--ui-url', '--out-dir', '--timeout', '--test-cmd', '--title', '--brief', '--branch', '--name', '--owner', '--repo', '--out',
   '--model-build', '--model-review', '--step-timeout', '--idle-timeout', '--max-rounds', '--max-items', '--on-fail', '--sandbox', '--port',
   '--days', '--limit', '--dir', '--mission-branch', '--scan', '--max-revise', '--seams', '--query', '--top',
+  '--root',
 ]);
 function hasHelpFlag(args) {
   for (let i = 0; i < args.length; i++) {
@@ -821,6 +828,10 @@ async function main(argv) {
     if (cmd === 'map') {
       const { runMap } = await import('../lib/map.mjs');
       return runMap(rest);
+    }
+    if (cmd === 'mcp') {
+      const { runMcp } = await import('../lib/mcp.mjs');
+      return await runMcp(rest);
     }
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');
