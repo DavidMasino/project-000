@@ -1,19 +1,18 @@
 # Project 000 — Active Task
 
-## `v2.4.3` Release & Weekly X / Studio Polish
-- **Status:** Active — `v2.4.3` shipped (PRs #73–#77 merged + Brick 1B-2 release stamp); Hardening FROZEN
+## `v2.5` Wave — CS Engine, Local MCP, Quant Kaizen & Studio Polish
+- **Status:** Active — Bricks A, B & D merged on `main` (PRs #79–#81; `v2.4.3` release stamp live, `v2.5` release stamp pending Brick C); Hardening FROZEN
 - **Owner:** Antigravity Gemini (Architect) · David (Boss) · Claude Code `Opus 5.5` (Builder) · Codex `gpt-6.3-astra` (Reviewer · Single-Pass Build Review · Max 2 Attempts)
-- **Goal:** Ship `v2.5` CS Context Engine (Brick A) + Local MCP & Antigravity Plugin (Brick B), polish Mission Studio `v2.7` on top of it, add Quant-Grade Kaizen (CUSUM + Wilson), then ship the `T06.8` 3D/Remotion launch video.
+- **Goal:** Finish Brick C (Mission Studio core polish + Kyle `@kyleryan` 4-step data-grain check + local MCP plugin install), ship unified `v2.5` release stamp & Brick A X Teaching Pack, then ship the `T06.8` 3D/Remotion launch video.
 - [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests; (6) Dec 20 Article #14
-- [x] **OS Upgrade Brick 1A** (Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Peak-RAM rule · PRs #74–#75)
-- [x] **OS Upgrade Brick 1B** (Test-Skip Radar PR #76, Master-Teacher Whitepaper engine PR #77, unified `v2.4.3` release stamp PR #78)
+- [x] **OS Upgrade Brick 1A & 1B** (`v2.4.3` · PRs #74–#78: Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Test-Skip Radar, Master-Teacher Whitepaper engine & release stamp)
 - **Locked sequence:**
 - [ ] 1. **Rollout:** `project000 upgrade --all` across remaining repos on their next clean `main` (`project-000` live on `v2.4.3`)
-- [x] 2. **Weekly X Machine (Dec 21–26):** 5 weekday posts scheduled in native X Scheduler + Thu Dec 24 Article #12 saved in X Drafts + Reply Hunt done *(next: Brick A Graph + BM25 X Article & Sun Dec 27 Article #15)*
-- [ ] 3. **Brick A (`v2.5.0` · Zero-Dep CS Context Engine):** 1-Hop Import-Graph Seam Mapper + Function-Level BM25 (`project000 map` + auto-wired into `plan-review`) + teaching X Article
-- [ ] 4. **Brick B (`v2.5.1` · Local MCP Bridge + Antigravity Plugin):** Native structured tools connecting Antigravity App/`agy` ↔ `project000` + Mission Studio (zero extra API billing, 1-click plugin)
-- [ ] 5. **Brick C · Mission Studio core polish** (everything except `Live Engine`, powered by live MCP + Kyle `@kyleryan`'s 4-step data-grain check with credit) & daily dogfooding
-- [ ] 6. **Brick D (`v2.5.2` · Quant-Grade Kaizen):** CUSUM change-point drift detector + Wilson Score confidence intervals in `lib/kaizen.mjs` (surfaced cleanly in polished Mission Studio)
+- [x] 2. **Weekly X Machine (Dec 21–26):** 5 weekday posts scheduled in native X Scheduler + Thu Dec 24 Article #12 saved in X Drafts + Brick A X Teaching Pack drafted & Codex fact-checked in `.handoff/x-drafts/`
+- [x] 3. **Brick A (`v2.5` · Zero-Dep CS Context Engine · PR #79):** 1-Hop Import-Graph Seam Mapper + Function-Level BM25 (`lib/map.mjs`, `project000 map` + auto-wired into `plan-review`) + Codex fact-checked X drafts
+- [x] 4. **Brick B (`v2.5` · Local MCP Bridge + Antigravity Plugin · PR #81):** Zero-dep offline stdio MCP server (`lib/mcp.mjs`, `project000 mcp`, Antigravity Architect ONLY) + portable `antigravity-plugin/` bundle
+- [ ] 5. **Brick C · Mission Studio core polish** (install local `antigravity-plugin/`, polish everything except `Live Engine` + apply Kyle `@kyleryan`'s 4-step data-grain check with credit + unified `v2.5` release stamp & `WORKBOOK.md` sync)
+- [x] 6. **Brick D (`v2.5` · Quant-Grade Kaizen · PR #80):** Wilson Score 95% confidence intervals + Page's CUSUM change-point drift detector in `lib/kaizen.mjs` + Mission Studio Founder View parity
 - [ ] 7. **Deferred craft sprint:** `Live Engine` motion polish + `T06.8` 3D/Remotion X-Ray launch video (exploded-view storyboard of the 4 seats & Steel Doors; separate local repo `~/code/project-000-launch-video`, `project-000` stays 0-dependency); decide deferred Studio `stash/drop`
 
 ## Next Up (v2.6+ Roadmap · Default-Cut Rule: Survival Costs an Action, Not Inertia)
