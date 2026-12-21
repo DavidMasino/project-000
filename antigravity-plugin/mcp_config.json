@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "project000": {
+      "command": "project000",
+      "args": ["mcp"]
+    }
+  }
+}

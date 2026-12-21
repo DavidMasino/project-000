@@ -1,0 +1,15 @@
+{
+  "name": "project-000",
+  "displayName": "Project 000",
+  "version": "2.4.3",
+  "description": "Read-only, offline, zero-LLM-spend Project 000 context for the Antigravity Architect: repo import-graph seams, BM25 code search, offline doctor, and Switchboard run status over a local stdio MCP server.",
+  "author": "David Masino",
+  "homepage": "https://github.com/DavidMasino/project-000",
+  "repository": "https://github.com/DavidMasino/project-000",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Map the 1-hop seams for the files this brief touches before I write the plan.",
+    "Run the offline Project 000 doctor and status check on this repo.",
+    "Search this repo for where the handoff paths are validated."
+  ]
+}
