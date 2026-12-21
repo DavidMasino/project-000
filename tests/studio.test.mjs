@@ -5777,6 +5777,32 @@ test('[Brick 3] Kaizen Founder View vs Developer View: recorded model names, leg
   assert.deepEqual(ui.errors, []);
 });
 
+test('[Brick D] Kaizen CUSUM-only drift: a recorded model surfaces as Heads-up (never the calm note); legacy CUSUM stays Developer-only', async () => {
+  const msg = 'builder (claude-opus-5-5): CUSUM change-point drift in Round-1 pass rate (100% baseline → 20% recent, S=2.7 ≥ 2)';
+  const legacyMsg = 'reviewer ((not recorded)): CUSUM change-point drift in Round-1 pass rate (100% baseline → 0% recent, S=2.7 ≥ 2)';
+  const base = { ...kaizenStub('7d', 8), drift_alerts: [], cusum_alerts: [{ seat: 'builder', model: 'claude-opus-5-5', metric: 'round1_pass', message: msg }] };
+  const fx = stubFetch({ 'GET /api/projects': jsonRes(200, stubProjects('p1')), 'GET /api/projects/p1/state': jsonRes(200, stubState('p1', { kaizen: base })) });
+  const ui = await bootUi(fx.impl, { storage: { 'p000-tab': 'kaizen' } });
+  await until(() => ui.app.S.state, 'state');
+  const founder = () => ui.canvas.visibleText(false);
+  const dev = () => ui.canvas.visibleText(true);
+  const calm = /No significant change detected/;
+  assert.match(founder(), /Heads-up/);
+  assert.match(founder(), /Builder · Claude Opus 5\.5: CUSUM change-point drift in Round-1 pass rate \(100% baseline → 20% recent/);
+  assert.doesNotMatch(founder(), /claude-opus-5-5/);
+  assert.doesNotMatch(founder(), calm);
+  assert.ok(dev().includes(msg), 'Developer View keeps the raw model ID');
+  assert.doesNotMatch(dev(), calm);
+
+  // A legacy (not recorded) CUSUM alert alone: calm for the founder, Legacy row for the developer.
+  ui.app.S.kaizenData = { ...base, cusum_alerts: [{ seat: 'reviewer', model: '(not recorded)', metric: 'round1_pass', message: legacyMsg }] };
+  ui.app.renderCanvas();
+  assert.match(founder(), calm);
+  assert.doesNotMatch(founder(), /Heads-up|not recorded/);
+  assert.ok(dev().includes(legacyMsg));
+  assert.deepEqual(ui.errors, []);
+});
+
 test('[Brick 3] real server: Kaizen counts post-approval failures and pre-review stops honestly; Queue Parked counts a no-stash archived brief', async () => {
   const base = tmp();
   const env = studioEnv(base);
