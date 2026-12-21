@@ -52,6 +52,7 @@ Usage:
   project000 run [target-dir] [--brief <file>] [--branch <feat/...>] [options]
   project000 plan-review [target-dir] [--brief <file>] [--branch <feat/...>] [--model-review <m>] [--json] [--dry-run] [--max-revise <1-10>] [--force]
   project000 queue <target-dir> [options]
+  project000 map [target-dir] [--seams <path>...] [--query <text>] [--top <1-50>] [--json]
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
@@ -122,7 +123,15 @@ Commands:
           --dry-run               Print the plan only: zero file writes, zero codex calls.
           --max-revise <1-10>     Refuse to call Codex after this many consecutive REVISE verdicts on the branch (default 3).
           --force                 Override the consecutive-REVISE breaker (and an unreadable review history).
-  queue  Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
+          Briefs naming tracked JS/TS/Python files get an auto-mapped 1-hop seam block (<= 50 lines, fail-soft).
+  map     Zero-dep, strictly read-only CS Context Engine over Git-tracked files (zero disk writes; .env, credential,
+          key, symlinked, hard-linked, and non-regular files are never opened). Bare run prints an overview + top hubs.
+          --seams <path>          1-hop import graph (imports, imported_by, exports) for a tracked JS/TS/Python file
+                                  (repeatable; absolute, traversal, protected, and symlinked paths are refused).
+          --query <text>          Function-level Okapi BM25 lexical search over tracked source chunks.
+          --top <1-50>            Max --query hits (default 10).
+          --json                  Print a single JSON object.
+  queueGear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
           Writes a Morning Coffee Digest to <target-dir>/.handoff/queue-last.md.
@@ -770,7 +779,7 @@ async function check(argv) {
 const VALUE_FLAGS = new Set([
   '--ui-cmd', '--ui-url', '--out-dir', '--timeout', '--test-cmd', '--title', '--brief', '--branch', '--name', '--owner', '--repo', '--out',
   '--model-build', '--model-review', '--step-timeout', '--idle-timeout', '--max-rounds', '--max-items', '--on-fail', '--sandbox', '--port',
-  '--days', '--limit', '--dir', '--mission-branch', '--scan', '--max-revise',
+  '--days', '--limit', '--dir', '--mission-branch', '--scan', '--max-revise', '--seams', '--query', '--top',
 ]);
 function hasHelpFlag(args) {
   for (let i = 0; i < args.length; i++) {
@@ -808,6 +817,10 @@ async function main(argv) {
     if (cmd === 'plan-review') {
       const { runPlanReview } = await import('../lib/plan-review.mjs');
       return runPlanReview(rest);
+    }
+    if (cmd === 'map') {
+      const { runMap } = await import('../lib/map.mjs');
+      return runMap(rest);
     }
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');
