@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeKaizen, analyzeKaizenAsync, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence } from '../lib/kaizen.mjs';
+import { analyzeKaizen, analyzeKaizenAsync, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence, wilsonInterval, detectCusumDrift, WILSON_Z_95, CUSUM_MIN_RUNS, CUSUM_MIN_BASELINE, CUSUM_DEFAULT_K, CUSUM_DEFAULT_H } from '../lib/kaizen.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -574,4 +574,144 @@ test('analyzeKaizenAsync: identical report to analyzeKaizen (no repo, stale cust
   assert.equal(blind.milestone_audit, null);
   assert.deepEqual(blind.prune_check.stale_custom_files, []);
   assert.equal(blind.prune_check.custom_rule_blocks, 3, 'disk-only facts still reported');
+});
+
+test('[Brick D] wilsonInterval: textbook checkpoints, small-sample honesty, and fail-safe null on invalid input', () => {
+  assert.equal(WILSON_Z_95, 1.959963984540054);
+  const zero = wilsonInterval(0, 10);
+  assert.equal(zero.low, 0);
+  assert.ok(zero.high >= 0.277 && zero.high <= 0.278, String(zero.high));
+  assert.equal(zero.n, 10);
+  const all = wilsonInterval(10, 10);
+  assert.ok(all.low >= 0.722 && all.low <= 0.723, String(all.low));
+  assert.equal(all.high, 1);
+  const half = wilsonInterval(50, 100);
+  assert.ok(half.low >= 0.403 && half.low <= 0.405, String(half.low));
+  assert.ok(half.high >= 0.595 && half.high <= 0.597, String(half.high));
+  assert.equal(half.center_pct, 50);
+  const three = wilsonInterval(3, 3);
+  assert.equal(three.low_pct, 44, '3/3 is not "100% reliable": the honest lower bound is 44%');
+  assert.equal(three.high_pct, 100);
+  // A wider z widens the interval (non-tautological: the default really is 95%).
+  assert.ok(wilsonInterval(5, 10, 2.5758).low < wilsonInterval(5, 10).low);
+  const bad = [[0, 0], [-1, 5], [6, 5], [NaN, 5], [1, NaN], [1.5, 5], [1, 5.5], [1, 5, 1e155], [1, 5, 11], [1, 5, 0], [1, 5, -1], [1, 5, Infinity], [1, 5, '2'], ['1', 5]];
+  for (const [s, n, z] of bad) assert.equal(wilsonInterval(s, n, z), null, JSON.stringify([s, n, z]));
+});
+
+test('[Brick D] detectCusumDrift: steady stream, 1-off blip immunity + decay, exact step-drop alarm, min-run guard', () => {
+  assert.deepEqual([CUSUM_MIN_RUNS, CUSUM_MIN_BASELINE, CUSUM_DEFAULT_K, CUSUM_DEFAULT_H], [6, 3, 0.1, 2.0]);
+  const steady = detectCusumDrift(Array(10).fill(1));
+  assert.equal(steady.triggered, false);
+  assert.equal(steady.cusum_max, 0);
+  assert.equal(steady.alarm_index, null);
+
+  const blip = detectCusumDrift([1, 1, 1, 1, 0, 1, 1, 1, 1]);
+  assert.equal(blip.triggered, false);
+  assert.equal(blip.cusum_max, 0.9);
+  assert.equal(blip.threshold, 2);
+  const longTail = detectCusumDrift([1, 1, 1, 1, 0, ...Array(9).fill(1)]);
+  assert.equal(longTail.triggered, false);
+  assert.equal(longTail.cusum_max, 0.9);
+  // Decay proof: after a blip and 9 passes S is back at 0, so a later real drop needs 3 straight failures (index 18), not 2 (index 17).
+  const decayed = detectCusumDrift([...Array(6).fill(1), 0, ...Array(9).fill(1), 0, 0, 0]);
+  assert.equal(decayed.baseline_runs, 6);
+  assert.equal(decayed.alarm_index, 18);
+  assert.equal(decayed.cusum_max, 2.7);
+  // Two adjacent failures still stay under the threshold.
+  assert.equal(detectCusumDrift([1, 1, 1, 1, 0, 0, 1, 1, 1]).triggered, false);
+
+  const step = detectCusumDrift([1, 1, 1, 1, 0, 0, 0, 0]);
+  assert.deepEqual(step, {
+    triggered: true, runs: 8, baseline_runs: 3, baseline_rate: 1, recent_rate: 0.2,
+    cusum_max: 3.6, threshold: 2, allowance: 0.1, alarm_index: 6,
+  });
+
+  const tooFew = detectCusumDrift([1, 1, 0, 0, 0]);
+  assert.equal(tooFew.triggered, false);
+  assert.equal(tooFew.baseline_runs, 0);
+  assert.equal(tooFew.baseline_rate, null);
+  assert.equal(tooFew.alarm_index, null);
+  // Strict coercion: only 1 / true count as a pass.
+  assert.equal(detectCusumDrift([true, '1', 1, 'PASS', 2, null, 0, 1]).baseline_rate, 0.6667);
+  assert.throws(() => detectCusumDrift('1,1,1'), TypeError);
+  assert.throws(() => detectCusumDrift([1], { k: 0 }), TypeError);
+  assert.throws(() => detectCusumDrift([1], { h: NaN }), TypeError);
+});
+
+test('[Brick D] kaizen: Wilson CIs + CUSUM alerts end to end (chronological ties, undated/skipped exclusion, sync/async parity, report text)', async () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-10T12:00:00Z');
+  const T = iso(nowMs - DAY);
+  const m = { model_build: 'b', model_review: 'r' };
+  const pass = (timestamp) => ({ timestamp, ...m, verdict: 'PASS', rounds: 1, duration_ms: 1000 });
+  const fail = (timestamp) => ({ timestamp, ...m, verdict: 'NEEDS_HUMAN', rounds: 2, duration_ms: 1000, issue: 'reviewer FAIL: missing guard' });
+  const runs = [
+    // Seven runs share one timestamp: log order (1,1,1,0,0,0,0) must be preserved.
+    pass(T), pass(T), pass(T), fail(T), fail(T), fail(T), fail(T),
+    // Logged last but dated earliest: the chronological sort puts it first.
+    pass(iso(nowMs - 2 * DAY)),
+    // Undated legacy failures: in the window with all: true, never in CUSUM.
+    { ...m, verdict: 'NEEDS_HUMAN', rounds: 2, issue: 'reviewer FAIL: x' },
+    { ...m, timestamp: 'December 10, 2026', verdict: 'NEEDS_HUMAN', rounds: 2, issue: 'reviewer FAIL: y' },
+    // Skipped-review runs on the same reviewer: never part of reviewer CUSUM.
+    { timestamp: iso(nowMs - 1000), model_build: 'b2', model_review: 'r', verdict: 'BUILDER_ERROR', rounds: 1, issue: 'builder failed (exit 1): boom' },
+    { timestamp: iso(nowMs - 900), model_build: 'b2', model_review: 'r', verdict: 'BUILDER_ERROR', rounds: 1, issue: 'builder failed (exit 1): boom' },
+  ];
+  writeRuns(repo, runs);
+  const report = analyzeKaizen(repo, { nowMs, all: true });
+  const asyncReport = await analyzeKaizenAsync(repo, { nowMs, all: true });
+  assert.deepEqual(asyncReport.cusum_alerts, report.cusum_alerts);
+  assert.deepEqual(asyncReport.pairings, report.pairings);
+  assert.deepEqual(asyncReport.models, report.models);
+  assert.deepEqual(asyncReport.drift_alerts, report.drift_alerts);
+
+  // Mishandled ties or the late-logged run would fire the alarm at index 5 (raw log order) instead of 6.
+  const expected = (seat, model) => ({ seat, model, metric: 'round1_pass', runs: 8, baseline_runs: 3, baseline_pct: 100, recent_pct: 20, cusum_max: 3.6, threshold: 2, allowance: 0.1, alarm_index: 6, alarm_timestamp: T });
+  assert.deepEqual(report.cusum_alerts.map(({ message, ...rest }) => rest), [expected('builder', 'b'), expected('reviewer', 'r')]);
+  for (const c of report.cusum_alerts) {
+    assert.ok(c.message.startsWith(`${c.seat} (${c.model}): CUSUM change-point drift in Round-1 pass rate (100% baseline → 20% recent, S=3.6 ≥ 2)`), c.message);
+  }
+
+  // Wilson CIs on every seat row; existing fields untouched.
+  const pair = report.pairings.find((p) => p.model === 'b → r');
+  assert.equal(pair.runs, 10);
+  assert.equal(pair.round1_pass, 4);
+  assert.equal(pair.round1_rate, 40);
+  assert.deepEqual(pair.round1_ci, wilsonInterval(4, 10));
+  assert.deepEqual(pair.pass_ci, wilsonInterval(4, 10));
+  for (const row of [...report.pairings, ...report.models.builder, ...report.models.reviewer]) {
+    assert.deepEqual(row.round1_ci, wilsonInterval(row.round1_pass, row.runs));
+    assert.deepEqual(row.pass_ci, wilsonInterval(row.pass, row.runs));
+  }
+  assert.ok(report.drift_alerts.every((a) => typeof a === 'string'), 'legacy drift_alerts stay plain strings');
+
+  const text = formatKaizenReport(report);
+  assert.match(text, /PAIRING\s+REVIEWED\s+APPROVED\s+1ST TRY\s+CAUGHT\s+TYPICAL TIME/);
+  assert.match(text, /b → r\s+10\s+4\s+4 \(40%\)/);
+  assert.ok(text.includes(`95% Wilson CI (1st try): b → r ${pair.round1_ci.low_pct}–${pair.round1_ci.high_pct}% (n=10)`), text);
+  assert.match(text, /⚠ \[CUSUM\] builder \(b\): CUSUM change-point drift/);
+  assert.match(text, /⚠ \[CUSUM\] reviewer \(r\): CUSUM change-point drift/);
+  assert.doesNotMatch(text, /None — no model shifted/);
+  assert.equal(JSON.parse(JSON.stringify(report)).cusum_alerts.length, 2, 'JSON-serializable');
+
+  // CUSUM-only still suppresses the empty-state line; neither (or a pre-CUSUM report) → empty state.
+  const onlyCusum = formatKaizenReport({ ...report, drift_alerts: [] });
+  assert.match(onlyCusum, /\[CUSUM\]/);
+  assert.doesNotMatch(onlyCusum, /None — no model shifted/);
+  assert.match(formatKaizenReport({ ...report, drift_alerts: [], cusum_alerts: [] }), /None — no model shifted/);
+  assert.match(formatKaizenReport({ ...report, drift_alerts: [], cusum_alerts: undefined }), /None — no model shifted/);
+});
+
+test('[Brick D] kaizen: an isolated 1-off failure never raises a CUSUM alert', () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-10T12:00:00Z');
+  const outcomes = [1, 1, 1, 1, 0, 1, 1, 1, 1];
+  writeRuns(repo, outcomes.map((o, i) => ({
+    timestamp: iso(nowMs - DAY + i * 60_000), model_build: 'b', model_review: 'r',
+    verdict: o ? 'PASS' : 'NEEDS_HUMAN', rounds: o ? 1 : 2, issue: o ? null : 'reviewer FAIL: one-off',
+  })));
+  const report = analyzeKaizen(repo, { nowMs });
+  assert.deepEqual(report.cusum_alerts, []);
+  assert.deepEqual(report.drift_alerts, []);
+  assert.match(formatKaizenReport(report), /None — no model shifted/);
 });
