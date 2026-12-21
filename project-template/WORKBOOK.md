@@ -1,6 +1,6 @@
-# <Project Name> — Project Encyclopedia
+# <Project Name> — Project Whitepaper
 
-The living investor-grade Project Encyclopedia for <Project Name>, kept in Git and written so anyone can follow it over a cup of coffee.
+The living investor-grade Project Whitepaper for <Project Name>, kept in Git and written so anyone can follow it over a cup of coffee.
 
 **Version:** v1.0 · **Last Updated:** YYYY-MM-DD · **OS Version:** v2.2 · **Prepared for:** Founders, partners, investors, and crew
 
@@ -120,7 +120,7 @@ Walk through one real job from start to finish:
 
 ## 9. Plain-English Tech Stack & Glossary
 
-> **In short.** Every building block and every technical word in this book, explained as if over the kitchen table. Nobody should need a search engine to read <Project Name>'s Encyclopedia.
+> **In short.** Every building block and every technical word in this book, explained as if over the kitchen table. Nobody should need a search engine to read <Project Name>'s Whitepaper.
 
 **Tech Stack.** Name each building block and say in one plain sentence why it was chosen.
 
@@ -144,4 +144,4 @@ Walk through one real job from start to finish:
 
 ---
 
-*`WORKBOOK.md` is the canonical source of truth in Git. Compile it into Light & Dark Project Encyclopedia `.docx` books anytime with `project000 workbook . --both` (or 1-click inside Mission Studio). Retired ideas and historical choices live in `DECISIONS.md`.*
+*`WORKBOOK.md` is the canonical source of truth in Git. Compile it into Light & Dark Project Whitepaper `.docx` books anytime with `project000 workbook . --both` (or 1-click inside Mission Studio). Retired ideas and historical choices live in `DECISIONS.md`.*

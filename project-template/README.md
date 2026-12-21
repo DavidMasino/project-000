@@ -55,7 +55,7 @@ One plain-English line: what <Project Name> does and the result it gives its use
 
 - [`STATUS.md`](STATUS.md) — 2-sentence coffee brief, current phase, and scope fence.
 - [`TASKS.md`](TASKS.md) — active task card and next priorities.
-- [`WORKBOOK.md`](WORKBOOK.md) — living Project Encyclopedia for <Project Name> (source for Light & Dark Word `.docx` exports).
+- [`WORKBOOK.md`](WORKBOOK.md) — living Project Whitepaper for <Project Name> (source for Light & Dark Word `.docx` exports).
 - [`DECISIONS.md`](DECISIONS.md) — append-only log of key decisions and retired ideas.
 - [`SECURITY.md`](SECURITY.md) — non-negotiable secrets, spend, and sandbox guardrails.
 
@@ -81,7 +81,7 @@ project000 ui-check .                  # headless-Chrome loopback UI gate (optio
 | :--- | :--- | :--- |
 | [`AGENTS.md`](AGENTS.md) | Layer 1 | Crew roles, OS v2.2 rules, and approval gates |
 | [`STATUS.md`](STATUS.md) / [`TASKS.md`](TASKS.md) | Layer 1 | Current status, scope fence, and active task card |
-| [`WORKBOOK.md`](WORKBOOK.md) | Layer 2 | Living Project Encyclopedia (Word `.docx` source) |
+| [`WORKBOOK.md`](WORKBOOK.md) | Layer 2 | Living Project Whitepaper (Word `.docx` source) |
 | [`DECISIONS.md`](DECISIONS.md) | Layer 2 | Append-only decision log |
 | [`SECURITY.md`](SECURITY.md) | Layer 2 | Non-negotiable secrets, spend, and sandbox rules |
 

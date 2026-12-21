@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/CLI-v2.4.3-FACC15?style=flat-square&labelColor=0F172A" alt="CLI v2.4.3" />
+  <img src="https://img.shields.io/badge/CLI-v2.5.0-FACC15?style=flat-square&labelColor=0F172A" alt="CLI v2.5.0" />
   <img src="https://img.shields.io/badge/STUDIO-v2.7-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v2.7" />
   <img src="https://img.shields.io/badge/NODE-%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
@@ -126,7 +126,7 @@ project000 studio
 ```
 
 <details>
-<summary><strong>All 15 CLI Commands (`project000` v2.4.3 Reference)</strong></summary>
+<summary><strong>All 17 CLI Commands (`project000` v2.5.0 Reference)</strong></summary>
 
 | Command | Purpose |
 | :--- | :--- |
@@ -145,6 +145,8 @@ project000 studio
 | `project000 whats-new <dir> [--all]` | Read-only check of OS release highlights your repo is behind on |
 | `project000 upgrade (<dir> \| --all) [--dry-run]` | Opt-in atomic sync of the 5 Zone 1 OS rule files (preserves `<!-- PROJECT-SPECIFIC -->` blocks; `--all` takes no `<dir>` and skips Project 000's own source checkout) |
 | `project000 register --scan <parent-dir>` / `--list` | Manages the shared local repo registry used by `upgrade --all` and `studio` |
+| `project000 map [<dir>] [--seams <path>] [--query <text>]` | Read-only CS Context Engine: code overview + top hubs, 1-hop import seams, and BM25 function search over Git-tracked files |
+| `project000 mcp [--root <dir>]` | Offline, read-only stdio MCP bridge exposing `map`, `doctor`, and status tools to the Antigravity Architect seat (see `antigravity-plugin/`) |
 
 </details>
 
@@ -176,8 +178,8 @@ Project 000 splits repo memory into **Layer 1 Always-On (`<= 200` lines total)**
 
 ## Roadmap
 
-- **Shipped (`CLI v2.4.3` · `OS v2.2` · `Studio v2.7`):** 15-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, live-tested `ONBOARDING.md`, Tri-Lab Zero Ribbon brand identity, overnight reliability guards, and PRs #73–#77: Mission Studio `v2.7` Calm Cockpit & Live Engine, `plan-review` sleep guard & `--branch`, Gear 3 shared rubrics, the deterministic `0.01s` Test-Skip Radar, and the clickable Master-Teacher `.docx` Project Whitepaper engine. *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 9.)*
-- **Next:** Weekly X batch & reply hunt, Mission Studio core polish + Local MCP bridge, and the `T06.8` 3D/Remotion X-Ray launch video (separate zero-dep launch repo).
+- **Shipped (`CLI v2.5.0` · `OS v2.2` · `Studio v2.7`):** 17-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, live-tested `ONBOARDING.md`, Tri-Lab Zero Ribbon brand identity, overnight reliability guards, and PRs #73–#77: Mission Studio `v2.7` Calm Cockpit & Live Engine, `plan-review` sleep guard & `--branch`, Gear 3 shared rubrics, the deterministic `0.01s` Test-Skip Radar, and the clickable Master-Teacher `.docx` Project Whitepaper engine, plus `v2.5.0` Bricks A–D (PRs #79–#82): the `map` CS Context Engine, the read-only `mcp` Local MCP Bridge + Antigravity plugin, Quant-Grade Kaizen (Wilson 95% CI + CUSUM drift), and Mission Studio data-grain & Whitepaper polish. *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 9.)*
+- **Next:** Weekly X batch & reply hunt and the `T06.8` 3D/Remotion X-Ray launch video (separate zero-dep launch repo).
 - **Conditional / Post-Launch:** Google Stitch `v3.0` Studio visual refresh, Guided Spotlight Tour, and (triggered only by real external demand or queue runtimes) Swappable Seats / Local Open-Weight Models, parallel Gear 2 worktrees, and Mission Studio Pro / Cloud.
 
 ---

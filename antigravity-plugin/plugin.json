@@ -1,7 +1,7 @@
 {
   "name": "project-000",
   "displayName": "Project 000",
-  "version": "2.4.3",
+  "version": "2.5.0",
   "description": "Read-only, offline, zero-LLM-spend Project 000 context for the Antigravity Architect: repo import-graph seams, BM25 code search, offline doctor, and Switchboard run status over a local stdio MCP server.",
   "author": "David Masino",
   "homepage": "https://github.com/DavidMasino/project-000",

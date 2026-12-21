@@ -2,9 +2,9 @@
 
 Master-Teacher Whitepaper · One human in command of AI crews.
 
-**Version:** v2.4.3 (CLI) · v2.7 (Studio) · **Last Updated:** 2026-12-20 · **OS Version:** v2.2 (rev 2.4.3) · **Prepared for:** Founders, partners, investors, and AI crews
+**Version:** v2.5.0 (CLI) · v2.7 (Studio) · **Last Updated:** 2026-12-21 · **OS Version:** v2.2 (rev 2.5.0) · **Prepared for:** Founders, partners, investors, and AI crews
 
-> **In short.** Project 000 is the Zero Layer above AI coding crews — one human owner commanding three separated AI seats (Architect, Builder, Single-Pass Reviewer) across every software repository from a single Git source of truth. Written as 14 tiny zero-dependency JavaScript files in Node.js 22, it governs projects in *any* programming language (Python, JavaScript, TypeScript, Go, Rust) with OS sandboxes, a 0.01-second Reward-Hacking Radar, cryptographic tamper locks, 30-Second Learning Cards, and native Light & Dark Word whitepapers.
+> **In short.** Project 000 is the Zero Layer above AI coding crews — one human owner commanding three separated AI seats (Architect, Builder, Single-Pass Reviewer) across every software repository from a single Git source of truth. Written as 16 tiny zero-dependency JavaScript files in Node.js 22, it governs projects in *any* programming language (Python, JavaScript, TypeScript, Go, Rust) with OS sandboxes, a 0.01-second Reward-Hacking Radar, cryptographic tamper locks, 30-Second Learning Cards, and native Light & Dark Word whitepapers.
 
 ---
 
@@ -26,7 +26,7 @@ Project 000 is an open-source, MIT-licensed operating layer ([GitHub Repository]
 - **Executable Steel Doors:** `srt` OS kernel sandbox, SawStop Builder settings, `0.01`-second Test-Skip / Reward-Hacking Radar (PR #76), `REVIEWER_TAMPER` and `BUILDER_GIT_TAMPER` SHA-256 tripwires, and 10m idle / 60m hard watchdogs.
 - **Three Execution Gears & Cockpit:** Single-run Switchboard (`run`), Independent Overnight Queue (`queue`), Linked Missions (`--mission-branch` with shared SHA-256 rubrics, PR #75), Mission Studio `v2.7` Calm Cockpit (`studio`), and the native Light & Dark `.docx` Whitepaper engine (`workbook`).
 
-**Waits.** Mission Studio `v2.7` live polish across real repos, the `T06.8` 3D/Remotion X-Ray launch video (separate repo so Project 000 stays zero-dependency), and — only when demand triggers them — Local MCP Bridge, Swappable Local Open-Weight Models, and Mission Studio Cloud (`P000-v2-007`).
+**Waits.** Mission Studio `v2.7` live polish across real repos, the `T06.8` 3D/Remotion X-Ray launch video (separate repo so Project 000 stays zero-dependency), and — only when demand triggers them — Swappable Local Open-Weight Models, and Mission Studio Cloud (`P000-v2-007`).
 
 ## 2. The Three Problems We Solve
 
@@ -129,7 +129,7 @@ A common question from non-engineers is: *"If Project 000 is written in JavaScri
 
 > **In short.** Most agent tools either target full-time engineers running unguarded swarms or ship huge prompt packs with zero enforcement. Project 000 pairs minimal prose with executable code gates — judged against seven non-negotiable values.
 
-| Dimension | Project 000 (`v2.4.3`) | Typical Market Alternative |
+| Dimension | Project 000 (`v2.5.0`) | Typical Market Alternative |
 | :--- | :--- | :--- |
 | **Control model** | Owner-first: Lock / Accept / GO gates + 30-Second Learning Cards | Assumes you read thousand-line raw diffs or run blind |
 | **Enforcement** | Executable Steel Doors (`srt`, 0.01s Radar, 2-attempt breaker, SHA-256 tamper locks) | Polite Markdown prompts models ignore under pressure |
@@ -227,8 +227,9 @@ project000 workbook . --both
 | **v2.4.2 · Overnight Reliability & Studio v2.6** | PR #60–#72 (`v2.4.2`) | macOS `caffeinate`, `GH_PROMPT_DISABLED=1`, `--max-revise` breaker, Inspector-not-Planner calibration, Tri-Lab Zero Ribbon logo, per-brief queue rubrics, Mission Studio `v2.6` Real Founder Upgrade |
 | **Studio v2.7 · Calm Cockpit & Live Engine** | PR #73 (`531d526`) | Present-Future-Past Mission Board, Live Engine SSE stream & X-Ray terminal, per-repo logos, tamper-safe live pulse |
 | **v2.4.3 · Radar, Gear 3 Rubrics & Whitepaper** | PR #74–#77 + Brick 1B-2 | `plan-review` sleep guard & `--branch`, Gear 3 shared SHA-256 rubrics, Peak-RAM Gate, deterministic `0.01s` Test-Skip / Reward-Hacking Radar, `test:sandbox`, Master-Teacher clickable `.docx` engine |
+| **v2.5.0 · Context Engine, MCP Bridge & Quant Kaizen** | PR #79–#82 + Brick C2 | Brick A `map` CS Context Engine + auto-wired 1-hop `plan-review` seams, Brick B offline read-only stdio `mcp` + portable `antigravity-plugin/`, Brick D Wilson 95% CI + Page's CUSUM drift detector in Kaizen, Brick C Mission Studio data-grain truth fixes & Project Whitepaper naming |
 
-### All 15 Active CLI Commands
+### All 17 Active CLI Commands
 
 | CLI Command | Engine Module | Plain-English Purpose |
 | :--- | :--- | :--- |
@@ -245,13 +246,17 @@ project000 workbook . --both
 | `project000 workbook [--dark \| --both]` | `lib/workbook.mjs` | Compiles `WORKBOOK.md` + PNG diagrams into clickable Light & Dark Word whitepapers |
 | `project000 studio` | `lib/studio.mjs` / `studio-ui.mjs` | Mission Studio `v2.7` Calm Cockpit on `127.0.0.1` (Board, Launcher, Live Engine, Cycles, Kaizen, Guide) |
 | `project000 ui-check` | `lib/ui-check.mjs` | Standalone headless-Chrome Real-Eyes verifier (loopback-locked, Light/Dark & narrow viewport checks) |
+| `project000 map [--seams <path>] [--query <text>]` | `lib/map.mjs` | Read-only CS Context Engine: code overview, 1-hop import seams, and BM25 function search over Git-tracked files |
+| `project000 mcp [--root <dir>]` | `lib/mcp.mjs` | Offline, read-only stdio MCP bridge giving the Antigravity Architect `map`, `doctor`, and status tools (zero writes, zero network) |
 
-> **Where it stands · 2026-12-20.**
-> - [x] Two-Layer Brain (`<= 200` lines, currently `154/200`) verified by `project000 check --strict` and live GitHub Actions CI
+> **Where it stands · 2026-12-21.**
+> - [x] Two-Layer Brain (`<= 200` lines, currently `156/200`) verified by `project000 check --strict` and live GitHub Actions CI
 > - [x] End-to-end Switchboard (Gears 1, 2, 3), `srt` OS sandbox, `0.01s` Test-Skip Radar, and `REVIEWER_TAMPER` / `BUILDER_GIT_TAMPER` merged on `main` (PR #1–#77)
 > - [x] Mission Studio `v2.7` Calm Cockpit with Live Engine merged on `main` (PR #73)
 > - [x] Brick 1B-1 · Master-Teacher `.docx` engine (chapter page breaks, clickable TOC & URLs, Word Navigation outline, compact tables, `16.5 cm` diagrams) merged on `main` (PR #77, `a81c5b2`)
-> - [x] Unified `v2.4.3` release stamp shipping now (Brick 1B-2: CLI, Zone 1 templates, docs, and this Whitepaper in sync)
+> - [x] Unified `v2.4.3` release stamp merged on `main` (Brick 1B-2, PR #78)
+> - [x] `v2.5` Bricks A, B & D · `map` CS Context Engine, read-only `mcp` Local MCP Bridge + Antigravity plugin, Quant-Grade Kaizen (Wilson 95% CI + CUSUM) merged on `main` (PR #79–#81)
+> - [x] Unified `v2.5.0` release stamp shipping now (Brick C2: CLI, plugin manifest, Zone 1 templates, docs, and this Whitepaper in sync; Brick C1 Mission Studio polish lands in PR #82)
 > - [ ] Next: `project000 upgrade --all` across all 3 repos
 > - [ ] Up next: Weekly X cadence, Mission Studio core polish, and the `T06.8` 3D/Remotion X-Ray launch video
 >
@@ -263,14 +268,14 @@ project000 workbook . --both
 
 | Risk | What Could Go Wrong | Active Guard in Project 000 |
 | :--- | :--- | :--- |
-| **AI vendors catch up** | A lab ships built-in workflow features | Stay ultra-thin (14 JS files, 0 npm deps) and own the cross-vendor Zero Layer above all labs |
+| **AI vendors catch up** | A lab ships built-in workflow features | Stay ultra-thin (16 JS files, 0 npm deps) and own the cross-vendor Zero Layer above all labs |
 | **Runaway token burn** | Autonomous loops retry endlessly | Hard 2-attempt breaker in `lib/runner.mjs` + 10m idle and 60m hard watchdogs |
 | **Upstream CLI shifts** | `claude`, `codex`, `gh`, or `srt` flags change | Isolated adapters (`sandbox.mjs`, `runner.mjs`), mock-CLI test suites, zero npm deps |
 | **Secret leaks** | `.env` or tokens enter prompts or Git | `.gitignore` check, `srt` + SawStop deny rules, split env scrubbing, private-by-default repos |
 | **Over-process fatigue** | Small 3-line fixes feel bogged down | Green-lane fast path + Adaptive Builder rule with honest `Self-verified` labeling |
 
-**Honest limits today (`v2.4.3`):**
-- **Single-founder field mileage so far:** All 77 merged PRs and multi-repo rollouts have been battle-tested by one founder; broad external contributor stress-testing is still ahead.
+**Honest limits today (`v2.5.0`):**
+- **Single-founder field mileage so far:** All 81 merged PRs and multi-repo rollouts have been battle-tested by one founder; broad external contributor stress-testing is still ahead.
 - **Local-first cockpit & vendor CLIs:** Mission Studio runs locally on `127.0.0.1` only. Per-seat model slugs are configurable today, while swapping the underlying vendor CLIs or running local open-weight models stays deferred until demand justifies it.
 - **OS tooling differences:** Core tests and `project000 workbook` run identically on Linux CI and macOS with zero dependencies; `srt` kernel sandboxing and `ui-check` headless Chrome rely on local machine tooling (missing `srt` fails closed on `--test-cmd` unless `--sandbox none` is passed).
 - **No automated dollar-cost meter yet:** `.handoff/runs.jsonl` tracks durations, rounds, models, and verdicts, while formal token-cost dashboards wait for later Studio analytics.
@@ -280,7 +285,7 @@ project000 workbook . --both
 > **In short.** A new wave of founders and domain experts is building real software with multi-AI crews, yet almost every developer tool still assumes a full-time staff engineer babysitting raw diffs. Project 000 compounds across four clear pillars.
 
 **Four compounding pillars:**
-1. **Open-Core Zero Layer CLI (`project-000`):** MIT-licensed, zero-dependency 15-command OS that installs in 60 seconds and governs repos in any programming language.
+1. **Open-Core Zero Layer CLI (`project-000`):** MIT-licensed, zero-dependency 17-command OS that installs in 60 seconds and governs repos in any programming language.
 2. **Master-Teacher Living Whitepapers:** Any `WORKBOOK.md` in Git compiles natively into clickable Light & Dark Word whitepapers — bridging technical codebases and non-technical stakeholders.
 3. **Mission Studio (`project000 studio`):** A calm visual founder cockpit layered directly on top of the CLI and `.handoff/runs.jsonl` logbook.
 4. **Build-in-Public Proof:** Real shipping receipts, honest 3-LLM Model Audits, and plain-English engineering literacy shared openly.
@@ -289,8 +294,9 @@ project000 workbook . --both
 | :--- | :--- | :--- |
 | **`v2.0`–`v2.2` Foundation** | Two-Layer Brain, Switchboard Gears 1–3, `srt` sandbox, Learning Cards, native `.docx`, Onboarding | **Complete** (PR #1–#20) |
 | **`v2.3`–`v2.4.2` Hardening & Studio** | Mission Studio `v2.5`–`v2.7`, `plan-review` + Rubrics, 3-Zone `upgrade`, SawStop, 5-Lock Security, Overnight Reliability | **Complete** (PR #21–#73) |
-| **`v2.4.3` Radar & Master-Teacher Engine** | Gear 3 shared rubrics, `0.01s` Test-Skip Radar, clickable Master-Teacher `.docx` engine, unified repo upgrade | **Shipping Now** (PR #74–#77 + Brick 1B-2) |
-| **Next · Studio Polish & Public Launch** | Weekly X cadence, Mission Studio core polish + Local MCP bridge, `T06.8` 3D/Remotion X-Ray launch video | **Up Next** |
+| **`v2.4.3` Radar & Master-Teacher Engine** | Gear 3 shared rubrics, `0.01s` Test-Skip Radar, clickable Master-Teacher `.docx` engine, unified repo upgrade | **Complete** (PR #74–#78) |
+| **`v2.5.0` Intelligence, MCP & Cockpit Polish** | `map` CS Context Engine + auto-wired `plan-review` seams, read-only `mcp` Local MCP Bridge + Antigravity plugin, Quant-Grade Kaizen (Wilson 95% CI + CUSUM drift), Mission Studio data-grain & Whitepaper polish | **Shipping Now** (PR #79–#82 + Brick C2) |
+| **Next · Studio Polish & Public Launch** | Weekly X cadence, `T06.8` 3D/Remotion X-Ray launch video | **Up Next** |
 | **Later · Demand-Triggered Bets** | Swappable Seats / Local Open-Weight Models, Parallel Worktrees (`arXiv:2604.03551`), Mission Studio Cloud (`P000-v2-007`) | **Conditional** |
 
 ## 12. Lessons Learned the Hard Way

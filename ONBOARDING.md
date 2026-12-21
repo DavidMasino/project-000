@@ -1,6 +1,6 @@
 # Project 000 — Day-1 Onboarding Guide
 
-**Version:** Project 000 `v2.4.3`
+**Version:** Project 000 `v2.5.0`
 
 **Tested on macOS (Apple Silicon).** The `project000` tool is plain Node.js, so it also works on Linux and Windows — the commands below are the macOS versions.
 
@@ -115,7 +115,7 @@ gh auth login && gh auth setup-git
 
 ### Step 3 · Create Your Tidy `~/code/` Home & Download Project 000
 
-**Already installed?** Run `project000 --version` — if it prints `v2.4.3` (or higher), **skip Step 3** (running `git clone` again just stops harmlessly with `already exists`).
+**Already installed?** Run `project000 --version` — if it prints `v2.5.0` (or higher), **skip Step 3** (running `git clone` again just stops harmlessly with `already exists`).
 
 Otherwise, run these 3 lines in Terminal:
 
@@ -134,11 +134,11 @@ What each line does in plain English:
 
 ```text
 ~/code/project-000/                         ← Created right now by `git clone` (the OS tool — leave it alone except `git pull`)
-├── bin/ & lib/                             ← The 15-command `project000` CLI, Switchboard, Studio & Real-Eyes `ui-check`
+├── bin/ & lib/                             ← The 17-command `project000` CLI, Switchboard, Studio & Real-Eyes `ui-check`
 ├── project-template/                       ← The canonical 12-file starter kit stamped by `init` & `upgrade`
 ├── srt/                                    ← Safe OS sandbox runtime config
 ├── presets/ & tests/                       ← Word v3.1 workbook presets & automated test suite
-└── README.md · ONBOARDING.md · WORKBOOK.md ← Docs & Project Encyclopedia
+└── README.md · ONBOARDING.md · WORKBOOK.md ← Docs & Project Whitepaper
 ```
 
 ---
@@ -202,7 +202,7 @@ As long as the bottom line says **`RESULT: READY`**, **Project 000 is installed 
 > **Replace the 2 example names with yours!** Swap both in every command below (for example: `~/code/fitness-tracker --name "Fitness Tracker"`):
 >
 > - **`~/code/my-web-app`** = your **Mac folder name** (lowercase, hyphens, no spaces — e.g. `~/code/fitness-tracker`).
-> - **`"My Web App"`** = your **pretty display title** stamped in docs & the Word Encyclopedia (keep the `"quotes"`; `--name` is required — to reuse your folder name as the title, just pass it, e.g. `--name "fitness-tracker"`).
+> - **`"My Web App"`** = your **pretty display title** stamped in docs & the Word Whitepaper (keep the `"quotes"`; `--name` is required — to reuse your folder name as the title, just pass it, e.g. `--name "fitness-tracker"`).
 
 ### Step 1 · Create Your New Project Folder (Pick GitHub or Local-Only)
 
@@ -566,4 +566,4 @@ To pin a different Reviewer model across Terminal restarts, add `export PROJECT0
 
 ## 8. Mission Studio (Visual Cockpit) & Real-Eyes `ui-check`
 
-Prefer visual buttons over Terminal? Run **`project000 studio`** to open **Mission Studio** on `127.0.0.1` — your local visual cockpit featuring a Decision-First Mission Board, collapsible Launch Engine (Gear 1/2/3 + Check Plan First), Queue, 4-Week Multi-Cycle Manager, Kaizen analytics, OS Upgrade Due alerts, Project Encyclopedia downloads, and a built-in 6-section **Guide** tab. For web UIs, **`project000 ui-check`** runs headless Chrome layout, console, and WCAG contrast checks automatically.
+Prefer visual buttons over Terminal? Run **`project000 studio`** to open **Mission Studio** on `127.0.0.1` — your local visual cockpit featuring a Decision-First Mission Board, collapsible Launch Engine (Gear 1/2/3 + Check Plan First), Queue, 4-Week Multi-Cycle Manager, Kaizen analytics, OS Upgrade Due alerts, Project Whitepaper downloads, and a built-in 6-section **Guide** tab. For web UIs, **`project000 ui-check`** runs headless Chrome layout, console, and WCAG contrast checks automatically. Two read-only helpers round out the 17 commands: **`project000 map .`** prints a code overview (top hub files, 1-hop import seams, and keyword function search) so your Architect sees a change's neighbors before planning, and **`project000 mcp`** runs an offline, read-only bridge that lets the Antigravity Architect seat (via the bundled `antigravity-plugin/`) read `map`, `doctor`, and status without ever editing files.
