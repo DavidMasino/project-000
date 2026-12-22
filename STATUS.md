@@ -1,7 +1,7 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-21
-**Phase:** `v2.5.0` CLI + Mission Studio `v2.7` Shipped on `main` (PRs #73–#81) · **Hardening FROZEN** · Active wave: `v2.5` (live queue in `TASKS.md`)
+**Last Updated:** 2026-12-22
+**Phase:** `v2.5.0` CLI + Mission Studio `v2.7` Shipped on `main` (PRs #73–#83) · **Hardening FROZEN** · Active wave: `v2.5` (live queue in `TASKS.md`)
 
 ## 2-Sentence Coffee Brief
 Project 000 ships a `v2.5.0` zero-dependency 17-command CLI (CS Context Engine `map`, read-only Local MCP Bridge `mcp`, Quant-Grade Kaizen, Master-Teacher Project Whitepaper) alongside the calm Mission Studio `v2.7` cockpit. Active wave: `v2.5` intelligence, MCP & cockpit polish — see `TASKS.md` for the live ordered queue.

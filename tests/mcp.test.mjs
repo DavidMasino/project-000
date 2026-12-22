@@ -182,6 +182,12 @@ test('stdio: initialize, silent notifications/initialized, ping, tools/list (5 t
     assert.equal(t.inputSchema.type, 'object');
     assert.equal(t.inputSchema.additionalProperties, false);
     assert.ok(t.inputSchema.properties.target);
+    assert.ok(t.inputSchema.required?.includes('target'), `unpinned tools/list requires target on ${t.name}`);
+  }
+  const pinnedList = createMcpDispatcher({ pinnedRoot: '/tmp/pinned', cliVersion: '9.9.9' })
+    .handleMessage({ jsonrpc: '2.0', id: 9, method: 'tools/list' }).result.tools;
+  for (const t of pinnedList) {
+    assert.ok(!t.inputSchema.required?.includes('target'), `pinned tools/list keeps target optional on ${t.name}`);
   }
   assert.equal(unknown.error.code, -32601);
   assert.equal(unknown.id, 4);

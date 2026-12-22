@@ -2965,6 +2965,10 @@ test('studio v2.5 crewModels: brief > env > default precedence, separate Builder
   assert.deepEqual([auto.builderLabel, auto.builderSource, auto.reviewerLabel, auto.reviewerSource], ['Claude (auto)', 'auto', 'Codex (auto)', 'auto']);
   assert.equal(formatBuilderModel(null), 'Claude (auto)');
   assert.equal(formatReviewerModel(null), 'Codex (auto)');
+  assert.equal(formatBuilderModel('claude-opus-5-6'), 'Claude Opus 5.6');
+  assert.equal(formatBuilderModel('claude-sonnet-5-6'), 'Claude Sonnet 5.6');
+  assert.equal(formatBuilderModel('claude-opus-5-5-20261101'), 'Claude Opus 5.5');
+  assert.equal(formatBuilderModel('constructor'), 'constructor');
   assert.equal(formatBuilderModel('custom-x'), 'custom-x');
 });
 
