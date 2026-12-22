@@ -58,6 +58,16 @@
 
 ---
 
+## 7. Flagship App Icon Standard (`Nano Banana` / `image-generator`)
+When generating a flagship app icon, Marketplace tile, or hero brand mark for Project 000 or any onboarded repo, run **3–4 parallel single-concept `image-generator` briefs** (never 4-in-1 grids) and enforce all four rules:
+1. **Single unmistakable geometric mark:** Zero text, zero letters, zero words, zero busy clutter.
+2. **Luminous modern material physics:** Frosted glass or sculpted matte-3D planes, soft internal glow, and crisp specular rim lighting — Apple / Gemini / Firebase / Bevel tier, never flat clip-art.
+3. **Disciplined 2–3 color palette:** Cohesive base tone plus **one** vibrant live accent (e.g., emerald GO glow).
+4. **Rounded-square app icon tile with ~20% safe margin:** Centered cleanly inside an iOS/macOS squircle tile so the silhouette stays crisp from a `29px` home-screen icon up to a `1024px` hero.
+*(Keep inline `24×24` SVG marks lightweight for favicons and tiny UI chrome; reserve rendered icons for app tiles, Marketplace cards, and hero slots.)*
+
+---
+
 ## Canonical CSS Token Reference (Copy-Ready)
 
 ```css
