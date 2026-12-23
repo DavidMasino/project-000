@@ -35,4 +35,5 @@ Use this skill when David finishes a real engineering milestone, uncovers an int
 - **Zero external links in the main post:** Keep the main post link-free for reach. Put the GitHub or article link in the first reply if needed.
 - **No redundant `@` tags on quote posts:** Never `@`-mention an author you are already quote-posting.
 - **Natural Project 000 brand drop:** Lead with real build proof and lessons first, then mention Project 000 naturally. Never pitchy.
+- **Interactive Launch Micro-Decks & Consistency (Zara Zhang / Pomelo lesson):** Maintain steady 1–2 posts/day cadence for power-law breakout reach, and pair major milestones (`v3.0`, Radar v2, Zero Proof) with a crisp 5–7 slide interactive web micro-deck built by our coding agents instead of plain text-only threads.
 - **Voice locks still apply:** Zero em-dashes (`—`) in public copy, and always name exact models in brackets: `Antigravity (Gemini 4 Neon · High)`, `Claude Code (Opus 5.5 · xHigh)`, `Codex (GPT-6.3 Astra · High)`.

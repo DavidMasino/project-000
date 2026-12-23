@@ -7,7 +7,7 @@
 - [x] Published X Articles/Posts: (1) Pre-Build Plan Review + Anti-Hypnosis; (2) Dec 11 Dual-Vendor 86% Different Bugs; (3) Dec 13 Pawel Huryn quote-post; (4) Dec 15 Post #01 Isolated PRs; (5) Dec 16 Post #02 Tautological Tests; (6) Dec 20 Article #14
 - [x] **OS Upgrade Brick 1A & 1B** (`v2.4.3` · PRs #74–#78: Gear 3 rubrics, `plan-review --branch`, Onboarding GitHub push, Test-Skip Radar, Master-Teacher Whitepaper engine & release stamp)
 - **Locked sequence:**
-- [ ] 1. **Rollout:** `project000 upgrade --all` across remaining repos on their next clean `main` (`project-000` live on `v2.5.0`)
+- [x] 1. **Rollout:** `project000 upgrade --all` across remaining repos on their next clean `main` (`project-000`, `solquante-intelligence-lab` & `crew-inventory` verified `UP-TO-DATE` on `v2.5.0`)
 - [x] 2. **Weekly X Machine (Dec 21–26):** 5 weekday posts scheduled in native X Scheduler + Thu Dec 24 Article #12 saved in X Drafts + Brick A X Teaching Pack drafted & Codex fact-checked in `.handoff/x-drafts/`
 - [x] 3. **Brick A (`v2.5` · Zero-Dep CS Context Engine · PR #79):** 1-Hop Import-Graph Seam Mapper + Function-Level BM25 (`lib/map.mjs`, `project000 map` + auto-wired into `plan-review`) + Codex fact-checked X drafts
 - [x] 4. **Brick B (`v2.5` · Local MCP Bridge + Antigravity Plugin · PR #81):** Zero-dep offline stdio MCP server (`lib/mcp.mjs`, `project000 mcp`, Antigravity Architect ONLY) + portable `antigravity-plugin/` bundle
