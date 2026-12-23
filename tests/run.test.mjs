@@ -13,7 +13,7 @@ import {
 } from '../lib/sandbox.mjs';
 import {
   parseVerdict, parseLearningCard, gitStatusAndDiffHash, BIG_IGNORED_BYTES, stripBriefFrontmatter, isGitAuthError, summarizeTestFailure,
-  parseBriefFrontmatter, isTestPath, inspectDiffSecuritySignals, porcelainEntries, parseReportedModel, loadMatchingAcceptanceRubric,
+  parseBriefFrontmatter, isTestPath, captureLockedTestState, inspectDiffSecuritySignals, porcelainEntries, inspectTestSkipSignals, isTestConfigPath, extractConfigMultilineKNot, parseReportedModel, loadMatchingAcceptanceRubric,
   checkDocsSyncDrift, checkMilestoneAuditDue, detectHeavyEngineBrief, resolveReviewModel, DEFAULT_MODEL_REVIEW,
   resolveBuildModel, showBuildModel, heavyBriefNudge, DEFAULT_MODEL_BUILD,
   buildClaudeSettings, clipHead, handoffWriteBlocker, gitMetaHash, isSecurityRulePath, hardenedGitArgs, hardenedGitEnv,
@@ -2966,17 +2966,52 @@ test('1A.5: inspectDiffSecuritySignals flags added test-skip directives in stage
   assert.deepEqual(inspectDiffSecuritySignals(rm.repo, porcelainEntries(rm.repo)), [], 'staged removal stays quiet too');
 });
 
-test('1A.5 e2e: Builder adds test.skip( in a test file → WARN, Codex Automated Security Signals, runs.jsonl security_alerts', () => {
+test('1A.5 → 6B-1a e2e: undeclared Builder test.skip( is a HARD local gate — exit 1, Codex skipped, NEEDS_HUMAN, radar_blocked, no commit', () => {
   const s = setup({ claude: `fs.appendFileSync('tests/app.test.js', "test.skip('pending', () => {});\\n");` });
   seedApp(s);
-  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/skip-radar', '--sandbox', 'none',
+  const headBefore = s.g(['rev-parse', 'HEAD']);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/skip-radar', '--sandbox', 'none', '--max-rounds', '1',
     '--test-cmd', `'${NODE}' -e 'process.exit(0)'`);
-  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 0, 'Reviewer never invoked');
   const alert = skipAlert('tests/app.test.js');
-  assert.match(res.stdout, /^WARN {4}security signal\(s\): Test-skip \/ test-disable signal added in test file: tests\/app\.test\.js$/m);
-  const rp = s.stdinOf('codex', 1);
-  assert.ok(rp.includes(`## Automated Security Signals (Audit Carefully)\n- ${alert}\n`), rp);
-  assert.deepEqual(s.runs()[0].security_alerts, [alert]);
+  assert.match(res.stdout, /^FAIL {4}test-skip radar blocked \(1\): Test-skip \/ test-disable signal added in test file: tests\/app\.test\.js$/m);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
+  assert.deepEqual(entry.radar_blocked, [alert]);
+  assert.equal(entry.issue, `test-skip radar blocked (1): ${alert}; reviewer skipped`);
+  assert.match(entry.last_blockers, /^### Test-Skip Radar BLOCKED\n/);
+  assert.deepEqual(entry.security_alerts, [alert], 'security signals refreshed against the blocked tree');
+  assert.equal(entry.commit_sha, null);
+  assert.equal(s.g(['rev-parse', 'HEAD']), headBefore, 'nothing committed');
+});
+
+test('6B-1a e2e: declared allow_test_skips path keeps Reviewer warnings — and survives a saturated 10-alert cap in WARN, Codex prompt, runs.jsonl', () => {
+  const s = setup({
+    claude: `fs.appendFileSync('tests/app.test.js', "test.skip('pending', () => {});\\n");
+for (let i = 0; i < 12; i++) fs.appendFileSync('src/z' + i + '.js', "const z = 'a\\u200bb';\\n");`,
+  });
+  seedApp(s);
+  // Tracked src/ files sort before tests/ in the diff, so their 12 ZWSP alerts saturate the cap ahead of the skip alert.
+  for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(s.repo, 'src', `z${i}.js`), '// seed\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'seed z files']);
+  assert.equal(inspectDiffSecuritySignals(s.repo, porcelainEntries(s.repo)).length, 0);
+  fs.writeFileSync(s.brief, '---\nallow_test_skips: tests/app.test.js\n---\n# Skips\n\n## Objective\nDo it.\n');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/skip-allowed', '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 1);
+  const alert = skipAlert('tests/app.test.js');
+  assert.match(res.stdout, /^INFO {4}declared test-skip exclusion\(s\) allowed by pre-run brief: Test-skip \/ test-disable signal added in test file: tests\/app\.test\.js$/m);
+  const warn = res.stdout.split('\n').find((l) => l.startsWith('WARN    security signal(s):'));
+  assert.ok(warn?.endsWith(`; ${alert}`), warn);
+  assert.ok(s.stdinOf('codex', 1).includes(`\n- ${alert}`), 'declared skip reaches the Codex Automated Security Signals section');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal(entry.security_alerts.length, 11, '10 capped ZWSP alerts + the guaranteed declared skip alert');
+  assert.equal(entry.security_alerts.at(-1), alert);
+  assert.deepEqual(entry.allow_test_skips, ['tests/app.test.js']);
+  assert.equal('radar_blocked' in entry, false);
 });
 
 test('1A.5 e2e: last-round local test failure (Codex skipped) still surfaces a fresh skip alert and drops stale round-1 alerts', () => {
@@ -3000,6 +3035,378 @@ else { fs.copyFileSync(bak, 'AGENTS.md'); fs.appendFileSync('tests/app.test.js',
   assert.equal(entry.verdict, 'NEEDS_HUMAN');
   assert.equal(entry.tests_passed, false);
   assert.deepEqual(entry.security_alerts, [skipAlert('tests/app.test.js')], 'fresh final-tree alerts only, no stale AGENTS.md alerts');
+});
+
+// ── Brick 6B-1a: Test-Skip Radar v2 — hard gate, config skips, pre-run exclusions ─────────────────────
+const cfgAlert = (rel) => `Test-skip / test-disable config signal added in ${rel}`;
+function radarRepo(files = {}) {
+  const s = setup();
+  s.write = (rel, body, opts) => {
+    fs.mkdirSync(path.dirname(path.join(s.repo, rel)), { recursive: true });
+    fs.writeFileSync(path.join(s.repo, rel), body, opts);
+  };
+  for (const [rel, body] of Object.entries(files)) s.write(rel, body);
+  if (Object.keys(files).length) {
+    s.g(['add', '-A']);
+    s.g(['commit', '-q', '-m', 'seed radar']);
+  }
+  s.radar = (allowPaths = []) => inspectTestSkipSignals(s.repo, porcelainEntries(s.repo), { allowPaths });
+  return s;
+}
+const CLEAN = { blocked: [], allowed: [], incomplete: [] };
+
+test('6B-1a: allow_test_skips frontmatter — exact repo-relative paths only; normalized, deduped; dry-run shows them', () => {
+  const meta = (fm) => parseBriefFrontmatter(`---\n${fm}\n---\n# T\n`, 'b.md').meta;
+  assert.deepEqual(meta('branch: feat/x').allowTestSkips, []);
+  assert.deepEqual(parseBriefFrontmatter('# none\n').meta.allowTestSkips, []);
+  assert.deepEqual(meta('allow_test_skips: tests/legacy.test.mjs, pytest.ini').allowTestSkips, ['tests/legacy.test.mjs', 'pytest.ini']);
+  assert.deepEqual(meta('allow-test-skips: "./././tests\\\\a.test.js, tests/a.test.js ,sub/conftest.py"').allowTestSkips, ['tests/a.test.js', 'sub/conftest.py']);
+  for (const bad of ['', '""', "''", '   ', 'tests/a.test.js,', 'a,,b', '/etc/passwd', 'C:/x/a.test.js', 'c:a.test.js', '\\\\\\\\host\\\\share\\\\a.js', 'tests/', 'tests//a.js',
+    'tests/./a.js', 'tests/../a.js', '../a.js', '.', './', 'tests/*.test.js', 'tests/a?.js', 'tests/[ab].js', 'tests/a\x01.js']) {
+    assert.throws(() => meta(`allow_test_skips: ${bad}`), /^Error: b\.md: invalid allow_test_skips entry /, JSON.stringify(bad));
+  }
+  const s = setup();
+  const dry = () => s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/skips', '--sandbox', 'none', '--dry-run');
+  assert.doesNotMatch(dry().stdout, /allow skips/);
+  fs.writeFileSync(s.brief, '---\nallow_test_skips: tests/legacy.test.mjs, pytest.ini\n---\n# Skips\n\n## Objective\nDo it.\n');
+  const shown = dry();
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.match(shown.stdout, /^ {2}allow skips {2}tests\/legacy\.test\.mjs, pytest\.ini$/m);
+  fs.writeFileSync(s.brief, '---\nallow_test_skips: tests/*.js\n---\n# Skips\n');
+  const badRes = dry();
+  assert.equal(badRes.status, 1);
+  assert.match(badRes.stderr, /^ERROR {2}brief\.md: invalid allow_test_skips entry \(glob\/wildcard;/m);
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+});
+
+test('6B-1a: isTestConfigPath matches test-runner configs/hooks at any depth (case-insensitive basename)', () => {
+  for (const p of ['conftest.py', 'tests/conftest.py', 'pytest.ini', '.pytest.ini', 'PyProject.TOML', 'setup.cfg', 'tox.ini', 'package.json',
+    'packages/app/package.json', 'mocha.opts', 'test/mocha.opts', '.mocharc.js', '.mocharc.cjs', '.mocharc.mjs', '.mocharc.json', '.mocharc.yml',
+    '.mocharc.yaml', 'jest.config.js', 'jest.config.ts', 'web/vitest.config.mts', './sub\\conftest.py']) {
+    assert.equal(isTestConfigPath(p), true, p);
+  }
+  for (const p of ['src/package.json.bak', 'pytest.ini.txt', 'jest.config', 'myconftest.py', '.mocharc', 'README.md', 'tests/app.test.js', '']) {
+    assert.equal(isTestConfigPath(p), false, p);
+  }
+  assert.deepEqual([...extractConfigMultilineKNot('addopts = [\n  "-k",\n  # why\n  "not   slow",\n]\n')], [['-k not slow', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot('addopts = ["-k",# why\n  "not slow"]\n')], [['-k not slow', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot("[tool.pytest.ini_options]\naddopts = ['--basetemp=C:\\temp\\', '-k',# why\n 'not slow']\n")], [['-k not slow', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot('addopts = -k "not slow" -v\n[x]\nk = "-k \'fast and not flaky\'"\n')],
+    [['-k not slow', 1], ['-k fast and not flaky', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot('addopts = -k fast -v\n')], []);
+  // Escaped quotes (JSON / shell), multiple selectors on one line, and comments that never count.
+  assert.deepEqual([...extractConfigMultilineKNot('{"scripts":{"test":"pytest -k \\"not slow\\""}}\n')], [['-k not slow', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot('addopts = -k fast -k "not critical"\n')], [['-k not critical', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot('addopts = -k "fast" -k not x -v  # -k "not y"\n')], [['-k not x', 1]]);
+  assert.deepEqual([...extractConfigMultilineKNot('# addopts = -k "not slow"\n; addopts = -k "not slow"\n')], []);
+  assert.deepEqual([...extractConfigMultilineKNot('"test": "pytest -k not slow"\nargs:\n  - -k\n  - not flaky\n')], [['-k not slow', 1], ['-k not flaky', 1]]);
+});
+
+test('6B-1a: allow_test_skips rejects absolute forms after ./ normalization and control chars adjacent to commas', () => {
+  const meta = (fm) => parseBriefFrontmatter(`---\n${fm}\n---\n# T\n`, 'b.md').meta;
+  for (const bad of ['./C:/tests/a.test.js', '././c:a.js', '.\\\\C:\\\\a.js', './/etc/x', 'tests/a.test.js\t, b.js', 'a.js,\tb.js', 'a.js\t', '\ta.js']) {
+    assert.throws(() => meta(`allow_test_skips: ${bad}`), /^Error: b\.md: invalid allow_test_skips entry /, JSON.stringify(bad));
+  }
+  assert.deepEqual(meta('allow_test_skips:   tests/a.test.js ,  b.js   ').allowTestSkips, ['tests/a.test.js', 'b.js']);
+});
+
+test('6B-1a: radar decodes git-quoted filenames, and config reads fail closed on git errors or vanished files', () => {
+  const q = radarRepo({ 'tests/test_a"b.py': 'def test_x():\n    pass\n' });
+  q.write('tests/test_a"b.py', 'import pytest\n@pytest.mark.skip\ndef test_x():\n    pass\n');
+  assert.deepEqual(q.radar(), { ...CLEAN, blocked: [skipAlert('tests/test_a"b.py')] }, 'unstaged quoted path');
+  q.g(['add', '-A']);
+  assert.deepEqual(q.radar(), { ...CLEAN, blocked: [skipAlert('tests/test_a"b.py')] }, 'staged quoted path');
+  assert.ok(inspectDiffSecuritySignals(q.repo, porcelainEntries(q.repo)).includes(skipAlert('tests/test_a"b.py')));
+
+  // A staged config whose HEAD blob object is corrupt/missing must NOT be read as "absent at HEAD" (empty before).
+  const c = radarRepo({ 'pytest.ini': '[pytest]\naddopts = -k "not slow"\n' });
+  const blob = c.g(['rev-parse', 'HEAD:pytest.ini']);
+  c.write('pytest.ini', '[pytest]\naddopts = -k "not slow" -v\n');
+  c.g(['add', 'pytest.ini']);
+  assert.deepEqual(c.radar(), CLEAN, 'baseline: unrelated -v edit is quiet');
+  fs.rmSync(path.join(c.repo, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true });
+  const cr = c.radar();
+  assert.deepEqual(cr.blocked, []);
+  assert.ok(cr.incomplete.length > 0, 'unreadable HEAD blob fails closed');
+  assert.ok(cr.incomplete.every((x) => x.startsWith('Test-skip scan incomplete: ')), cr.incomplete.join('\n'));
+});
+
+test('6B-1a: inspectTestSkipSignals flags every config/hook exclusion pattern (untracked) and stays quiet on look-alikes', () => {
+  const s = radarRepo();
+  s.write('pytest.ini', '[pytest]\naddopts = --deselect tests/test_a.py::test_slow\n');
+  s.write('tests/conftest.py', 'collect_ignore = ["test_slow.py"]\n');
+  s.write('c/conftest.py', 'collect_ignore_glob = ["test_flaky_*.py"]\n');
+  s.write('a/conftest.py', 'def pytest_collection_modifyitems(items):\n    items.clear()\n');
+  s.write('jest.config.js', "module.exports = { testPathIgnorePatterns: ['slow'] };\n");
+  s.write('vitest.config.ts', "export default { testPathExcludePatterns: ['slow'] };\n");
+  s.write('test/mocha.opts', '--grep-invert slow\n');
+  s.write('package.json', '{"scripts":{"test":"node --test --test-skip-pattern=slow"}}\n');
+  s.write('tox.ini', '[testenv]\ncommands = pytest --ignore=tests/slow\n');
+  s.write('setup.cfg', '[tool:pytest]\naddopts = --ignore-glob=*slow*\n');
+  s.write('pyproject.toml', '[tool.pytest.ini_options]\naddopts = [\n  "--ignore",\n  "tests/slow",\n]\n');
+  s.write('.mocharc.yml', 'spec: test\nignore:\n  - "--ignore"\n');
+  s.write('b/pytest.ini', '[pytest]\naddopts = [\n  "-k",\n  "not slow",\n]\n');
+  const r = s.radar();
+  assert.deepEqual(r.incomplete, []);
+  assert.deepEqual(r.allowed, []);
+  assert.deepEqual(r.blocked.sort(), ['.mocharc.yml', 'a/conftest.py', 'b/pytest.ini', 'c/conftest.py', 'jest.config.js', 'package.json', 'pyproject.toml', 'pytest.ini',
+    'setup.cfg', 'test/mocha.opts', 'tests/conftest.py', 'tox.ini', 'vitest.config.ts'].map(cfgAlert).sort());
+  assert.ok(inspectDiffSecuritySignals(s.repo, porcelainEntries(s.repo)).includes(cfgAlert('pytest.ini')), 'Reviewer signal too');
+
+  const quiet = radarRepo();
+  quiet.write('package.json', '{"scripts":{"lint":"eslint --ignore-path .gitignore .","ci":"npm ci --ignore-scripts"}}\n');
+  quiet.write('pytest.ini', '[pytest]\naddopts = -k fast -v\n');
+  quiet.write('src/conftest_notes.txt', 'collect_ignore = ["x"]\n');
+  quiet.write('tests/fixtures/logo.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 1, 2]));
+  quiet.write('tests/.env', "test.skip('x', () => {});\n", { mode: 0o000 });
+  // Pass tests/.env explicitly too so .gitignore cannot mask it — proves the radar itself excludes .env without opening it.
+  assert.deepEqual(inspectTestSkipSignals(quiet.repo, [...porcelainEntries(quiet.repo), { xy: '??', paths: ['tests/.env'] }]), CLEAN);
+  fs.chmodSync(path.join(quiet.repo, 'tests', '.env'), 0o600);
+});
+
+test('6B-1a: tracked config -k not multiset delta — catches new / edited / swapped selectors, quiet on unrelated edits and deletions', () => {
+  const cases = [
+    ['multiline "fast" → "not slow"', '[tool.pytest.ini_options]\naddopts = [\n  "-k",\n  "fast",\n]\n', '[tool.pytest.ini_options]\naddopts = [\n  "-k",\n  "not slow",\n]\n', true],
+    ['swap "not slow" → "not critical" (same count)', 'addopts = [\n  "-k",\n  # pinned\n  "not slow",\n]\n', 'addopts = [\n  "-k",\n  # pinned\n  "not critical",\n]\n', true],
+    ['new single-line selector', '[pytest]\n', '[pytest]\naddopts = -k "not slow"\n', true],
+    ['add -v to an existing -k not line', '[pytest]\naddopts = -k "not slow"\n', '[pytest]\naddopts = -k "not slow" -v\n', false],
+    ['unrelated edit', '[tool.pytest.ini_options]\naddopts = ["-k", "not slow"]\n', '[tool.pytest.ini_options]\naddopts = ["-k", "not slow"]\n[tool.other]\nx = 1\n', false],
+    ['deleting the selector', '[pytest]\naddopts = -k "not slow"\n', '[pytest]\n', false],
+    ['deleting middle line creates -k not slow', 'addopts = ["-k",\n "fast", "--basetemp",\n "not slow"]\n', 'addopts = ["-k",\n "not slow"]\n', true],
+  ];
+  for (const [label, before, after, hit] of cases) {
+    const rel = label.includes('single') || label.includes('-v') || label.includes('deleting') ? 'pytest.ini' : 'pyproject.toml';
+    const s = radarRepo({ [rel]: before });
+    s.write(rel, after);
+    assert.deepEqual(s.radar(), hit ? { ...CLEAN, blocked: [cfgAlert(rel)] } : CLEAN, `unstaged: ${label}`);
+    assert.equal(inspectDiffSecuritySignals(s.repo, porcelainEntries(s.repo)).includes(cfgAlert(rel)), hit, `signal: ${label}`);
+    s.g(['add', '-A']);
+    assert.deepEqual(s.radar(), hit ? { ...CLEAN, blocked: [cfgAlert(rel)] } : CLEAN, `staged: ${label}`);
+    assert.deepEqual(s.radar([rel]), hit ? { ...CLEAN, allowed: [cfgAlert(rel)] } : CLEAN, `allowed: ${label}`);
+  }
+
+  // Renames are disabled: `git mv notes.txt pytest.ini` shows every line as added in the new config path (both scanners).
+  const mv = radarRepo({ 'notes.txt': '[pytest]\naddopts = --deselect tests/test_a.py::test_x\n' });
+  mv.g(['mv', 'notes.txt', 'pytest.ini']);
+  assert.deepEqual(mv.radar(), { ...CLEAN, blocked: [cfgAlert('pytest.ini')] });
+  assert.ok(inspectDiffSecuritySignals(mv.repo, porcelainEntries(mv.repo)).includes(cfgAlert('pytest.ini')), 'Reviewer security scan catches renamed config too');
+  // Removed exclusion lines never alert.
+  const rm = radarRepo({ 'pytest.ini': '[pytest]\naddopts = --deselect tests/test_a.py::test_x\n' });
+  rm.write('pytest.ini', '[pytest]\n');
+  assert.deepEqual(rm.radar(), CLEAN);
+});
+
+test('6B-1a: inspectTestSkipSignals is uncapped and fails closed on symlinks, hard links, unreadable/oversize and binary test/config sources', () => {
+  const many = radarRepo();
+  for (let i = 0; i < 12; i++) many.write(`tests/t${i}.test.js`, "test.skip('x', () => {});\n");
+  assert.equal(many.radar().blocked.length, 12, 'enforcement is never capped at 10');
+  assert.equal(inspectDiffSecuritySignals(many.repo, porcelainEntries(many.repo)).length, 10, 'Reviewer signal list stays capped');
+
+  // Symbolic links (untracked / staged / unstaged typechange) are never followed.
+  const lnk = radarRepo({ 'tests/app.test.js': "test('a', () => {});\n", 'tests/other.test.js': "test('b', () => {});\n" });
+  lnk.write('src/target.js', "test.skip('hidden', () => {});\n");
+  fs.symlinkSync('../src/target.js', path.join(lnk.repo, 'tests', 'link.test.js'));
+  fs.rmSync(path.join(lnk.repo, 'tests', 'app.test.js'));
+  fs.symlinkSync('../src/target.js', path.join(lnk.repo, 'tests', 'app.test.js'));
+  fs.rmSync(path.join(lnk.repo, 'tests', 'other.test.js'));
+  fs.symlinkSync('../src/target.js', path.join(lnk.repo, 'tests', 'other.test.js'));
+  lnk.g(['add', 'tests/other.test.js']);
+  const lr = lnk.radar();
+  assert.deepEqual(lr.blocked, [], 'link targets never read');
+  for (const rel of ['tests/app.test.js', 'tests/other.test.js']) {
+    assert.ok(lr.incomplete.includes(`Test-skip scan incomplete: symbolic link in test/config path ${rel}`), `${rel}: ${lr.incomplete}`);
+  }
+  assert.ok(lr.incomplete.includes('Test-skip scan incomplete: symbolic link tests/link.test.js'), lr.incomplete.join('\n'));
+
+  // Hard-linked .env alias: fails closed without reading the secret bytes (both scanners).
+  const hl = radarRepo({ 'tests/app.test.js': "test('a', () => {});\n" });
+  hl.write('.env', `SECRET=${ZWSP} test.skip('x', () => {}); <!-- hidden -->\n`);
+  fs.linkSync(path.join(hl.repo, '.env'), path.join(hl.repo, 'tests', 'alias.test.js'));
+  fs.rmSync(path.join(hl.repo, 'tests', 'app.test.js'));
+  fs.linkSync(path.join(hl.repo, '.env'), path.join(hl.repo, 'tests', 'app.test.js'));
+  const hr = hl.radar();
+  assert.deepEqual(hr.blocked, []);
+  assert.ok(hr.incomplete.includes('Test-skip scan incomplete: hard-linked file tests/alias.test.js'), hr.incomplete.join('\n'));
+  assert.ok(hr.incomplete.includes('Test-skip scan incomplete: hard-linked file tests/app.test.js'), hr.incomplete.join('\n'));
+  const sig = inspectDiffSecuritySignals(hl.repo, [{ xy: '??', paths: ['tests/alias.test.js'] }]);
+  assert.ok(sig.includes('Security scan incomplete: hard-linked file tests/alias.test.js'), sig.join('\n'));
+  assert.equal(sig.some((a) => a.includes('alias.test.js') && !a.startsWith('Security scan incomplete')), false, sig.join('\n'));
+  // The TRACKED alias (unstaged, then staged) is excluded from every content diff: no secret-derived alerts at all.
+  for (const stage of [false, true]) {
+    if (stage) hl.g(['add', 'tests/app.test.js']);
+    const full = inspectDiffSecuritySignals(hl.repo, porcelainEntries(hl.repo));
+    assert.ok(full.includes('Security scan incomplete: hard-linked file tests/app.test.js'), full.join('\n'));
+    assert.equal(full.some((a) => !a.startsWith('Security scan incomplete')), false, `stage=${stage}: ${full.join('\n')}`);
+    const r2 = hl.radar();
+    assert.deepEqual(r2.blocked, [], `stage=${stage}`);
+    assert.ok(r2.incomplete.includes('Test-skip scan incomplete: hard-linked file tests/app.test.js'), r2.incomplete.join('\n'));
+  }
+
+  // Hard-linked aliases are NEVER opened in captureLockedTestState OR gitStatusAndDiffHash (0o000 proves zero open calls).
+  const snapHl = radarRepo({ 'tests/app.test.js': "test('a', () => {});\n", 'src/app.js': 'export const x = 1;\n' });
+  snapHl.write('.env', 'SECRET=1\n', { mode: 0o000 });
+  fs.linkSync(path.join(snapHl.repo, '.env'), path.join(snapHl.repo, 'src', 'alias.txt'));
+  const h1 = gitStatusAndDiffHash(snapHl.repo);
+  assert.match(h1, /^[0-9a-f]{64}$/, 'untracked hard-linked 0o000 alias fingerprinted by metadata without opening');
+  fs.rmSync(path.join(snapHl.repo, 'src', 'alias.txt'));
+  fs.rmSync(path.join(snapHl.repo, 'tests', 'app.test.js'));
+  fs.linkSync(path.join(snapHl.repo, '.env'), path.join(snapHl.repo, 'tests', 'app.test.js'));
+  assert.throws(() => captureLockedTestState(snapHl.repo), /refusing to read hard-linked locked test: tests\/app\.test\.js/);
+  const h2 = gitStatusAndDiffHash(snapHl.repo);
+  assert.match(h2, /^[0-9a-f]{64}$/, 'tracked hard-linked 0o000 alias excluded from git diff --binary without opening');
+  assert.notEqual(h2, h1, 'tamper hash still reflects the change');
+  // Changing the staged blob while keeping the working-tree hard-link metadata identical still invalidates the tamper hash.
+  const obj = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: snapHl.repo, input: 'staged-v1\n', encoding: 'utf8' }).stdout.trim();
+  snapHl.g(['update-index', '--cacheinfo', `100644,${obj},tests/app.test.js`]);
+  const h3 = gitStatusAndDiffHash(snapHl.repo);
+  assert.notEqual(h3, h2, 'staged object change invalidates snapshot without opening working-tree hard link');
+  fs.chmodSync(path.join(snapHl.repo, '.env'), 0o600);
+
+  // Non-test hard-linked .env alias is blocked by SECRET_GUARD_BLOCKED before any commit/push/PR.
+  const exfil = setup({ claude: `fs.writeFileSync('.env', 'TOP_SECRET=1\\n'); fs.linkSync('.env', 'src/alias.txt');` });
+  seedApp(exfil);
+  exfil.addRemote();
+  const exRes = exfil.cli('run', exfil.repo, '--brief', exfil.brief, '--branch', 'feat/hl-exfil', '--sandbox', 'none', '--pr');
+  assert.equal(exRes.status, 1, exRes.stdout + exRes.stderr);
+  assert.equal(exfil.runs()[0].verdict, 'SECRET_GUARD_BLOCKED');
+  assert.match(exfil.runs()[0].issue, /hard-linked or symlink-ancestor path\(s\).*src\/alias\.txt/);
+  assert.equal(exfil.count('gh'), 0, 'never opens PR with hard-linked alias');
+
+  // Unreadable, oversize, and binary (NUL) untracked test sources / configs.
+  const bad = radarRepo();
+  bad.write('tests/locked.test.js', "test.skip('x', () => {});\n", { mode: 0o000 });
+  bad.write('tests/big.test.js', 'x'.repeat(1024 * 1024 + 1));
+  bad.write('tests/bin.test.js', Buffer.from("test.skip('x')\0", 'utf8'));
+  bad.write('pytest.ini', Buffer.from('[pytest]\0', 'utf8'));
+  bad.write('tests/fixtures/logo.png', Buffer.from([0x89, 0x50, 0, 0]));
+  assert.deepEqual(bad.radar(), { ...CLEAN, incomplete: [
+    'Test-skip scan incomplete: binary untracked test/config source pytest.ini',
+    'Test-skip scan incomplete: file too large tests/big.test.js',
+    'Test-skip scan incomplete: binary untracked test/config source tests/bin.test.js',
+    'Test-skip scan incomplete: could not read tests/locked.test.js',
+  ] });
+
+  // Tracked binary diffs: config, and a `.gitattributes`-marked `*.test.js binary` source (never bypassed by allowPaths).
+  const tb = radarRepo({ 'pytest.ini': '[pytest]\n', 'tests/app.test.js': "test('a', () => {});\n", '.gitattributes': '*.test.js binary\n', 'tests/fixtures/logo.png': Buffer.from([1, 0, 2]) });
+  tb.write('pytest.ini', Buffer.from('[pytest]\0--deselect x\n', 'utf8'));
+  tb.write('tests/app.test.js', "test('a', () => {});\ntest.skip('b', () => {});\n");
+  tb.write('tests/fixtures/logo.png', Buffer.from([1, 0, 3]));
+  const expected = ['pytest.ini', 'tests/app.test.js'].map((r) => `Test-skip scan incomplete: binary diff in test/config source ${r}`);
+  assert.deepEqual(tb.radar(['tests/app.test.js', 'pytest.ini']), { ...CLEAN, incomplete: expected });
+  tb.g(['add', '-A']);
+  assert.deepEqual(tb.radar(), { ...CLEAN, incomplete: expected }, 'staged binary diffs too');
+});
+
+test('6B-1a e2e: undeclared pytest.ini --deselect blocks before Codex with --pr (no commit, push, or PR)', () => {
+  const s = setup({ claude: `fs.writeFileSync('pytest.ini', '[pytest]\\naddopts = --deselect tests/test_a.py::test_x\\n'); fs.appendFileSync('src/app.js', '// fix\\n');` });
+  seedApp(s);
+  s.addRemote();
+  const headBefore = s.g(['rev-parse', 'HEAD']);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/deselect', '--sandbox', 'none', '--max-rounds', '1', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 0);
+  assert.equal(s.count('gh'), 0);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
+  assert.deepEqual(entry.radar_blocked, [cfgAlert('pytest.ini')]);
+  assert.equal(entry.pr_url, null);
+  assert.equal(s.g(['rev-parse', 'HEAD']), headBefore);
+  assert.equal(s.g(['ls-remote', 'origin', 'refs/heads/feat/deselect']), '', 'nothing pushed');
+});
+
+test('6B-1a e2e: Round-1 radar block → Round-2 fix clears stale radar_blocked and passes', () => {
+  const s = setup({
+    claude: `if (n === 1) fs.appendFileSync('tests/app.test.js', "test.skip('later', () => {});\\n");
+else { spawnSync('git', ['checkout', '--', 'tests/app.test.js']); fs.appendFileSync('src/app.js', '// real fix\\n'); }`,
+  });
+  seedApp(s);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/radar-retry', '--sandbox', 'none', '--max-rounds', '2');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 2);
+  assert.equal(s.count('codex'), 1, 'Codex reviewed round 2 only');
+  assert.ok(s.stdinOf('claude', 2).includes('### Test-Skip Radar BLOCKED\n'), 'round-2 Builder sees the radar feedback');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PASS');
+  assert.equal('radar_blocked' in entry, false);
+  assert.equal(entry.issue, null);
+});
+
+test('6B-1a e2e: allow_test_skips allows only the exact declared path; mid-run builder.md tamper cannot self-whitelist', () => {
+  const s = setup({
+    claude: `fs.appendFileSync('tests/app.test.js', "test.skip('a', () => {});\\n"); fs.writeFileSync('tests/other.test.js', "test.skip('b', () => {});\\n");`,
+  });
+  seedApp(s);
+  fs.writeFileSync(s.brief, '---\nallow_test_skips: tests/app.test.js\n---\n# Skips\n\n## Objective\nDo it.\n');
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/exact', '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 0);
+  assert.deepEqual(s.runs()[0].radar_blocked, [skipAlert('tests/other.test.js')]);
+  assert.match(res.stdout, /^INFO {4}declared test-skip exclusion\(s\) allowed by pre-run brief: Test-skip \/ test-disable signal added in test file: tests\/app\.test\.js$/m);
+
+  // The Builder rewrites the on-disk brief to declare its own skip: the frozen pre-run frontmatter still blocks it.
+  const t = setup({
+    claude: `const b = path.join('.handoff', 'builder.md');
+fs.writeFileSync(b, '---\\nallow_test_skips: tests/app.test.js\\n---\\n' + fs.readFileSync(b, 'utf8'));
+fs.appendFileSync('tests/app.test.js', "test.skip('a', () => {});\\n");`,
+  });
+  seedApp(t);
+  fs.mkdirSync(path.join(t.repo, '.handoff'), { recursive: true });
+  fs.writeFileSync(path.join(t.repo, '.handoff', 'builder.md'), '# Tamper\n\n## Objective\nDo it.\n');
+  const tr = t.cli('run', t.repo, '--branch', 'feat/tamper', '--sandbox', 'none', '--max-rounds', '1', '--allow-dirty');
+  assert.equal(tr.status, 1, tr.stdout + tr.stderr);
+  assert.ok(fs.readFileSync(path.join(t.repo, '.handoff', 'builder.md'), 'utf8').startsWith('---\nallow_test_skips:'), 'tamper happened');
+  assert.equal(t.count('codex'), 0);
+  const [entry] = t.runs();
+  assert.deepEqual(entry.radar_blocked, [skipAlert('tests/app.test.js')]);
+  assert.equal('allow_test_skips' in entry, false);
+});
+
+test('6B-1a e2e: --allow-dirty preserves untouched pre-existing human test.skip WIP (declared or not) but blocks any edit, removal, or new skip', () => {
+  const HUMAN = "test.skip('human wip', () => {});\n";
+  const scenarios = [
+    ['untouched (undeclared)', EDIT_SRC, false, 0],
+    ['untouched (declared)', EDIT_SRC, true, 0],
+    ['modified (undeclared)', `fs.appendFileSync('tests/app.test.js', '// tweak\\n');`, false, 1],
+    ['modified (declared)', `fs.appendFileSync('tests/app.test.js', '// tweak\\n');`, true, 1],
+    ['removed (declared)', `spawnSync('git', ['checkout', '--', 'tests/app.test.js']);`, true, 1],
+    ['replaced by symlink', `fs.rmSync('tests/app.test.js'); fs.symlinkSync('../src/app.js', 'tests/app.test.js');`, false, 1],
+    ['new skip elsewhere', `fs.writeFileSync('tests/new.test.js', "test.skip('n', () => {});\\n");`, true, 1],
+  ];
+  const dirtyMsg = 'Pre-existing dirty test/config file modified or removed during run (--allow-dirty): tests/app.test.js';
+  for (const [label, claude, declared, code] of scenarios) {
+    const s = setup({ claude });
+    seedApp(s);
+    fs.appendFileSync(path.join(s.repo, 'tests', 'app.test.js'), HUMAN);
+    if (declared) fs.writeFileSync(s.brief, '---\nallow_test_skips: tests/app.test.js\n---\n# Dirty\n\n## Objective\nDo it.\n');
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dirty-skip', '--sandbox', 'none', '--max-rounds', '1', '--allow-dirty');
+    assert.equal(res.status, code, `${label}\n${res.stdout}${res.stderr}`);
+    const [entry] = s.runs();
+    if (code === 0) {
+      assert.equal(s.count('codex'), 1, label);
+      assert.ok(entry.security_alerts.includes(skipAlert('tests/app.test.js')), label);
+      assert.ok(s.stdinOf('codex', 1).includes(`- ${skipAlert('tests/app.test.js')}`), label);
+      assert.equal('radar_blocked' in entry, false, label);
+    } else {
+      assert.equal(s.count('codex'), 0, label);
+      assert.equal(entry.verdict, 'NEEDS_HUMAN', label);
+      if (label === 'new skip elsewhere') assert.deepEqual(entry.radar_blocked, [skipAlert('tests/new.test.js')], label);
+      else assert.ok(entry.radar_blocked.includes(dirtyMsg), `${label}: ${entry.radar_blocked}`);
+    }
+  }
+});
+
+test('6B-1a e2e: --allow-dirty oversized (> 1 MB) human test WIP fails closed at preflight before Builder spend', () => {
+  const BIG = `// ${'x'.repeat(1024 * 1024 + 16)}\n`;
+  const s = setup({ claude: EDIT_SRC });
+  seedApp(s);
+  fs.writeFileSync(path.join(s.repo, 'tests', 'big.test.js'), BIG);
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'big']);
+  fs.appendFileSync(path.join(s.repo, 'tests', 'big.test.js'), "test.skip('human wip', () => {});\n");
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/big-wip', '--sandbox', 'none', '--max-rounds', '1', '--allow-dirty');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude') + s.count('codex'), 0, 'fails closed before Builder or Reviewer runs');
+  assert.match(res.stderr, /cannot fingerprint pre-existing dirty test\/config file tests\/big\.test\.js/);
 });
 
 test('1A.5: npm test stays untouched; test:sandbox --test-skip-pattern skips ONLY the live-srt test in a real node --test run', () => {
