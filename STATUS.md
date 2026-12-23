@@ -1,15 +1,15 @@
 # Project 000 — Current Status
 
-**Last Updated:** 2026-12-22
-**Phase:** `v2.5.0` CLI + Mission Studio `v2.7` Shipped on `main` (PRs #73–#83) · **Hardening FROZEN** · Active wave: `v2.5` (live queue in `TASKS.md`)
+**Last Updated:** 2026-12-24
+**Phase:** `v2.5.0` CLI + Mission Studio `v2.7` + Radar v2 Hard Gate (PR #84) Shipped on `main` · **Hardening FROZEN** · Live queue in `TASKS.md`
 
 ## 2-Sentence Coffee Brief
-Project 000 ships a `v2.5.0` zero-dependency 17-command CLI (CS Context Engine `map`, read-only Local MCP Bridge `mcp`, Quant-Grade Kaizen, Master-Teacher Project Whitepaper) alongside the calm Mission Studio `v2.7` cockpit. Active wave: `v2.5` intelligence, MCP & cockpit polish — see `TASKS.md` for the live ordered queue.
+Project 000 ships a `v2.5.0` zero-dependency 17-command CLI (CS Context Engine `map`, read-only Local MCP Bridge `mcp`, Quant-Grade Kaizen, Master-Teacher Project Whitepaper, Test-Skip Radar v2 hard gate) alongside the calm Mission Studio `v2.7` cockpit. All onboarded repos (`project-000`, `solquante-intelligence-lab`, `crew-inventory`) are up to date on `v2.5.0` — see `TASKS.md` for the live ordered queue.
 
 ## Scope Fence
-- **In scope now:** `v2.5` core wave (exact brick order owned exclusively by `TASKS.md`) & finishing `v2.5.0` repo upgrades on clean `main`.
-- **Next:** Launch craft sprint (`Live Engine` motion + `T06.8` 3D/Remotion video) & Google Stitch `v3.0` refresh.
-- **Not now:** Further CLI/Studio hardening passes (Hardening Freeze active), Swappable Seats / Local Open-Weight Models, Mission Studio Cloud/Pro.
+- **In scope now:** Radar v2 finish (`6B-1b` + `6B-2`) & Merged/Closed PR Push Guard (exact brick order owned exclusively by `TASKS.md`).
+- **Next:** `000 / GHOSTS` 5-bug feasibility proof → Mission Studio `v3.0` (ground-up A-to-Z Live Engine rebuild) → `v3.0` public launch (`npm`, Antigravity Marketplace plugin, remade A-to-Z Whitepaper, voiceover launch video).
+- **Not now:** Further CLI/Studio hardening passes (Hardening Freeze active), Swappable Seats / Local Open-Weight Models, paid certificate SaaS / Mission Studio Cloud before stranger pull.
 
 ## Ecosystem Map
 - **Project 000 (`project000` CLI)** *(Priority #1 Now)* — Open-core, zero-dependency 17-command Multi-AI OS (`init`/`check`/`doctor`/`plan-review`/`run`/`queue`/`logs`/`kaizen`/`sync`/`workbook`/`studio`/`ui-check`/`whats-new`/`upgrade`/`register`/`map`/`mcp`).
