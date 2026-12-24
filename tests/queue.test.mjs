@@ -1,13 +1,14 @@
 // Deterministic Gear 1 Overnight Queue tests: mock claude/codex/gh/srt binaries in os.tmpdir(), zero network, zero LLM calls.
-import { test, after } from 'node:test';
+import { test, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { parseQueueBrief, NEEDS_HUMAN_VERDICTS, HARD_STOP_VERDICTS } from '../lib/queue.mjs';
+import { parseQueueBrief, runQueue, NEEDS_HUMAN_VERDICTS, HARD_STOP_VERDICTS } from '../lib/queue.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
 const settle = (ms = 300) => new Promise((r) => setTimeout(r, ms));
@@ -1274,4 +1275,379 @@ test('Brick 1A linked mission: a later REVISE on the mission branch overrides an
   assert.doesNotMatch(reviewerPrompt(s, 1), /Locked Acceptance Rubric|Step one rubric item/);
   assert.match(reviewerPrompt(s, 2), /1\. Step two rubric item\./, 'step 2 is unaffected');
   assert.deepEqual(s.runs().map((e) => 'rubric_items' in e), [false, true]);
+});
+
+// ── Brick 6B-1b-2: hidden tracked-file guard across the queue lifecycle (--assume-unchanged / --skip-worktree) ─────────
+const HIDDEN_FLAGS = [['--assume-unchanged', 'assume-unchanged'], ['--skip-worktree', 'skip-worktree']];
+const QUEUE_FLAGS_CHANGED = 'Hidden tracked-file flags changed during queue execution (--assume-unchanged/--skip-worktree added or removed)';
+const HIDDEN_ENV_MSG = 'Hidden tracked protected/secret path cannot be verified without reading (assume-unchanged): .env';
+const STASH_ARGS = ['--sandbox', 'none', '--pr', '--max-rounds', '1', '--on-fail', 'stash'];
+const FAIL_THEN_PASS = BODIES.codex(['VERDICT: FAIL\n1. BLOCKER-HIDDEN: nope', 'VERDICT: PASS']);
+
+// Commit extra tracked fixtures on main (and publish them, so the --pr base guard still passes).
+function seedFiles(s, files) {
+  for (const [rel, data] of Object.entries(files)) {
+    fs.writeFileSync(path.join(s.repo, rel), data, { mode: 0o600 });
+    s.g(['add', '-f', rel]);
+  }
+  s.g(['commit', '-q', '-m', 'seed fixtures']);
+  if (s.remoteDir) s.g(['push', '-q', 'origin', 'main']);
+}
+
+// Pure-Node cross-platform `git` interceptor (works identically on macOS, Linux, and Windows — zero `sh` / PATH shims):
+// runs `runQueue([s.repo, ...args])` in-process while wrapping `child_process.spawnSync` via `syncBuiltinESMExports()`.
+// Logs every Switchboard `git` call and, on the `nth` call matching token prefix `on`, either forces exit 1 (`fail: true`)
+// or invokes `inject(origGit, s)` right after the real `git` call succeeds (using the unwrapped `spawnSync`).
+function runWithGitShim(s, args, { on, nth = 1, inject = null, fail = false }) {
+  const savedEnv = { ...process.env };
+  const swapEnv = (next) => {
+    for (const k of Object.keys(process.env)) if (!(k in next)) delete process.env[k];
+    Object.assign(process.env, next);
+  };
+  const origSpawnSync = childProcess.spawnSync;
+  const origGit = (gitArgs, cwd = s.repo) => {
+    const r = origSpawnSync('git', gitArgs, { cwd, encoding: 'utf8', env: s.env });
+    assert.equal(r.status, 0, `shim git ${gitArgs.join(' ')}: ${r.stderr || r.error?.message}`);
+    return r.stdout.trim();
+  };
+  const tokenPrefix = (prefix) => ['-c', 'core.fsmonitor=false', ...prefix.split(' ')];
+  const matches = (argv, prefix) => {
+    const want = tokenPrefix(prefix);
+    return Array.isArray(argv) && want.every((tok, idx) => argv[idx] === tok);
+  };
+  const logged = [];
+  let hits = 0;
+  let injected = false;
+  childProcess.spawnSync = function wrappedSpawnSync(cmd, spawnArgs, opts) {
+    if (cmd === 'git' && Array.isArray(spawnArgs)) {
+      logged.push([...spawnArgs]);
+      const hit = matches(spawnArgs, on) && ++hits === nth;
+      if (hit && fail) {
+        return { pid: 0, output: [null, '', 'shim: forced failure\n'], stdout: '', stderr: 'shim: forced failure\n', status: 1, signal: null };
+      }
+      const r = origSpawnSync.call(this, cmd, spawnArgs, opts);
+      if (hit && !r.error && r.status === 0 && inject) {
+        inject(origGit, s);
+        injected = true;
+      }
+      return r;
+    }
+    return origSpawnSync.call(this, cmd, spawnArgs, opts);
+  };
+  syncBuiltinESMExports();
+  const outs = ['log', 'error'].map((name) => mock.method(console, name, () => {}));
+  try {
+    swapEnv({ ...s.env, PROJECT000_NO_SLEEP_GUARD: '1' });
+    const status = runQueue([s.repo, ...args]);
+    const [stdout, stderr] = outs.map((m) => m.mock.calls.map((c) => c.arguments.join(' ')).join('\n'));
+    return {
+      status,
+      stdout,
+      stderr,
+      calls: (prefix) => logged.filter((argv) => matches(argv, prefix)).length,
+      injected: () => injected,
+    };
+  } finally {
+    childProcess.spawnSync = origSpawnSync;
+    syncBuiltinESMExports();
+    mock.restoreAll();
+    swapEnv(savedEnv);
+  }
+}
+// Two drift kinds: a pure flag flip (zero byte edits), or a byte edit behind a flag that was clean at preflight.
+const FLAG_FLIP = (origGit) => origGit(['update-index', '--skip-worktree', 'README.md']);
+const HIDDEN_EDIT = (_origGit, s) => fs.appendFileSync(path.join(s.repo, 'README.md'), 'hidden drift\n');
+const EDIT_MSG = 'Hidden tracked file content modified (assume-unchanged): README.md';
+const DRIFTS = [[FLAG_FLIP, QUEUE_FLAGS_CHANGED], [HIDDEN_EDIT, EDIT_MSG]];
+const hideReadme = (s) => s.g(['update-index', '--assume-unchanged', 'README.md']);
+
+const headOf = (s) => s.g(['symbolic-ref', '--short', 'HEAD']);
+const digestOf = (s) => fs.readFileSync(s.digestFile, 'utf8');
+const rowOf = (s, file) => digestOf(s).split('\n').find((l) => l.startsWith(`| ${file} |`)) ?? '';
+
+// Brief #1 halted FAILED before any stash / checkout / archive; brief #2 never ran.
+function assertHaltedInPlace(s, res, label) {
+  assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+  assert.equal(s.g(['stash', 'list']), '', `${label}: nothing stashed`);
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], `${label}: a.md stays queued, no failed/`);
+  assert.equal(headOf(s), 'feat/queue-a', `${label}: never checked out main`);
+  assert.equal(s.count('claude'), 1, `${label}: brief #2 never runs`);
+  assert.equal(s.count('gh'), 0, label);
+  assert.doesNotMatch(digestOf(s), /\(parked\)/, label);
+  assert.match(rowOf(s, 'b.md'), /\| SKIPPED \| - \| SKIPPED: queue halted at a\.md \(NEEDS_HUMAN\) \|$/, label);
+}
+
+// runQueue() inside this process under an fs spy, with process.env temporarily swapped for the fixture env.
+function spyQueue(s, args) {
+  const saved = { ...process.env };
+  const swapEnv = (next) => {
+    for (const k of Object.keys(process.env)) if (!(k in next)) delete process.env[k];
+    Object.assign(process.env, next);
+  };
+  const spies = ['openSync', 'lstatSync', 'readlinkSync'].map((name) => mock.method(fs, name));
+  const outs = ['log', 'error'].map((name) => mock.method(console, name, () => {}));
+  try {
+    swapEnv({ ...s.env, PROJECT000_NO_SLEEP_GUARD: '1' });
+    const status = runQueue([s.repo, ...args]);
+    const [stdout, stderr] = outs.map((m) => m.mock.calls.map((c) => c.arguments.join(' ')).join('\n'));
+    const [opened, lstated, readlinked] = spies.map((m) => m.mock.calls.map((c) => String(c.arguments[0])));
+    return { status, stdout, stderr, opened, lstated, readlinked };
+  } finally {
+    mock.restoreAll();
+    swapEnv(saved);
+  }
+}
+function assertEnvUntouched(res) {
+  for (const kind of ['opened', 'lstated', 'readlinked']) {
+    assert.deepEqual(res[kind].filter((p) => path.basename(p) === '.env'), [], `zero ${kind} calls on .env`);
+  }
+  assert.ok(res.lstated.length > 0, 'the fs spy is live');
+}
+
+test('6B-1b-2 preflight: hidden edits and unverifiable scans block the queue (normal + --dry-run) before any branch, agent, or sleep guard', async () => {
+  const s = setup();
+  const stub = makeSleepGuardStub(tmpDirs);
+  armSleepGuardStub(s.env, stub);
+  s.writeBriefs({ 'a.md': brief('A') });
+  const readme = path.join(s.repo, 'README.md');
+  const original = fs.readFileSync(readme);
+  const expectBlocked = (msg) => {
+    for (const extra of [[], ['--dry-run']]) {
+      const res = s.cli('queue', s.repo, '--sandbox', 'none', ...extra);
+      assert.equal(res.status, 1, res.stdout + res.stderr);
+      assert.ok(res.stderr.includes(`ERROR  hidden tracked-file guard blocked (1): ${msg}. Clear --assume-unchanged/--skip-worktree`), res.stderr);
+      assert.doesNotMatch(res.stdout, /DRY-RUN|QUEUE/);
+    }
+  };
+  for (const [flag, label] of HIDDEN_FLAGS) {
+    s.g(['update-index', flag, 'README.md']);
+    fs.appendFileSync(readme, 'hidden human edit\n');
+    expectBlocked(`Hidden tracked file content modified (${label}): README.md`);
+    fs.writeFileSync(readme, original);
+    s.g(['update-index', flag.replace('--', '--no-'), 'README.md']);
+  }
+  s.g(['config', 'core.sparseCheckout', 'true']);
+  expectBlocked('Hidden tracked-file scan incomplete: core.sparseCheckout=true (sparse checkout can clear skip-worktree flags in memory)');
+  assert.equal(s.count('claude') + s.count('codex') + s.count('gh'), 0);
+  assert.equal(s.g(['branch', '--format=%(refname:short)']), 'main', 'zero branches created');
+  assert.deepEqual(fs.readdirSync(s.queueDir), ['a.md']);
+  assert.equal(fs.existsSync(s.digestFile), false);
+  await settle();
+  assert.deepEqual(stub.launches(), [], 'the sleep guard never starts');
+});
+
+test('6B-1b-2 preflight: a hidden tracked .env blocks with zero open/lstat/readlink calls on it', () => {
+  const s = setup();
+  seedFiles(s, { '.env': 'DUMMY_TEST_ONLY=1\n' });
+  s.g(['update-index', '--assume-unchanged', '.env']);
+  s.writeBriefs({ 'a.md': brief('A') });
+  for (const extra of [[], ['--dry-run']]) {
+    const res = spyQueue(s, ['--sandbox', 'none', ...extra]);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.ok(res.stderr.includes(`hidden tracked-file guard blocked (1): ${HIDDEN_ENV_MSG}.`), res.stderr);
+    assertEnvUntouched(res);
+  }
+  assert.equal(s.count('claude'), 0);
+});
+
+test('6B-1b-2 happy path: clean pre-existing hidden flags survive --on-fail stash parking and a 2-step linked mission + --pr', () => {
+  const hide = (s) => {
+    seedFiles(s, { 'notes.txt': 'notes\n', 'tracked.txt': 'v1\n' });
+    hideReadme(s);
+    s.g(['update-index', '--skip-worktree', 'notes.txt']);
+  };
+  const flags = (s) => s.g(['ls-files', '-v', 'README.md', 'notes.txt']);
+  const p = setup({
+    remote: true, codex: FAIL_THEN_PASS,
+    claude: `${BODIES.claudeNewFile}\nif (n === 1) fs.appendFileSync('tracked.txt', 'visible WIP\\n');`,
+  });
+  hide(p);
+  p.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const r1 = p.cli('queue', p.repo, ...STASH_ARGS);
+  assert.equal(r1.status, 1, r1.stdout + r1.stderr);
+  assert.match(rowOf(p, 'a.md'), /NEEDS_HUMAN \(parked\)/);
+  assert.match(rowOf(p, 'b.md'), /\| PASS \| 1\/1 \| https:/);
+  assert.equal(p.count('gh'), 1);
+  assert.deepEqual(fs.readdirSync(path.join(p.queueDir, 'failed')), ['a.md']);
+  assert.deepEqual(fs.readdirSync(path.join(p.queueDir, 'done')), ['b.md']);
+  assert.equal(flags(p), 'h README.md\nS notes.txt', 'flags intact');
+
+  const m = setup({ remote: true });
+  hide(m);
+  m.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });
+  const r2 = m.cli('queue', m.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-clean', '--pr');
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+  assert.equal(m.count('claude'), 2);
+  assert.equal(m.count('gh'), 1);
+  assert.equal(flags(m), 'h README.md\nS notes.txt', 'flags intact');
+});
+
+test('6B-1b-2 --on-fail stash: a visible untracked .env keeps SECRET_GUARD_BLOCKED precedence, alone or alongside a hidden edit', () => {
+  const hiddenEdit = `\nfs.appendFileSync('README.md', 'hidden\\n'); spawnSync('git', ['update-index', '--assume-unchanged', 'README.md']);`;
+  for (const extra of ['', hiddenEdit]) {
+    const s = setup({ remote: true, codex: FAIL_THEN_PASS, claude: `fs.writeFileSync('.env', 'DUMMY_TEST_ONLY=1\\n');${extra}` });
+    seedFiles(s, { '.gitignore': `${fs.readFileSync(path.join(s.repo, '.gitignore'), 'utf8')}\n!.env\n` });
+    s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+    const res = s.cli('queue', s.repo, ...STASH_ARGS);
+    assertHaltedInPlace(s, res, extra ? 'with hidden edit' : 'alone');
+    assert.match(rowOf(s, 'a.md'), /SECRET_GUARD_BLOCKED: WIP contains \.env\/\.handoff paths \(\.env\) — refusing to stash/);
+    assert.equal(s.runs()[0].verdict, 'NEEDS_HUMAN');
+  }
+});
+
+test('6B-1b-2 --on-fail stash: hidden Builder edits and zero-byte flag flips halt FAILED before any stash, checkout, or archive', () => {
+  for (const [flag, edits] of [['--assume-unchanged', true], ['--skip-worktree', true], ['--skip-worktree', false]]) {
+    const label = `${flag} ${edits ? 'with edit' : 'flag only'}`;
+    const s = setup({
+      remote: true,
+      claude: `${edits ? "fs.appendFileSync('README.md', 'hidden\\n');" : ''} spawnSync('git', ['update-index', '${flag}', 'README.md']);`,
+    });
+    const readme = fs.readFileSync(path.join(s.repo, 'README.md'), 'utf8');
+    s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+    const res = s.cli('queue', s.repo, ...STASH_ARGS);
+    assertHaltedInPlace(s, res, label);
+    assert.match(rowOf(s, 'a.md'), /\| NEEDS_HUMAN \| 1\/1 \| hidden tracked-file guard blocked/, label);
+    assert.equal(s.g(['status', '--porcelain']), '', `${label}: invisible to git status`);
+    assert.equal(fs.readFileSync(path.join(s.repo, 'README.md'), 'utf8'), edits ? `${readme}hidden\n` : readme, `${label}: WIP untouched`);
+    assert.equal(s.g(['show', 'main:README.md']), readme.trim(), `${label}: main untouched`);
+  }
+});
+
+test('6B-1b-2 --on-fail stash: a Builder-hidden tracked .env blocks pre-stash with zero open/lstat/readlink calls on it', () => {
+  const s = setup({ remote: true, claude: `spawnSync('git', ['update-index', '--assume-unchanged', '.env']);` });
+  seedFiles(s, { '.env': 'DUMMY_TEST_ONLY=1\n' });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = spyQueue(s, STASH_ARGS);
+  assertHaltedInPlace(s, res, 'hidden .env');
+  assertEnvUntouched(res);
+});
+
+test('6B-1b-2 prepareBase pre-checkout: hidden drift left after brief #1 opened its PR halts brief #2 before checkout main', () => {
+  const s = setup({ remote: true, gh: `${BODIES.gh}\nfs.appendFileSync('README.md', 'late\\n'); spawnSync('git', ['update-index', '--assume-unchanged', 'README.md']);` });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.ok(res.stderr.includes(`ERROR  hidden tracked-file guard blocked before b.md (2): ${EDIT_MSG}; ${QUEUE_FLAGS_CHANGED}; aborting remaining items`), res.stderr);
+  assert.equal(headOf(s), 'feat/queue-a', 'the hidden edit never crossed a checkout');
+  assert.equal(s.count('claude'), 1);
+  assert.match(rowOf(s, 'b.md'), /\| ERROR \|/);
+});
+
+test('6B-1b-2 prepareBase post-checkout: drift right after checkout main halts before fetch / pull', () => {
+  const s = setup({ remote: true });
+  s.writeBriefs({ 'a.md': brief('A') });
+  const res = runWithGitShim(s, ['--sandbox', 'none'], { on: 'checkout main', inject: FLAG_FLIP });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.ok(res.injected());
+  assert.ok(res.stderr.includes(`ERROR  hidden tracked-file guard blocked after checkout main for a.md (1): ${QUEUE_FLAGS_CHANGED}; aborting remaining items`), res.stderr);
+  assert.equal(res.calls('fetch') + res.calls('pull'), 0, 'drift never crosses fetch / pull');
+  assert.equal(s.count('claude'), 0);
+  assert.match(rowOf(s, 'a.md'), /\| ERROR \|/);
+});
+
+test('6B-1b-2 prepareBase post-sync: a pull that rewrites a cleanly hidden file halts before the Builder', () => {
+  const s = setup({ remote: true });
+  const other = path.join(s.base, 'other');
+  s.g(['clone', '-q', s.remoteDir, other], s.base);
+  fs.appendFileSync(path.join(other, 'README.md'), 'upstream change\n');
+  s.g(['commit', '-qam', 'upstream'], other);
+  s.g(['push', '-q', 'origin', 'main'], other);
+  hideReadme(s);
+  s.writeBriefs({ 'a.md': brief('A') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /^ERROR {2}hidden tracked-file guard blocked after preparing main for a\.md \(\d+\): .*; aborting remaining items$/m);
+  assert.equal(s.g(['rev-parse', 'main']), s.g(['rev-parse', 'origin/main']), 'the pull itself succeeded');
+  assert.equal(s.count('claude'), 0);
+});
+
+test('6B-1b-2 --on-fail stash post-stash: drift right after git stash push halts before checkout main and before archiving', () => {
+  for (const [inject, msg] of DRIFTS) {
+    const s = setup({ remote: true, codex: FAIL_THEN_PASS });
+    if (inject === HIDDEN_EDIT) hideReadme(s);
+    s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+    const res = runWithGitShim(s, STASH_ARGS, { on: 'stash push', inject });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.ok(res.injected());
+    // Digest cells are clipped to 160 chars, so only the head of the drift message is visible there.
+    assert.ok(rowOf(s, 'a.md').includes(`hidden tracked-file guard blocked after stash (1): ${msg.slice(0, 30)}`), digestOf(s));
+    assert.match(s.g(['stash', 'list']), /^stash@\{0\}: On feat\/queue-a/, 'the visible WIP is safely parked');
+    assert.equal(res.calls('checkout main'), 1, 'only the initial prepareBase checkout');
+    assert.equal(headOf(s), 'feat/queue-a');
+    assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md']);
+    assert.match(rowOf(s, 'b.md'), /\| SKIPPED \|/);
+    assert.equal(s.count('claude'), 1);
+    assert.equal(s.count('gh'), 0);
+  }
+});
+
+test('6B-1b-2 --on-fail stash post-checkout: drift after (or failure of) checkout main halts before archiving a.md or running b.md', () => {
+  const cases = [
+    ...DRIFTS.map(([inject, msg]) => [{ inject }, `hidden tracked-file guard blocked after checkout main (1): ${msg.slice(0, 30)}`, 'main']),
+    [{ fail: true }, 'git checkout main failed: shim: forced failure', 'feat/queue-a'],
+  ];
+  for (const [rule, msg, head] of cases) {
+    const s = setup({ remote: true, codex: FAIL_THEN_PASS });
+    if (rule.inject === HIDDEN_EDIT) hideReadme(s);
+    s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+    const res = runWithGitShim(s, STASH_ARGS, { on: 'checkout main', nth: 2, ...rule });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.equal(res.injected(), !rule.fail);
+    assert.ok(rowOf(s, 'a.md').includes(msg), digestOf(s));
+    assert.doesNotMatch(digestOf(s), /\(parked\)/);
+    assert.equal(headOf(s), head);
+    assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], 'a.md stays in the queue dir');
+    assert.match(rowOf(s, 'b.md'), /\| SKIPPED \|/);
+    assert.equal(s.count('claude'), 1);
+    assert.equal(s.count('gh'), 0);
+  }
+});
+
+test('6B-1b-2 linked mission step 1: drift right after cutting the mission branch halts with zero Builder calls', () => {
+  const s = setup();
+  s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });
+  const res = runWithGitShim(s, ['--sandbox', 'none', '--mission-branch', 'feat/mission-cut'], { on: 'checkout -b feat/mission-cut', inject: FLAG_FLIP });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.ok(res.injected());
+  assert.ok(res.stderr.includes(`ERROR  hidden tracked-file guard blocked after cutting feat/mission-cut (1): ${QUEUE_FLAGS_CHANGED}; halting remaining steps`), res.stderr);
+  assert.equal(s.count('claude'), 0);
+  assert.match(rowOf(s, '01-a.md'), /\| ERROR \|/);
+  assert.match(rowOf(s, '02-b.md'), /\| SKIPPED \|/);
+});
+
+test('6B-1b-2 linked mission step 2: drift after the step 1 commit → step 2 ERROR (no Builder), step 3 SKIPPED, no PR', () => {
+  for (const [inject, msg] of DRIFTS) {
+    const s = setup({ remote: true });
+    if (inject === HIDDEN_EDIT) hideReadme(s);
+    s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B'), '03-c.md': brief('C') });
+    const res = runWithGitShim(s, ['--sandbox', 'none', '--mission-branch', 'feat/mission-drift', '--pr'], { on: 'commit -m', inject });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.ok(res.injected());
+    assert.ok(res.stderr.includes(`ERROR  hidden tracked-file guard blocked before mission step 02-b.md (1): ${msg}; halting remaining steps`), res.stderr);
+    assert.match(rowOf(s, '01-a.md'), /\| PASS \|/);
+    assert.match(rowOf(s, '02-b.md'), /\| ERROR \| - \| hidden tracked-file guard blocked/);
+    assert.match(rowOf(s, '03-c.md'), /\| SKIPPED \| - \| SKIPPED: queue halted at 02-b\.md \(ERROR\) \|/);
+    assert.equal(s.count('claude'), 1, 'zero step 2 Builder calls');
+    assert.equal(s.count('gh'), 0);
+    assert.equal(res.calls('push'), 0);
+  }
+});
+
+test('6B-1b-2 openMissionPr: drift after the final step commit refuses the push and the combined PR (PR_ERROR)', () => {
+  for (const [inject, msg] of DRIFTS) {
+    const s = setup({ remote: true });
+    if (inject === HIDDEN_EDIT) hideReadme(s);
+    s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });
+    const res = runWithGitShim(s, ['--sandbox', 'none', '--mission-branch', 'feat/mission-push', '--pr'], { on: 'commit -m', nth: 2, inject });
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.ok(res.injected());
+    assert.ok(digestOf(s).includes(`- **Combined PR:** FAILED — hidden tracked-file guard blocked before pushing feat/mission-push (1): ${msg}`), digestOf(s));
+    assert.equal(s.count('claude'), 2, 'both steps passed first');
+    assert.equal(res.calls('push'), 0, 'zero push');
+    assert.equal(s.count('gh'), 0, 'zero gh pr create');
+    assert.notEqual(s.gitRaw(['rev-parse', '--verify', '--quiet', 'refs/heads/feat/mission-push'], s.remoteDir).status, 0);
+    const live = readLive(s);
+    assert.equal(live.verdict, 'PR_ERROR');
+    assert.equal(live.pr_url, null);
+  }
 });
