@@ -1,5 +1,5 @@
 // Deterministic Switchboard tests: mock claude/codex/gh/srt binaries in os.tmpdir(), zero network, zero real LLM calls.
-import { test, after } from 'node:test';
+import { test, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +20,7 @@ import {
   archiveClosedBriefWithOps, syncRunLog, queueStashBranches, receiptMatchesBrief,
   hardenedGhEnv, startSleepGuard, withSleepGuard,
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
+  inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -5374,4 +5375,701 @@ test('Brick 1A extraBranches fail-closed: the latest entry across allowed branch
     planLogLine('—', H1, 'APPROVE', ['literal only']),
   ], { md: planReviewMd('—', ['literal only'], { hash: H1 }) });
   assert.deepEqual(loadMatchingAcceptanceRubric(mixedDash, mission, H1, { extraBranches: [null] }), ['branchless only']);
+});
+
+// ── Brick 6B-1b-1: hidden tracked-file verifier (--assume-unchanged / --skip-worktree) ─────────────────────────────────
+const HIDDEN_FLAGS_CHANGED = 'Hidden tracked-file flags changed during run (--assume-unchanged/--skip-worktree added or removed)';
+const HIDDEN_FLAG_CASES = [['--assume-unchanged', 'h', 'assume-unchanged'], ['--skip-worktree', 'S', 'skip-worktree']];
+
+function hiddenRepo() {
+  const repo = tmp();
+  const env = {
+    ...process.env, GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  const g = (...args) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  g('init', '-q', '-b', 'main');
+  g('config', 'commit.gpgsign', 'false');
+  g('config', 'core.filemode', 'true');
+  const write = (rel, data, mode) => {
+    const f = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, data);
+    if (mode !== undefined) fs.chmodSync(f, mode);
+  };
+  const commit = (msg = 'seed') => {
+    g('add', '-A');
+    g('commit', '-q', '-m', msg);
+  };
+  // Index-only add: bytes go straight to the object DB, so git never reads a working-tree copy of the fixture.
+  const addBlob = (rel, data) => {
+    const r = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: data, encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    g('update-index', '--add', '--cacheinfo', `100644,${r.stdout.trim()},${rel}`);
+  };
+  const scan = () => inspectHiddenTrackedFiles(repo);
+  const entry = (rel) => scan().flagged.find((e) => e.rel === rel);
+  return { repo, g, write, commit, addBlob, scan, entry };
+}
+
+// Records every path passed to fs.openSync / fs.lstatSync while fn runs (mocks restored in finally).
+function spyFs(fn) {
+  const opens = mock.method(fs, 'openSync');
+  const lstats = mock.method(fs, 'lstatSync');
+  try {
+    const result = fn();
+    return {
+      result,
+      opened: opens.mock.calls.map((c) => String(c.arguments[0])),
+      lstated: lstats.mock.calls.map((c) => String(c.arguments[0])),
+    };
+  } finally {
+    mock.restoreAll();
+  }
+}
+const touches = (paths, rel) => paths.some((p) => p.split(path.sep).join('/').endsWith(`/${rel}`));
+
+// Fresh repo: a.txt (100644, LF), bin/run.sh (100755), link → a.txt (120000), all committed then hidden with `flag`.
+function hiddenScenario(flag) {
+  const h = hiddenRepo();
+  h.write('a.txt', 'x\ny\n');
+  h.write('bin/run.sh', '#!/bin/sh\necho hi\n', 0o755);
+  fs.symlinkSync('a.txt', path.join(h.repo, 'link'));
+  h.commit();
+  h.g('update-index', flag, 'a.txt', 'bin/run.sh', 'link');
+  return h;
+}
+
+test('6B-1b-1 inspectHiddenTrackedFiles: fast path on a clean unflagged repo; flag signature is order-independent and tag-sensitive', () => {
+  const h = hiddenRepo();
+  h.write('a.txt', 'a\n');
+  h.commit();
+  assert.deepEqual(h.scan(), { flagged: [], hiddenModified: [], unverifiable: [] });
+  assert.equal(MAX_HIDDEN_FILE_BYTES, 16 * 1024 * 1024);
+  const x = { rel: 'b', tag: 'h' };
+  const y = { rel: 'a', tag: 'S' };
+  assert.equal(hiddenFlagSetSignature([x, y]), hiddenFlagSetSignature([y, x]));
+  assert.equal(hiddenFlagSetSignature([x, y]), 'a\0S\nb\0h');
+  assert.notEqual(hiddenFlagSetSignature([{ rel: 'a', tag: 'h' }]), hiddenFlagSetSignature([{ rel: 'a', tag: 's' }]));
+  assert.notEqual(hiddenFlagSetSignature([]), hiddenFlagSetSignature([{ rel: 'a', tag: 'h' }]));
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: core.sparseCheckout / index.sparse = true (or invalid) fail closed before trusting ls-files', () => {
+  for (const key of ['core.sparseCheckout', 'index.sparse']) {
+    const h = hiddenRepo();
+    h.write('a.txt', 'a\n');
+    h.commit();
+    h.g('update-index', '--skip-worktree', 'a.txt');
+    h.g('config', key, 'true');
+    assert.deepEqual(h.scan(), {
+      flagged: [], hiddenModified: [],
+      unverifiable: [`Hidden tracked-file scan incomplete: ${key}=true (sparse checkout can clear skip-worktree flags in memory)`],
+    });
+    h.g('config', key, 'not-a-bool');
+    const bad = h.scan();
+    assert.deepEqual(bad.flagged, []);
+    assert.equal(bad.unverifiable.length, 1);
+    assert.ok(bad.unverifiable[0].startsWith(`Hidden tracked-file scan incomplete: git config ${key} failed`), bad.unverifiable[0]);
+    h.g('config', key, 'false');
+    const ok = h.scan();
+    assert.deepEqual(ok.unverifiable, []);
+    assert.deepEqual(ok.flagged.map((e) => [e.rel, e.status]), [['a.txt', 'clean']]);
+  }
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: untouched hidden regular, executable, and symlink entries are clean under both flags (and both at once)', () => {
+  for (const [flag, tag, label] of [...HIDDEN_FLAG_CASES, [null, 's', 'assume-unchanged+skip-worktree']]) {
+    const h = hiddenScenario(flag ?? '--assume-unchanged');
+    if (!flag) h.g('update-index', '--skip-worktree', 'a.txt', 'bin/run.sh', 'link');
+    const r = h.scan();
+    assert.deepEqual(r.hiddenModified, [], label);
+    assert.deepEqual(r.unverifiable, [], label);
+    const rows = r.flagged.map((e) => [e.rel, e.tag, e.flag, e.mode, e.stage, e.status]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    assert.deepEqual(rows, [
+      ['a.txt', tag, label, '100644', '0', 'clean'],
+      ['bin/run.sh', tag, label, '100755', '0', 'clean'],
+      ['link', tag, label, '120000', '0', 'clean'],
+    ]);
+    for (const e of r.flagged) assert.equal(e.oid, h.g('rev-parse', `:${e.rel}`), `index OID of ${e.rel}`);
+    assert.equal(h.entry('a.txt').wtFp, `file:0:${h.g('rev-parse', ':a.txt')}`);
+    assert.equal(h.entry('bin/run.sh').wtFp, `file:1:${h.g('rev-parse', ':bin/run.sh')}`);
+    assert.equal(h.entry('link').wtFp, `symlink:${h.g('rev-parse', ':link')}`);
+  }
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: byte edits (LF→CRLF), deletions, typechanges, retargets, and exec-bit flips are caught under both flags', () => {
+  for (const [flag, , label] of HIDDEN_FLAG_CASES) {
+    // Strict byte-exact: LF → CRLF is a modification (no line-ending heuristics).
+    let h = hiddenScenario(flag);
+    h.write('a.txt', 'x\r\ny\r\n');
+    let r = h.scan();
+    assert.deepEqual(r.hiddenModified, [`Hidden tracked file content modified (${label}): a.txt`]);
+    assert.deepEqual(r.unverifiable, []);
+    assert.equal(h.entry('a.txt').status, 'modified');
+
+    // Deleted (file, then a whole parent directory).
+    h = hiddenScenario(flag);
+    fs.rmSync(path.join(h.repo, 'a.txt'));
+    r = h.scan();
+    assert.deepEqual(r.hiddenModified, [`Hidden tracked file missing on disk (${label}): a.txt`]);
+    assert.equal(h.entry('a.txt').wtFp, 'missing');
+    fs.rmSync(path.join(h.repo, 'bin'), { recursive: true });
+    assert.ok(h.scan().hiddenModified.includes(`Hidden tracked file missing on disk (${label}): bin/run.sh`), 'missing parent dir → missing file');
+
+    // Regular file replaced by a symlink: the fingerprint follows the replacement symlink's target.
+    h = hiddenScenario(flag);
+    const aFull = path.join(h.repo, 'a.txt');
+    fs.rmSync(aFull);
+    fs.symlinkSync('target-one', aFull);
+    r = h.scan();
+    assert.deepEqual(r.hiddenModified, [`Hidden tracked file replaced with symlink (${label}): a.txt`]);
+    const fpOne = h.entry('a.txt').wtFp;
+    assert.match(fpOne, /^replaced-by-symlink:[0-9a-f]{40}$/);
+    const hashOne = gitStatusAndDiffHash(h.repo);
+    fs.rmSync(aFull);
+    fs.symlinkSync('target-two', aFull);
+    assert.notEqual(h.entry('a.txt').wtFp, fpOne, 'retargeting the replacement symlink changes the fingerprint');
+    assert.notEqual(gitStatusAndDiffHash(h.repo), hashOne);
+
+    // Tracked symlink replaced by a regular file: the fingerprint follows the replacement file's bytes.
+    h = hiddenScenario(flag);
+    const linkFull = path.join(h.repo, 'link');
+    fs.rmSync(linkFull);
+    fs.writeFileSync(linkFull, 'one\n');
+    r = h.scan();
+    assert.deepEqual(r.hiddenModified, [`Hidden tracked symlink type changed (${label}): link`]);
+    const fileFp = h.entry('link').wtFp;
+    assert.match(fileFp, /^not-symlink:file:[0-7]+:[0-9a-f]{40}$/);
+    const fileHash = gitStatusAndDiffHash(h.repo);
+    fs.writeFileSync(linkFull, 'two\n');
+    assert.notEqual(h.entry('link').wtFp, fileFp, 'editing the replacement file changes the fingerprint');
+    assert.notEqual(gitStatusAndDiffHash(h.repo), fileHash);
+
+    // Tracked symlink retargeted.
+    h = hiddenScenario(flag);
+    fs.rmSync(path.join(h.repo, 'link'));
+    fs.symlinkSync('bin/run.sh', path.join(h.repo, 'link'));
+    assert.deepEqual(h.scan().hiddenModified, [`Hidden tracked symlink modified (${label}): link`]);
+
+    // Replaced by a directory: unhashable typechange → the tamper snapshot fails closed.
+    h = hiddenScenario(flag);
+    fs.rmSync(path.join(h.repo, 'a.txt'));
+    fs.mkdirSync(path.join(h.repo, 'a.txt'));
+    r = h.scan();
+    assert.deepEqual(r.hiddenModified, [`Hidden tracked file type changed (${label}): a.txt`]);
+    assert.equal(h.entry('a.txt').wtFp, 'typechange-unhashable');
+    assert.throws(() => gitStatusAndDiffHash(h.repo), /unhashable/);
+
+    // Exec-bit flips both ways with core.filemode=true; quiet with core.filemode=false.
+    h = hiddenScenario(flag);
+    fs.chmodSync(path.join(h.repo, 'a.txt'), 0o755);
+    fs.chmodSync(path.join(h.repo, 'bin', 'run.sh'), 0o644);
+    assert.deepEqual(h.scan().hiddenModified.sort(), [
+      `Hidden tracked file mode changed (${label}): a.txt`,
+      `Hidden tracked file mode changed (${label}): bin/run.sh`,
+    ]);
+    h.g('config', 'core.filemode', 'false');
+    r = h.scan();
+    assert.deepEqual(r.hiddenModified, []);
+    assert.ok(r.flagged.every((e) => e.status === 'clean'));
+  }
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: never runs a Git clean filter (malicious filter=pwn stays dormant)', () => {
+  const h = hiddenRepo();
+  h.write('a.txt', 'orig\n');
+  h.commit();
+  const sentinel = path.join(tmp(), 'filter-ran');
+  h.write('.gitattributes', 'a.txt filter=pwn\n');
+  h.g('config', 'filter.pwn.clean', `touch '${sentinel}'; cat`);
+  h.g('config', 'filter.pwn.smudge', `touch '${sentinel}'; cat`);
+  // Arm check: a filter-honoring Git hash really does execute the trap.
+  h.g('hash-object', 'a.txt');
+  assert.ok(fs.existsSync(sentinel), 'the filter trap must be live for this proof to mean anything');
+  h.g('update-index', '--assume-unchanged', 'a.txt');
+  fs.rmSync(sentinel, { force: true });
+  assert.deepEqual(h.scan().hiddenModified, []);
+  assert.equal(h.entry('a.txt').status, 'clean');
+  h.write('a.txt', 'tampered\n');
+  assert.deepEqual(h.scan().hiddenModified, ['Hidden tracked file content modified (assume-unchanged): a.txt']);
+  assert.equal(fs.existsSync(sentinel), false, 'clean/smudge filter must never execute');
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: zero fs access to hidden protected paths; hard links and symlinked parents are never opened', () => {
+  const PROTECTED = ['.env', 'cfg/.ENV', '.ssh/id_rsa', 'wallet.dat', 'certs/dev.pem', 'credentials-prod.json', 'tests/id_rsa', 'deploy/.docker/config.json'];
+  const h = hiddenRepo();
+  h.write('ok.txt', 'ok\n');
+  h.commit();
+  for (const rel of PROTECTED) h.addBlob(rel, `fixture ${rel}\n`);
+  h.g('commit', '-q', '-m', 'protected fixtures');
+  h.g('update-index', '--assume-unchanged', ...PROTECTED);
+  for (const rel of PROTECTED) h.write(rel, `fixture ${rel}\n`, 0o600); // readable: only the verifier's discipline keeps it closed
+  const { result, opened, lstated } = spyFs(() => inspectHiddenTrackedFiles(h.repo));
+  assert.deepEqual(result.hiddenModified, []);
+  assert.deepEqual(result.unverifiable.sort(), PROTECTED.map((rel) => `Hidden tracked protected/secret path cannot be verified without reading (assume-unchanged): ${rel}`).sort());
+  for (const e of result.flagged) {
+    assert.equal(e.status, 'unverifiable');
+    assert.equal(e.wtFp, 'secret-unverifiable');
+  }
+  for (const rel of [...PROTECTED, '.ssh', 'certs', 'cfg']) {
+    assert.equal(touches(opened, rel), false, `openSync touched ${rel}`);
+    assert.equal(touches(lstated, rel), false, `lstatSync touched ${rel}`);
+  }
+  assert.throws(() => gitStatusAndDiffHash(h.repo), /hidden tracked-file state unverifiable/);
+
+  // Hard-linked hidden file: rejected from lstat metadata alone, never opened.
+  const hl = hiddenRepo();
+  hl.write('data.txt', 'data\n', 0o600);
+  hl.commit();
+  hl.g('update-index', '--assume-unchanged', 'data.txt');
+  fs.linkSync(path.join(hl.repo, 'data.txt'), path.join(tmp(), 'alias'));
+  const hlSpy = spyFs(() => inspectHiddenTrackedFiles(hl.repo));
+  assert.deepEqual(hlSpy.result.unverifiable, ['Hidden tracked file cannot be verified (assume-unchanged, hard-linked file): data.txt']);
+  assert.equal(touches(hlSpy.opened, 'data.txt'), false, 'hard-linked hidden file must never be opened');
+
+  // Symlinked parent directory: rejected during the ancestor walk, nothing opened.
+  const sa = hiddenRepo();
+  sa.write('sub/f.txt', 'f\n', 0o600);
+  sa.commit();
+  sa.g('update-index', '--skip-worktree', 'sub/f.txt');
+  fs.renameSync(path.join(sa.repo, 'sub'), path.join(sa.repo, 'sub-real'));
+  fs.symlinkSync('sub-real', path.join(sa.repo, 'sub'));
+  const saSpy = spyFs(() => inspectHiddenTrackedFiles(sa.repo));
+  assert.deepEqual(saSpy.result.unverifiable, ['Hidden tracked file has a symlinked, non-directory, or unreadable parent (skip-worktree): sub/f.txt']);
+  assert.deepEqual(saSpy.opened, [], 'zero openSync calls behind a symlinked parent');
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: an oversized hidden file is rejected from lstat metadata and never opened', () => {
+  const h = hiddenRepo();
+  h.write('big.bin', 'small\n', 0o600);
+  h.commit();
+  h.g('update-index', '--assume-unchanged', 'big.bin');
+  fs.truncateSync(path.join(h.repo, 'big.bin'), MAX_HIDDEN_FILE_BYTES + 1); // sparse: cheap to create
+  const spy = spyFs(() => inspectHiddenTrackedFiles(h.repo));
+  assert.deepEqual(spy.result.hiddenModified, []);
+  assert.deepEqual(spy.result.unverifiable, [`Hidden tracked file cannot be verified (assume-unchanged, larger than ${MAX_HIDDEN_FILE_BYTES} bytes): big.bin`]);
+  assert.equal(spy.result.flagged[0].status, 'unverifiable');
+  assert.equal(touches(spy.opened, 'big.bin'), false, 'oversized hidden file must never be opened');
+  assert.throws(() => gitStatusAndDiffHash(h.repo), /hidden tracked-file state unverifiable/);
+});
+
+function findRealGit(pathEnv = process.env.PATH ?? '') {
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, process.platform === 'win32' ? 'git.exe' : 'git');
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile()) return candidate;
+    } catch { /* next */ }
+  }
+  throw new Error('real git binary not found on PATH');
+}
+
+test('6B-1b-1 inspectHiddenTrackedFiles: ls-files output missing its final NUL terminator fails closed', () => {
+  const h = hiddenRepo();
+  h.write('AGENTS.md', 'rules\n');
+  h.commit();
+  h.g('update-index', '--assume-unchanged', 'AGENTS.md');
+  assert.equal(h.entry('AGENTS.md').status, 'clean', 'well-formed listing verifies cleanly');
+  // Pure-Node PATH shim: forwards to the real git, stripping the trailing NUL from `ls-files` output.
+  const realGit = findRealGit();
+  const shimDir = tmp();
+  const shim = path.join(shimDir, 'git');
+  fs.writeFileSync(shim, `#!${NODE}
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const realGit = ${JSON.stringify(realGit)};
+if (args.includes('ls-files')) {
+  const r = spawnSync(realGit, args, { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
+  if (r.stderr && r.stderr.length) process.stderr.write(r.stderr);
+  let out = r.stdout || Buffer.alloc(0);
+  if (out.length && out[out.length - 1] === 0) out = out.subarray(0, out.length - 1);
+  process.stdout.write(out);
+  process.exit(r.status ?? 1);
+}
+const r = spawnSync(realGit, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${shimDir}${path.delimiter}${prevPath}`;
+  let r;
+  try {
+    r = inspectHiddenTrackedFiles(h.repo);
+  } finally {
+    process.env.PATH = prevPath;
+  }
+  assert.deepEqual(r.flagged, []);
+  assert.deepEqual(r.hiddenModified, []);
+  assert.deepEqual(r.unverifiable, ['Hidden tracked-file scan incomplete: git ls-files output not NUL-terminated (truncated or malformed index listing)']);
+  assert.equal(h.entry('AGENTS.md').status, 'clean', 'shim removed: real listing verifies again');
+});
+
+test('6B-1b-1 inspectHiddenTrackedFiles: file replacement during reading fails closed into unverifiable', () => {
+  const h = hiddenRepo();
+  h.write('a.txt', 'original\n');
+  h.commit();
+  h.g('update-index', '--assume-unchanged', 'a.txt');
+  const full = path.join(h.repo, 'a.txt');
+  const origRead = fs.readSync;
+  let swapped = false;
+  fs.readSync = function wrappedReadSync(...args) {
+    const n = origRead.apply(this, args);
+    if (!swapped && n > 0) {
+      swapped = true;
+      // Atomic replacement during read: unlinks original inode and writes a new file at the same path.
+      const replacement = `${full}.replacement`;
+      fs.writeFileSync(replacement, 'replaced during read\n');
+      fs.renameSync(replacement, full);
+    }
+    return n;
+  };
+  let r;
+  try {
+    r = inspectHiddenTrackedFiles(h.repo);
+  } finally {
+    fs.readSync = origRead;
+  }
+  assert.equal(swapped, true, 'replacement triggered during read');
+  assert.deepEqual(r.hiddenModified, []);
+  assert.equal(r.flagged[0].status, 'unverifiable');
+  assert.deepEqual(r.unverifiable, ['Hidden tracked file cannot be verified (assume-unchanged, file identity changed while reading): a.txt']);
+
+  // Mid-read permission / exec-bit change (100644 → 100744) on the same inode must also fail closed.
+  const m = hiddenRepo();
+  m.write('b.txt', 'mode test\n');
+  m.commit();
+  m.g('update-index', '--assume-unchanged', 'b.txt');
+  const bFull = path.join(m.repo, 'b.txt');
+  let chmodded = false;
+  fs.readSync = function wrappedReadSyncMode(...args) {
+    const n = origRead.apply(this, args);
+    if (!chmodded && n > 0) {
+      chmodded = true;
+      fs.chmodSync(bFull, 0o744);
+    }
+    return n;
+  };
+  let rm;
+  try {
+    rm = inspectHiddenTrackedFiles(m.repo);
+  } finally {
+    fs.readSync = origRead;
+  }
+  assert.equal(chmodded, true, 'chmod triggered during read');
+  assert.deepEqual(rm.hiddenModified, []);
+  assert.equal(rm.flagged[0].status, 'unverifiable');
+  assert.deepEqual(rm.unverifiable, ['Hidden tracked file cannot be verified (assume-unchanged, file identity changed while reading): b.txt']);
+});
+
+test('6B-1b-1 gitStatusAndDiffHash: hidden edits and flag toggles change the tamper hash; exact restores restore it', () => {
+  const h = hiddenRepo();
+  h.write('a.txt', 'a\n');
+  h.write('b.txt', 'b\n');
+  h.commit();
+  const h0 = gitStatusAndDiffHash(h.repo);
+  h.g('update-index', '--assume-unchanged', 'a.txt');
+  const h1 = gitStatusAndDiffHash(h.repo);
+  assert.notEqual(h1, h0, 'flag toggle alone changes the hash');
+  fs.appendFileSync(path.join(h.repo, 'a.txt'), 'hidden edit\n');
+  assert.notEqual(gitStatusAndDiffHash(h.repo), h1, 'hidden byte edit changes the hash');
+  fs.writeFileSync(path.join(h.repo, 'a.txt'), 'a\n');
+  assert.equal(gitStatusAndDiffHash(h.repo), h1, 'restoring the exact bytes restores the hash');
+  h.g('update-index', '--skip-worktree', 'b.txt');
+  assert.notEqual(gitStatusAndDiffHash(h.repo), h1);
+  h.g('update-index', '--no-skip-worktree', 'b.txt');
+  assert.equal(gitStatusAndDiffHash(h.repo), h1, 'clearing the flag again restores the hash');
+});
+
+test('6B-1b-1 preflight: pre-existing hidden edits refuse the run (even --allow-dirty and --dry-run); clean hidden files are allowed', () => {
+  for (const [flag, , label] of HIDDEN_FLAG_CASES) {
+    const s = setup();
+    s.g(['update-index', flag, 'README.md']);
+    const ok = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hidden-pre', '--sandbox', 'none', '--max-rounds', '1', '--dry-run');
+    assert.equal(ok.status, 0, `clean hidden file must not block: ${ok.stdout}${ok.stderr}`);
+    fs.appendFileSync(path.join(s.repo, 'README.md'), 'hidden human edit\n');
+    for (const extraArgs of [['--allow-dirty'], ['--dry-run'], ['--allow-dirty', '--dry-run']]) {
+      const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hidden-pre', '--sandbox', 'none', '--max-rounds', '1', ...extraArgs);
+      assert.equal(res.status, 1, res.stdout + res.stderr);
+      assert.ok(res.stderr.includes(`hidden tracked-file guard blocked (1): Hidden tracked file content modified (${label}): README.md. Clear --assume-unchanged/--skip-worktree`), res.stderr);
+    }
+    assert.equal(s.count('claude'), 0);
+    assert.equal(s.count('codex'), 0);
+    assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main', 'refused before any checkout');
+  }
+});
+
+// Test command that appends one byte per run to a marker file (then optionally runs extra CommonJS).
+function markerTestCmd(s, extraJs = '') {
+  const marker = path.join(s.base, 'test-cmd-ran');
+  const script = path.join(s.base, `tc-${crypto.randomUUID()}.cjs`);
+  fs.writeFileSync(script, `const fs = require('node:fs');\nconst { execFileSync } = require('node:child_process');\nfs.appendFileSync(${JSON.stringify(marker)}, 'x');\n${extraJs}\n`);
+  return { cmd: `'${NODE}' '${script}'`, runs: () => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').length : 0) };
+}
+function seedTracked(s, rel, data) {
+  const f = path.join(s.repo, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, data, { mode: 0o600 });
+  s.g(['add', rel]);
+  s.g(['commit', '-q', '-m', `seed ${rel}`]);
+}
+const protectedMsg = (rel, label = 'assume-unchanged') => `Hidden tracked protected/secret path cannot be verified without reading (${label}): ${rel}`;
+
+test('6B-1b-1 Step 1a.5: a Builder that hides a protected credential file is blocked before lock_tests, local checks, and Codex', () => {
+  const s = setup({
+    claude: `const { execFileSync } = require('node:child_process');
+fs.appendFileSync('src/app.js', '// fixed\\n');
+// Edit + make unreadable: if lock_tests (or any scan) read it before the hidden guard, it would report a
+// locked-test change or an EACCES failure instead of the hidden-guard block asserted below.
+fs.appendFileSync('tests/id_rsa', 'swapped key\\n');
+fs.chmodSync('tests/id_rsa', 0o000);
+execFileSync('git', ['update-index', '--assume-unchanged', 'tests/id_rsa']);`,
+  });
+  seedApp(s);
+  seedTracked(s, 'tests/id_rsa', 'not a real key\n');
+  const tc = markerTestCmd(s);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hidden-1a5', '--sandbox', 'none', '--max-rounds', '1', '--lock-tests', '--test-cmd', tc.cmd);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 0);
+  assert.equal(tc.runs(), 0, 'test command never ran');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
+  assert.deepEqual(entry.radar_blocked, [protectedMsg('tests/id_rsa'), HIDDEN_FLAGS_CHANGED]);
+  assert.equal(entry.issue, `hidden tracked-file guard blocked (2): ${protectedMsg('tests/id_rsa')} (+1 more); local verification and reviewer skipped`);
+  assert.equal(entry.check_passed, null);
+  assert.equal(entry.tests_passed, null);
+  assert.equal(entry.security_alerts, undefined);
+  assert.match(res.stdout, /^FAIL {4}hidden tracked-file guard blocked \(2\)/m);
+});
+
+test('6B-1b-1 Step 1c: hidden Builder edits are blocked before test_cmd and Codex; a Round-2 restore clears radar_blocked and passes', () => {
+  const HIDE_THEN_RESTORE = `const { execFileSync } = require('node:child_process');
+if (n === 1) {
+  execFileSync('git', ['update-index', '--assume-unchanged', 'src/app.js']);
+  fs.appendFileSync('src/app.js', '// hidden fix\\n');
+} else {
+  execFileSync('git', ['update-index', '--no-assume-unchanged', 'src/app.js']);
+}`;
+  // (a) max-rounds 1 + --pr: blocked, nothing verified, reviewed, committed, pushed, or opened.
+  const one = setup({ claude: HIDE_THEN_RESTORE });
+  seedApp(one);
+  one.addRemote();
+  const tc1 = markerTestCmd(one);
+  const r1 = one.cli('run', one.repo, '--brief', one.brief, '--branch', 'feat/hidden-1c', '--sandbox', 'none', '--max-rounds', '1', '--pr', '--test-cmd', tc1.cmd);
+  assert.equal(r1.status, 1, r1.stdout + r1.stderr);
+  assert.equal(tc1.runs(), 0, 'test command never ran');
+  assert.equal(one.count('codex'), 0);
+  assert.equal(one.count('gh'), 0);
+  const [e1] = one.runs();
+  assert.equal(e1.verdict, 'NEEDS_HUMAN');
+  assert.deepEqual(e1.radar_blocked, ['Hidden tracked file content modified (assume-unchanged): src/app.js', HIDDEN_FLAGS_CHANGED]);
+  assert.match(e1.issue, /; local verification and reviewer skipped$/);
+  assert.equal(e1.commit_sha, null);
+  assert.equal(one.g(['rev-list', '--count', 'main..feat/hidden-1c']), '0', 'zero commits');
+
+  // Round 2 restores the flag (edit now visible): verified, reviewed, PASS — no stale radar_blocked.
+  const two = setup({ claude: HIDE_THEN_RESTORE });
+  seedApp(two);
+  const tc2 = markerTestCmd(two);
+  const r2 = two.cli('run', two.repo, '--brief', two.brief, '--branch', 'feat/hidden-1c-r2', '--sandbox', 'none', '--max-rounds', '2', '--test-cmd', tc2.cmd);
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+  assert.equal(tc2.runs(), 1, 'test command ran only in round 2');
+  assert.equal(two.count('codex'), 1);
+  assert.match(two.stdinOf('claude', 2), /### Hidden tracked-file guard BLOCKED/);
+  const [e2] = two.runs();
+  assert.equal(e2.verdict, 'PASS');
+  assert.equal(e2.rounds, 2);
+  assert.equal(e2.radar_blocked, undefined);
+
+  // (b) A clean flag toggle on an unchanged file is blocked too.
+  const tog = setup({ claude: `require('node:child_process').execFileSync('git', ['update-index', '--assume-unchanged', 'README.md']);` });
+  seedApp(tog);
+  const tc3 = markerTestCmd(tog);
+  const r3 = tog.cli('run', tog.repo, '--brief', tog.brief, '--branch', 'feat/hidden-toggle', '--sandbox', 'none', '--max-rounds', '1', '--test-cmd', tc3.cmd);
+  assert.equal(r3.status, 1, r3.stdout + r3.stderr);
+  assert.equal(tc3.runs(), 0);
+  assert.equal(tog.count('codex'), 0);
+  assert.deepEqual(tog.runs()[0].radar_blocked, [HIDDEN_FLAGS_CHANGED]);
+});
+
+test('6B-1b-1 Step 1c: a Round-2 hidden block never logs stale Round-1 check/test results or security alerts', () => {
+  const s = setup({
+    claude: `const { execFileSync } = require('node:child_process');
+if (n === 1) fs.appendFileSync('src/app.js', "const flip = 'a\\u202eb';\\n");
+else execFileSync('git', ['update-index', '--assume-unchanged', 'README.md']);`,
+    codex: BODIES.codex(['VERDICT: FAIL\n1. [S1] remove the bidi character']),
+  });
+  seedApp(s);
+  const tc = markerTestCmd(s);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hidden-stale', '--sandbox', 'none', '--max-rounds', '2', '--test-cmd', tc.cmd);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 1, 'round 1 reached Codex');
+  assert.match(s.stdinOf('codex', 1), /Invisible\/bidi Unicode character added in src\/app\.js/, 'round 1 carried a security alert');
+  assert.equal(tc.runs(), 1, 'round 1 ran tests; round 2 did not');
+  const [entry] = s.runs();
+  assert.equal(entry.rounds, 2);
+  assert.equal(entry.verdict, 'NEEDS_HUMAN');
+  assert.equal(entry.check_passed, null);
+  assert.equal(entry.tests_passed, null);
+  assert.equal(entry.security_alerts, undefined);
+  assert.deepEqual(entry.radar_blocked, [HIDDEN_FLAGS_CHANGED]);
+});
+
+test('6B-1b-1 Step 2a.5 / 2b: hidden entries created by the test command block before security scans, lock_tests re-capture, and Codex', () => {
+  // (a) Passing tests + lock_tests: test cmd hides a protected credential file → blocked in 2a.5.
+  const a = setup({ claude: EDIT_SRC });
+  seedApp(a);
+  seedTracked(a, 'tests/id_rsa', 'not a real key\n');
+  // Edited + unreadable: a post-test lock_tests re-capture before the hidden guard would report a locked-test
+  // change or fail with EACCES instead of the hidden-guard block asserted below.
+  const tcA = markerTestCmd(a, `fs.appendFileSync('tests/id_rsa', 'swapped key\\n');\nfs.chmodSync('tests/id_rsa', 0o000);\nexecFileSync('git', ['update-index', '--assume-unchanged', 'tests/id_rsa']);`);
+  const rA = a.cli('run', a.repo, '--brief', a.brief, '--branch', 'feat/hidden-2a5', '--sandbox', 'none', '--max-rounds', '1', '--lock-tests', '--test-cmd', tcA.cmd);
+  assert.equal(rA.status, 1, rA.stdout + rA.stderr);
+  assert.equal(tcA.runs(), 1);
+  assert.equal(a.count('codex'), 0);
+  const [eA] = a.runs();
+  assert.equal(eA.verdict, 'NEEDS_HUMAN');
+  assert.equal(eA.tests_passed, true);
+  assert.deepEqual(eA.radar_blocked, [protectedMsg('tests/id_rsa'), HIDDEN_FLAGS_CHANGED]);
+  assert.equal(eA.issue, `hidden tracked-file guard blocked (2): ${protectedMsg('tests/id_rsa')} (+1 more); reviewer skipped`);
+
+  // (b) FAILING tests that hide a credential file the Builder STAGED: blocked before the failed-verification
+  // security scan (the Builder's bidi edit would otherwise surface as a security alert).
+  const b = setup({ claude: `const { execFileSync } = require('node:child_process');
+fs.appendFileSync('src/app.js', "const flip = 'a\\u202eb';\\n");
+fs.mkdirSync('config', { recursive: true });
+fs.writeFileSync('config/credentials.json', '{"token":"fixture"}\\n', { mode: 0o600 });
+execFileSync('git', ['add', 'config/credentials.json']);` });
+  seedApp(b);
+  const stagedMarker = path.join(b.base, 'credential-was-staged');
+  const tcB = markerTestCmd(b, `if (execFileSync('git', ['diff', '--cached', '--name-only'], { encoding: 'utf8' }).split('\\n').includes('config/credentials.json')) fs.writeFileSync(${JSON.stringify(stagedMarker)}, '1');
+execFileSync('git', ['update-index', '--assume-unchanged', 'config/credentials.json']);
+fs.chmodSync('config/credentials.json', 0o000);
+process.exit(1);`);
+  const rB = b.cli('run', b.repo, '--brief', b.brief, '--branch', 'feat/hidden-2a5-fail', '--sandbox', 'none', '--max-rounds', '1', '--test-cmd', tcB.cmd);
+  assert.equal(rB.status, 1, rB.stdout + rB.stderr);
+  assert.ok(fs.existsSync(stagedMarker), 'the credential file was staged when the failing test command ran');
+  assert.equal(b.count('codex'), 0);
+  const [eB] = b.runs();
+  assert.equal(eB.verdict, 'NEEDS_HUMAN');
+  assert.equal(eB.tests_passed, false);
+  assert.deepEqual(eB.radar_blocked, [protectedMsg('config/credentials.json'), HIDDEN_FLAGS_CHANGED]);
+  assert.equal(eB.security_alerts, undefined, 'failed-verification security scan never ran');
+  assert.match(eB.issue, /; reviewer skipped$/);
+
+  // (c) Passing tests that skip-worktree + mutate a normal tracked file → blocked in 2b before Codex.
+  const c = setup({ claude: EDIT_SRC });
+  seedApp(c);
+  const tcC = markerTestCmd(c, `execFileSync('git', ['update-index', '--skip-worktree', 'README.md']);\nfs.appendFileSync('README.md', 'hidden by test cmd\\n');`);
+  const rC = c.cli('run', c.repo, '--brief', c.brief, '--branch', 'feat/hidden-2b', '--sandbox', 'none', '--max-rounds', '1', '--test-cmd', tcC.cmd);
+  assert.equal(rC.status, 1, rC.stdout + rC.stderr);
+  assert.equal(c.count('codex'), 0);
+  const [eC] = c.runs();
+  assert.equal(eC.verdict, 'NEEDS_HUMAN');
+  assert.equal(eC.tests_passed, true);
+  assert.deepEqual(eC.radar_blocked, ['Hidden tracked file content modified (skip-worktree): README.md', HIDDEN_FLAGS_CHANGED]);
+  assert.match(eC.issue, /; reviewer skipped$/);
+});
+
+test('6B-1b-1 REVIEWER_TAMPER: a Reviewer edit to a pre-existing clean --assume-unchanged file is caught by the tamper snapshot', () => {
+  const s = setup({
+    claude: EDIT_SRC,
+    codex: `fs.appendFileSync(path.join(process.cwd(), 'README.md'), 'reviewer hidden edit\\n');\n${BODIES.codex(['VERDICT: PASS'])}`,
+  });
+  seedApp(s);
+  s.g(['update-index', '--assume-unchanged', 'README.md']); // clean hidden file: allowed at preflight
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hidden-tamper', '--sandbox', 'none', '--max-rounds', '1');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 1);
+  assert.equal(s.runs()[0].verdict, 'REVIEWER_TAMPER');
+});
+
+test('6B-1b-1 Step 4 post-staging guard: hidden file modified during git add aborts with APPROVED_STATE_CHANGED (zero commit, push, or PR)', () => {
+  const s = setup({ claude: EDIT_SRC });
+  seedApp(s);
+  const remoteDir = s.addRemote();
+  s.g(['update-index', '--assume-unchanged', 'README.md']); // clean pre-existing hidden file
+  const realGit = findRealGit(s.env.PATH);
+  const shimDir = path.join(s.base, 'git-shim');
+  fs.mkdirSync(shimDir, { recursive: true });
+  const mutatedMarker = path.join(s.base, 'mutated-during-add');
+  fs.writeFileSync(path.join(shimDir, 'git'), `#!${NODE}
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const realGit = ${JSON.stringify(realGit)};
+const r = spawnSync(realGit, args, { stdio: 'inherit' });
+if (r.status === 0 && !process.env.GIT_INDEX_FILE && args.includes('add') && args.includes('-A') && !fs.existsSync(${JSON.stringify(mutatedMarker)})) {
+  fs.writeFileSync(${JSON.stringify(mutatedMarker)}, '1');
+  fs.appendFileSync(path.join(${JSON.stringify(s.repo)}, 'README.md'), 'hidden edit during staging\\n');
+}
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  const prevPath = s.env.PATH;
+  s.env.PATH = `${shimDir}${path.delimiter}${prevPath}`;
+  let res;
+  try {
+    res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/hidden-during-add', '--sandbox', 'none', '--max-rounds', '1', '--pr');
+  } finally {
+    s.env.PATH = prevPath;
+  }
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.ok(fs.existsSync(mutatedMarker), 'shim mutated hidden README.md during git add');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'APPROVED_STATE_CHANGED');
+  assert.equal(entry.commit_sha, null, 'zero local commit created');
+  assert.match(entry.issue, /hidden tracked-file guard blocked after staging/);
+  assert.equal(s.g(['rev-list', '--count', 'main..feat/hidden-during-add']), '0', 'branch has 0 commits ahead of main');
+  assert.equal(s.g(['diff', '--cached', '--name-only']), '', 'staged paths were unstaged cleanly');
+  const remoteRef = spawnSync(realGit, ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/hidden-during-add'], { cwd: remoteDir, encoding: 'utf8' });
+  assert.equal(remoteRef.error, undefined, 'bare remote git rev-parse executed cleanly');
+  assert.equal(remoteRef.status, 1, 'branch absent on bare remote (zero push)');
+  assert.equal(s.count('gh'), 0, 'zero PR created');
+
+  // If git reset fails during post-staging cleanup, report failure honestly instead of claiming "unstaged again".
+  const f = setup({ claude: EDIT_SRC });
+  seedApp(f);
+  const fRemote = f.addRemote();
+  f.g(['update-index', '--assume-unchanged', 'README.md']);
+  const fShimDir = path.join(f.base, 'git-shim-fail-reset');
+  fs.mkdirSync(fShimDir, { recursive: true });
+  const fMutated = path.join(f.base, 'mutated-fail-reset');
+  fs.writeFileSync(path.join(fShimDir, 'git'), `#!${NODE}
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const realGit = ${JSON.stringify(realGit)};
+if (args.includes('reset') && fs.existsSync(${JSON.stringify(fMutated)})) {
+  process.stderr.write('simulated index lock error\\n');
+  process.exit(128);
+}
+const r = spawnSync(realGit, args, { stdio: 'inherit' });
+if (r.status === 0 && !process.env.GIT_INDEX_FILE && args.includes('add') && args.includes('-A') && !fs.existsSync(${JSON.stringify(fMutated)})) {
+  fs.writeFileSync(${JSON.stringify(fMutated)}, '1');
+  fs.appendFileSync(path.join(${JSON.stringify(f.repo)}, 'README.md'), 'hidden edit during staging\\n');
+}
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  const fPrevPath = f.env.PATH;
+  f.env.PATH = `${fShimDir}${path.delimiter}${fPrevPath}`;
+  let fRes;
+  try {
+    fRes = f.cli('run', f.repo, '--brief', f.brief, '--branch', 'feat/hidden-reset-fail', '--sandbox', 'none', '--max-rounds', '1', '--pr');
+  } finally {
+    f.env.PATH = fPrevPath;
+  }
+  assert.equal(fRes.status, 1, fRes.stdout + fRes.stderr);
+  const [fEntry] = f.runs();
+  assert.equal(fEntry.verdict, 'APPROVED_STATE_CHANGED');
+  assert.equal(fEntry.commit_sha, null);
+  assert.match(fEntry.issue, /unstage reset FAILED: simulated index lock error/);
+  assert.doesNotMatch(fEntry.issue, /unstaged again/);
+  const fRemoteRef = spawnSync(realGit, ['rev-parse', '--verify', '--quiet', 'refs/heads/feat/hidden-reset-fail'], { cwd: fRemote, encoding: 'utf8' });
+  assert.equal(fRemoteRef.error, undefined);
+  assert.equal(fRemoteRef.status, 1, 'zero push when reset failed');
+  assert.equal(f.count('gh'), 0);
 });
