@@ -1,0 +1,415 @@
+// Deterministic `project000 ghost` tests: temp Git repos in os.tmpdir(), zero network, zero LLM calls.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  GHOST_MAX_SPEC_BYTES, GHOST_SCHEMA_VERSION, isSafeGhostId, isStrictIsoTimestamp, loadAllGhostSpecs,
+  normalizeRepoRelPath, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
+} from '../lib/ghost.mjs';
+
+const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'project000.mjs');
+const NODE = process.execPath;
+
+const tmpDirs = [];
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function mkBase() {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'p000-ghost-test-')));
+  tmpDirs.push(base);
+  return base;
+}
+
+// No inherited GIT_* variable may redirect fixture git commands into another repository.
+function cleanEnv(base) {
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
+  return { ...inherited, GIT_CONFIG_GLOBAL: path.join(base, 'no-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+}
+
+function gitInit(dir, base) {
+  fs.mkdirSync(dir, { recursive: true });
+  const r = spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: dir, encoding: 'utf8', env: cleanEnv(base) });
+  assert.equal(r.status, 0, r.stderr);
+  return dir;
+}
+
+function makeRepo() {
+  const base = mkBase();
+  const repo = gitInit(path.join(base, 'repo'), base);
+  const env = cleanEnv(base);
+  const ghosts = path.join(repo, '.handoff', 'ghosts');
+  return {
+    base, repo, env, ghosts,
+    write(name, content) {
+      fs.mkdirSync(ghosts, { recursive: true });
+      fs.writeFileSync(path.join(ghosts, name), typeof content === 'string' ? content : JSON.stringify(content));
+    },
+    load() {
+      const { realRoot, rootId } = resolveGhostRepoRoot(repo, env);
+      return loadAllGhostSpecs(realRoot, rootId);
+    },
+    cli: (...args) => spawnSync(NODE, [CLI, 'ghost', ...args], { cwd: repo, encoding: 'utf8', env }),
+  };
+}
+
+const spec = (over = {}) => ({
+  schema_version: 1,
+  id: 'off-by-one',
+  title: 'Off by one in pager',
+  file: 'lib/pager.mjs',
+  symbol: 'nextPage',
+  fixed_snippet: 'return page + 1;',
+  bug_snippet: 'return page + 2;',
+  test_file: 'tests/pager.test.mjs',
+  test_pattern: '^pager: next',
+  runner: 'node-test',
+  captured_at: '2026-12-25T10:00:00Z',
+  captured_commit: null,
+  ...over,
+});
+
+function snapshot(dir) {
+  const out = {};
+  for (const rel of fs.readdirSync(dir, { recursive: true }).sort()) {
+    const p = path.join(dir, rel);
+    const st = fs.lstatSync(p);
+    out[rel] = `${st.mode}:${st.size}:${st.mtimeMs}:${st.isFile() ? crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex') : ''}`;
+  }
+  return out;
+}
+
+// ---- 1. Pure schema ------------------------------------------------------------------------------------------------
+test('schema: valid specs round-trip canonically; unknown fields are dropped', () => {
+  assert.equal(GHOST_SCHEMA_VERSION, 1);
+  for (const captured_commit of [null, 'a1'.repeat(20)]) {
+    const input = spec({ captured_commit });
+    assert.deepEqual(validateGhostSpec({ ...input, extra: 'x' }, 'off-by-one'), input);
+    const out = serializeGhostSpec({ ...input, extra: 'x' });
+    assert.deepEqual(out.spec, input);
+    assert.equal(out.jsonText, `${JSON.stringify(input, null, 2)}\n`);
+    assert.equal(out.bytes, Buffer.byteLength(out.jsonText));
+    assert.deepEqual(serializeGhostSpec(JSON.parse(out.jsonText)), out);
+  }
+});
+
+test('schema: rejects non-plain / prototype-inherited objects and reads each field once', () => {
+  class Box {
+    constructor(fields) {
+      Object.assign(this, fields);
+    }
+  }
+  assert.throws(() => validateGhostSpec(new Box(spec())), /must be a JSON object/);
+  assert.throws(() => validateGhostSpec(new Date()), /must be a JSON object/);
+  assert.throws(() => validateGhostSpec(Object.create(spec())), /must be a JSON object/);
+  // Null-prototype plain objects with own properties remain valid.
+  const nullProto = Object.assign(Object.create(null), spec());
+  assert.deepEqual(validateGhostSpec(nullProto, 'off-by-one'), spec());
+  // Inherited-only properties on a plain object must not pass validation.
+  const missingOwn = spec();
+  delete missingOwn.id;
+  assert.throws(() => validateGhostSpec(missingOwn), /id/);
+  // Mutating getters on id and captured_at must be read once so serialized output matches what was validated.
+  let idReads = 0;
+  let tsReads = 0;
+  const tricky = { ...spec() };
+  Object.defineProperty(tricky, 'id', {
+    enumerable: true,
+    get() {
+      idReads += 1;
+      return idReads === 1 ? 'pager' : '../x';
+    },
+  });
+  Object.defineProperty(tricky, 'captured_at', {
+    enumerable: true,
+    get() {
+      tsReads += 1;
+      return tsReads === 1 ? '2026-12-25T10:00:00Z' : '12/25/2026';
+    },
+  });
+  const out = serializeGhostSpec(tricky);
+  assert.equal(idReads, 1);
+  assert.equal(tsReads, 1);
+  assert.equal(out.spec.id, 'pager');
+  assert.equal(out.spec.captured_at, '2026-12-25T10:00:00Z');
+  assert.equal(JSON.parse(out.jsonText).id, 'pager');
+  assert.equal(JSON.parse(out.jsonText).captured_at, '2026-12-25T10:00:00Z');
+});
+
+test('schema: captured_at is strict ISO-8601 with a real calendar date', () => {
+  for (const ok of ['2026-12-25T10:00:00Z', '2026-12-25T10:00:00.123456789Z', '2024-02-29T23:59:59+05:30', '2026-01-01T00:00:00-23:59']) {
+    assert.equal(isStrictIsoTimestamp(ok), true, ok);
+  }
+  for (const bad of ['12/25/2026', '2026-12-25', '2026-02-31T00:00:00Z', '2026-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-00-10T00:00:00Z',
+    '2026-12-25T24:00:00Z', '2026-12-25T10:60:00Z', '2026-12-25T10:00:60Z', '2026-12-25T10:00:00', '2026-12-25T10:00:00+24:00',
+    '2026-12-25T10:00:00+01:60', '2026-12-25T10:00:00.1234567890Z', '2026-12-25T10:00:00Z\n', 0, null]) {
+    assert.equal(isStrictIsoTimestamp(bad), false, String(bad));
+    assert.throws(() => validateGhostSpec(spec({ captured_at: bad })), /captured_at/);
+  }
+});
+
+test('serializer: canonical UTF-8 size is capped in bytes, not characters', () => {
+  const big = 32 * 1024;
+  assert.throws(() => serializeGhostSpec(spec({ fixed_snippet: 'a'.repeat(big), bug_snippet: 'b'.repeat(big) })), /max 65536/);
+  assert.throws(() => serializeGhostSpec(spec({ fixed_snippet: '€'.repeat(12000), bug_snippet: '€'.repeat(12001) })), /max 65536/);
+  const base = serializeGhostSpec(spec({ fixed_snippet: 'a'.repeat(big), bug_snippet: 'b' })).bytes;
+  const fill = GHOST_MAX_SPEC_BYTES - base + 1;
+  assert.equal(serializeGhostSpec(spec({ fixed_snippet: 'a'.repeat(big), bug_snippet: 'b'.repeat(fill) })).bytes, GHOST_MAX_SPEC_BYTES);
+  assert.throws(() => serializeGhostSpec(spec({ fixed_snippet: 'a'.repeat(big), bug_snippet: 'b'.repeat(fill + 1) })), /max 65536/);
+});
+
+test('schema: unsafe ids, paths, and field values are rejected', () => {
+  for (const id of ['../x', '-bad', '.hidden', 'UPPER', 'credentials', 'cookies', 'id_rsa', '', 'a/b', 'a\n', 'a'.repeat(65), null, 7]) {
+    assert.equal(isSafeGhostId(id), false, String(id));
+    assert.throws(() => validateGhostSpec(spec({ id })), /invalid ghost spec: id/);
+  }
+  assert.equal(isSafeGhostId('a'.repeat(64)), true);
+  assert.throws(() => validateGhostSpec(spec(), 'other'), /does not match its filename/);
+
+  assert.equal(normalizeRepoRelPath('lib/a b.mjs'), 'lib/a b.mjs');
+  for (const p of ['', '.env', 'x/.env.local', '.git/config', 'sub/.GIT/config', '.handoff/x', '.Handoff/x', '../x', 'a/../b', './a', 'a//b', 'a/',
+    'a\\b', '-rf', '/etc/passwd', 'C:/x', 'a\0b', 'certs/server.pem', '.ssh/config', '.docker/config.json', null, 3]) {
+    assert.throws(() => normalizeRepoRelPath(p), Error, String(p));
+    assert.throws(() => validateGhostSpec(spec({ file: p })), /invalid ghost spec: file/);
+    assert.throws(() => validateGhostSpec(spec({ test_file: p })), /invalid ghost spec: test_file/);
+  }
+
+  const bad = [
+    ['schema_version', [0, 2, '1', undefined]],
+    ['title', ['', '  ', ' x', 'a\nb', 'a\x7f', 'x'.repeat(201), null]],
+    ['symbol', ['', ' ', 'a\tb', 'x'.repeat(129), undefined]],
+    ['fixed_snippet', ['', 'x'.repeat(32 * 1024 + 1), null]],
+    ['bug_snippet', ['', 'x'.repeat(32 * 1024 + 1), spec().fixed_snippet]],
+    ['test_pattern', ['', 'a\0', 'a\nb', 'x'.repeat(513), null]],
+    ['runner', ['jest', 'node', undefined]],
+    ['captured_commit', [undefined, '', 'abc', 'A1'.repeat(20), 'a'.repeat(41)]],
+  ];
+  for (const [field, values] of bad) {
+    for (const v of values) assert.throws(() => validateGhostSpec(spec({ [field]: v })), new RegExp(`invalid ghost spec: ${field}`), `${field}=${v}`);
+  }
+  for (const v of [null, [], 'x', 1, undefined]) assert.throws(() => validateGhostSpec(v), /must be a JSON object/);
+});
+
+// ---- 2. Root resolver ----------------------------------------------------------------------------------------------
+test('resolver: credential directories are refused in any case BEFORE git is ever invoked', () => {
+  const base = mkBase();
+  const bin = path.join(base, 'bin');
+  const sentinel = path.join(base, 'git-called');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho called >> '${sentinel}'\nexit 1\n`, { mode: 0o755 });
+  const env = { ...cleanEnv(base), PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const names = ['.ssh', '.aws', '.gnupg', '.docker', '.kube'];
+  for (const name of [...names, ...names.map((n) => n.toUpperCase())]) {
+    const holder = fs.mkdtempSync(path.join(base, 'h-')); // own parent: .ssh and .SSH collide on case-insensitive disks
+    const nested = path.join(holder, name, 'nested');
+    fs.mkdirSync(nested, { recursive: true });
+    for (const dir of [path.dirname(nested), nested]) assert.throws(() => resolveGhostRepoRoot(dir, env), /refusing a credential directory/, dir);
+    // A symlinked ANCESTOR hides the segment from the typed path; the real path still exposes it.
+    fs.symlinkSync(path.dirname(nested), path.join(holder, 'innocent'));
+    assert.throws(() => resolveGhostRepoRoot(path.join(holder, 'innocent', 'nested'), env), /refusing a credential directory/);
+  }
+  assert.throws(() => resolveGhostRepoRoot(os.homedir(), env), /home directory|symlink/);
+  assert.throws(() => resolveGhostRepoRoot('/', env), /filesystem root/);
+  assert.equal(fs.existsSync(sentinel), false, 'git must not run for refused targets');
+  // Positive control: the fake git IS what an accepted path would reach.
+  const plain = path.join(base, 'plain');
+  fs.mkdirSync(plain);
+  assert.throws(() => resolveGhostRepoRoot(plain, env), /not a Git work tree/);
+  assert.equal(fs.existsSync(sentinel), true);
+});
+
+test('resolver: refuses non-Git dirs, symlinks, files, subdirectories, and bad arguments; returns the pinned identity', () => {
+  const s = makeRepo();
+  const st = fs.lstatSync(s.repo);
+  assert.deepEqual(resolveGhostRepoRoot(s.repo, s.env), { root: s.repo, realRoot: s.repo, rootId: { dev: st.dev, ino: st.ino } });
+
+  const plain = path.join(s.base, 'plain');
+  const link = path.join(s.base, 'link');
+  const sub = path.join(s.repo, 'sub');
+  fs.mkdirSync(plain);
+  fs.mkdirSync(sub);
+  fs.symlinkSync(s.repo, link);
+  fs.writeFileSync(path.join(s.base, 'file'), '');
+  assert.throws(() => resolveGhostRepoRoot(plain, s.env), /not a Git work tree/);
+  assert.throws(() => resolveGhostRepoRoot(link, s.env), /symlink/);
+  assert.throws(() => resolveGhostRepoRoot(sub, s.env), /not a subdirectory/);
+  assert.throws(() => resolveGhostRepoRoot(path.join(s.base, 'file'), s.env), /not a directory/);
+  assert.throws(() => resolveGhostRepoRoot(path.join(s.base, 'missing'), s.env), /does not exist/);
+  for (const bad of ['', '  ', 'a\0b', null, 5]) assert.throws(() => resolveGhostRepoRoot(bad, s.env), /target/);
+});
+
+test('resolver: poisoned GIT_* env neither redirects the root nor writes trace files', () => {
+  const s = makeRepo();
+  const other = gitInit(path.join(s.base, 'other'), s.base);
+  const traces = path.join(s.base, 'traces');
+  fs.mkdirSync(traces);
+  const poisoned = {
+    ...s.env,
+    GIT_DIR: path.join(other, '.git'),
+    GIT_WORK_TREE: other,
+    GIT_INDEX_FILE: path.join(traces, 'index'),
+    GIT_TRACE: path.join(traces, 'trace'),
+    GIT_TRACE_SETUP: path.join(traces, 'setup'),
+    GIT_TRACE2: path.join(traces, 'trace2'),
+    GIT_TRACE2_EVENT: path.join(traces, 'event'),
+    GIT_TRACE2_PERF: path.join(traces, 'perf'),
+  };
+  // Positive control: unsanitized, this env really does redirect git and write traces.
+  const raw = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: s.repo, encoding: 'utf8', env: poisoned });
+  assert.equal(raw.stdout.trim(), other);
+  assert.ok(fs.readdirSync(traces).length > 0);
+  for (const f of fs.readdirSync(traces)) fs.rmSync(path.join(traces, f));
+
+  assert.equal(resolveGhostRepoRoot(s.repo, poisoned).realRoot, s.repo);
+  s.write('off-by-one.json', spec());
+  const r = spawnSync(NODE, [CLI, 'ghost', 'list', s.repo, '--json'], { encoding: 'utf8', env: poisoned });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).target, s.repo);
+  assert.deepEqual(fs.readdirSync(traces), []);
+});
+
+test('loader: a missing, mismatched, or swapped root identity fails closed', () => {
+  const s = makeRepo();
+  const { realRoot, rootId } = resolveGhostRepoRoot(s.repo, s.env);
+  for (const bad of [undefined, null, {}, { dev: rootId.dev }, { dev: '1', ino: '2' }]) assert.throws(() => loadAllGhostSpecs(realRoot, bad), /rootId/);
+  assert.throws(() => loadAllGhostSpecs(realRoot, { ...rootId, ino: rootId.ino + 1 }), /root changed/);
+  assert.deepEqual(loadAllGhostSpecs(realRoot, rootId), []);
+
+  fs.renameSync(s.repo, path.join(s.base, 'moved'));
+  gitInit(s.repo, s.base);
+  assert.throws(() => loadAllGhostSpecs(realRoot, rootId), /root changed/);
+  fs.rmSync(s.repo, { recursive: true });
+  fs.symlinkSync(path.join(s.base, 'moved'), s.repo);
+  assert.throws(() => loadAllGhostSpecs(realRoot, rootId), /root changed/);
+});
+
+// ---- 3. Loader + `ghost list` --------------------------------------------------------------------------------------
+test('ghost list: empty repos exit 0 (human and --json)', () => {
+  const s = makeRepo();
+  const check = () => {
+    const human = s.cli('list');
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, /No ghosts captured yet/);
+    const json = s.cli('list', s.repo, '--json');
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout), { target: s.repo, ghosts: [] });
+  };
+  check();
+  fs.mkdirSync(path.join(s.repo, '.handoff'));
+  check();
+  fs.mkdirSync(s.ghosts);
+  check();
+});
+
+test('ghost list: lists specs in code-unit order with zero writes; ignores dotfiles and non-.json entries', () => {
+  const s = makeRepo();
+  const ids = ['b', 'a_b', 'a-b', 'a.b', 'a10', 'a2'];
+  for (const id of ids) s.write(`${id}.json`, spec({ id, title: `Title ${id}` }));
+  s.write('.draft.json', 'not json');
+  s.write('notes.txt', 'not json');
+  s.write('x.JSON', 'not json');
+  // Order of the filenames (with .json), by code unit.
+  const expected = ids.map((id) => `${id}.json`).sort().map((n) => n.slice(0, -5));
+  const before = snapshot(s.repo);
+
+  const json = s.cli('list', '--json');
+  assert.equal(json.status, 0, json.stderr);
+  const out = JSON.parse(json.stdout);
+  assert.deepEqual(out.ghosts.map((g) => g.id), expected);
+  assert.deepEqual(out.ghosts.find((g) => g.id === 'b'), spec({ id: 'b', title: 'Title b' }));
+
+  const human = s.cli('list', s.repo);
+  assert.equal(human.status, 0, human.stderr);
+  const lines = human.stdout.split('\n');
+  assert.match(lines[0], /^ID\s+FILE\s+SYMBOL\s+TITLE$/);
+  assert.deepEqual(lines.slice(1, 1 + ids.length).map((l) => l.split(/\s+/)[0]), expected);
+  assert.match(lines[1], /lib\/pager\.mjs\s+nextPage\s+Title /);
+  assert.deepEqual(snapshot(s.repo), before);
+});
+
+test('ghost list: terminal escapes in spec text never reach the human table', () => {
+  const s = makeRepo();
+  s.write('off-by-one.json', spec({ file: 'lib/\u001b[2Jx.mjs', title: 'a\u009b31m\u202eb' }));
+  const r = s.cli('list');
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /[\u001b\u009b\u202e]/);
+});
+
+test('loader: any unsafe or invalid spec file fails the whole load', () => {
+  const cases = [
+    ['cookies', (s) => s.write('cookies.json', spec()), /protected filename/],
+    ['credentials', (s) => s.write('credentials.json', spec()), /protected filename/],
+    ['credentials, uppercase', (s) => s.write('Credentials.json', spec()), /protected filename/],
+    ['symlink', (s) => {
+      fs.writeFileSync(path.join(s.base, 'out.json'), JSON.stringify(spec()));
+      fs.symlinkSync(path.join(s.base, 'out.json'), path.join(s.ghosts, 'off-by-one.json'));
+    }, /symlinked file/],
+    ['hard link', (s) => {
+      fs.writeFileSync(path.join(s.base, 'out.json'), JSON.stringify(spec()));
+      fs.linkSync(path.join(s.base, 'out.json'), path.join(s.ghosts, 'off-by-one.json'));
+    }, /hard-linked/],
+    ['directory', (s) => fs.mkdirSync(path.join(s.ghosts, 'off-by-one.json')), /non-regular/],
+    ['oversized', (s) => s.write('off-by-one.json', JSON.stringify(spec()) + ' '.repeat(GHOST_MAX_SPEC_BYTES)), /exceeds 65536 bytes/],
+    ['malformed', (s) => s.write('off-by-one.json', '{"id":'), /not valid JSON/],
+    ['non-object', (s) => s.write('off-by-one.json', '[]'), /must be a JSON object/],
+    ['id mismatch', (s) => s.write('other.json', spec()), /does not match its filename/],
+  ];
+  for (const [label, arrange, expected] of cases) {
+    const s = makeRepo();
+    s.write('good.json', spec({ id: 'good' }));
+    arrange(s);
+    assert.throws(() => s.load(), expected, label);
+    const r = s.cli('list', '--json');
+    assert.equal(r.status, 1, label);
+    assert.equal(r.stdout, '', label);
+    assert.match(r.stderr, expected, label);
+  }
+});
+
+test('loader: symlinked or non-directory .handoff and .handoff/ghosts fail closed', () => {
+  for (const rel of ['.handoff', '.handoff/ghosts']) {
+    for (const kind of ['symlink', 'dangling symlink', 'file']) {
+      const s = makeRepo();
+      const { realRoot, rootId } = resolveGhostRepoRoot(s.repo, s.env);
+      const p = path.join(s.repo, rel);
+      const outside = path.join(s.base, 'outside');
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      if (kind === 'symlink') fs.mkdirSync(path.join(outside, 'ghosts'), { recursive: true });
+      if (kind === 'file') fs.writeFileSync(p, '');
+      else fs.symlinkSync(outside, p);
+      assert.throws(() => loadAllGhostSpecs(realRoot, rootId), /symlinked directory|not a directory/, `${rel} ${kind}`);
+      assert.equal(s.cli('list').status, 1, `${rel} ${kind}`);
+    }
+  }
+});
+
+// ---- 4. CLI --------------------------------------------------------------------------------------------------------
+test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () => {
+  const s = makeRepo();
+  const help = spawnSync(NODE, [CLI, '--help'], { encoding: 'utf8', env: s.env });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /project000 ghost <list\|capture\|haunt> \[target-dir\] \[options\]/);
+  const sub = s.cli('--help');
+  assert.equal(sub.status, 0);
+  assert.match(sub.stdout, /Usage:/);
+
+  const expectFail = (r, re) => {
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, re);
+  };
+  for (const cmd of ['capture', 'haunt']) expectFail(s.cli(cmd), /not yet implemented/);
+  for (const flag of ['--id', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern', '--changed']) {
+    expectFail(s.cli('capture', flag, '--help'), /not yet implemented/); // a flag's value is never a help request
+  }
+  expectFail(s.cli(), /missing ghost subcommand.*usage: project000 ghost/);
+  expectFail(s.cli('boo'), /unknown ghost subcommand: boo.*usage: project000 ghost/);
+  expectFail(s.cli('list', '--nope'), /--nope/);
+  expectFail(s.cli('list', '.', 'extra'), /at most one/);
+  assert.deepEqual(fs.readdirSync(s.repo), ['.git']);
+});
