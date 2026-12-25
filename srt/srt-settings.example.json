@@ -28,7 +28,7 @@
     ],
     "allowRead": [],
     "allowWrite": [".", "/tmp", "/private/tmp"],
-    "denyWrite": [".env", "**/.env", "**/.env.*", ".git/hooks", ".git/config"]
+    "denyWrite": [".env", "**/.env", "**/.env.*", ".git/hooks", ".git/config", ".handoff/runs.jsonl", "**/.handoff/runs.jsonl"]
   },
   "allowAppleEvents": false
 }
