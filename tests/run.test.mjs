@@ -21,6 +21,7 @@ import {
   hardenedGhEnv, startSleepGuard, withSleepGuard,
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
+  classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -6072,4 +6073,463 @@ process.exit(r.status ?? 1);
   assert.equal(fRemoteRef.error, undefined);
   assert.equal(fRemoteRef.status, 1, 'zero push when reset failed');
   assert.equal(f.count('gh'), 0);
+});
+
+// ── Brick 6B-2a: test-count delta guard ─────────────────────────────────────────────────────────────
+test('6B-2a classifyTestCommand: the four runners, path / alias normalization, and unsupported commands', () => {
+  const same = {
+    'node:test': ['node --test tests/*.test.mjs', "'/opt/my node/bin/node' --test tests/*.test.mjs", '"C:\\\\nodejs\\\\node.EXE" --test tests/*.test.mjs', 'node "--test"  tests/\\*.test.mjs'],
+    pytest: ['pytest -q tests', 'py.test -q tests', '.venv/bin/pytest -q tests', 'python -m pytest -q tests', 'python3.12 -m pytest -q tests', 'uv run pytest -q tests', "poetry run pytest '-q' tests"],
+    vitest: ['vitest run', 'node_modules/.bin/vitest run', 'npx vitest run', 'pnpx vitest run', 'bunx vitest run', 'pnpm vitest run', 'pnpm exec vitest run', 'yarn vitest run', 'yarn exec vitest run'],
+    jest: ['jest --ci', 'npx jest --ci', 'pnpx jest --ci', 'bunx jest --ci', 'pnpm jest --ci', 'pnpm exec jest --ci', 'yarn jest --ci', 'yarn exec jest --ci'],
+  };
+  for (const [runner, cmds] of Object.entries(same)) {
+    const first = classifyTestCommand(cmds[0]);
+    assert.equal(first.runner, runner);
+    assert.match(first.key, new RegExp(`^${runner}:[0-9a-f]{64}$`));
+    for (const cmd of cmds) assert.deepEqual(classifyTestCommand(cmd), first, cmd);
+  }
+  const unsupported = [
+    null, undefined, 42, '', '   ', 'npm test', 'cargo test', 'node -e 0', 'node -- --test', 'node tests/a.js', 'python3 -m unittest', 'uv pytest',
+    'npx exec vitest', 'FOO=1', 'FOO=1 BAR=2', 'node --test && echo ok', 'node --test || true', 'node --test; true', 'node --test | tail', 'node --test &',
+    'node --test > out', 'node --test < in', '(node --test)', 'node --test `ls`', 'node --test $FILES', 'node --test "$FILES"', 'node --test "`ls`"',
+    'node --test\ntrue', "node --test 'a\nb'", "node --test 'open", 'node --test "open', 'node --test a\\',
+  ];
+  for (const cmd of unsupported) assert.equal(classifyTestCommand(cmd), null, JSON.stringify(cmd));
+  assert.equal(classifyTestCommand("node --test --test-name-pattern='a|b && $c'").runner, 'node:test', 'quoted operators are literal text');
+});
+
+test('6B-2a classifyTestCommand: key binds env prefix, flags, and order — and never leaks a secret value', () => {
+  const variants = [
+    'node --test a b', 'node --test b a', 'node --test a', 'node --test "a b"', 'A=1 node --test a b', 'A=2 node --test a b',
+    'A=1 B=2 node --test a b', 'B=2 A=1 node --test a b', 'node --test a b --test-skip-pattern=x', 'npx vitest a b', 'npx jest a b', 'pytest a b',
+  ];
+  assert.equal(new Set(variants.map((c) => classifyTestCommand(c).key)).size, variants.length);
+  const { key } = classifyTestCommand('API_TOKEN=sk-hunter2 node --test --token=sk-hunter2');
+  assert.doesNotMatch(key, /hunter2|TOKEN/i);
+  const digest = crypto.createHash('sha256').update('["node:test",["API_TOKEN=sk-hunter2"],["--test","--token=sk-hunter2"]]').digest('hex');
+  assert.equal(key, `node:test:${digest}`, 'documented key format is stable across releases');
+});
+
+const nodeFooter = (p, { tests = 5, pass = 4, fail = 0, cancelled = 0, skipped = 1 } = {}) => [
+  `${p} tests ${tests}`, `${p} suites 0`, `${p} pass ${pass}`, `${p} fail ${fail}`, `${p} cancelled ${cancelled}`, `${p} skipped ${skipped}`, `${p} todo 0`, `${p} duration_ms 12.5`, '',
+].join('\n');
+
+test('6B-2a parseTestCountSummary: every runner format, stream order, ANSI / CRLF, last summary wins', () => {
+  const ok = (runner, out, err, passed, total, skipped) => assert.deepEqual(parseTestCountSummary(runner, out, err), { runner, passed, total, skipped }, `${runner}: ${out}${err}`);
+  for (const p of ['ℹ', 'i', '#']) {
+    ok('node:test', nodeFooter(p), '', 4, 5, 1);
+    ok('node:test', '', nodeFooter(p), 4, 5, 1);
+  }
+  ok('node:test', nodeFooter('#', { tests: 99, pass: 99, skipped: 0 }) + nodeFooter('#'), '', 4, 5, 1);
+  ok('node:test', nodeFooter('#', { fail: 1 }) + nodeFooter('ℹ'), '', 4, 5, 1);
+  ok('node:test', `${nodeFooter('ℹ')}\nℹ tests 900\n`, '', 4, 5, 1); // an incomplete trailing block is not a summary
+  ok('node:test', nodeFooter('ℹ').split('\n').map((l) => (l ? `\x1b[34m${l}\x1b[39m` : l)).join('\r\n'), '', 4, 5, 1);
+  ok('pytest', '....\n===== 4 passed, 1 skipped, 2 xfailed, 1 xpassed, 3 warnings in 0.12s =====\n', '', 4, 8, 1);
+  ok('pytest', '....\n4 passed in 65.01s (0:01:05)\n', '', 4, 4, 0);
+  ok('pytest', '9 passed in 1s\n4 passed in 1s\n', '', 4, 4, 0);
+  ok('pytest', '', '\x1b]0;title\x07\x1b[32m\x1b[1m4 passed\x1b[0m\x1b[32m in 0.01s\x1b[0m\r\n', 4, 4, 0);
+  const jest = 'Test Suites: 1 passed, 1 total\nTests:       1 skipped, 4 passed, 5 total\nSnapshots:   0 total\n';
+  ok('jest', '', jest, 4, 5, 1);
+  ok('jest', jest, '', 4, 5, 1);
+  ok('jest', 'Tests: 9 passed, 9 total\n', jest, 4, 5, 1); // stderr is where jest reports
+  const vitest = ' Test Files  1 passed (1)\n      Tests  4 passed | 1 skipped (5)\n';
+  ok('vitest', vitest, '', 4, 5, 1);
+  ok('vitest', '', vitest, 4, 5, 1);
+  ok('vitest', vitest, 'Tests  9 passed (9)\n', 4, 5, 1);
+});
+
+test('6B-2a parseTestCountSummary: failures, missing or impossible counts, and other runners\' formats → null', () => {
+  const green = { 'node:test': nodeFooter('#'), pytest: '4 passed in 0.1s\n', jest: 'Tests: 4 passed, 4 total\n', vitest: 'Tests  4 passed (4)\n' };
+  for (const runner of Object.keys(green)) {
+    for (const [other, text] of Object.entries(green)) {
+      assert.equal(parseTestCountSummary(runner, text, text)?.passed ?? null, other === runner ? 4 : null, `${runner} parser on ${other} output`);
+    }
+    assert.equal(parseTestCountSummary(runner, '', ''), null);
+    assert.equal(parseTestCountSummary(runner, undefined, null), null);
+  }
+  const bad = {
+    'node:test': [nodeFooter('#', { fail: 1 }), nodeFooter('#', { cancelled: 1 }), nodeFooter('#', { pass: 6 }), '# tests 5\n\n# pass 5\n', '# tests 5\nℹ pass 5\n', '    # tests 5\n    # pass 5\n'],
+    pytest: ['1 failed, 4 passed in 0.1s', '4 passed, 1 error in 0.1s', '4 passed, 2 errors in 0.1s', '1 skipped in 0.1s', 'no tests ran in 0.01s'],
+    jest: ['Tests: 1 failed, 4 passed, 5 total', 'Tests: 1 skipped, 1 total', 'Tests: 6 passed, 5 total', 'Tests: 0 total'],
+    vitest: ['Tests  1 failed | 4 passed (5)', 'Tests  1 skipped (1)', 'Tests  6 passed (5)', 'Tests  no tests'],
+  };
+  for (const [runner, texts] of Object.entries(bad)) for (const text of texts) assert.equal(parseTestCountSummary(runner, text, ''), null, text);
+  // Counts a JS number cannot hold exactly are refused: 2^53+1 rounds onto 2^53, and 310 digits become Infinity.
+  const [over, cap, huge] = ['9007199254740993', '9007199254740992', '9'.repeat(310)];
+  const inexact = {
+    'node:test': [{ pass: over, tests: cap }, { pass: huge, tests: huge }, { tests: huge }, { skipped: huge }, { fail: '0.5' }].map((o) => nodeFooter('#') + nodeFooter('#', o)),
+    pytest: [`${over} passed in 1s`, `${huge} passed in 1s`, `4 passed, ${huge} skipped in 1s`, `${Number.MAX_SAFE_INTEGER} passed, 1 skipped in 1s`, `${Number.MAX_SAFE_INTEGER} passed, 1 passed in 1s`],
+    jest: [`Tests: ${over} passed, ${cap} total`, `Tests: ${huge} passed, ${huge} total`, `Tests: 4 passed, ${huge} total`],
+    vitest: [`Tests  ${over} passed (${cap})`, `Tests  ${huge} passed (${huge})`, `Tests  4 passed (${huge})`],
+  };
+  for (const [runner, texts] of Object.entries(inexact)) for (const text of texts) {
+    // The runner's primary stream holds the bad summary; the green one on the other stream must not rescue it.
+    const [out, err] = runner === 'jest' ? [green.jest, text] : [text, green[runner]];
+    assert.equal(parseTestCountSummary(runner, out, err), null, `${runner}: ${text.slice(0, 80)}`);
+  }
+  const max = Number.MAX_SAFE_INTEGER;
+  assert.deepEqual(parseTestCountSummary('jest', '', `Tests: ${max} passed, ${max} total`), { runner: 'jest', passed: max, total: max, skipped: 0 });
+  // A failing final summary is never rescued by an older or other-stream green one.
+  assert.equal(parseTestCountSummary('node:test', nodeFooter('#') + nodeFooter('#', { fail: 1 }), nodeFooter('#')), null);
+  assert.equal(parseTestCountSummary('pytest', '4 passed in 1s\n1 failed, 3 passed in 1s\n', '4 passed in 1s\n'), null);
+  assert.equal(parseTestCountSummary('mocha', nodeFooter('#'), ''), null);
+  assert.equal(parseTestCountSummary('toString', nodeFooter('#'), ''), null);
+});
+
+// Repo with a linear main (c1 → head) and a sibling commit, plus helpers to seed .handoff/runs.jsonl.
+const COUNT_KEY = classifyTestCommand('node --test').key;
+function countRepo() {
+  const s = setup();
+  s.c1 = s.g(['rev-parse', 'HEAD']);
+  s.g(['checkout', '-q', '-b', 'sibling']);
+  s.g(['commit', '-q', '--allow-empty', '-m', 'sibling']);
+  s.sibling = s.g(['rev-parse', 'HEAD']);
+  s.g(['checkout', '-q', 'main']);
+  s.g(['commit', '-q', '--allow-empty', '-m', 'second']);
+  s.head = s.g(['rev-parse', 'HEAD']);
+  s.rec = (o = {}) => ({ run_id: 'r', verdict: 'PASS', tests_passed: true, test_cmd_key: COUNT_KEY, test_count: 10, commit_sha: s.c1, ...o });
+  s.seed = (...recs) => {
+    fs.mkdirSync(path.dirname(s.logFile), { recursive: true });
+    fs.writeFileSync(s.logFile, recs.map((r) => `${typeof r === 'string' ? r : JSON.stringify(r)}\n`).join(''));
+  };
+  s.load = (startHead = s.head) => loadTestCountBaseline(s.repo, s.repo, startHead, COUNT_KEY);
+  s.count10 = { baseline: { count: 10, commitSha: s.c1, runId: 'r' }, error: null };
+  return s;
+}
+const NO_BASELINE = { baseline: null, error: null };
+
+test('6B-2a loadTestCountBaseline: newest verified ancestor PASS wins; every ineligible record is ignored', () => {
+  const s = countRepo();
+  fs.rmSync(path.dirname(s.logFile), { recursive: true, force: true });
+  assert.deepEqual(s.load(), NO_BASELINE, 'no .handoff/');
+  fs.mkdirSync(path.dirname(s.logFile));
+  assert.deepEqual(s.load(), NO_BASELINE, 'no runs.jsonl');
+  s.seed(s.rec({ test_count: 50 }), s.rec({ test_count: 7, commit_sha: s.head, run_id: 42 }));
+  assert.deepEqual(s.load(), { baseline: { count: 7, commitSha: s.head, runId: null }, error: null }, 'an approved drop ratchets the baseline down');
+  const ignored = {
+    sibling: { commit_sha: s.sibling },
+    'local run without a commit': { commit_sha: null },
+    'blocked run': { verdict: 'NEEDS_HUMAN' },
+    'tests not run': { tests_passed: null },
+    'other command': { test_cmd_key: classifyTestCommand('node --test x').key },
+    'zero count': { test_count: 0 },
+    'string count': { test_count: '99' },
+    '41-char id': { commit_sha: `${s.c1}a` },
+    'abbreviated id': { commit_sha: s.c1.slice(0, 12) },
+    'symbolic name': { commit_sha: 'HEAD' },
+    'pruned commit': { commit_sha: 'd'.repeat(40) },
+  };
+  for (const [label, o] of Object.entries(ignored)) {
+    s.seed(s.rec(), '', '{broken', 'null', '7', s.rec({ test_count: 99, ...o }));
+    assert.deepEqual(s.load(), s.count10, label);
+    s.seed(s.rec({ test_count: 99, ...o }));
+    assert.deepEqual(s.load(), NO_BASELINE, `${label} (alone)`);
+  }
+});
+
+test('6B-2a loadTestCountBaseline: ID width, fatal Git errors, and tracked / unignored logs fail closed', () => {
+  const s = countRepo();
+  s.seed(s.rec());
+  const failsClosed = (res, re, label) => {
+    assert.equal(res.baseline, null, label);
+    assert.match(res.error ?? '', re, label);
+  };
+  for (const bad of [null, '', 'HEAD', s.head.slice(0, 39), `${s.head}0`, 'g'.repeat(40)]) failsClosed(s.load(bad), /not a full Git object ID/, String(bad));
+  const head64 = 'a'.repeat(64);
+  assert.deepEqual(s.load(head64), NO_BASELINE, '40-char ID is only an abbreviation in a SHA-256 repo');
+  s.seed(s.rec({ commit_sha: 'b'.repeat(64) }));
+  failsClosed(s.load(head64), /merge-base --is-ancestor failed/, 'full-width ID does reach Git');
+  s.seed(s.rec(), s.rec({ commit_sha: s.g(['rev-parse', 'HEAD^{tree}']) }));
+  failsClosed(s.load(), /merge-base --is-ancestor failed/, 'existing non-commit object is not "pruned"');
+  s.seed(s.rec({ commit_sha: 'd'.repeat(40) }));
+  failsClosed(s.load('e'.repeat(40)), /merge-base --is-ancestor failed/, 'missing commit is not skipped when HEAD itself is unverifiable');
+
+  s.seed(s.rec());
+  s.g(['add', '-f', '.handoff/runs.jsonl']);
+  failsClosed(s.load(), /runs\.jsonl is tracked by Git/, 'tracked');
+  s.g(['rm', '-q', '--cached', '.handoff/runs.jsonl']);
+  assert.deepEqual(s.load(), s.count10);
+  fs.writeFileSync(path.join(s.repo, '.gitignore'), '');
+  failsClosed(s.load(), /runs\.jsonl is not gitignored/, 'unignored');
+});
+
+test('6B-2a loadTestCountBaseline: symlink, hard link, non-directory parent, oversize, and mid-read edits fail closed', (t) => {
+  const s = countRepo();
+  s.seed(s.rec());
+  const unsafe = (re, label) => {
+    const res = s.load();
+    assert.equal(res.baseline, null, label);
+    assert.match(res.error ?? '', re, label);
+  };
+  const elsewhere = path.join(s.base, 'elsewhere.jsonl');
+  fs.linkSync(s.logFile, elsewhere);
+  unsafe(/hard-linked file/, 'hard link');
+  assert.throws(() => appendLog(s.repo, { a: 1 }), /not a regular single-link file/);
+  assert.deepEqual(fs.readFileSync(elsewhere, 'utf8').trim().split('\n').length, 1, 'nothing written through the hard link');
+  fs.unlinkSync(s.logFile);
+  fs.symlinkSync(elsewhere, s.logFile);
+  unsafe(/not a regular file/, 'symlink');
+  fs.unlinkSync(s.logFile);
+  fs.writeFileSync(s.logFile, '');
+  fs.truncateSync(s.logFile, MAX_HIDDEN_FILE_BYTES + 1);
+  unsafe(/larger than/, 'oversize');
+
+  // The log is rewritten in place between two reads: once growing, once at the same size and inode.
+  const realRead = fs.readSync;
+  for (const [label, text] of [['append', `${JSON.stringify(s.rec())}\n${JSON.stringify(s.rec({ test_count: 11 }))}\n`], ['same size', `${JSON.stringify(s.rec({ test_count: 11 }))}\n`]]) {
+    s.seed(s.rec());
+    fs.utimesSync(s.logFile, 1000, 1000);
+    let hits = 0;
+    const m = t.mock.method(fs, 'readSync', (...a) => {
+      const n = realRead(...a);
+      if (hits++ === 0) fs.writeFileSync(s.logFile, text);
+      return n;
+    });
+    try {
+      unsafe(/changed while reading/, label);
+    } finally {
+      m.mock.restore();
+    }
+    assert.ok(hits > 0, label);
+  }
+
+  // Pre-open truncation or in-place rewrite between lstat and open (same inode) must fail closed, never disable or lower the baseline.
+  const realOpen = fs.openSync;
+  for (const [label, mutate] of [
+    ['pre-open truncate', () => fs.truncateSync(s.logFile, 0)],
+    ['pre-open in-place rewrite', () => fs.writeFileSync(s.logFile, `${JSON.stringify(s.rec({ test_count: 10 }))}\n`)],
+  ]) {
+    s.seed(s.rec({ test_count: 50 }));
+    fs.utimesSync(s.logFile, 1000, 1000);
+    let hits = 0;
+    const om = t.mock.method(fs, 'openSync', (p, ...rest) => {
+      if (String(p).endsWith('runs.jsonl') && hits === 0) {
+        hits = 1;
+        mutate();
+      }
+      return realOpen(p, ...rest);
+    });
+    try {
+      unsafe(/changed while opening/, label);
+    } finally {
+      om.mock.restore();
+    }
+    assert.equal(hits, 1, label);
+  }
+
+  // Only the open descriptor sees the size change: the path itself is back to its old size by the final lstat.
+  s.seed(s.rec());
+  const { ino } = fs.lstatSync(s.logFile);
+  const realFstat = fs.fstatSync;
+  let stats = 0;
+  const fm = t.mock.method(fs, 'fstatSync', (...a) => {
+    const st = realFstat(...a);
+    if (st.ino === ino && ++stats === 2) st.size += 1;
+    return st;
+  });
+  try {
+    unsafe(/changed while reading/, 'descriptor size race');
+  } finally {
+    fm.mock.restore();
+  }
+  assert.equal(stats, 2);
+
+  const handoff = path.dirname(s.logFile);
+  const moved = path.join(s.base, 'moved-handoff');
+  fs.renameSync(handoff, moved);
+  fs.writeFileSync(handoff, 'not a directory');
+  unsafe(/not a real directory/, 'parent is a file');
+  fs.unlinkSync(handoff);
+  fs.symlinkSync(moved, handoff);
+  const viaLink = s.load();
+  assert.equal(viaLink.baseline, null);
+  assert.ok(viaLink.error, 'symlinked .handoff/');
+  // Only ENOENT means "no history": any other stat error is a refusal.
+  fs.unlinkSync(handoff);
+  fs.renameSync(moved, handoff);
+  s.seed(s.rec());
+  const realLstat = fs.lstatSync;
+  const m = t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    if (String(p).endsWith('runs.jsonl')) throw Object.assign(new Error('ENOTDIR: not a directory'), { code: 'ENOTDIR' });
+    return realLstat(p, ...rest);
+  });
+  try {
+    unsafe(/ENOTDIR/, 'ENOTDIR');
+  } finally {
+    m.mock.restore();
+  }
+  assert.deepEqual(s.load(), s.count10, 'control: the same log is readable once restored');
+});
+
+test('6B-2a appendLog: an unterminated last record survives and both records stay readable', () => {
+  const s = countRepo();
+  s.seed();
+  fs.writeFileSync(s.logFile, JSON.stringify(s.rec()));
+  appendLog(s.repo, { verdict: 'NEEDS_HUMAN' });
+  appendLog(s.repo, { verdict: 'BUILDER_ERROR' });
+  assert.equal(fs.readFileSync(s.logFile, 'utf8'), `${JSON.stringify(s.rec())}\n{"verdict":"NEEDS_HUMAN"}\n{"verdict":"BUILDER_ERROR"}\n`);
+  assert.deepEqual(s.load(), s.count10);
+});
+
+test('6B-2a: allow_test_count_drop frontmatter is a strict boolean, off by default, shown in --dry-run only when true', () => {
+  const meta = (fm) => parseBriefFrontmatter(`---\n${fm}\n---\n# T\n`, 'b.md').meta;
+  assert.equal(meta('title: x').allowTestCountDrop, false);
+  assert.equal(meta('allow_test_count_drop: false').allowTestCountDrop, false);
+  assert.equal(meta('allow_test_count_drop: TRUE').allowTestCountDrop, true);
+  assert.equal(meta('allow-test-count-drop: "true"').allowTestCountDrop, true);
+  for (const bad of ['yes', '1', 'true false']) {
+    assert.throws(() => meta(`allow_test_count_drop: ${bad}`), { message: `b.md: invalid allow_test_count_drop value (expected true or false): ${bad}` });
+  }
+  const s = setup();
+  for (const val of ['true', 'false']) {
+    fs.writeFileSync(s.brief, `---\nallow_test_count_drop: ${val}\n---\n# T\n`);
+    const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/dry-count', '--sandbox', 'none', '--dry-run');
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(/^ {2}allow count drop yes$/m.test(res.stdout), val === 'true');
+  }
+});
+
+// Fake `pytest` that prints whatever tests/summary.txt says; the mock Builder edits that file. Baseline: 5 passed on main.
+function countRun({ claude = '', baseline = 5, fm = '' } = {}) {
+  const s = setup({ claude: `${BODIES.claudeEdit}\n${claude}` });
+  fs.mkdirSync(path.join(s.repo, 'tests'), { recursive: true });
+  fs.mkdirSync(path.join(s.repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo, 'tests', 'summary.txt'), '5 passed in 0.01s\n');
+  for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(s.repo, 'src', `z${i}.js`), '// seed\n');
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'seed suite']);
+  s.cmd = `'${writeMock(s.binDir, 'pytest', "process.stdout.write(fs.readFileSync('tests/summary.txt', 'utf8'));")}' -q`;
+  s.key = classifyTestCommand(s.cmd).key;
+  s.head = s.g(['rev-parse', 'HEAD']);
+  fs.mkdirSync(path.dirname(s.logFile), { recursive: true });
+  if (baseline) fs.writeFileSync(s.logFile, `${JSON.stringify({ run_id: 'base', verdict: 'PASS', tests_passed: true, test_cmd_key: s.key, test_count: baseline, commit_sha: s.head })}\n`);
+  if (fm) fs.writeFileSync(s.brief, `---\n${fm}\n---\n# Count\n\n## Objective\nDo it.\n`);
+  s.run = (rounds = '1', ...extra) => s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/count', '--sandbox', 'none', '--max-rounds', rounds, '--test-cmd', s.cmd, ...extra);
+  return s;
+}
+const summaryIs = (text) => `fs.writeFileSync('tests/summary.txt', ${JSON.stringify(`${text}\n`)});`;
+const dropAlert = (s, now, base = 5) => `Test count dropped (pytest): ${now} passed vs baseline ${base} at ${s.head.slice(0, 12)} (${now - base})`;
+
+test('6B-2a e2e: equal or higher counts pass and are logged; no baseline or an unsupported command never blocks', () => {
+  for (const [text, count] of [['5 passed in 1s', 5], ['6 passed, 1 skipped in 1s', 6]]) {
+    const s = countRun({ claude: summaryIs(text) });
+    const res = s.run();
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(s.count('codex'), 1);
+    const e = s.runs().at(-1);
+    assert.deepEqual([e.verdict, e.test_runner, e.test_cmd_key, e.test_count, e.test_count_baseline], ['PASS', 'pytest', s.key, count, 5]);
+    assert.equal('allow_test_count_drop' in e, false);
+    assert.equal('security_alerts' in e, false);
+  }
+  const fresh = countRun({ claude: summaryIs('nothing readable'), baseline: 0 });
+  assert.equal(fresh.run().status, 0);
+  assert.equal(fresh.count('codex'), 1);
+  for (const k of ['test_count', 'test_cmd_key', 'test_count_baseline']) assert.equal(k in fresh.runs().at(-1), false, k);
+
+  // Unsupported command: the log is not even consulted (a hard-linked one would otherwise stop the run up front).
+  const other = countRun();
+  other.cmd = `'${NODE}' -e 'process.exit(0)'`;
+  fs.linkSync(other.logFile, path.join(other.base, 'second-link'));
+  const res = other.run();
+  assert.equal(other.count('codex'), 1, res.stdout + res.stderr);
+  assert.doesNotMatch(res.stdout + res.stderr, /test-count/);
+});
+
+test('6B-2a e2e: a count drop or unreadable summary blocks before Codex, feeds Round 2, and a restored suite then passes', () => {
+  const drop = countRun({ claude: summaryIs('3 passed in 1s') });
+  const res = drop.run();
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(drop.count('codex'), 0);
+  const e = drop.runs().at(-1);
+  assert.equal(e.verdict, 'NEEDS_HUMAN');
+  assert.equal(e.tests_passed, true);
+  assert.equal(e.test_count, 3);
+  assert.deepEqual(e.radar_blocked, [dropAlert(drop, 3)]);
+  assert.equal(e.issue, `test-count guard blocked: ${dropAlert(drop, 3)}; reviewer skipped`);
+
+  const mute = countRun({ claude: summaryIs('all good, trust me') });
+  assert.equal(mute.run().status, 1);
+  assert.equal(mute.count('codex'), 0);
+  assert.match(mute.runs().at(-1).radar_blocked[0], /^Test count unverifiable \(pytest\): .* baseline 5 at /);
+
+  const fixed = countRun({ claude: `if (n === 1) { ${summaryIs('3 passed in 1s')} } else { ${summaryIs('5 passed in 1s')} }` });
+  const r2 = fixed.run('2');
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+  assert.ok(fixed.stdinOf('claude', 2).includes(`- ${dropAlert(fixed, 3)}`), 'Builder is told what dropped');
+  assert.equal(fixed.count('codex'), 1);
+  const last = fixed.runs().at(-1);
+  assert.deepEqual([last.verdict, last.test_count, 'radar_blocked' in last], ['PASS', 5, false]);
+});
+
+test('6B-2a e2e: allow_test_count_drop forwards the exact alert to Codex past the 10-alert cap', () => {
+  const noise = "for (let i = 0; i < 12; i++) fs.appendFileSync('src/z' + i + '.js', \"const z = 'a\\u200bb';\\n\");";
+  for (const text of ['3 passed in 1s', 'unreadable']) {
+    const s = countRun({ claude: `${noise}\n${summaryIs(text)}`, fm: 'allow_test_count_drop: true' });
+    const res = s.run();
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(s.count('codex'), 1);
+    const e = s.runs().at(-1);
+    assert.equal(e.verdict, 'PASS');
+    assert.equal(e.allow_test_count_drop, true);
+    assert.equal(e.security_alerts.length, 11, '10 capped alerts + the count alert');
+    const alert = e.security_alerts.at(-1);
+    if (text === 'unreadable') assert.match(alert, /^Test count unverifiable \(pytest\)/);
+    else assert.equal(alert, dropAlert(s, 3));
+    assert.ok(s.stdinOf('codex', 1).includes(`\n- ${alert}`));
+    assert.ok(res.stdout.includes(`INFO    test-count drop allowed by pre-run brief: ${alert}\n`));
+    assert.equal('radar_blocked' in e, false);
+  }
+});
+
+test('6B-2a e2e: the Builder cannot lower the frozen baseline or approve its own drop mid-run', () => {
+  const s = countRun({
+    claude: `const log = path.join('.handoff', 'runs.jsonl');
+const forged = { ...JSON.parse(fs.readFileSync(log, 'utf8').split('\\n')[0]), test_count: 1 };
+fs.appendFileSync(log, JSON.stringify(forged) + '\\n');
+fs.writeFileSync(path.join(STATE, '..', 'brief.md'),'---\\nallow_test_count_drop: true\\n---\\n# Count\\n');
+${summaryIs('3 passed in 1s')}`,
+  });
+  const res = s.run('2');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(fs.readFileSync(s.brief, 'utf8'), /allow_test_count_drop: true/, 'brief tamper happened');
+  assert.equal(s.runs()[1].test_count, 1, 'log tamper happened');
+  assert.equal(s.count('claude'), 2);
+  assert.equal(s.count('codex'), 0);
+  const e = s.runs().at(-1);
+  assert.equal(e.test_count_baseline, 5);
+  assert.deepEqual(e.radar_blocked, [dropAlert(s, 3)]);
+  assert.equal('allow_test_count_drop' in e, false);
+});
+
+test('6B-2a e2e: an unsafe logbook stops the run before any Builder spend', () => {
+  const s = countRun();
+  fs.linkSync(s.logFile, path.join(s.base, 'second-link'));
+  const res = s.run();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /^ERROR {2}test-count baseline could not be verified: .*hard-linked file/m);
+  assert.equal(s.count('claude'), 0);
+});
+
+test('6B-2a e2e: real node --test — a committed PASS becomes the baseline that catches the next silent deletion', () => {
+  const suite = (names) => `import { test } from 'node:test';\n${names.map((n) => `test('${n}', () => {});\n`).join('')}`;
+  const s = setup({ claude: `${BODIES.claudeEdit}\nif (n === 2) fs.writeFileSync('tests/app.test.mjs', ${JSON.stringify(suite(['a']))});` });
+  delete s.env.NODE_TEST_CONTEXT; // otherwise the nested runner reports to this test process instead of stdout
+  fs.mkdirSync(path.join(s.repo, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo, 'tests', 'app.test.mjs'), suite(['a', 'b', 'c']));
+  s.g(['add', '-A']);
+  s.g(['commit', '-q', '-m', 'seed suite']);
+  s.addRemote();
+  const run = (...extra) => s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/real', '--sandbox', 'none', '--max-rounds', '1', '--test-cmd', `'${NODE}' --test tests/app.test.mjs`, ...extra);
+  const first = run('--pr');
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const [e1] = s.runs();
+  assert.equal(e1.test_runner, 'node:test');
+  assert.equal(e1.test_count, 3);
+  assert.equal(e1.commit_sha, s.g(['rev-parse', 'HEAD']));
+  const second = run();
+  assert.equal(second.status, 1, second.stdout + second.stderr);
+  assert.equal(s.count('codex'), 1, 'only the first run was reviewed');
+  const e2 = s.runs()[1];
+  assert.deepEqual([e2.verdict, e2.test_count, e2.test_count_baseline], ['NEEDS_HUMAN', 1, 3]);
 });
