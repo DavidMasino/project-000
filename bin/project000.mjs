@@ -54,6 +54,7 @@ Usage:
   project000 queue <target-dir> [options]
   project000 map [target-dir] [--seams <path>...] [--query <text>] [--top <1-50>] [--json]
   project000 mcp [--root <dir>]
+  project000 ghost <list|capture|haunt> [target-dir] [options]
   project000 logs [target-dir] [--limit <n>] [--verbose] [--failures]
   project000 sync [target-dir] [--no-prune]
   project000 workbook [target-dir] [--out <path>] [--dark | --both] [--dry-run]
@@ -137,6 +138,10 @@ Commands:
           status). Zero disk writes, zero Git mutations, zero network; doctor never executes gh/codex/claude. In server
           mode stdout carries JSON-RPC frames only (diagnostics on stderr). See antigravity-plugin/README.md.
           --root <dir>            Pin every tool call to this repository root (other targets are refused).
+  ghost   Ghost specs: captured past bugs stored in <target-dir>/.handoff/ghosts/*.json. Strictly read-only in this version.
+          list [target-dir]       Validate and list every ghost spec (any unsafe or invalid spec fails the command).
+          --json                  Print { target, ghosts } as a single JSON object.
+          capture | haunt         Not yet implemented (exit 1).
   queue   Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
@@ -787,6 +792,7 @@ const VALUE_FLAGS = new Set([
   '--model-build', '--model-review', '--step-timeout', '--idle-timeout', '--max-rounds', '--max-items', '--on-fail', '--sandbox', '--port',
   '--days', '--limit', '--dir', '--mission-branch', '--scan', '--max-revise', '--seams', '--query', '--top',
   '--root',
+  '--id', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern', '--changed',
 ]);
 function hasHelpFlag(args) {
   for (let i = 0; i < args.length; i++) {
@@ -832,6 +838,10 @@ async function main(argv) {
     if (cmd === 'mcp') {
       const { runMcp } = await import('../lib/mcp.mjs');
       return await runMcp(rest);
+    }
+    if (cmd === 'ghost') {
+      const { runGhost } = await import('../lib/ghost.mjs');
+      return runGhost(rest);
     }
     if (cmd === 'workbook') {
       const { exportWorkbook } = await import('../lib/workbook.mjs');
