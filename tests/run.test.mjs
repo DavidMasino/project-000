@@ -22,7 +22,7 @@ import {
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
-  parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState,
+  parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState, resolveOriginPushTargets,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -6836,4 +6836,154 @@ test('P1B-1: gh is pinned to github.com/<slug> and ambient GH_REPO / GH_HOST are
     assert.deepEqual(q.recorded(i, 'env'), { GH_PROMPT_DISABLED: '1', NO_COLOR: '1', GH_KEEP_ME: 'yes' });
   }
   assert.equal(env.GH_REPO, 'evil/repo', "the caller's env object is not mutated");
+});
+
+// Real temp repo + minimal synthetic env: no developer config, credentials or full process.env is ever read or stored.
+// `config` entries are [key, value] pairs appended to .git/config; `shim` is a `case` arm run by a fake git ahead of the real one.
+function originRepo({ config = [], shim, init = true } = {}) {
+  const base = tmp();
+  const root = path.join(base, 'repo');
+  fs.mkdirSync(root);
+  const env = { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const g = (args) => {
+    const r = spawnSync('git', args, { cwd: root, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout;
+  };
+  if (init) g(['init', '-q']);
+  for (const [key, value] of config) g(['config', '--add', key, value]);
+  if (shim) {
+    const realGit = spawnSync('which', ['git'], { env, encoding: 'utf8' }).stdout.trim();
+    const binDir = path.join(base, 'bin');
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(path.join(binDir, 'git'), `#!/bin/sh\ncase "$*" in\n${shim}\nesac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+    env.PATH = `${binDir}${path.delimiter}${env.PATH}`;
+  }
+  return { base, root, env, g, resolve: (extraEnv = {}) => resolveOriginPushTargets(root, { env: { ...env, ...extraEnv } }) };
+}
+
+const originUrl = (url) => ['remote.origin.url', url];
+const originPush = (url) => ['remote.origin.pushurl', url];
+const originSkip = (reason) => ({ ok: true, blocked: false, skipped: true, reason, githubSlugs: [] });
+const originGithub = (...githubSlugs) => ({ ok: true, blocked: false, skipped: false, reason: null, githubSlugs });
+
+function assertOriginBlocked(res, pattern, label) {
+  assert.deepEqual(Object.keys(res).sort(), ['blocked', 'error', 'ok'], label);
+  assert.deepEqual([res.ok, res.blocked], [false, true], label);
+  assert.match(res.error, pattern, label);
+}
+
+test('P1B-2: invalid arguments and synchronous spawn throws fail closed without leaking env values', () => {
+  const r = originRepo();
+  for (const root of ['', null, '/tmp/a\0b']) assertOriginBlocked(resolveOriginPushTargets(root, { env: r.env }), /Invalid repository root/);
+  for (const env of [null, []]) assertOriginBlocked(resolveOriginPushTargets(r.root, { env }), /Invalid environment/);
+
+  const res = r.resolve({ SOME_SECRET: 'SYNTHETIC_GIT_SECRET\0' });
+  assertOriginBlocked(res, /Failed to spawn git/);
+  assert.ok(!res.error.includes('SYNTHETIC_GIT_SECRET'));
+});
+
+test('P1B-2: an absent origin and clean non-GitHub origins are confirmed skips', () => {
+  assert.deepEqual(originRepo().resolve(), originSkip('no-origin'));
+  assert.deepEqual(originRepo({ config: [['remote.origin2.url', 'https://github.com/org/repo.git']] }).resolve(), originSkip('no-origin'));
+  const unrelatedRule = [['url.https://github.com/.insteadOf', 'gh:']];
+  assert.deepEqual(originRepo({ config: unrelatedRule }).resolve(), originSkip('no-origin'), 'a rule that cannot match "origin" is harmless');
+
+  const bareBase = tmp();
+  for (const name of ['bare.git', path.join('Team Drive', 'remote.git')]) {
+    const bare = path.join(bareBase, name);
+    const r = originRepo({ config: [originUrl(bare)] });
+    r.g(['init', '-q', '--bare', bare]);
+    assert.deepEqual(r.resolve(), originSkip('non-github-origin'), name);
+  }
+  for (const url of ['remote.git', 'https://gitlab.com/org/repo.git']) {
+    assert.deepEqual(originRepo({ config: [originUrl(url)] }).resolve(), originSkip('non-github-origin'), url);
+  }
+});
+
+test('P1B-2: a non-Git directory, external helpers and unresolvable origins fail closed', () => {
+  assertOriginBlocked(originRepo({ init: false }).resolve(), /Unable to locate the Git directory/);
+  assertOriginBlocked(originRepo({ config: [originUrl('remote.git'), ['remote.origin.vcs', 'fake']] }).resolve(), /remote\.origin\.vcs/);
+  assertOriginBlocked(originRepo({ config: [originUrl('fake::nowhere')] }).resolve(), /remote helper/);
+  assertOriginBlocked(originRepo({ config: [['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']] }).resolve(), /no configured push URLs/);
+  assertOriginBlocked(originRepo({ config: [originUrl('remote.git'), ['url.https://gitlab.com/.insteadOf', '']] }).resolve(), /insteadOf config contains an empty value/);
+});
+
+test('P1B-2: an ambient GIT_CONFIG never desynchronizes the config checks from git push', () => {
+  const github = originRepo({ config: [originUrl('https://github.com/org/repo.git')] });
+  const empty = path.join(github.base, 'empty.config');
+  fs.writeFileSync(empty, '');
+  assert.deepEqual(github.resolve({ GIT_CONFIG: empty }), originGithub('org/repo'));
+  const vcs = originRepo({ config: [originUrl('remote.git'), ['remote.origin.vcs', 'fake']] });
+  assertOriginBlocked(vcs.resolve({ GIT_CONFIG: empty }), /remote\.origin\.vcs/);
+});
+
+test('P1B-2: legacy .git/remotes and .git/branches origin files are never skipped as no-origin', () => {
+  const files = { remotes: 'URL: https://github.com/org/repo.git\n', branches: 'https://github.com/org/repo.git\n' };
+  for (const [sub, text] of Object.entries(files)) {
+    const r = originRepo();
+    fs.mkdirSync(path.join(r.root, '.git', sub), { recursive: true });
+    assert.deepEqual(r.resolve(), originSkip('no-origin'), `an empty ${sub} directory is harmless`);
+    fs.writeFileSync(path.join(r.root, '.git', sub, 'origin'), text);
+    assert.ok(!r.g(['remote']).split('\n').includes('origin'), 'fixture: git remote does not list it');
+    assertOriginBlocked(r.resolve(), /legacy \.git\/remotes or \.git\/branches/, sub);
+  }
+  const linked = originRepo();
+  fs.symlinkSync(linked.base, path.join(linked.root, '.git', 'remotes'));
+  assertOriginBlocked(linked.resolve(), /not a safe directory/);
+});
+
+test('P1B-2: rewrite rules matching the bare name "origin" are never skipped as no-origin', () => {
+  for (const [rule, prefix] of [['pushInsteadOf', 'ori'], ['insteadOf', 'origin']]) {
+    const r = originRepo({ config: [[`url.https://github.com/org/.${rule}`, prefix]] });
+    assertOriginBlocked(r.resolve(), /bare remote name "origin"/, rule);
+  }
+});
+
+test('P1B-2: embedded newlines and trailing carriage returns fail closed', () => {
+  for (const url of ['local-a\nlocal-b', 'https://github.com/org/repo.git\r']) {
+    assertOriginBlocked(originRepo({ config: [originUrl(url)] }).resolve(), /remote\.origin\.url contains .*control character/, JSON.stringify(url));
+    assertOriginBlocked(originRepo({ config: [originPush(url)] }).resolve(), /remote\.origin\.pushurl contains .*control character/, JSON.stringify(url));
+  }
+  const rewrite = originRepo({ config: [originUrl('gh:org/repo.git'), ['url.https://foo\r/.pushInsteadOf', 'gh:']] });
+  assertOriginBlocked(rewrite.resolve(), /insteadOf config contains .*control character/);
+});
+
+test('P1B-2: git failures, undecodable output and filesystem errors fail closed without throwing', () => {
+  const config = [originUrl('https://github.com/org/repo.git')];
+  const cases = [
+    [`*get-url*) echo SYNTHETIC_GIT_SECRET >&2; exit 2;;`, /Unable to resolve origin push URLs/],
+    [`*get-url*) printf '\\377\\n'; exit 0;;`, /Unable to resolve origin push URLs/],
+    [`*get-url*) printf 'a.git\\nb.git\\n'; exit 0;;`, /count does not match/],
+    [`*get-url*) printf 'https://github.com/org/repo.git\\r\\n'; exit 0;;`, /control characters/],
+    [`*remote.origin.url*) printf '\\377\\0'; exit 0;;`, /non-UTF-8/],
+    [`*remote.origin.vcs*) exit 3;;`, /Unable to inspect remote\.origin\.vcs/],
+    [`*insteadof*) exit 3;;`, /Unable to inspect Git url insteadOf/],
+    [`*--git-dir*) echo '/${'a'.repeat(5000)}'; exit 0;;`, /Unable to inspect legacy Git remote directory/],
+  ];
+  for (const [shim, pattern] of cases) {
+    const res = originRepo({ config, shim }).resolve();
+    assertOriginBlocked(res, pattern, shim.slice(0, 80));
+    assert.ok(!res.error.includes('SYNTHETIC_GIT_SECRET'));
+  }
+  assert.deepEqual(originRepo({ config, shim: '*never-matches*) exit 9;;' }).resolve(), originGithub('org/repo'), 'the shim itself is transparent');
+});
+
+test('P1B-2: every GitHub push destination is resolved, rewritten and deduplicated in order', () => {
+  const cases = [
+    [[originUrl('https://github.com/Org/Repo.git')], ['Org/Repo']],
+    [[originUrl('gh:org/repo.git'), ['url.https://github.com/.pushInsteadOf', 'gh:']], ['org/repo']],
+    [[originPush('https://github.com/Org/Repo.git'), originPush('git@github.com:org/repo.git')], ['Org/Repo']],
+    [[originPush('https://github.com/org/repo-a.git'), originPush('https://github.com/org/repo-b.git')], ['org/repo-a', 'org/repo-b']],
+    [[originPush('/tmp/bare.git'), originPush('https://github.com:443/org/repo.git')], ['org/repo']],
+  ];
+  for (const [config, slugs] of cases) assert.deepEqual(originRepo({ config }).resolve(), originGithub(...slugs), JSON.stringify(config));
+
+  const fetchOnly = [originUrl('https://github.com/org/repo.git'), originPush('https://gitlab.com/org/repo.git')];
+  assert.deepEqual(originRepo({ config: fetchOnly }).resolve(), originSkip('non-github-origin'), 'the push URL decides, not the fetch URL');
+  for (const bad of ['https://github.com./org/repo.git', 'fake::nowhere']) {
+    const good = originPush('https://github.com/org/repo.git');
+    assertOriginBlocked(originRepo({ config: [originPush('/tmp/bare.git'), originPush(bad)] }).resolve(), /./, bad);
+    assertOriginBlocked(originRepo({ config: [good, originPush(bad)] }).resolve(), /./, `GitHub + ${bad}`);
+  }
 });
