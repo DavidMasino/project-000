@@ -3976,11 +3976,12 @@ test('v2.4.0: buildClaudeSettings — dual .env/credential deny always; sandbox 
   }
   for (const rule of ['WebFetch', 'WebSearch', 'Bash(git commit *)', 'Bash(git push *)', 'Bash(git checkout *)', 'Bash(git switch *)',
     'Bash(git reset *)', 'Bash(git rebase *)', 'Bash(rm -rf /*)',
-    'Edit(.git/**)', 'Write(.git/**)', 'Edit(/**/.git/**)', 'Write(/**/.git/**)']) {
+    'Edit(.git/**)', 'Write(.git/**)', 'Edit(/**/.git/**)', 'Write(/**/.git/**)',
+    'Edit(.handoff/runs.jsonl)', 'Write(.handoff/runs.jsonl)', 'Edit(**/.handoff/runs.jsonl)', 'Write(**/.handoff/runs.jsonl)']) {
     assert.ok(deny.includes(rule), rule);
   }
-  assert.equal(deny.length, 64);
-  assert.equal(new Set(deny).size, 64);
+  assert.equal(deny.length, 68);
+  assert.equal(new Set(deny).size, 68);
 
   const boxed = buildClaudeSettings({ sandboxed: true });
   assert.deepEqual(boxed.permissions, none.permissions, 'file-tool deny rules are identical with and without the sandbox');
@@ -3996,7 +3997,7 @@ test('v2.4.0: buildClaudeSettings — dual .env/credential deny always; sandbox 
         '~/.npmrc', '~/.git-credentials', '~/.netrc', '~/.pypirc', '~/.docker/config.json', '~/.kube/config',
       ],
       allowWrite: ['.', '/tmp', '/private/tmp'],
-      denyWrite: ['.env', '**/.env', '**/.env.*', '.git/hooks', '.git/config'],
+      denyWrite: ['.env', '**/.env', '**/.env.*', '.git/hooks', '.git/config', '.handoff/runs.jsonl', '**/.handoff/runs.jsonl'],
     },
     network: { allowLocalBinding: false, allowedDomains: [], deniedDomains: ['*'] },
   });
@@ -4220,6 +4221,23 @@ test('v2.4.0 live srt: kernel sandbox blocks reading synthetic .env.* and keeps 
   );
   assert.equal(r.status, 0, `srt kernel check failed: ${r.stdout} ${r.stderr} ${r.error?.message ?? ''}`);
   assert.match(r.stdout, /KERNEL_OK/);
+
+  // The run logbook can be neither overwritten nor appended to; a sibling file stays writable, so the denial is specific.
+  const handoff = path.join(dir, '.handoff');
+  const log = path.join(handoff, 'runs.jsonl');
+  const sibling = path.join(handoff, 'sibling.txt');
+  const sentinel = '{"run_id":"sentinel","verdict":"PASS"}\n';
+  fs.mkdirSync(handoff);
+  fs.writeFileSync(log, sentinel);
+  const w = runSandboxedShell(
+    adapter,
+    `'${NODE}' -e 'const fs=require("node:fs"); const log=${JSON.stringify(log)}; fs.writeFileSync(${JSON.stringify(sibling)},"ok"); for (const op of ["writeFileSync","appendFileSync"]) { let code="NOT_BLOCKED"; try { fs[op](log,"forged"); } catch (e) { code=e.code; } if (!["EPERM","EACCES","EROFS"].includes(code)) { console.error(op+" "+code); process.exit(2); } } console.log("LOG_DENIED");'`,
+    { cwd: dir, env, timeoutMs: 20000 },
+  );
+  assert.equal(w.status, 0, `srt runs.jsonl check failed: ${w.stdout} ${w.stderr} ${w.error?.message ?? ''}`);
+  assert.match(w.stdout, /LOG_DENIED/);
+  assert.equal(fs.readFileSync(log, 'utf8'), sentinel, 'logbook unchanged');
+  assert.equal(fs.readFileSync(sibling, 'utf8'), 'ok');
 });
 
 test('v2.4.0: loadMatchingAcceptanceRubric binds to VERDICT: APPROVE + branch + Brief SHA-256 (REVISE / stale / missing hash → [])', () => {
@@ -6427,13 +6445,15 @@ test('6B-2a e2e: equal or higher counts pass and are logged; no baseline or an u
   assert.equal(fresh.count('codex'), 1);
   for (const k of ['test_count', 'test_cmd_key', 'test_count_baseline']) assert.equal(k in fresh.runs().at(-1), false, k);
 
-  // Unsupported command: the log is not even consulted (a hard-linked one would otherwise stop the run up front).
+  // Unsupported command: no test-count check runs and nothing about it is logged, even with a counted PASS in the log.
   const other = countRun();
   other.cmd = `'${NODE}' -e 'process.exit(0)'`;
-  fs.linkSync(other.logFile, path.join(other.base, 'second-link'));
   const res = other.run();
-  assert.equal(other.count('codex'), 1, res.stdout + res.stderr);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(other.count('codex'), 1);
   assert.doesNotMatch(res.stdout + res.stderr, /test-count/);
+  assert.equal(other.runs().length, 2, 'the host still appends its own receipt');
+  for (const k of ['test_count', 'test_cmd_key', 'test_count_baseline']) assert.equal(k in other.runs().at(-1), false, k);
 });
 
 test('6B-2a e2e: a count drop or unreadable summary blocks before Codex, feeds Round 2, and a restored suite then passes', () => {
@@ -6503,12 +6523,27 @@ ${summaryIs('3 passed in 1s')}`,
 });
 
 test('6B-2a e2e: an unsafe logbook stops the run before any Builder spend', () => {
-  const s = countRun();
-  fs.linkSync(s.logFile, path.join(s.base, 'second-link'));
+  const s = countRun({ claude: summaryIs('5 passed in 1s') });
+  const alias = path.join(s.base, 'second-link');
+  const before = fs.readFileSync(s.logFile, 'utf8');
+  // Single-link log: the dry-run passes the same preflight.
+  const safe = s.run('1', '--dry-run');
+  assert.equal(safe.status, 0, safe.stdout + safe.stderr);
+  fs.linkSync(s.logFile, alias);
+  for (const extra of [['--dry-run'], []]) {
+    const res = s.run('1', ...extra);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, /^ERROR {2}refusing hard-linked runs\.jsonl: /m);
+    assert.equal(s.count('claude'), 0);
+    assert.equal(s.count('codex'), 0);
+    assert.equal(fs.readFileSync(alias, 'utf8'), before, 'linked file unchanged');
+  }
+  // Once the alias is gone the same run works and the host appends its receipt.
+  fs.unlinkSync(alias);
   const res = s.run();
-  assert.equal(res.status, 1);
-  assert.match(res.stderr, /^ERROR {2}test-count baseline could not be verified: .*hard-linked file/m);
-  assert.equal(s.count('claude'), 0);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 1);
+  assert.equal(s.runs().length, 2);
 });
 
 test('6B-2a e2e: real node --test — a committed PASS becomes the baseline that catches the next silent deletion', () => {
