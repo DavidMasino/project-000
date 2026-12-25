@@ -22,6 +22,7 @@ import {
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
+  parseGithubRepoSlug, classifyOriginPushUrl,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -6567,4 +6568,82 @@ test('6B-2a e2e: real node --test — a committed PASS becomes the baseline that
   assert.equal(s.count('codex'), 1, 'only the first run was reviewed');
   const e2 = s.runs()[1];
   assert.deepEqual([e2.verdict, e2.test_count, e2.test_count_baseline], ['NEEDS_HUMAN', 1, 3]);
+});
+
+test('P1A: canonical GitHub push URLs classify as github with the exact slug', () => {
+  for (const url of [
+    'https://github.com/org/repo', 'https://github.com/org/repo.git', 'https://github.com/org/repo/',
+    'https://github.com:443/org/repo.git', 'HTTPS://GitHub.COM/org/repo.git',
+    'git@github.com:org/repo.git', 'git@github.com:org/repo', 'git@SSH.GitHub.COM:org/repo.git',
+    'ssh://git@github.com/org/repo.git', 'SSH://git@GitHub.COM:22/org/repo.git',
+    'ssh://git@ssh.github.com:443/org/repo.git', 'ssh://git@ssh.github.com/org/repo.git',
+    'git://github.com/org/repo.git', 'GIT://GitHub.COM:9418/org/repo.git',
+  ]) {
+    assert.equal(parseGithubRepoSlug(url), 'org/repo', url);
+    assert.deepEqual(classifyOriginPushUrl(url), { kind: 'github', slug: 'org/repo' }, url);
+  }
+  assert.equal(parseGithubRepoSlug('https://github.com/My-Org/my.repo_1.git'), 'My-Org/my.repo_1', 'slug case and punctuation survive');
+});
+
+test('P1A: allowlisted local paths and clean non-GitHub hosts classify as non-github', () => {
+  for (const url of [
+    '/tmp/bare.git', '/Volumes/Team Drive/remote.git', 'Team Drive/remote.git', 'remote.git', '../bare.git',
+    'file:///tmp/Team Drive/remote.git', 'file://localhost/tmp/bare.git',
+    'C:\\repos\\demo.git', 'D:/work/repo.git',
+    'https://gitlab.com/org/repo.git', 'https://gitlab.com:8443/org/repo.git', 'https://gitlab.com:65535/org/repo.git',
+    'ssh://git@bitbucket.org:22/org/repo.git', 'git@gitlab.com:org/repo.git', 'https://notgithub.com/org/repo.git',
+  ]) {
+    assert.equal(parseGithubRepoSlug(url), null, url);
+    assert.deepEqual(classifyOriginPushUrl(url), { kind: 'non-github' }, url);
+  }
+});
+
+test('P1A: every other push destination fails closed as unresolved-github', () => {
+  const groups = {
+    'remote helpers': [
+      'fake::nowhere', 'helper::https://github.com/org/repo.git', 'helper::https://gitlab.com/org/repo.git',
+      'ext::ssh git@github.com git-upload-pack /org/repo.git', 'fd::3,4', 'helper::', 'a::b::c', 'helper::github.com/org/repo',
+      ' fake::nowhere',
+    ],
+    'SSH username case': ['GIT@github.com:org/repo.git', 'ssh://GIT@github.com/org/repo.git', 'ssh://Git@ssh.github.com:443/org/repo.git'],
+    'trailing DNS root dot': [
+      'https://github.com./org/repo.git', 'ssh://git@github.com./org/repo.git', 'ssh://git@ssh.github.com.:443/org/repo.git',
+      'git@github.com.:org/repo.git', 'https://github.com%2e/org/repo.git',
+    ],
+    'bracketed hosts': [
+      '[github.com]:org/repo.git', '[github.com]junk:org/repo.git', 'git@[github.com]junk:org/repo.git', 'ssh://git@[github.com]/org/repo.git',
+    ],
+    'empty hosts and invalid ports': [
+      'ssh:///github.com/org/repo.git', 'git:///github.com/org/repo.git', 'https://gitlab.com:0/org/repo.git',
+      'https://gitlab.com:65536/org/repo.git', 'https://gitlab.com:70000/org/repo.git',
+    ],
+    'ambiguous delimiters and percent-encoding': [
+      'ssh://git@%67ithub.com/org/repo.git', 'ssh://git@github.com%2Forg/repo.git', 'ssh://evil%40github.com/org/repo.git',
+      'ssh://user?x@github.com/org/repo.git', 'ssh://user#x@github.com/org/repo.git', 'ssh://user\\x@github.com/org/repo.git',
+      'user\\x@github.com:org/repo.git', 'https://gitlab.com?foo@github.com/org/repo',
+    ],
+    'non-canonical GitHub variants and unlisted schemes': [
+      'http://github.com/org/repo.git', 'https://ssh.github.com/org/repo.git', 'https://github.com:8443/org/repo.git',
+      'https://token@github.com/org/repo.git', 'alice@github.com:org/repo.git', 'github.com:org/repo.git',
+      'git@github.com:org/repo/', 'https://github.com/org/repo/extra', 'https://github.com/org/repo?a=1',
+      'https://github.com/org/repo.git/', 'https://github.com/org/.git', 'https://github.com/org/..', 'https://github.com/-bad/repo.git',
+      'ssh://git@github.com:443/org/repo.git', 'ssh://git@ssh.github.com:22/org/repo.git', 'git://git@github.com/org/repo.git',
+      'ftp://gitlab.com/org/repo.git', 'file://github.com/org/repo.git',
+    ],
+    'whitespace, control characters and bad types': [
+      null, undefined, 42, {}, '', '   ', '/tmp/bad\tpath', 'https://gitlab.com/a\nb', 'https://github.com/org/repo\n',
+      ' https://github.com/org/repo', 'https://gitlab.com/org/repo ', ' git@gitlab.com:org/repo.git',
+    ],
+  };
+  for (const [group, urls] of Object.entries(groups)) {
+    for (const url of urls) {
+      const label = `${group}: ${JSON.stringify(url)}`;
+      assert.equal(parseGithubRepoSlug(url), null, label);
+      const res = classifyOriginPushUrl(url);
+      assert.deepEqual(Object.keys(res), ['kind', 'error'], label);
+      assert.equal(res.kind, 'unresolved-github', label);
+      assert.ok(typeof res.error === 'string' && res.error, label);
+    }
+  }
+  assert.match(classifyOriginPushUrl('fake::nowhere').error, /remote helper/);
 });
