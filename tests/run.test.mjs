@@ -22,7 +22,7 @@ import {
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
-  parseGithubRepoSlug, classifyOriginPushUrl,
+  parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -6646,4 +6646,194 @@ test('P1A: every other push destination fails closed as unresolved-github', () =
     }
   }
   assert.match(classifyOriginPushUrl('fake::nowhere').error, /remote helper/);
+});
+
+const PR_BRANCH = 'feat/a';
+const prItem = (over = {}) => ({
+  number: 7, state: 'OPEN', url: 'https://github.com/org/repo/pull/7', headRefName: PR_BRANCH, isCrossRepository: false, ...over,
+});
+const forkPage = (state) => Array.from({ length: 100 }, (_, i) => prItem({ number: i + 1, state, isCrossRepository: true }));
+
+// Mock `gh pr list`: `open` / `all` are the stdout per --state (non-strings are JSON-encoded); `body` replaces it entirely.
+// The env is synthetic and only the asserted keys are recorded: a developer's real credentials must never reach disk.
+function prGuard({ open = [], all = [], body } = {}) {
+  const base = tmp();
+  const state = path.join(base, 'state');
+  const binDir = path.join(base, 'bin');
+  fs.mkdirSync(state);
+  fs.mkdirSync(binDir);
+  const out = Object.fromEntries(Object.entries({ open, all }).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]));
+  const gh = writeMock(binDir, 'gh', `const seen = Object.entries(process.env).filter(([k]) => /^(?:GH_(?:REPO|HOST|PROMPT_DISABLED|KEEP_ME)|NO_COLOR)$/i.test(k));
+fs.writeFileSync(path.join(STATE, 'gh-' + n + '.env'), JSON.stringify(Object.fromEntries(seen)));
+${body ?? `process.stdout.write(${JSON.stringify(out)}[args[args.indexOf('--state') + 1]]);`}`);
+  const env = { MOCK_STATE: state, PROJECT000_GH_BIN: gh };
+  const countFile = path.join(state, 'gh.count');
+  return {
+    base,
+    env,
+    calls: () => (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0),
+    recorded: (i, ext) => JSON.parse(fs.readFileSync(path.join(state, `gh-${i}.${ext}`), 'utf8')),
+    query: ({ root = base, slug = 'org/repo', branch = PR_BRANCH, ...opts } = {}) => queryGithubBranchPrState(root, slug, branch, { env, ...opts }),
+  };
+}
+
+function assertFailedClosed(res, label) {
+  assert.deepEqual(Object.keys(res).sort(), ['blocked', 'closedBranch', 'error', 'ok'], label);
+  assert.deepEqual([res.ok, res.blocked, res.closedBranch], [false, true, false], label);
+  assert.ok(typeof res.error === 'string' && res.error, label);
+}
+
+test('P1B-1: invalid inputs fail closed before gh is ever spawned', () => {
+  const q = prGuard();
+  const cases = {
+    root: ['', null, '/tmp/a\0b'],
+    slug: [
+      '', null, '-bad/repo', 'org/a..b', 'org/repo/extra', 'org/repo/', 'org/repo.git', 'github.com/org/repo', 'org/repo?x=1',
+      'org/re%70o', 'org/repo\n', ' org/repo',
+    ],
+    branch: ['', null, '-flag', 'feat/team drive', ' feat/a', 'feat/a..b', 'feat/a\nb', 'feat/a\x7fb'],
+    timeoutMs: [0, -5, 1.5, '100', 2 ** 53, Infinity, NaN, null],
+    env: [null, [], 'PATH=/bin'],
+  };
+  for (const [key, values] of Object.entries(cases)) {
+    for (const value of values) assertFailedClosed(q.query({ [key]: value }), `${key}: ${JSON.stringify(value)}`);
+  }
+  assert.equal(q.calls(), 0);
+});
+
+test('P1B-1: no PR or an open same-repo PR allows the push', () => {
+  const none = prGuard();
+  assert.deepEqual(none.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: null });
+  assert.equal(none.calls(), 2);
+
+  const older = prItem({ number: 3, state: 'MERGED' });
+  const open = prGuard({ open: [prItem({ number: 42 })], all: [older, prItem({ number: 42 })] });
+  assert.deepEqual(open.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: 42 });
+  assert.equal(open.calls(), 1, 'an open PR is authoritative: history is never queried');
+
+  const race = prGuard({ all: [older, prItem({ number: 43 })] });
+  assert.deepEqual(race.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: 43 });
+  assert.equal(race.calls(), 2);
+});
+
+test('P1B-1: a merged or closed same-repo PR without an open one blocks the push', () => {
+  for (const state of ['MERGED', 'CLOSED']) {
+    const url = 'https://github.com/org/repo/pull/9';
+    const { error, ...rest } = prGuard({ all: [prItem({ number: 9, state, url })] }).query();
+    assert.deepEqual(rest, { ok: false, blocked: true, closedBranch: true, repo: 'org/repo', state, prNumber: 9, prUrl: url });
+    for (const part of [`"${PR_BRANCH}"`, `${state} PR (#9 · ${url})`, "'project000 sync'", 'fresh branch']) assert.ok(error.includes(part), part);
+
+    for (const badUrl of ['https://github.com/\u001b[31mEVIL\n', '', null, undefined]) {
+      const res = prGuard({ all: [prItem({ number: 9, state, url: badUrl })] }).query();
+      assert.equal(res.closedBranch, true);
+      assert.equal(res.prUrl, null);
+      assert.ok(res.error.includes(`${state} PR (#9) for`), res.error);
+      assert.ok(!/EVIL|[\x00-\x1f]/.test(res.error), 'an unsafe URL never reaches the message');
+    }
+  }
+});
+
+test('P1B-1: fork PRs and other head branches neither approve nor block', () => {
+  for (const other of [{ isCrossRepository: true }, { headRefName: 'feat/a-2' }, { headRefName: 'Feat/A' }]) {
+    const all = ['OPEN', 'MERGED', 'CLOSED'].map((state, i) => prItem({ number: i + 1, state, ...other }));
+    const q = prGuard({ open: [all[0]], all });
+    assert.deepEqual(q.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: null }, JSON.stringify(other));
+    assert.equal(q.calls(), 2);
+
+    const res = prGuard({ open: [all[0]], all: [...all, prItem({ number: 50, state: 'MERGED' })] }).query();
+    assert.equal(res.closedBranch, true, 'an unrelated open PR never masks a merged same-repo PR');
+    assert.equal(res.prNumber, 50);
+  }
+});
+
+test('P1B-1: a saturated page fails closed unless it holds an authoritative same-repo match', () => {
+  const open = prGuard({ open: forkPage('OPEN') });
+  const openRes = open.query();
+  assertFailedClosed(openRes);
+  assert.match(openRes.error, /open PR list reached limit 100/);
+  assert.equal(open.calls(), 1);
+
+  const all = prGuard({ all: forkPage('MERGED') });
+  const allRes = all.query();
+  assertFailedClosed(allRes);
+  assert.match(allRes.error, /PR history reached limit 100/);
+  assert.equal(all.calls(), 2);
+
+  assert.equal(prGuard({ open: [...forkPage('OPEN').slice(1), prItem({ number: 200 })] }).query().openPrNumber, 200);
+  assert.equal(prGuard({ all: [...forkPage('MERGED').slice(1), prItem({ number: 201, state: 'CLOSED' })] }).query().prNumber, 201);
+  assert.equal(prGuard({ open: forkPage('OPEN').slice(1), all: forkPage('OPEN').slice(1) }).query().ok, true, '99 items is not saturated');
+});
+
+test('P1B-1: malformed or unexpected gh output fails closed on either query', () => {
+  const badOutputs = {
+    'malformed JSON': '[{', 'empty output': '', object: '{}', 'null': 'null', 'null item': [null], 'array item': [[]],
+    'draft state': [prItem({ state: 'DRAFT' })], 'lowercase state': [prItem({ state: 'open' })], 'missing state': [prItem({ state: undefined })],
+    'missing isCrossRepository': [prItem({ isCrossRepository: undefined })], 'string isCrossRepository': [prItem({ isCrossRepository: 'false' })],
+    'zero number': [prItem({ number: 0 })], 'fractional number': [prItem({ number: 1.5 })], 'string number': [prItem({ number: '7' })],
+    'missing headRefName': [prItem({ headRefName: undefined })], 'numeric url': [prItem({ url: 5 })],
+    'one bad item after a good one': [prItem(), prItem({ state: 'DRAFT' })],
+  };
+  for (const [label, out] of Object.entries(badOutputs)) {
+    const first = prGuard({ open: out });
+    assertFailedClosed(first.query(), `open: ${label}`);
+    assert.equal(first.calls(), 1, label);
+    const second = prGuard({ all: out });
+    assertFailedClosed(second.query(), `all: ${label}`);
+    assert.equal(second.calls(), 2, label);
+  }
+  for (const state of ['CLOSED', 'MERGED']) {
+    const q = prGuard({ open: [prItem(), prItem({ state })] });
+    assertFailedClosed(q.query(), `${state} in the open-only list`);
+    assert.equal(q.calls(), 1);
+  }
+});
+
+test('P1B-1: gh failures and timeouts fail closed without echoing gh output', () => {
+  const exit = prGuard({ body: `process.stdout.write('[]'); process.stderr.write('SYNTHETIC_TOKEN_VALUE'); process.exitCode = 4;` });
+  const exitRes = exit.query();
+  assertFailedClosed(exitRes);
+  assert.match(exitRes.error, /status 4/);
+  assert.ok(!exitRes.error.includes('SYNTHETIC_TOKEN_VALUE'));
+  assert.equal(exit.calls(), 1);
+
+  const sleepRes = prGuard({ body: `setTimeout(() => process.stdout.write('[]'), 10_000);` }).query({ timeoutMs: 150 });
+  assertFailedClosed(sleepRes);
+  assert.match(sleepRes.error, /timed out after 150ms/);
+
+  const q = prGuard();
+  const missing = q.query({ env: { ...q.env, PROJECT000_GH_BIN: path.join(q.base, 'no-such-gh') } });
+  assertFailedClosed(missing);
+  assert.match(missing.error, /ENOENT/);
+});
+
+test('P1B-1: synchronous spawn throws fail closed and never leak env values', () => {
+  const q = prGuard();
+  const badBin = q.query({ env: { ...q.env, PROJECT000_GH_BIN: '/tmp/gh\0bad' } });
+  assertFailedClosed(badBin);
+  assert.match(badBin.error, /Failed to spawn gh/);
+
+  const badEnv = q.query({ env: { ...q.env, SOME_SECRET: 'SYNTHETIC_TOKEN_VALUE\0' } });
+  assertFailedClosed(badEnv);
+  assert.match(badEnv.error, /Failed to spawn gh/);
+  assert.ok(!badEnv.error.includes('SYNTHETIC_TOKEN_VALUE'));
+  assert.equal(q.calls(), 0);
+});
+
+test('P1B-1: gh is pinned to github.com/<slug> and ambient GH_REPO / GH_HOST are stripped', () => {
+  const q = prGuard();
+  const env = {
+    ...q.env, GH_REPO: 'evil/repo', GH_HOST: 'evil.example', gh_host: 'evil.example', Gh_Repo: 'evil/repo', GH_KEEP_ME: 'yes',
+    GH_TOKEN: 'SYNTHETIC_TOKEN_VALUE',
+  };
+  assert.equal(q.query({ env }).ok, true);
+  assert.equal(q.calls(), 2);
+  for (const [i, state] of [[1, 'open'], [2, 'all']]) {
+    assert.deepEqual(q.recorded(i, 'args'), [
+      'pr', 'list', '--repo', 'github.com/org/repo', '--head', PR_BRANCH, '--state', state,
+      '--limit', '100', '--json', 'number,state,url,headRefName,isCrossRepository',
+    ]);
+    // Exact match: GH_REPO / GH_HOST are gone in any case, and the fixture itself never stores a token.
+    assert.deepEqual(q.recorded(i, 'env'), { GH_PROMPT_DISABLED: '1', NO_COLOR: '1', GH_KEEP_ME: 'yes' });
+  }
+  assert.equal(env.GH_REPO, 'evil/repo', "the caller's env object is not mutated");
 });
