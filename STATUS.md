@@ -1,14 +1,14 @@
 # Project 000 — Current Status
 
 **Last Updated:** 2026-12-25
-**Phase:** `v2.5.0` CLI + Mission Studio `v2.7` + Radar v2 Complete (PRs #84–#88) Shipped on `main` · **Hardening FROZEN** · Live queue in `TASKS.md`
+**Phase:** `v2.5.0` CLI + Mission Studio `v2.7` + Radar v2 + Ghost `list` & Push Guard Half 1 (PRs #84–#90) Shipped on `main` · **Hardening FROZEN** · Live queue in `TASKS.md`
 
 ## 2-Sentence Coffee Brief
 Project 000 ships a `v2.5.0` zero-dependency 17-command CLI (CS Context Engine `map`, read-only Local MCP Bridge `mcp`, Quant-Grade Kaizen, Master-Teacher Project Whitepaper, and full Test-Skip Radar v2 with hidden-file, test-count delta, and SawStop logbook write-deny guards) alongside the calm Mission Studio `v2.7` cockpit. All onboarded repos (`project-000`, `solquante-intelligence-lab`, `crew-inventory`) are up to date on `v2.5.0` — see `TASKS.md` for the live ordered queue.
 
 ## Scope Fence
-- **In scope now:** Merged/Closed PR Push Guard (and build-vs.-defer call on optional `6B-2b-2`; exact brick order owned exclusively by `TASKS.md`).
-- **Next:** `project000 ghost` MVP (`000 / GHOSTS` 5/5 proof complete) → Mission Studio `v3.0` (ground-up A-to-Z Live Engine rebuild) → `v3.0` public launch (`npm`, Antigravity Marketplace plugin, remade A-to-Z Whitepaper, voiceover launch video).
+- **In scope now:** Merged/Closed PR Push Guard Half 2 (live GitHub PR check + wiring; Half 1 allowlist shipped in PR #90) & build-vs.-defer call on optional `6B-2b-2` (exact brick order owned exclusively by `TASKS.md`).
+- **Next:** `project000 ghost` MVP (`ghost list` read-only store shipped in PR #89; `capture` + `haunt` next) → Mission Studio `v3.0` (ground-up A-to-Z Live Engine rebuild) → `v3.0` public launch (`npm`, Antigravity Marketplace plugin, remade A-to-Z Whitepaper, voiceover launch video).
 - **Not now:** Further CLI/Studio hardening passes (Hardening Freeze active), Swappable Seats / Local Open-Weight Models, paid certificate SaaS / Mission Studio Cloud before stranger pull.
 
 ## Ecosystem Map
