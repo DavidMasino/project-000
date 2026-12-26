@@ -721,3 +721,356 @@ test('atomic writes: sibling temp file + rename, AGENTS.md (OS Revision stamp) w
   assert.equal(after['AGENTS.md'], before['AGENTS.md'], 'OS Revision stamp not moved: AGENTS.md is written last');
   assert.deepEqual(Object.keys(after).filter((k) => k.endsWith('.tmp')), [], 'no temp files left behind');
 });
+
+// ── upgrade --commit ──
+
+const COMMIT_MSG = 'chore(os): upgrade Project 000 OS rules to v2.5.0';
+const WRITTEN = ['.github/pull_request_template.md', 'AGENTS.md', 'GEMINI.md']; // what legacyRepo() needs updated
+const lines = (s) => s.split('\n').filter(Boolean).sort();
+const stagedNames = (d) => git(d, 'diff', '--cached', '--name-only');
+
+// Repo-local identity and hooks path, so the CLI's own git commit never depends on the machine's global Git config.
+function configureRepo(d) {
+  git(d, 'config', 'user.name', 'Test');
+  git(d, 'config', 'user.email', 'test@example.invalid');
+  git(d, 'config', 'commit.gpgsign', 'false');
+  git(d, 'config', 'core.hooksPath', path.join(d, '.git', 'hooks'));
+  return d;
+}
+const commitRepo = () => configureRepo(legacyRepo());
+
+function unbornRepo() {
+  const d = legacyRepo({ gitInit: false });
+  git(d, 'init', '-q', '-b', 'main');
+  return configureRepo(d);
+}
+
+function preCommitHook(d, body) {
+  const hook = path.join(d, '.git', 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+}
+
+// Refused with exit 1 and zero writes, for both the real run and the dry-run; HEAD and the index stay as they were.
+function assertRefused(d, re, { env = baseEnv(), extra = [], isRepo = true } = {}) {
+  const state = () => [snapshot(d), ...(isRepo ? [git(d, 'rev-parse', 'HEAD'), git(d, 'ls-files', '-s', '-v')] : [])];
+  const before = state();
+  for (const mode of [[], ['--dry-run']]) {
+    const r = cli(['upgrade', d, '--commit', ...extra, ...mode], env);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, re);
+    assert.deepEqual(state(), before, 'zero writes, zero commits, index untouched');
+  }
+}
+
+test('upgrade --commit: commits ONLY the written Zone 1 files, leaves dirty app code alone, and is idempotent', () => {
+  const d = commitRepo();
+  const app = path.join(d, 'src', 'app.js');
+  fs.appendFileSync(app, '// work in progress\n');
+  const appBefore = fs.readFileSync(app, 'utf8');
+  const parent = git(d, 'rev-parse', 'HEAD');
+  const r = cli(['upgrade', d, '--commit']);
+  assert.equal(r.status, 0, r.stderr);
+  const head = git(d, 'rev-parse', 'HEAD').trim();
+  assert.ok(r.stdout.includes(`Committed ${head.slice(0, 7)}: ${COMMIT_MSG}`), r.stdout);
+  assert.doesNotMatch(r.stdout, /nothing was committed automatically/);
+  assert.equal(git(d, 'rev-parse', 'HEAD^'), parent, 'exactly one new commit');
+  assert.equal(git(d, 'log', '-1', '--format=%B').trim(), COMMIT_MSG);
+  assert.deepEqual(lines(git(d, 'show', '--format=', '--name-only', 'HEAD')), WRITTEN);
+  assert.equal(git(d, 'status', '--porcelain'), ' M src/app.js\n', 'Zone 1 clean; app.js still dirty and unstaged');
+  assert.equal(fs.readFileSync(app, 'utf8'), appBefore);
+
+  const again = cli(['upgrade', d, '--commit']);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /Already up to date — nothing written or committed\./);
+  const res = JSON.parse(cli(['upgrade', d, '--commit', '--json']).stdout).results[0];
+  assert.deepEqual([res.status, res.committed, res.commitSha], ['up-to-date', false, null]);
+  const dry = cli(['upgrade', d, '--commit', '--dry-run']);
+  assert.match(dry.stdout, /DRY-RUN: already up to date — nothing would be written or committed\./);
+  assert.equal(git(d, 'rev-parse', 'HEAD').trim(), head, 'zero new commits');
+});
+
+test('upgrade --commit --json reports the full commit SHA; without --commit it reports committed: false', () => {
+  const d = commitRepo();
+  const r = cli(['upgrade', d, '--commit', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  const [res] = JSON.parse(r.stdout).results;
+  assert.equal(res.committed, true);
+  assert.match(res.commitSha, /^[0-9a-f]{40}$/);
+  assert.equal(res.commitSha, git(d, 'rev-parse', 'HEAD').trim());
+
+  const plain = upgradeRepo(commitRepo());
+  assert.deepEqual([plain.status, plain.committed, plain.commitSha], ['upgraded', false, null]);
+});
+
+test('upgrade --force --commit that only restores Zone 1 back to HEAD creates no empty commit', () => {
+  const d = commitRepo();
+  assert.equal(cli(['upgrade', d, '--commit']).status, 0);
+  const head = git(d, 'rev-parse', 'HEAD');
+  fs.appendFileSync(path.join(d, 'GEMINI.md'), 'local tweak\n');
+  const r = cli(['upgrade', d, '--force', '--commit']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /No staged diff vs HEAD — nothing committed\./);
+  assert.equal(git(d, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(d, 'status', '--porcelain'), '');
+});
+
+test('upgrade --dry-run --commit previews files and message with zero writes and a safely quoted command', () => {
+  const plain = commitRepo();
+  const d = path.join(path.dirname(plain), "it's solar");
+  fs.renameSync(plain, d);
+  const before = snapshot(d);
+  const head = git(d, 'rev-parse', 'HEAD');
+  const r = cli(['upgrade', d, '--dry-run', '--commit']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /UPDATE\s+AGENTS\.md/);
+  const quoted = `'${path.dirname(d)}/it'\\''s solar'`;
+  assert.ok(r.stdout.includes(`project000 upgrade ${quoted} --commit (message: "${COMMIT_MSG}")`), r.stdout);
+  assert.deepEqual(snapshot(d), before);
+  assert.equal(git(d, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(d, 'status', '--porcelain'), '');
+});
+
+test('--commit refuses pre-existing staged changes (including renames), even behind a poisoned Git environment', () => {
+  const d = commitRepo();
+  fs.appendFileSync(path.join(d, 'src', 'app.js'), '// staged\n');
+  git(d, 'add', 'src/app.js');
+  assertRefused(d, /refusing --commit: repository already has staged changes/);
+  assertRefused(d, /already has staged changes/, { extra: ['--force'] });
+  assert.equal(stagedNames(d), 'src/app.js\n', 'still staged');
+
+  // A decoy index / repo with nothing staged must not hide the real staged file or receive the commit.
+  const decoy = commitRepo();
+  const decoyHead = git(decoy, 'rev-parse', 'HEAD');
+  const cleanIndex = path.join(tmp(), 'index');
+  fs.copyFileSync(path.join(decoy, '.git', 'index'), cleanIndex);
+  assertRefused(d, /already has staged changes/, { env: baseEnv({ GIT_INDEX_FILE: cleanIndex }) });
+  assertRefused(d, /already has staged changes/, { env: baseEnv({ GIT_DIR: path.join(decoy, '.git'), GIT_WORK_TREE: decoy }) });
+  const ok = commitRepo();
+  const r = cli(['upgrade', ok, '--commit'], baseEnv({ GIT_DIR: path.join(decoy, '.git'), GIT_INDEX_FILE: cleanIndex }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(git(ok, 'log', '-1', '--format=%s').trim(), COMMIT_MSG, 'commit landed in the real target');
+  assert.equal(git(decoy, 'rev-parse', 'HEAD'), decoyHead, 'decoy repo untouched');
+
+  const renamed = commitRepo();
+  git(renamed, 'mv', 'src/app.js', 'src/main.js');
+  assertRefused(renamed, /already has staged changes/);
+});
+
+test('--commit refuses detached HEAD, non-Git dirs, subdirectories of a parent repo, and in-progress Git operations', () => {
+  const detached = commitRepo();
+  git(detached, 'checkout', '-q', '--detach');
+  assertRefused(detached, /refusing --commit: .*detached HEAD/);
+
+  assertRefused(legacyRepo({ gitInit: false }), /refusing --commit: target is not a usable Git work tree/, { isRepo: false });
+
+  const sub = legacyRepo({ gitInit: false });
+  const parent = path.dirname(sub);
+  git(parent, 'init', '-q', '-b', 'main');
+  configureRepo(parent);
+  git(parent, 'add', '-A');
+  git(parent, 'commit', '-q', '-m', 'monorepo');
+  assertRefused(sub, /refusing --commit: target is not the root of its Git repository/);
+
+  const merging = commitRepo();
+  fs.writeFileSync(path.join(merging, '.git', 'MERGE_HEAD'), git(merging, 'rev-parse', 'HEAD'));
+  assertRefused(merging, /Git operation is in progress \(MERGE_HEAD\)/);
+  const sequencing = commitRepo();
+  fs.mkdirSync(path.join(sequencing, '.git', 'sequencer'));
+  assertRefused(sequencing, /Git operation is in progress \(sequencer\)/);
+});
+
+test('--commit refuses a corrupt branch ref instead of treating it as a brand-new repo', () => {
+  const d = commitRepo();
+  fs.writeFileSync(path.join(d, '.git', 'refs', 'heads', 'main'), 'garbage\n');
+  const before = snapshot(d);
+  const r = cli(['upgrade', d, '--force', '--commit']);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /^ERROR /m);
+  assert.deepEqual(snapshot(d), before, 'zero writes');
+});
+
+test('hidden index flags and gitignored Zone 1 files are refused; a hidden edit is never overwritten without --commit either', () => {
+  for (const flag of ['--assume-unchanged', '--skip-worktree']) {
+    const d = commitRepo();
+    git(d, 'update-index', flag, 'GEMINI.md');
+    fs.appendFileSync(path.join(d, 'GEMINI.md'), 'hidden local rule\n');
+    assert.equal(git(d, 'status', '--porcelain'), '', 'fixture: git status hides the edit');
+    assertRefused(d, /hidden Git index flags .*GEMINI\.md/);
+    assertRefused(d, /hidden Git index flags/, { extra: ['--force'] });
+    const plain = cli(['upgrade', d]);
+    assert.equal(plain.status, 1);
+    assert.match(plain.stderr, /uncommitted changes in Zone 1 file\(s\): GEMINI\.md/);
+    assert.match(fs.readFileSync(path.join(d, 'GEMINI.md'), 'utf8'), /hidden local rule/);
+  }
+
+  const ignored = commitRepo();
+  git(ignored, 'rm', '-q', '--cached', 'GEMINI.md');
+  fs.appendFileSync(path.join(ignored, '.gitignore'), '\nGEMINI.md\n');
+  git(ignored, 'add', '.gitignore');
+  git(ignored, 'commit', '-q', '-m', 'ignore GEMINI.md');
+  assertRefused(ignored, /Zone 1 file\(s\) are gitignored: GEMINI\.md/);
+});
+
+test('--all --commit is refused before touching any registered repo', () => {
+  const d = commitRepo();
+  const config = path.join(tmp(), 'studio-projects.json');
+  fs.writeFileSync(config, JSON.stringify({ projects: [d] }));
+  const before = snapshot(d);
+  const head = git(d, 'rev-parse', 'HEAD');
+  for (const extra of [[], ['--dry-run'], ['--force']]) {
+    const r = cli(['upgrade', '--all', '--commit', ...extra], baseEnv({ PROJECT000_STUDIO_CONFIG: config }));
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /^ERROR {2}--commit cannot be combined with --all/m);
+  }
+  assert.deepEqual(snapshot(d), before);
+  assert.equal(git(d, 'rev-parse', 'HEAD'), head);
+});
+
+test('rejecting pre-commit hook: files stay written but unstaged, no commit, honest error', () => {
+  const d = commitRepo();
+  preCommitHook(d, 'echo "lint says no" >&2\nexit 1');
+  const head = git(d, 'rev-parse', 'HEAD');
+  const r = cli(['upgrade', d, '--commit', '--json']);
+  assert.equal(r.status, 1);
+  const [res] = JSON.parse(r.stdout).results;
+  assert.deepEqual([res.status, res.committed, res.commitSha], ['error', false, null]);
+  for (const rel of WRITTEN) assert.ok(res.error.includes(rel), res.error);
+  assert.match(res.error, /git commit failed: lint says no \(written files were unstaged; review with git diff\)/);
+  assert.equal(stagedNames(d), '');
+  assert.deepEqual(lines(git(d, 'diff', '--name-only')), WRITTEN);
+  assert.equal(git(d, 'rev-parse', 'HEAD'), head);
+});
+
+test('failed cleanup is reported honestly, never as a successful unstage', () => {
+  const d = commitRepo();
+  // A leftover index lock (here a directory, so Git cannot clear it on exit) makes the follow-up unstage fail.
+  preCommitHook(d, 'rm -f .git/index.lock\nmkdir .git/index.lock\nexit 1');
+  const r = cli(['upgrade', d, '--commit']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /unstage FAILED \(.+\); inspect git status/);
+  assert.doesNotMatch(r.stderr, /written files were unstaged/);
+});
+
+test('unrelated file staged concurrently, before the commit: nothing committed, only our own files are unstaged', () => {
+  const d = commitRepo();
+  const head = git(d, 'rev-parse', 'HEAD');
+  fs.appendFileSync(path.join(d, 'src', 'app.js'), '// concurrent\n');
+  // post-index-change fires right after our git add: a deterministic stand-in for another process staging a file.
+  const hook = path.join(d, '.git', 'hooks', 'post-index-change');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\n[ -f .git/once ] && exit 0\ntouch .git/once\ngit add src/app.js\n', { mode: 0o755 });
+  const r = cli(['upgrade', d, '--commit']);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /unrelated path\(s\) were staged concurrently: src\/app\.js .*preserved untouched \(written files were unstaged/);
+  assert.equal(stagedNames(d), 'src/app.js\n', 'the other process keeps its staged file');
+  assert.equal(git(d, 'rev-parse', 'HEAD'), head);
+});
+
+test('hooks that tamper and exit 0 are caught after the commit: never reported as success, commit SHA named', () => {
+  const tampers = {
+    'modify + re-stage a Zone 1 file': 'echo tampered >> GEMINI.md\ngit add GEMINI.md',
+    'stage an unrelated file': 'echo "// swept" >> src/app.js\ngit add src/app.js',
+    'rename an unrelated file': 'git mv src/app.js src/moved.js',
+    'modify a Zone 1 file on disk only': 'echo tampered >> GEMINI.md',
+    'swap .github for a symlink': 'mv .github .github-real\nln -s .github-real .github',
+  };
+  for (const [label, body] of Object.entries(tampers)) {
+    const d = commitRepo();
+    preCommitHook(d, body);
+    const r = cli(['upgrade', d, '--commit', '--json']);
+    assert.equal(r.status, 1, label);
+    const [res] = JSON.parse(r.stdout).results;
+    assert.deepEqual([res.status, res.committed, res.commitSha], ['error', false, null], label);
+    const short = git(d, 'rev-parse', 'HEAD').slice(0, 7);
+    assert.equal(git(d, 'log', '-1', '--format=%s').trim(), COMMIT_MSG, label);
+    assert.ok(res.error.includes(`commit ${short} differs from the verified Zone 1 upgrade`), `${label}: ${res.error}`);
+  }
+});
+
+test('submodule pointer changes are never hidden by ignoreSubmodules config: refused, blocked, or caught after the commit', () => {
+  const [oldSha, newSha] = ['1'.repeat(40), '2'.repeat(40)];
+  const pointerArgs = (sha) => ['update-index', '--add', '--cacheinfo', `160000,${sha},vendor/sub`];
+  const movePointer = `git ${pointerArgs(newSha).join(' ')}`;
+  const ignoreModes = {
+    'diff.ignoreSubmodules=all': (d) => git(d, 'config', 'diff.ignoreSubmodules', 'all'),
+    'submodule.<name>.ignore=all': (d) => {
+      git(d, 'config', 'submodule.sub.path', 'vendor/sub');
+      git(d, 'config', 'submodule.sub.ignore', 'all');
+    },
+  };
+  const withSubmodule = (hide) => {
+    const d = commitRepo();
+    fs.writeFileSync(path.join(d, '.gitmodules'), '[submodule "sub"]\n\tpath = vendor/sub\n\turl = ./nowhere\n');
+    fs.mkdirSync(path.join(d, 'vendor', 'sub'), { recursive: true });
+    git(d, 'add', '.gitmodules');
+    git(d, ...pointerArgs(oldSha));
+    git(d, 'commit', '-q', '-m', 'add submodule');
+    hide(d);
+    return d;
+  };
+  const assertCaught = (d, label) => {
+    const r = cli(['upgrade', d, '--force', '--commit', '--json']);
+    assert.equal(r.status, 1, `${label}: ${r.stdout}`);
+    const [res] = JSON.parse(r.stdout).results;
+    assert.deepEqual([res.status, res.committed, res.commitSha], ['error', false, null], label);
+    const short = git(d, 'rev-parse', 'HEAD').slice(0, 7);
+    assert.ok(res.error.includes(`commit ${short} differs from the verified Zone 1 upgrade`), `${label}: ${res.error}`);
+    assert.ok(git(d, 'ls-tree', 'HEAD', 'vendor/sub').includes(newSha), `${label}: fixture really committed the pointer`);
+  };
+
+  for (const [label, hide] of Object.entries(ignoreModes)) {
+    const clean = withSubmodule(hide);
+    const ok = cli(['upgrade', clean, '--commit']);
+    assert.equal(ok.status, 0, `${label}: an unchanged submodule never blocks the upgrade: ${ok.stderr}`);
+
+    const hooked = withSubmodule(hide);
+    preCommitHook(hooked, movePointer);
+    assertCaught(hooked, label);
+
+    const unborn = unbornRepo();
+    hide(unborn);
+    preCommitHook(unborn, movePointer);
+    assertCaught(unborn, `unborn, ${label}`);
+
+    const staged = withSubmodule(hide);
+    git(staged, ...pointerArgs(newSha));
+    assertRefused(staged, /already has staged changes/);
+
+    const concurrent = withSubmodule(hide);
+    const head = git(concurrent, 'rev-parse', 'HEAD');
+    const hook = path.join(concurrent, '.git', 'hooks', 'post-index-change');
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, `#!/bin/sh\n[ -f .git/once ] && exit 0\ntouch .git/once\n${movePointer}\n`, { mode: 0o755 });
+    const r = cli(['upgrade', concurrent, '--commit']);
+    assert.equal(r.status, 1, `${label}: ${r.stdout}`);
+    assert.match(r.stderr, /unrelated path\(s\) were staged concurrently: vendor\/sub /, label);
+    assert.equal(git(concurrent, 'rev-parse', 'HEAD'), head, label);
+  }
+});
+
+test('unborn branch: refused without --force; --force --commit creates a root commit of Zone 1 only', () => {
+  const d = unbornRepo();
+  const before = snapshot(d);
+  const refused = cli(['upgrade', d, '--commit']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /uncommitted changes in Zone 1 file\(s\)/);
+  assert.deepEqual(snapshot(d), before);
+
+  const r = cli(['upgrade', d, '--force', '--commit', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  const [res] = JSON.parse(r.stdout).results;
+  assert.equal(res.committed, true);
+  assert.equal(git(d, 'rev-list', '--parents', 'HEAD').trim(), res.commitSha, 'single root commit');
+  assert.deepEqual(lines(git(d, 'ls-tree', '-r', '--name-only', 'HEAD')), WRITTEN);
+});
+
+test('unborn branch: a rejecting hook that also edits a written file still ends with an empty index', () => {
+  const d = unbornRepo();
+  preCommitHook(d, 'echo tampered >> GEMINI.md\nexit 1');
+  const r = cli(['upgrade', d, '--force', '--commit']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /git commit failed: .*\(written files were unstaged; review with git diff\)/);
+  assert.equal(stagedNames(d), '');
+  assert.match(fs.readFileSync(path.join(d, 'GEMINI.md'), 'utf8'), /tampered/, 'cleanup never touches files on disk');
+});

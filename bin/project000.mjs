@@ -209,12 +209,14 @@ Commands:
           --all                   Show every release with all highlights (default: newest only + older count).
   upgrade  Opt-in sync of Zone 1 OS Rule files (AGENTS.md, GEMINI.md, CLAUDE.md, PROFILE.md,
           .github/pull_request_template.md) from project-template/, preserving Project Name, Owner Name, and
-          Final Approver. Zone 2 Project Brain + Zone 3 App Code are never touched; nothing is ever committed.
+          Final Approver. Zone 2 Project Brain + Zone 3 App Code are never touched; nothing is committed unless --commit is passed.
           Refuses dirty Zone 1 files, symlinks, uninitialized dirs, and Project 000's own source repo; never
           downgrades a repo stamped by a newer CLI (unless --force); files are replaced atomically, AGENTS.md last.
           [target-dir]            Repository root (default ".").
           --dry-run               Preview UPDATE / CREATE / UP-TO-DATE per file: zero filesystem writes.
           --force                 Overwrite Zone 1 files even if they have uncommitted changes (also overrides the downgrade guard).
+          --commit                Stage and commit ONLY the written Zone 1 files (single-target only; refuses --all, detached
+                                  HEAD, active merge/rebase, or pre-existing staged files).
           --all                   Upgrade every project registered in Mission Studio (skips Project 000 itself).
           --json                  Print { dry_run, cli_version, results } as a single JSON object.
           --name <text>           Override the Project Name substituted into AGENTS.md.
