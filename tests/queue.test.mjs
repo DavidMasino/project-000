@@ -1651,3 +1651,240 @@ test('6B-1b-2 openMissionPr: drift after the final step commit refuses the push 
     assert.equal(live.pr_url, null);
   }
 });
+
+// ── Brick P2B: merged/closed-PR push guard in the queue preflight and the linked-mission combined PR ────────────────
+
+const GITHUB_ORIGIN = 'https://github.com/org/repo.git';
+const MISSION = 'feat/m';
+const prFor = (branch, over = {}) => ({
+  number: 9, state: 'MERGED', url: 'https://github.com/org/repo/pull/9', headRefName: branch, isCrossRepository: false, ...over,
+});
+
+// Offline GitHub-shaped queue fixture (same design as githubRun in run.test.mjs): origin's push URL resolves to
+// github.com/org/repo, and a PATH `git` shim logs every `git push origin` and redirects only that command to the local
+// bare repo. GIT_ALLOW_PROTOCOL=file makes git itself refuse any other destination before connecting.
+// `prs` is what `gh pr list` answers, filtered by --head / --state like GitHub does; `latePrs` replaces it from Reviewer
+// call number `lateAt` on, and `driftTo` repoints origin during that late answer. The env is a synthetic allowlist, and
+// only the NAMES of ambient GH_REPO / GH_HOST are recorded.
+function githubQueue({ prs = [], latePrs, lateAt = 2, driftTo, failPush = false } = {}) {
+  const late = latePrs || driftTo ? { prs: latePrs ?? [], driftTo } : null;
+  const s = setup({
+    remote: true,
+    codex: `${BODIES.codex(['VERDICT: PASS'])}
+${late ? `if (n === ${lateAt}) fs.writeFileSync(path.join(STATE, 'prs.json'), ${JSON.stringify(JSON.stringify(late))});` : ''}`,
+    gh: `const ambient = Object.keys(process.env).filter((k) => /^GH_(?:REPO|HOST)$/i.test(k));
+fs.writeFileSync(path.join(STATE, 'gh-' + n + '.ambient'), JSON.stringify(ambient));
+const opt = (name) => args[args.indexOf(name) + 1];
+if (args[1] === 'list') {
+  const cfg = JSON.parse(fs.readFileSync(path.join(STATE, 'prs.json'), 'utf8'));
+  if (cfg.driftTo) spawnSync('git', ['config', 'remote.origin.pushurl', cfg.driftTo]);
+  process.stdout.write(JSON.stringify(cfg.prs.filter((p) => p.headRefName === opt('--head') && (opt('--state') === 'all' || p.state === 'OPEN'))));
+} else console.log('https://github.com/org/repo/pull/77');`,
+  });
+  const keep = /^(?:PATH|TMPDIR|MOCK_STATE|PROJECT000_(?:CLAUDE|CODEX|GH|SRT)_BIN|GIT_CONFIG_(?:GLOBAL|NOSYSTEM)|GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL))$/;
+  for (const k of Object.keys(s.env)) if (!keep.test(k)) delete s.env[k];
+  s.env.HOME = s.base;
+  const sleepGuard = makeSleepGuardStub(tmpDirs);
+  armSleepGuardStub(s.env, sleepGuard);
+  s.g(['config', 'remote.origin.pushurl', GITHUB_ORIGIN]);
+  fs.writeFileSync(path.join(s.state, 'prs.json'), JSON.stringify({ prs }));
+
+  const realGit = spawnSync('which', ['git'], { env: s.env, encoding: 'utf8' }).stdout.trim();
+  const pushLog = path.join(s.state, 'push.log');
+  const shimDir = path.join(s.base, 'shim');
+  fs.mkdirSync(shimDir);
+  const onPush = failPush
+    ? "echo 'fatal: synthetic push failure' >&2; exit 1"
+    : `exec '${realGit}' -c 'url.${s.remoteDir}.insteadOf=${GITHUB_ORIGIN}' "$@"`;
+  fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+case " $* " in
+*" push origin "*) echo "$*" >> '${pushLog}'; ${onPush};;
+esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+  s.env.PATH = `${shimDir}${path.delimiter}${s.env.PATH}`;
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+
+  return {
+    ...s, sleepGuard,
+    gear2: (...extra) => s.cli('queue', s.repo, '--sandbox', 'none', ...extra),
+    gear3: (...extra) => s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', MISSION, ...extra),
+    ghCalls: (kind) => Array.from({ length: s.count('gh') }, (_, i) => i + 1).filter((i) => s.argsOf('gh', i)[1] === kind),
+    pushes: () => (fs.existsSync(pushLog) ? fs.readFileSync(pushLog, 'utf8').trim().split('\n') : []),
+    remoteSha: (branch) => s.g(['for-each-ref', '--format=%(objectname)', `refs/heads/${branch}`], s.remoteDir),
+    refs: () => s.g(['for-each-ref', '--format=%(refname) %(objectname)']),
+  };
+}
+
+const nextOf = (s) => digestOf(s).split('\n').find((l) => l.startsWith('**NEXT:**'));
+
+// Refused at preflight: no git mutation, agent, sleep guard, push, PR or .handoff output of any kind.
+async function assertNeverStarted(s, refsBefore, label) {
+  assert.deepEqual([s.count('claude'), s.count('codex')], [0, 0], `${label}: zero agents`);
+  assert.equal(s.refs(), refsBefore, `${label}: no ref created, moved or deleted`);
+  assert.equal(headOf(s), 'main', label);
+  assert.deepEqual(s.pushes(), [], `${label}: zero push`);
+  assert.equal(s.ghCalls('create').length, 0, `${label}: zero gh pr create`);
+  for (const f of ['runs.jsonl', 'live-state.json', 'queue-last.md']) {
+    assert.equal(fs.existsSync(path.join(s.repo, '.handoff', f)), false, `${label}: no ${f}`);
+  }
+  assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['a.md', 'b.md'], `${label}: briefs stay queued`);
+  await settle();
+  assert.deepEqual(s.sleepGuard.launches(), [], `${label}: zero sleep guard`);
+}
+
+// Both mission steps passed and are committed on the mission branch, but nothing was published.
+function assertMissionKeptLocal(s, res, label) {
+  assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+  assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS', 'PASS'], label);
+  assert.equal(s.ghCalls('create').length, 0, `${label}: zero gh pr create`);
+  assert.equal(s.remoteSha(MISSION), '', `${label}: remote branch absent`);
+  assert.equal(headOf(s), MISSION, label);
+  assert.deepEqual(
+    s.g(['rev-list', '--reverse', `main..${MISSION}`]).split('\n'), s.runs().map((e) => e.commit_sha), `${label}: reviewed commits untouched`,
+  );
+  const live = readLive(s);
+  assert.deepEqual([live.phase, live.verdict, live.pr_url], ['needs_human', 'PR_ERROR', null], label);
+  assert.match(digestOf(s), /^- \*\*Combined PR:\*\* FAILED — \S/m, label);
+  assert.doesNotMatch(res.stdout, /^PR\s+https?:/m, `${label}: no PR line for Studio to trust`);
+}
+
+test('P2B linked mission preflight: a merged/closed PR or an unverifiable origin refuses the queue before anything happens', async () => {
+  for (const state of ['MERGED', 'CLOSED']) {
+    const s = githubQueue({ prs: [prFor(MISSION, { state })] });
+    s.g(['branch', MISSION]); // stale 0-ahead branch that prepareBase would delete
+    const refs = s.refs();
+    const res = s.gear3('--pr');
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, new RegExp(`already has a ${state} PR \\(#9 .*'project000 sync' and cut a fresh branch`));
+    await assertNeverStarted(s, refs, state);
+  }
+
+  const s = githubQueue();
+  s.g(['config', 'remote.origin.pushurl', 'https://github.com./org/repo.git']);
+  s.g(['branch', MISSION]);
+  const refs = s.refs();
+  const res = s.gear3('--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /^ERROR {2}Push URL is neither a canonical GitHub URL nor a clean non-GitHub URL$/m);
+  assert.equal(s.count('gh'), 0, 'refused before asking GitHub');
+  await assertNeverStarted(s, refs, 'unverifiable origin');
+});
+
+test('P2B independent preflight: brief #2 on a merged branch refuses the batch before brief #1 runs or its stale branch is deleted', async () => {
+  const s = githubQueue({ prs: [prFor('feat/queue-b')] });
+  s.g(['branch', 'feat/queue-a']);
+  const refs = s.refs();
+  const res = s.gear2('--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /Refusing to push branch "feat\/queue-b": GitHub already has a MERGED PR/);
+  await assertNeverStarted(s, refs, 'brief #2 merged');
+});
+
+test('P2B: --dry-run --pr and local-only queues never ask GitHub, even for a merged branch', () => {
+  const prs = [prFor(MISSION), prFor('feat/queue-a'), prFor('feat/queue-b')];
+  for (const gear of ['gear2', 'gear3']) {
+    const s = githubQueue({ prs });
+    const dry = s[gear]('--pr', '--dry-run');
+    assert.equal(dry.status, 0, `${gear}: ${dry.stdout}${dry.stderr}`);
+    assert.equal(s.count('claude'), 0, gear);
+    assert.equal(s.count('gh'), 0, `${gear} --dry-run`);
+
+    const local = s[gear]('--max-items', '1');
+    assert.equal(local.status, 0, `${gear}: ${local.stdout}${local.stderr}`);
+    assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS'], `${gear}: the local queue really ran`);
+    assert.equal(s.count('gh'), 0, `${gear} local-only`);
+    assert.deepEqual(s.pushes(), [], gear);
+  }
+});
+
+test('P2B openMissionPr: a PR merged while the steps ran blocks the push and recommends a fresh branch', () => {
+  const s = githubQueue({ latePrs: [prFor(MISSION)] });
+  const res = s.gear3('--pr');
+  assertMissionKeptLocal(s, res, 'late merge');
+  assert.deepEqual(s.pushes(), [], 'git push never ran');
+  assert.match(digestOf(s), /^- \*\*Combined PR:\*\* FAILED — .*already has a MERGED PR \(#9/m);
+  const next = nextOf(s);
+  assert.ok(next.includes(`2 step(s) committed on ${MISSION} stay saved locally`), next);
+  assert.match(next, /`project000 sync` and move your commit\(s\) onto a fresh branch/);
+  assert.doesNotMatch(next, /push\/open the PR manually/);
+});
+
+test('P2B openMissionPr: origin repointed during the pre-push check blocks the push without blaming a closed PR', () => {
+  const s = githubQueue({ driftTo: 'https://github.com/org/other.git' });
+  const res = s.gear3('--pr');
+  assertMissionKeptLocal(s, res, 'drift');
+  assert.deepEqual(s.pushes(), [], 'git push never ran');
+  assert.match(digestOf(s), /^- \*\*Combined PR:\*\* FAILED — .*destinations changed/m);
+  assert.match(nextOf(s), /but the combined PR failed \(.*destinations changed.*\); fix it and push\/open the PR manually\./);
+  assert.doesNotMatch(nextOf(s), /merged\/closed PR|fresh branch/);
+});
+
+test('P2B openMissionPr: a clean GitHub branch is pushed by exact SHA and its PR is pinned to the verified repository', () => {
+  const s = githubQueue();
+  Object.assign(s.env, { GH_REPO: 'evil/repo', GH_HOST: 'evil.example' });
+  const res = s.gear3('--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const head = s.g(['rev-parse', MISSION]);
+  assert.equal(s.pushes().length, 1);
+  assert.ok(s.pushes()[0].endsWith(`push origin ${head}:refs/heads/${MISSION}`), s.pushes()[0]);
+  assert.equal(s.remoteSha(MISSION), head);
+  assert.equal(s.ghCalls('list').length, 4, 'open + all, at preflight and again before the push');
+  const [created, ...more] = s.ghCalls('create');
+  assert.equal(more.length, 0);
+  const args = s.argsOf('gh', created);
+  assert.deepEqual(args.slice(0, 5), ['pr', 'create', '--repo', 'github.com/org/repo', '--title']);
+  assert.deepEqual(args.slice(-2), ['--head', MISSION]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.state, `gh-${created}.ambient`), 'utf8')), [], 'ambient GH_REPO / GH_HOST stripped');
+  const url = 'https://github.com/org/repo/pull/77';
+  assert.ok(res.stdout.split('\n').includes(`PR      ${url}`), res.stdout);
+  assert.ok(digestOf(s).split('\n').includes(`- **Combined PR:** ${url}`), digestOf(s));
+});
+
+test('P2B openMissionPr: an existing open PR is updated by the push, never duplicated, and reported only if the push succeeded', () => {
+  const url = 'https://github.com/Org/Repo/pull/42';
+  const prs = [prFor(MISSION, { number: 42, state: 'OPEN', url })];
+  const s = githubQueue({ prs });
+  const res = s.gear3('--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.pushes().length, 1);
+  assert.equal(s.remoteSha(MISSION), s.g(['rev-parse', MISSION]));
+  assert.equal(s.ghCalls('create').length, 0);
+  assert.ok(res.stdout.split('\n').includes(`INFO    updated existing open PR ${url}`), res.stdout);
+  assert.equal(/^PR\s+(https?:\/\/\S+)\s*$/m.exec(res.stdout)?.[1], url, 'standalone PR line for Studio');
+  assert.ok(digestOf(s).split('\n').includes(`- **Combined PR:** ${url}`), digestOf(s));
+  const live = readLive(s);
+  assert.deepEqual([live.verdict, live.pr_url], ['PASS', url]);
+
+  const broken = githubQueue({ prs, failPush: true });
+  const brokenRes = broken.gear3('--pr');
+  assertMissionKeptLocal(broken, brokenRes, 'push failure');
+  assert.equal(broken.pushes().length, 1, 'the push was attempted');
+  assert.match(digestOf(broken), /^- \*\*Combined PR:\*\* FAILED — git push failed: fatal: synthetic push failure/m);
+  assert.doesNotMatch(brokenRes.stdout, /updated existing open PR/);
+});
+
+test('P2B independent --on-fail stash: a PR merged mid-batch hard-stops brief #2 without stashing or publishing it', () => {
+  // lateAt 1: brief #2's PR merges after preflight but before brief #2 starts; lateAt 2: while brief #2 is being reviewed.
+  for (const lateAt of [1, 2]) {
+    const label = `lateAt ${lateAt}`;
+    const s = githubQueue({ latePrs: [prFor('feat/queue-b')], lateAt });
+    const res = s.gear2('--pr', '--on-fail', 'stash');
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    assert.equal(s.count('claude'), lateAt, `${label}: brief #2's Builder runs only if its PR was not merged yet`);
+    assert.equal(s.g(['stash', 'list']), '', `${label}: nothing stashed`);
+    assert.equal(s.pushes().length, 1, `${label}: only brief #1 was pushed`);
+    assert.equal(s.remoteSha('feat/queue-a'), s.g(['rev-parse', 'feat/queue-a']), label);
+    assert.equal(s.remoteSha('feat/queue-b'), '', label);
+    assert.deepEqual(s.ghCalls('create').map((i) => s.argsOf('gh', i).at(-1)), ['feat/queue-a'], label);
+    assert.deepEqual(fs.readdirSync(s.queueDir).sort(), ['b.md', 'done'], `${label}: brief #2 stays queued`);
+    assert.match(rowOf(s, 'a.md'), /\| PASS \|/, label);
+    assert.match(rowOf(s, 'b.md'), /already has a MERGED PR/, label);
+    assert.doesNotMatch(digestOf(s), /\(parked\)/, label);
+    if (lateAt === 2) {
+      assert.equal(s.runs()[1].verdict, 'PR_ERROR');
+      assert.equal(s.runs()[1].commit_sha, s.g(['rev-parse', 'feat/queue-b']), 'the reviewed commit stays on the branch');
+    }
+  }
+});
