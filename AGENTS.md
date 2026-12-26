@@ -26,7 +26,7 @@
 
 Before proposing or editing anything, declare your **surface, model (or unavailable), and role**, then run:
 `pwd && GIT_OPTIONAL_LOCKS=0 git status --short --branch`
-If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1. Finish any in-flight PR cleanly, then run `project000 whats-new .` → `project000 upgrade . --dry-run` → `project000 upgrade .` (with owner GO) on the very next clean `main` before starting any new feature — never postpone an OS upgrade across sessions.
+If `project000 check` or `project000 doctor` prints an OS update notice, flag it to the owner on Message #1. Never interrupt an in-flight PR; at the very next clean `main` slot (before starting any new feature), run `project000 whats-new .` → `project000 upgrade . --dry-run` → `project000 upgrade . --commit` (with owner GO — updates and commits Zone 1 rule files permanently; never stash an OS upgrade).
 
 ## Explicit Approval Gates
 
