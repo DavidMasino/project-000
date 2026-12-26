@@ -692,18 +692,33 @@ async function check(argv) {
   else warn('WORKBOOK.md missing (recommended in v2.2; required with --strict)');
 
   if (has('AGENTS.md')) {
-    const m = readNoFollow(path.join(target, 'AGENTS.md')).match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m);
-    const found = m?.[1];
+    const agentsText = readNoFollow(path.join(target, 'AGENTS.md'));
+    const found = agentsText.match(/^\*\*OS Version:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m)?.[1];
     if (found && (found === OS_VERSION || found.startsWith(`${OS_VERSION}.`))) {
-      record(true, `OS Version: v${OS_VERSION} (current)`);
+      const repoRev = agentsText.match(/^\*\*OS Revision:\*\*\s*v?(\d+\.\d+(?:\.\d+)?)\b/m)?.[1] ?? null;
+      let cliVer = null;
+      let revCmp = null;
+      let ahead = false;
       try {
-        // Lazy + guarded: check stays standalone; a patch-level update is INFO only, never WARN/FAIL (even --strict).
-        const { checkOsUpdate } = await import('../lib/updates.mjs');
+        // Lazy + guarded: check stays standalone; a pending update or template drift is INFO only, never WARN/FAIL (even --strict).
+        const { checkOsUpdate, compareSemver, CLI_VERSION } = await import('../lib/updates.mjs');
+        const { checkZone1TemplateDrift } = await import('../lib/zone1.mjs');
         const update = checkOsUpdate(target);
-        if (update.updateAvailable) updateNote = `INFO  Project 000 update available: ${update.summary}`;
+        cliVer = CLI_VERSION;
+        revCmp = repoRev ? compareSemver(repoRev, cliVer) : null;
+        ahead = Boolean(update.ahead);
+        if (update.updateAvailable) {
+          updateNote = `INFO  Project 000 update available: ${update.summary}`;
+        } else if (!ahead) {
+          const drift = checkZone1TemplateDrift(target, { ahead: false });
+          if (drift.drifted) updateNote = `INFO  Project 000 update available: ${drift.summary}`;
+        }
       } catch {
-        // updates module unavailable: skip the optional notice
+        // lib/ unavailable: skip the optional notice
       }
+      let relation = 'current';
+      if (cliVer && revCmp !== 0) relation = ahead || revCmp > 0 ? `ahead of CLI v${cliVer}` : `CLI is v${cliVer}`;
+      record(true, `OS Revision: v${repoRev ?? found} (${relation})`);
     } else if (found) warn(`OS Version: v${found} (latest is v${OS_VERSION}; upgrade template files)`);
     else warn(`OS Version: unstamped (legacy v2.0; latest is v${OS_VERSION})`);
   }

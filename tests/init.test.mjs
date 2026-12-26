@@ -266,7 +266,7 @@ test('check reports v2.2 alignment (PASS, zero warnings) on a fresh project and 
     for (const flags of [[], ['--strict']]) {
       const res = run('check', target, ...flags);
       assert.equal(res.status, 0, res.stdout);
-      assert.match(res.stdout, /PASS {2}OS Version: v2\.2 \(current\)/);
+      assert.match(res.stdout, /PASS {2}OS Revision: v\d+\.\d+\.\d+ \(current\)/);
       assert.match(res.stdout, /PASS {2}WORKBOOK\.md present/);
       assert.doesNotMatch(res.stdout, /WARN/);
       assert.match(res.stdout, /RESULT: PASS \(\d+ checks\)$/m);
