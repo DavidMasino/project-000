@@ -7,6 +7,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CLI_VERSION, RELEASES, compareSemver, readRepoOsVersion, checkOsUpdate } from '../lib/updates.mjs';
+import { checkZone1TemplateDrift, ZONE1_FILES } from '../lib/zone1.mjs';
+import { upgradeRepo } from '../lib/upgrade.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -260,7 +262,7 @@ test('check --strict + doctor --json on a legacy v2.2 repo: PASS with INFO updat
   const d = initRepo(env, { legacy: true });
   const r = cli(['check', d, '--strict'], env);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /^PASS  OS Version: v2\.2 \(current\)$/m);
+  assert.match(r.stdout, /^PASS  OS Revision: v2\.2 \(CLI is v2\.5\.0\)$/m);
   assert.match(r.stdout, /^INFO  Project 000 update available: repo is v2\.2, CLI is v2\.5\.0/m);
   assert.match(r.stdout, /^RESULT: PASS/m);
   assert.doesNotMatch(r.stdout, /^(WARN|FAIL) /m);
@@ -286,4 +288,197 @@ test('check --strict + doctor --json on a fresh init repo: no update notice', ()
   assert.equal(report.osUpdate.repoVersion, '2.5.0');
   assert.doesNotMatch(cli(['doctor', d], env).stdout, /os_update/);
   assert.equal(JSON.parse(cli(['doctor', '--json'], env).stdout).osUpdate, null);
+});
+
+const NOT_DRIFTED = { drifted: false, files: [], summary: null };
+
+// Fresh same-revision repo at <tmp>/<name>; no Git calls, so upgradeRepo can be compared against it directly.
+function driftRepo(name = 'my project') {
+  const d = path.join(tmp(), name);
+  const r = cli(['init', d, '--name', 'Drift Demo', '--owner', 'Sam Owner']);
+  assert.equal(r.status, 0, r.stderr);
+  return d;
+}
+
+function edit(dir, rel, fn) {
+  const f = path.join(dir, rel);
+  const before = fs.readFileSync(f, 'utf8');
+  const next = fn(before);
+  assert.notEqual(next, before, `fixture edit changed ${rel}`);
+  fs.writeFileSync(f, next);
+}
+
+function assertNoNotice(dir, revisionLine) {
+  const r = cli(['check', dir]);
+  assert.doesNotMatch(r.stdout, /update available/, dir);
+  assert.equal(r.stderr, '');
+  if (revisionLine) assert.ok(r.stdout.includes(`PASS  OS Revision: ${revisionLine}\n`), r.stdout);
+  return r;
+}
+
+test('template drift: same-revision rule change → check --strict stays green with one INFO naming the quoted target', () => {
+  const d = driftRepo();
+  assert.deepEqual(checkZone1TemplateDrift(d), NOT_DRIFTED);
+  assertNoNotice(d, 'v2.5.0 (current)');
+
+  edit(d, 'GEMINI.md', (t) => t.replace('\n', ' (older wording)\n'));
+  const summary = `OS rule templates updated (GEMINI.md) — run: project000 upgrade '${d}'`;
+  assert.deepEqual(checkZone1TemplateDrift(d), { drifted: true, files: ['GEMINI.md'], summary });
+  assert.deepEqual(checkZone1TemplateDrift(d, { ahead: true }), NOT_DRIFTED);
+
+  const before = fs.readFileSync(path.join(d, 'GEMINI.md'), 'utf8');
+  const r = cli(['check', d, '--strict']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /^PASS  OS Revision: v2\.5\.0 \(current\)$/m);
+  assert.ok(r.stdout.includes(`\nINFO  Project 000 update available: ${summary}\n`), r.stdout);
+  assert.doesNotMatch(r.stdout, /^(WARN|FAIL) /m);
+  assert.equal(fs.readFileSync(path.join(d, 'GEMINI.md'), 'utf8'), before, 'check is read-only');
+
+  // Inspecting the current directory suggests the short `.` target. The CLI's cwd is the realpath of d.
+  const here = spawnSync(NODE, [CLI, 'check'], { encoding: 'utf8', cwd: d });
+  assert.match(here.stdout, /updated \(GEMINI\.md\) — run: project000 upgrade \.$/m);
+});
+
+test('template drift: the suggested target is one shell argument even with quotes and metacharacters in the path', () => {
+  const d = driftRepo("it's $(echo x); `a` & b");
+  edit(d, 'CLAUDE.md', (t) => `${t}extra\n`);
+  const { summary } = checkZone1TemplateDrift(d);
+  const arg = summary.split('project000 upgrade ')[1];
+  const sh = spawnSync('/bin/sh', ['-c', `printf '%s|' ${arg}`], { encoding: 'utf8' });
+  assert.equal(sh.stdout, `${d}|`, sh.stderr);
+});
+
+test('template drift: reports exactly the files a real upgrade would change, and clears after upgrading', () => {
+  const d = driftRepo();
+  edit(d, 'AGENTS.md', (t) => `${t}\ntrailing note\n`);
+  edit(d, 'PROFILE.md', (t) => `${t}\ntrailing note\n`);
+  fs.rmSync(path.join(d, '.github'), { recursive: true });
+  const drift = checkZone1TemplateDrift(d);
+  assert.deepEqual(drift.files, ['AGENTS.md', 'PROFILE.md', '.github/pull_request_template.md']);
+  const planned = upgradeRepo(d, { dryRun: true });
+  assert.equal(planned.status, 'dry-run', planned.error);
+  assert.deepEqual(drift.files, planned.files.filter((f) => f.action !== 'up-to-date').map((f) => f.rel));
+  assert.equal(upgradeRepo(d).status, 'upgraded');
+  assert.deepEqual(checkZone1TemplateDrift(d), NOT_DRIFTED);
+});
+
+test('template drift: custom PROJECT-SPECIFIC rules, repo identity, and the Project 000 source repo are never drift', () => {
+  const d = driftRepo();
+  edit(d, 'AGENTS.md', (t) => t
+    .replace(/<!-- PROJECT-SPECIFIC -->\n[\s\S]*?<!-- \/PROJECT-SPECIFIC -->/, '<!-- PROJECT-SPECIFIC -->\n## House rules\n- Ship on Fridays.\n<!-- /PROJECT-SPECIFIC -->')
+    .replace(/^\*\*Final Approver:\*\*.*$/m, '**Final Approver:** Sam & Co.'));
+  assert.match(fs.readFileSync(path.join(d, 'AGENTS.md'), 'utf8'), /Ship on Fridays/);
+  assert.deepEqual(checkZone1TemplateDrift(d), NOT_DRIFTED);
+  assertNoNotice(d, 'v2.5.0 (current)');
+
+  assert.deepEqual(checkZone1TemplateDrift(ROOT), NOT_DRIFTED);
+  assertNoNotice(ROOT, `v${CLI_VERSION} (current)`);
+});
+
+test('template drift: 2-part and 3-part revisions compare consistently; ahead repos never get a notice', () => {
+  const FILLER = `<!-- ${'x'.repeat(70 * 1024)} -->`;
+  const setRev = (rev) => (t) => t.replace(/^\*\*OS Revision:\*\*.*$/m, `**OS Revision:** ${rev}`);
+  const cases = [
+    ['9.9.9', setRev('9.9.9')],
+    ['2.6', setRev('2.6')],
+    // Marker stays early, revision lands beyond the first 64 KiB.
+    ['2.6', (t) => `${t.replace(/^\*\*OS Revision:\*\*.*\n/m, '')}\n${FILLER}\n**OS Revision:** 2.6\n`],
+  ];
+  for (const [rev, fn] of cases) {
+    const d = driftRepo();
+    edit(d, 'AGENTS.md', fn);
+    edit(d, 'GEMINI.md', (t) => `${t}changed\n`);
+    assert.deepEqual(checkZone1TemplateDrift(d), NOT_DRIFTED, rev);
+    assertNoNotice(d, `v${rev} (ahead of CLI v2.5.0)`);
+  }
+
+  const same = driftRepo();
+  edit(same, 'AGENTS.md', setRev('2.5'));
+  assert.deepEqual(checkZone1TemplateDrift(same).files, ['AGENTS.md']);
+  assert.match(cli(['check', same]).stdout, /^PASS  OS Revision: v2\.5 \(current\)$/m);
+
+  const behind = driftRepo();
+  edit(behind, 'AGENTS.md', setRev('2.4.3'));
+  const r = cli(['check', behind, '--strict']);
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /^PASS  OS Revision: v2\.4\.3 \(CLI is v2\.5\.0\)$/m);
+  assert.equal(r.stdout.match(/update available/g).length, 1, 'a version update and template drift never print twice');
+  assert.match(r.stdout, /update available: repo is v2\.4\.3/);
+
+  // Only the first 64 KiB can identify a Project 000 rules file.
+  const late = driftRepo();
+  edit(late, 'AGENTS.md', () => `# Unrelated\n${FILLER}\n**OS Version:** v2.2\n**OS Revision:** 2.5.0\n`);
+  assert.deepEqual(checkZone1TemplateDrift(late), NOT_DRIFTED);
+  assertNoNotice(late);
+});
+
+test('template drift: symlinks, malformed markers, and invalid targets fail soft without crashing check', () => {
+  const outside = path.join(tmp(), 'outside.md');
+  fs.writeFileSync(outside, 'outside\n');
+  const outsideDir = tmp();
+  fs.writeFileSync(path.join(outsideDir, 'pull_request_template.md'), 'outside\n');
+  const relink = (rel, to) => (d) => {
+    fs.rmSync(path.join(d, rel), { recursive: true });
+    fs.symlinkSync(to, path.join(d, rel));
+  };
+  const breakers = [
+    relink('GEMINI.md', outside),
+    relink('AGENTS.md', outside),
+    relink('.github', outsideDir),
+    (d) => {
+      fs.rmSync(path.join(d, 'CLAUDE.md'));
+      fs.mkdirSync(path.join(d, 'CLAUDE.md'));
+    },
+    (d) => edit(d, 'GEMINI.md', (t) => `${t}\n<!-- PROJECT-SPECIFIC -->\nnever closed\n`),
+    (d) => edit(d, 'GEMINI.md', (t) => `${t}\n<!-- /PROJECT-SPECIFIC -->\n`),
+  ];
+  breakers.forEach((breakIt, i) => {
+    const d = driftRepo();
+    edit(d, 'PROFILE.md', (t) => `${t}changed\n`); // real drift elsewhere is still suppressed
+    breakIt(d);
+    assert.deepEqual(checkZone1TemplateDrift(d), NOT_DRIFTED, `case ${i}`);
+    assert.match(assertNoNotice(d).stdout, /^RESULT: /m, `case ${i}`);
+  });
+
+  const link = path.join(tmp(), 'link');
+  fs.symlinkSync(driftRepo(), link);
+  for (const bad of [link, outside, tmp(), path.join(tmp(), 'missing'), repoWith('# Someone else\n'), '', 'a\nb', null, undefined, 7]) {
+    assert.deepEqual(checkZone1TemplateDrift(bad), NOT_DRIFTED, String(bad));
+  }
+});
+
+test('lib/zone1.mjs is a leaf (Node built-ins only) and fails soft on a symlinked project-template/', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'lib', 'zone1.mjs'), 'utf8');
+  const specifiers = [...source.matchAll(/^import .* from '([^']+)';$/gm)].map((m) => m[1]);
+  assert.deepEqual(specifiers, ['node:fs', 'node:path', 'node:url']);
+  assert.doesNotMatch(source, /import\(|from '\./);
+
+  const d = driftRepo();
+  edit(d, 'GEMINI.md', (t) => `${t}changed\n`);
+  const root = tmp();
+  fs.mkdirSync(path.join(root, 'lib'));
+  fs.copyFileSync(path.join(ROOT, 'lib', 'zone1.mjs'), path.join(root, 'lib', 'zone1.mjs'));
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(root, 'package.json'));
+  const script = `const z = await import(process.argv[1]);
+let error = null;
+try { z.readTemplates(); } catch (err) { error = err.message; }
+console.log(JSON.stringify({ error, drift: z.checkZone1TemplateDrift(process.argv[2]) }));`;
+  const probe = () => {
+    const r = spawnSync(NODE, ['--input-type=module', '-e', script, path.join(root, 'lib', 'zone1.mjs'), d], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const template = path.join(root, 'project-template');
+  fs.symlinkSync(path.join(ROOT, 'project-template'), template);
+  assert.deepEqual(probe(), { error: 'template path is a symlink: project-template', drift: NOT_DRIFTED });
+
+  // Same layout with a real template directory detects the drift, so the symlink alone caused the skip.
+  fs.unlinkSync(template);
+  for (const rel of ZONE1_FILES) {
+    fs.mkdirSync(path.dirname(path.join(template, rel)), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'project-template', rel), path.join(template, rel));
+  }
+  const real = probe();
+  assert.equal(real.error, null);
+  assert.deepEqual(real.drift.files, ['GEMINI.md']);
 });

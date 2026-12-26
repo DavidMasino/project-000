@@ -258,6 +258,60 @@ process.stderr.write('Note: your sign-in can end before long (valid until 2026-1
   assert.equal(byId(await runDoctorChecksAsync({ env, targetDir: empty }), 'project').status, 'WARN');
 });
 
+test('templateDrift: doctor --json, human output, and sync/async parity on clean, drifted, custom, ahead, and unsafe repos', async () => {
+  const env = fakeEnv();
+  const base = tmp();
+  const make = (name, change = () => {}) => {
+    const d = path.join(base, name);
+    const init = spawnSync(NODE, [CLI, 'init', d, '--name', 'Doctor Drift'], { encoding: 'utf8', env });
+    assert.equal(init.status, 0, init.stderr);
+    change(d);
+    return d;
+  };
+  const rewrite = (d, rel, fn) => {
+    const f = path.join(d, rel);
+    fs.writeFileSync(f, fn(fs.readFileSync(f, 'utf8')));
+  };
+  const clean = { drifted: false, files: [], summary: null };
+
+  const drifted = make('my project', (d) => rewrite(d, 'GEMINI.md', (t) => t.replace('\n', ' (older wording)\n')));
+  const summary = `OS rule templates updated (GEMINI.md) — run: project000 upgrade '${drifted}'`;
+  const json = doctor([drifted, '--json'], env);
+  assert.equal(json.status, 0, json.stderr);
+  const report = JSON.parse(json.stdout);
+  assert.equal(report.osUpdate.updateAvailable, false);
+  assert.deepEqual(report.templateDrift, { drifted: true, files: ['GEMINI.md'], summary });
+  assert.equal(byId(report, 'project').status, 'PASS', 'drift is INFO only: check --strict still passes');
+  const human = doctor([drifted], env);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^INFO {2}os_update +OS rule templates updated/m);
+  assert.ok(human.stdout.includes(`${summary}\n`), human.stdout);
+
+  const quiet = [
+    make('clean'),
+    make('custom', (d) => rewrite(d, 'AGENTS.md', (t) => t.replace(/<!-- PROJECT-SPECIFIC -->\n[\s\S]*?<!-- \/PROJECT-SPECIFIC -->/, '<!-- PROJECT-SPECIFIC -->\n- Our own rule.\n<!-- /PROJECT-SPECIFIC -->'))),
+    make('ahead', (d) => rewrite(d, 'AGENTS.md', (t) => t.replace(/^\*\*OS Revision:\*\*.*$/m, '**OS Revision:** 2.6'))),
+    make('malformed', (d) => rewrite(d, 'GEMINI.md', (t) => `${t}\n<!-- PROJECT-SPECIFIC -->\n`)),
+    make('symlinked', (d) => {
+      fs.rmSync(path.join(d, 'GEMINI.md'));
+      fs.symlinkSync(path.join(drifted, 'GEMINI.md'), path.join(d, 'GEMINI.md'));
+    }),
+    ROOT,
+  ];
+  assert.match(fs.readFileSync(path.join(base, 'custom', 'AGENTS.md'), 'utf8'), /Our own rule/);
+  for (const targetDir of [drifted, ...quiet]) {
+    const sync = runDoctorChecks({ env, targetDir });
+    assert.deepEqual(await runDoctorChecksAsync({ env, targetDir }), sync, targetDir);
+    if (targetDir === drifted) continue;
+    assert.deepEqual(sync.templateDrift, clean, targetDir);
+    const out = doctor([targetDir], env);
+    assert.match(out.stdout, /^RESULT: READY/m, targetDir);
+    assert.doesNotMatch(out.stdout, /os_update/, targetDir);
+  }
+  assert.equal(runDoctorChecks({ env }).templateDrift, null);
+  assert.equal((await runDoctorChecksAsync({ env })).templateDrift, null);
+});
+
 test('runDoctorChecksAsync: probes run in parallel and never block the event loop; a hung tool is killed at the timeout', async () => {
   const dir = tmp();
   const DELAY = 400;
