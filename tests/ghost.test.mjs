@@ -8,8 +8,8 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  GHOST_MAX_SPEC_BYTES, GHOST_SCHEMA_VERSION, isSafeGhostId, isStrictIsoTimestamp, loadAllGhostSpecs,
-  normalizeRepoRelPath, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
+  GHOST_MAX_SPEC_BYTES, GHOST_SCHEMA_VERSION, applyGhostPatch, assertPinnedRoot, isSafeGhostId, isStrictIsoTimestamp,
+  loadAllGhostSpecs, normalizeRepoRelPath, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
 } from '../lib/ghost.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'project000.mjs');
@@ -195,6 +195,74 @@ test('schema: unsafe ids, paths, and field values are rejected', () => {
   for (const v of [null, [], 'x', 1, undefined]) assert.throws(() => validateGhostSpec(v), /must be a JSON object/);
 });
 
+test('schema: NUL bytes in either snippet are rejected', () => {
+  for (const field of ['fixed_snippet', 'bug_snippet']) {
+    for (const v of ['\0', 'a\0b', 'tail\0']) {
+      assert.throws(() => validateGhostSpec(spec({ [field]: v })), { message: `invalid ghost spec: ${field} must not contain NUL bytes` });
+    }
+  }
+});
+
+// ---- 1b. Pure patch applicator -------------------------------------------------------------------------------------
+const drifted = (matchCount, reason) => ({ status: 'DRIFTED', patchedText: null, offset: null, line: null, matchCount, reason });
+
+test('patch: a unique literal match is spliced exactly, without mutating the spec', () => {
+  const { fixed_snippet: fixed, bug_snippet: bug } = spec();
+  const cases = [
+    ['mid-file', 'function nextPage(page) {\n  ', fixed, bug, '\n}\n', 2],
+    ['whole file', '', fixed, bug, '', 1],
+    ['start of file', '', fixed, bug, '\nrest\n', 1],
+    ['end of file', 'a\nb\n', fixed, bug, '', 3],
+    ['multi-line', 'a\n\n', 'if (x) {\n  y();\n}', 'y();', '\nz\n', 3],
+    ['CRLF', 'a\r\nb\r\n', 'c;\r\nd;', 'c;\r\ne;\r\nf;', '\r\ng\r\n', 3],
+    ['regex metacharacters', 'x\n', 'a.*(b)[0]?', 'a+', '\n', 2],
+    ['non-ASCII', '€😀\n', 'é', 'è', '\n', 2],
+  ];
+  for (const [label, before, fixed_snippet, bug_snippet, rest, line] of cases) {
+    const input = Object.freeze(spec({ fixed_snippet, bug_snippet, symbol: 'notInTheFile' }));
+    assert.deepEqual(applyGhostPatch(before + fixed_snippet + rest, input), {
+      status: 'APPLIED', patchedText: before + bug_snippet + rest, offset: before.length, line, matchCount: 1, reason: null,
+    }, label);
+  }
+});
+
+test('patch: replacement patterns in bug_snippet are inserted literally', () => {
+  for (const bug_snippet of ['$&', "$'", '$`', '$$', '$1', "x$&y$'z$`w$$v$1u"]) {
+    assert.deepEqual(applyGhostPatch('top\npre FIX post', spec({ fixed_snippet: 'FIX', bug_snippet })), {
+      status: 'APPLIED', patchedText: `top\npre ${bug_snippet} post`, offset: 8, line: 2, matchCount: 1, reason: null,
+    }, bug_snippet);
+  }
+});
+
+test('patch: an absent fixed_snippet is DRIFTED, including whitespace and line-ending differences', () => {
+  const missing = drifted(0, 'fixed_snippet not found in target file');
+  for (const text of ['', 'something else\n', 'return page  + 1;', spec().bug_snippet]) assert.deepEqual(applyGhostPatch(text, spec()), missing);
+  assert.deepEqual(applyGhostPatch('a\r\nb', spec({ fixed_snippet: 'a\nb' })), missing);
+});
+
+test('patch: separate and overlapping duplicates are DRIFTED, never patched at the first match', () => {
+  const at = (text, fixed_snippet) => applyGhostPatch(text, spec({ fixed_snippet }));
+  const ambiguous = (n) => drifted(n, `fixed_snippet matched ${n} locations (ambiguous)`);
+  assert.deepEqual(at('foo();\nbar();\nfoo();\n', 'foo();'), ambiguous(2));
+  assert.deepEqual(at('x x x', 'x'), ambiguous(3));
+  assert.deepEqual(at('aaa', 'aa'), ambiguous(2));
+  assert.deepEqual(at('ababa', 'aba'), ambiguous(2));
+  // Counting is capped so highly repetitive files stay cheap.
+  assert.deepEqual(at('a'.repeat(99), 'a'), ambiguous(99));
+  assert.deepEqual(at('a'.repeat(5000), 'a'), ambiguous(100));
+});
+
+test('patch: invalid fileText or spec throws', () => {
+  for (const text of [undefined, null, 5, {}, Buffer.from(spec().fixed_snippet), 'a\0b', `${spec().fixed_snippet}\0`]) {
+    assert.throws(() => applyGhostPatch(text, spec()), { message: 'fileText must be a string without NUL bytes' });
+  }
+  const text = spec().fixed_snippet;
+  assert.throws(() => applyGhostPatch(text, null), /must be a JSON object/);
+  assert.throws(() => applyGhostPatch(text, { fixed_snippet: text, bug_snippet: 'x' }), /invalid ghost spec: schema_version/);
+  assert.throws(() => applyGhostPatch(text, spec({ bug_snippet: text })), /must differ from fixed_snippet/);
+  assert.throws(() => applyGhostPatch(text, spec({ bug_snippet: 'a\0' })), /bug_snippet must not contain NUL bytes/);
+});
+
 // ---- 2. Root resolver ----------------------------------------------------------------------------------------------
 test('resolver: credential directories are refused in any case BEFORE git is ever invoked', () => {
   const base = mkBase();
@@ -279,6 +347,8 @@ test('loader: a missing, mismatched, or swapped root identity fails closed', () 
   for (const bad of [undefined, null, {}, { dev: rootId.dev }, { dev: '1', ino: '2' }]) assert.throws(() => loadAllGhostSpecs(realRoot, bad), /rootId/);
   assert.throws(() => loadAllGhostSpecs(realRoot, { ...rootId, ino: rootId.ino + 1 }), /root changed/);
   assert.deepEqual(loadAllGhostSpecs(realRoot, rootId), []);
+  assert.doesNotThrow(() => assertPinnedRoot(realRoot, rootId));
+  assert.throws(() => assertPinnedRoot(realRoot, { ...rootId, ino: rootId.ino + 1 }), /root changed/);
 
   fs.renameSync(s.repo, path.join(s.base, 'moved'));
   gitInit(s.repo, s.base);
