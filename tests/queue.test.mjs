@@ -544,7 +544,31 @@ const MISSION_CLAUDE = `if (stdin.includes('STEP-FOUNDATION')) {
   fs.writeFileSync('out-' + n + '.txt', 'builder ' + n + '\\n');
 }`;
 
-test('linked mission happy path: step 2 builds on step 1 commit; one push + ONE combined PR with both Learning Cards', () => {
+test('linked mission PR: every step\'s alerts reach a visible Security Watch; drawer tags in titles and cards are escaped', () => {
+  const s = setup({
+    remote: true,
+    claude: `fs.appendFileSync('AGENTS.md', '\\nrule ' + n + '\\n');
+if (n === 1) console.log('LEARNING_WHAT: one </details> added\\nLEARNING_HOW: how\\nLEARNING_WHY: why\\nLEARNING_WATCH: watch <details>');
+else { ${LEARN('two')} }`,
+  });
+  s.writeBriefs({
+    '01-one.md': '# One </details> title\n\n## Objective\nEdit the rules.\n',
+    '02-two.md': '# Two\n\n## Objective\nEdit the rules again.\n',
+  });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--mission-branch', 'feat/mission-alerts', '--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const body = s.argsOf('gh', 1)[5];
+  const alert = 'Zone-1/security rule file modified: AGENTS.md';
+  const watch = `\n\n### Security Watch\n- Step 1: ${alert}\n- Step 2: ${alert}\n\n### Verification Receipts\n`;
+  assert.ok(body.includes(watch), body);
+  assert.ok(body.indexOf(watch) < body.indexOf('<details>'), 'Security Watch is visible above the drawer');
+  assert.ok(body.includes('### Step 1 · One &lt;/details> title\n- **What changed:** one &lt;/details> added\n'), body);
+  assert.ok(body.includes('- **Watch out for:** watch &lt;details>\n'), body);
+  assert.equal(body.split('<details>').length, 2, 'exactly one drawer opens');
+  assert.equal(body.split('</details>').length, 2, 'exactly one drawer closes');
+});
+
+test('linked mission happy path:step 2 builds on step 1 commit; one push + ONE combined PR with both Learning Cards', () => {
   const s = setup({ remote: true, claude: MISSION_CLAUDE });
   s.writeBriefs({
     '01-foundation.md': '# Foundation\n\n## Objective\nSTEP-FOUNDATION: create foundation.txt.\n',
@@ -572,12 +596,21 @@ test('linked mission happy path: step 2 builds on step 1 commit; one push + ONE 
   assert.deepEqual(gh.slice(0, 4), ['pr', 'create', '--title', 'feat: mission feat/mission-ab (2 steps)']);
   assert.deepEqual(gh.slice(-2), ['--head', b]);
   const body = gh[5];
-  assert.match(body, /\*\*Mission Branch:\*\* `feat\/mission-ab`/);
-  assert.match(body, /\| STEP \| BRIEF \| COMMIT \| ROUNDS \| VERDICT \|/);
-  assert.match(body, /### Step 1 · 01-foundation\.md\n- \*\*What changed:\*\* foundation added[\s\S]*\*\*Watch out for:\*\* foundation watch/);
-  assert.match(body, /### Step 2 · 02-consumer\.md\n- \*\*What changed:\*\* consumer added[\s\S]*\*\*Watch out for:\*\* consumer watch/);
+  const opened = body.split('<details>\n<summary>Technical Spec & File Map (for engineers & AI)</summary>\n\n');
+  assert.equal(opened.length, 2, body);
+  const above = opened[0];
+  const [drawer, footer] = opened[1].split('\n\n</details>\n\n');
+  assert.ok(body.startsWith('## 30-Second Learning Cards\n\n### Step 1 · Foundation\n'), body);
+  assert.match(above, /### Step 1 · Foundation\n- \*\*What changed:\*\* foundation added[\s\S]*\*\*Watch out for:\*\* foundation watch/);
+  assert.match(above, /### Step 2 · Consumer\n- \*\*What changed:\*\* consumer added[\s\S]*\*\*Watch out for:\*\* consumer watch/);
+  assert.match(above, /### Verification Receipts\n- \[x\] 2 mission step\(s\) completed \(2 commit\(s\) created\)\n- \[x\] Independent Single-Pass Review passed on every step\n/);
+  assert.doesNotMatch(above, /\.md\b/, 'no raw brief filenames above the fold');
+  assert.match(drawer, /^\*\*Mission Branch:\*\* `feat\/mission-ab`\n\*\*Queue ID:\*\* `[^`]+`\n/);
+  assert.match(drawer, /\| STEP \| BRIEF \| COMMIT \| ROUNDS \| VERDICT \|\n[^\n]+\n\| 1 \| 01-foundation\.md \|[^\n]+\n\| 2 \| 02-consumer\.md \|/);
+  assert.equal(footer, 'Opened by `project000 queue --mission-branch` — Owner gives the final merge GO.');
   assert.match(body, /Opened by `project000 queue --mission-branch` — Owner gives the final merge GO\.$/);
   assert.doesNotMatch(body, /David/, 'owner-neutral PR footer');
+  assert.doesNotMatch(body, /Security Watch/, 'no alerts, no Security Watch section');
 
   // Linked Mission cumulative base: Step 1 reviews a plain diff; Step 2's Reviewer is handed the commit the mission
   // branch started from so it also checks coherence with everything Step 1 already committed.
