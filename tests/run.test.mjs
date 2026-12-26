@@ -23,12 +23,23 @@ import {
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
   parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState, resolveOriginPushTargets, checkBranchPrPushGuard,
+  formatTwoLayerPrBody,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
 const NODE = process.execPath;
+
+const DRAWER_OPEN = '<details>\n<summary>Technical Spec & File Map (for engineers & AI)</summary>\n\n';
+// Splits a 2-Layer PR body into the visible part, the collapsed drawer, and the footer (exactly one drawer allowed).
+function splitPrBody(body) {
+  const opened = body.split(DRAWER_OPEN);
+  assert.equal(opened.length, 2, body);
+  const closed = opened[1].split('\n\n</details>\n\n');
+  assert.equal(closed.length, 2, body);
+  return { above: opened[0], drawer: closed[0], footer: closed[1] };
+}
 
 const tmpDirs = [];
 after(() => {
@@ -660,6 +671,13 @@ test('--pr: PASS commits, pushes to the remote, opens a PR via gh; .env in the c
   assert.deepEqual(ghArgs.slice(0, 4), ['pr', 'create', '--title', 'feat: switchboard test']);
   assert.deepEqual(ghArgs.slice(-2), ['--head', 'feat/pr']);
   assert.match(ghArgs[5], /\*\*GOAL:\*\*[\s\S]*\*\*NOW:\*\*[\s\S]*\*\*VERIFICATION:\*\*[\s\S]*\*\*CODEX VERDICT:\*\* VERDICT: PASS/);
+  const { above, drawer, footer } = splitPrBody(ghArgs[5]);
+  assert.ok(above.startsWith('## 30-Second Learning Card\n_No Learning Card markers emitted._\n\n### Verification Receipts\n'), above);
+  assert.match(above, /^- \[x\] Repo hygiene check passed$/m);
+  assert.match(above, /^- \[x\] Independent Single-Pass Review passed \(round 1\/\d\)$/m);
+  assert.doesNotMatch(above, /\*\*GOAL:\*\*|### Files Changed/);
+  assert.match(drawer, /\n\n### Files Changed\n- `README\.md`$/);
+  assert.equal(footer, 'Opened by `project000 run` — Owner gives the final merge GO.');
   assert.match(ghArgs[5], /Opened by `project000 run` — Owner gives the final merge GO\.$/, 'owner-neutral PR footer');
   assert.doesNotMatch(ghArgs[5], /David/);
   const [entry] = s.runs();
@@ -850,6 +868,45 @@ LEARNING_WATCH:   Memory grows unbounded.  `);
   assert.equal(parseLearningCard(undefined), null);
 });
 
+test('formatTwoLayerPrBody: Layer 1 order, collapsed drawer, footer last; literal closing tags cannot end the drawer early', () => {
+  const body = formatTwoLayerPrBody({
+    learningSection: '## 30-Second Learning Card\n- card\n',
+    securityWatch: '### Security Watch\n- alert\n',
+    receipts: ['- [x] one', '- [ ] two'],
+    technicalSpec: '**GOAL:** a </details> b </DETAILS> c </ details >',
+    footer: 'Footer.\n',
+  });
+  assert.equal(body, `## 30-Second Learning Card
+- card
+
+### Security Watch
+- alert
+
+### Verification Receipts
+- [x] one
+- [ ] two
+
+---
+
+<details>
+<summary>Technical Spec & File Map (for engineers & AI)</summary>
+
+**GOAL:** a &lt;/details> b &lt;/details> c &lt;/details >
+
+</details>
+
+Footer.`);
+  assert.equal(formatTwoLayerPrBody({ learningSection: 'L', technicalSpec: 'T', footer: 'F' }),
+    `L\n\n---\n\n${DRAWER_OPEN}T\n\n</details>\n\nF`, 'empty Security Watch and receipts leave no blank sections');
+
+  const hostile = 'x </details> y </DETAILS> z <details> w <!-- v';
+  const safe = 'x &lt;/details> y &lt;/details> z &lt;details> w &lt;!-- v';
+  assert.equal(formatTwoLayerPrBody({
+    learningSection: hostile, securityWatch: hostile, receipts: [hostile], technicalSpec: hostile, footer: 'F',
+  }), `${safe}\n\n${safe}\n\n### Verification Receipts\n${safe}\n\n---\n\n${DRAWER_OPEN}${safe}\n\n</details>\n\nF`,
+  'dynamic text in every section is escaped, so nothing can open, close, or comment out a layer');
+});
+
 test('--pr Learning Card e2e: builder markers land at the top of the PR body and in runs.jsonl', () => {
   const s = setup({
     claude: `${BODIES.claudeEdit}
@@ -870,7 +927,12 @@ console.log('LEARNING_WATCH: Re-runs append duplicate lines.');`,
 - **Why it matters:** Proves the relay works end to end.
 - **Watch out for:** Re-runs append duplicate lines.
 
-**GOAL:** Test Brief`), body);
+### Verification Receipts
+- [x] Repo hygiene check passed
+`), body);
+  const { above, drawer } = splitPrBody(body);
+  assert.ok(above.includes('\n\n### Verification Receipts\n'), above);
+  assert.ok(drawer.startsWith('**GOAL:** Test Brief\n'), drawer);
   assert.deepEqual(s.runs()[0].learning, {
     what: 'Added one README line.', how: 'Appends text to the file.', why: 'Proves the relay works end to end.', watch: 'Re-runs append duplicate lines.',
   });
@@ -2919,7 +2981,10 @@ console.log('LEARNING_WATCH: Humans must read it.');`,
   assert.ok(rp.includes('Also FAIL if the Builder hid failures with swallowed errors (empty catch blocks, bare except/pass, or silenced rejections) to make tests pass.'), rp);
   assert.deepEqual(s.runs()[0].security_alerts, alerts);
   const body = s.argsOf('gh', 1)[5];
-  assert.ok(body.includes(`- **Watch out for:** Humans must read it.\n\n### Security Watch\n- ${alerts[0]}\n- ${alerts[1]}\n\n**GOAL:**`), body);
+  assert.ok(body.includes(`- **Watch out for:** Humans must read it.\n\n### Security Watch\n- ${alerts[0]}\n- ${alerts[1]}\n\n### Verification Receipts\n`), body);
+  const { above, drawer } = splitPrBody(body);
+  assert.ok(above.includes('### Security Watch'), 'Security Watch stays above the collapsed drawer');
+  assert.ok(!drawer.includes('### Security Watch'), drawer);
 });
 
 // ── Brick 1A.5: deterministic test-skip / reward-hacking radar ──────────────────────────
@@ -3574,9 +3639,11 @@ console.log('LEARNING_WATCH: Unusual filename.');`,
   assert.ok(rpMatch, rp);
   assert.deepEqual(rpMatch[1].split('\n'), [`- ${expected}`], 'exactly one single-line alert bullet in Reviewer prompt');
   const body = s.argsOf('gh', 1)[5];
-  const prMatch = body.match(/### Security Watch\n([\s\S]*?)\n\n\*\*GOAL:\*\*/);
+  const prMatch = body.match(/### Security Watch\n([\s\S]*?)\n\n### Verification Receipts/);
   assert.ok(prMatch, body);
   assert.deepEqual(prMatch[1].split('\n'), [`- ${expected}`], 'exactly one single-line alert bullet in PR body');
+  const { drawer } = splitPrBody(body);
+  assert.deepEqual(drawer.split('### Files Changed\n')[1].split('\n'), [`- ${JSON.stringify(nastyName)}`], 'exactly one single-line file bullet in the drawer');
 });
 
 // ── Brick S1: commit/bytes binding, verified --pr base, reviewer CLI hard stop, nudges ─────────────────
