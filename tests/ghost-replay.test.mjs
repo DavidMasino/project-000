@@ -1,9 +1,14 @@
-// Deterministic ghost replay helper tests: pure inputs only, zero test subprocesses, zero file writes, zero network.
-import { test } from 'node:test';
+// Deterministic ghost replay tests: pure helpers, plus snapshots of throwaway Git repos in os.tmpdir(). Zero network.
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
-  GHOST_DEFAULT_TIMEOUT_MS, GHOST_MAX_TIMEOUT_MS, GHOST_MIN_TIMEOUT_MS, GHOST_STATUSES,
-  buildGhostChildEnv, classifyGhostReplayOutcome, parseNodeTapExecuted, resolveGhostSandbox,
+  GHOST_DEFAULT_TIMEOUT_MS, GHOST_MAX_TIMEOUT_MS, GHOST_MAX_WORKSPACE_FILES, GHOST_MAX_WORKSPACE_FILE_BYTES,
+  GHOST_MAX_WORKSPACE_TOTAL_BYTES, GHOST_MIN_TIMEOUT_MS, GHOST_STATUSES,
+  buildGhostChildEnv, captureGhostWorkspaceSnapshot, classifyGhostReplayOutcome, parseNodeTapExecuted, resolveGhostSandbox,
 } from '../lib/ghost-replay.mjs';
 
 const NO_SUMMARY = { hasSummary: false, tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, executed: 0 };
@@ -195,4 +200,252 @@ test('classifyGhostReplayOutcome: replay is PROTECTED only with a recorded test 
       status: expected, phase: 'replay', reason, executed, fatal_cleanup: false,
     });
   }
+});
+
+// ---- captureGhostWorkspaceSnapshot ----
+
+const TARGET = 'lib/pager.mjs';
+const TEST_FILE = 'tests/pager.test.mjs';
+const FIXED = 'return page + 1;';
+const BUG = 'return page + 2;';
+const SOURCE = `// café\nexport function nextPage(page) {\n  ${FIXED}\n}\n`;
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+const spec = (over = {}) => ({
+  schema_version: 1, id: 'off-by-one', title: 'Off by one in pager', file: TARGET, symbol: 'nextPage',
+  fixed_snippet: FIXED, bug_snippet: BUG, test_file: TEST_FILE, test_pattern: '^pager: next', runner: 'node-test',
+  captured_at: '2026-12-25T10:00:00Z', captured_commit: null, ...over,
+});
+
+// Fresh repo with a committed target + test file. HOME points into the fixture so no user-level gitignore applies.
+function makeRepo(t) {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'p000-ghost-replay-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo);
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
+  const env = { ...inherited, HOME: base, XDG_CONFIG_HOME: base };
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const abs = (rel) => path.join(repo, ...rel.split('/'));
+  const write = (rel, content, mode = 0o644) => {
+    fs.mkdirSync(path.dirname(abs(rel)), { recursive: true });
+    fs.writeFileSync(abs(rel), content);
+    fs.chmodSync(abs(rel), mode);
+  };
+  const commit = (...rels) => {
+    git('add', '-f', '--', ...rels);
+    git('commit', '-q', '-m', 'fixture');
+  };
+  const { dev, ino } = fs.lstatSync(repo);
+  const rootId = { dev, ino };
+  const capture = (specOver = {}, opts = {}) => captureGhostWorkspaceSnapshot(repo, rootId, spec(specOver), { env, ...opts });
+  git('init', '-q', '-b', 'main');
+  write(TARGET, SOURCE);
+  write(TEST_FILE, '// pager test\n');
+  commit(TARGET, TEST_FILE);
+  return { base, repo, rootId, env, git, abs, write, commit, capture };
+}
+
+// Puts a fake `git` first on PATH, for listings and failures real Git cannot be made to produce on demand.
+function fakeGitEnv(r, script) {
+  const bin = path.join(r.base, 'fake-bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return { ...r.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+}
+
+function treeState(dir) {
+  return fs.readdirSync(dir, { recursive: true }).sort().map((rel) => {
+    const p = path.join(dir, rel);
+    const st = fs.lstatSync(p);
+    return [rel, st.mode, st.size, st.mtimeMs, st.isFile() ? fs.readFileSync(p, 'hex') : ''];
+  });
+}
+
+function assertDrifted(snap, reason) {
+  assert.match(snap.reason, reason);
+  assert.deepEqual(snap, { ok: false, status: 'DRIFTED', reason: snap.reason, files: null, patchedBytes: null });
+}
+
+test('snapshot: captures tracked + untracked files once, patches only the target, and never touches the live repo', (t) => {
+  const r = makeRepo(t);
+  const big = Buffer.alloc(150 * 1024, 'abcdefg'); // spans several read chunks
+  r.write('.gitignore', 'ignored.txt\n');
+  r.write('bin/run.sh', '#!/bin/sh\n', 0o755);
+  r.commit('.gitignore', 'bin/run.sh');
+  r.write('new dir/big.bin', big);
+  r.write('empty.txt', '');
+  r.write('ignored.txt', 'x');
+  const before = treeState(r.repo);
+  const snap = r.capture();
+  assert.deepEqual(treeState(r.repo), before);
+
+  assert.deepEqual([snap.ok, snap.status, snap.reason, snap.targetRel, snap.testRel], [true, 'APPLIED', null, TARGET, TEST_FILE]);
+  assert.equal(snap.patch.status, 'APPLIED');
+  assert.deepEqual([...snap.files.keys()].sort(), ['.gitignore', 'bin/run.sh', 'empty.txt', TARGET, 'new dir/big.bin', TEST_FILE]);
+  assert.equal(snap.files.get('bin/run.sh').mode, 0o755);
+  assert.equal(snap.files.get(TARGET).mode, 0o644);
+  assert.ok(snap.files.get('new dir/big.bin').bytes.equals(big));
+  assert.equal(snap.files.get('empty.txt').bytes.length, 0);
+
+  r.write(TARGET, 'later edit\n');
+  fs.rmSync(r.abs(TEST_FILE));
+  assert.equal(snap.files.get(TARGET).bytes.toString('utf8'), SOURCE);
+  assert.equal(snap.files.get(TEST_FILE).bytes.toString('utf8'), '// pager test\n');
+  assert.equal(snap.patchedBytes.toString('utf8'), SOURCE.replace(FIXED, BUG));
+});
+
+test('snapshot: single and double UTF-8 BOMs survive byte for byte', (t) => {
+  const r = makeRepo(t);
+  for (const boms of [[BOM], [BOM, BOM]]) {
+    const raw = Buffer.concat([...boms, Buffer.from(SOURCE)]);
+    r.write(TARGET, raw);
+    const snap = r.capture();
+    assert.ok(snap.files.get(TARGET).bytes.equals(raw));
+    assert.ok(snap.patchedBytes.equals(Buffer.concat([...boms, Buffer.from(SOURCE.replace(FIXED, BUG))])), `${boms.length} BOM(s)`);
+  }
+});
+
+test('snapshot: invalid UTF-8 and NUL bytes in the target drift; unpaired surrogates throw', (t) => {
+  const r = makeRepo(t);
+  r.write(TARGET, Buffer.concat([Buffer.from(SOURCE), Buffer.from([0xff, 0xfe])]));
+  assertDrifted(r.capture(), /not valid UTF-8/);
+  r.write(TARGET, `${SOURCE}\0`);
+  assertDrifted(r.capture(), /NUL bytes/);
+  r.write(TARGET, "const x = '\uFFFD';\n");
+  assert.throws(() => r.capture({ fixed_snippet: '\uFFFD', bug_snippet: '\uD800' }), /unpaired UTF-16 surrogates/);
+  assert.throws(() => r.capture({ fixed_snippet: '\uDC00', bug_snippet: 'x' }), /unpaired UTF-16 surrogates/);
+});
+
+test('snapshot: protected paths and ancestors get zero lstat/open calls; linked files are never opened', (t) => {
+  const r = makeRepo(t);
+  const untracked = ['.env', '.env.local', '.env.example', 'cfg/.env.EXAMPLE', '.key', 'sub/.p12'];
+  const tracked = ['credentials-prod.json', '.pem', '.keystore', '.aws/config', '.handoff/ghosts/x.json', 'id_rsa.d/a.js', 'deploy/.docker/config.json'];
+  for (const rel of [...untracked, ...tracked]) r.write(rel, 'fixture\n');
+  r.commit(...tracked);
+  // Dirty tree: a tracked directory replaced by a credential FILE of the same name.
+  r.write('credentials/child.js', 'fixture\n');
+  r.commit('credentials/child.js');
+  fs.rmSync(r.abs('credentials'), { recursive: true });
+  r.write('credentials', 'fixture\n');
+  r.write('nested/inner.js', 'fixture\n');
+  r.commit('nested/inner.js');
+  fs.mkdirSync(r.abs('nested/.git'));
+  r.write('hard-a.js', 'fixture\n');
+  fs.linkSync(r.abs('hard-a.js'), r.abs('hard-b.js'));
+  fs.symlinkSync(TARGET, r.abs('link.js'));
+  fs.symlinkSync('lib', r.abs('linkdir'));
+
+  const protectedRels = [...untracked, ...tracked, 'credentials', 'credentials/child.js'];
+  const unopened = ['hard-a.js', 'hard-b.js', 'link.js', 'linkdir', 'nested/inner.js'];
+  const listed = new Set(r.git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0'));
+  for (const rel of [...protectedRels, ...unopened]) assert.ok(listed.has(rel), `fixture not enumerated: ${rel}`);
+
+  const lstats = mock.method(fs, 'lstatSync');
+  const opens = mock.method(fs, 'openSync');
+  let snap;
+  let lstated;
+  let opened;
+  try {
+    snap = r.capture();
+    [lstated, opened] = [lstats, opens].map((m) => new Set(m.mock.calls.map((c) => String(c.arguments[0]))));
+  } finally {
+    mock.restoreAll();
+  }
+  assert.deepEqual([...snap.files.keys()].sort(), [TARGET, TEST_FILE]);
+  assert.ok(lstated.has(r.abs(TARGET)) && opened.has(r.abs(TARGET)), 'spies must observe the reader');
+  for (const rel of [...protectedRels, '.aws', '.handoff', '.handoff/ghosts', 'id_rsa.d']) {
+    assert.equal(lstated.has(r.abs(rel)), false, `lstatSync touched ${rel}`);
+    assert.equal(opened.has(r.abs(rel)), false, `openSync touched ${rel}`);
+  }
+  for (const rel of unopened) assert.equal(opened.has(r.abs(rel)), false, `openSync touched ${rel}`);
+});
+
+test('snapshot: missing, ignored, symlinked, and non-matching targets drift honestly', (t) => {
+  const absent = /missing or excluded/;
+  const cases = [
+    [(r) => fs.rmSync(r.abs(TARGET)), {}, absent],
+    [(r) => fs.rmSync(r.abs(TEST_FILE)), {}, absent],
+    [(r) => {
+      r.write('.gitignore', 'gen.mjs\n');
+      r.write('gen.mjs', SOURCE);
+    }, { file: 'gen.mjs' }, absent],
+    [(r) => {
+      r.write('real.mjs', SOURCE);
+      fs.rmSync(r.abs(TARGET));
+      fs.symlinkSync('../real.mjs', r.abs(TARGET));
+    }, {}, absent],
+    [(r) => r.write(TARGET, 'rewritten\n'), {}, /not found/],
+    [(r) => r.write(TARGET, SOURCE + SOURCE), {}, /ambiguous/],
+  ];
+  for (const [arrange, over, reason] of cases) {
+    const r = makeRepo(t);
+    arrange(r);
+    assertDrifted(r.capture(over), reason);
+  }
+});
+
+test('snapshot: resource caps fail closed at the exact boundary and can never be raised', (t) => {
+  const r = makeRepo(t);
+  const sizes = [TARGET, TEST_FILE].map((rel) => fs.statSync(r.abs(rel)).size);
+  const exact = { maxFiles: 2, maxFileBytes: Math.max(...sizes), maxTotalBytes: sizes[0] + sizes[1] };
+  assert.equal(r.capture({}, exact).ok, true);
+  assert.throws(() => r.capture({}, { ...exact, maxFiles: 1 }), /exceeds 1 files/);
+  assert.throws(() => r.capture({}, { ...exact, maxFileBytes: exact.maxFileBytes - 1 }), /file exceeds \d+ bytes/);
+  assert.throws(() => r.capture({}, { ...exact, maxTotalBytes: exact.maxTotalBytes - 1 }), /total bytes/);
+
+  const ceilings = { maxFiles: GHOST_MAX_WORKSPACE_FILES, maxFileBytes: GHOST_MAX_WORKSPACE_FILE_BYTES, maxTotalBytes: GHOST_MAX_WORKSPACE_TOTAL_BYTES };
+  assert.deepEqual(ceilings, { maxFiles: 10_000, maxFileBytes: 16 * 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024 });
+  for (const [name, ceiling] of Object.entries(ceilings)) {
+    for (const v of [ceiling + 1, 0, -1, 1.5, NaN, Infinity, '10', null]) {
+      assert.throws(() => r.capture({}, { [name]: v }), new RegExp(`${name} must be an integer`));
+    }
+  }
+  for (const timeoutMs of [0, -1, 1.5, '10']) assert.throws(() => r.capture({}, { timeoutMs }), /timeoutMs must be a positive integer/);
+});
+
+test('snapshot: rejects an unpinned root and invalid inputs', (t) => {
+  const r = makeRepo(t);
+  const run = (root, id, s = spec()) => () => captureGhostWorkspaceSnapshot(root, id, s, { env: r.env });
+  assert.throws(run('repo', r.rootId), /absolute path/);
+  assert.throws(run(r.repo, null), /valid rootId/);
+  assert.throws(run(r.repo, { ...r.rootId, ino: r.rootId.ino + 1 }), /repository root changed/);
+  assert.throws(run(r.repo, r.rootId, spec({ file: '../x' })), /invalid ghost spec: file/);
+});
+
+test('snapshot: a parent directory or file swapped during open fails closed', (t) => {
+  for (const [swapped, expected] of [['lib', /parent directory changed/], [TARGET, /file changed while opening/]]) {
+    const r = makeRepo(t);
+    const realOpen = fs.openSync;
+    let swaps = 0;
+    mock.method(fs, 'openSync', (p, ...rest) => {
+      const fd = realOpen(p, ...rest);
+      if (p === r.abs(TARGET) && swaps++ === 0) {
+        fs.renameSync(r.abs(swapped), path.join(r.base, 'moved'));
+        r.write(TARGET, SOURCE);
+      }
+      return fd;
+    });
+    try {
+      assert.throws(() => r.capture(), expected);
+    } finally {
+      mock.restoreAll();
+    }
+  }
+});
+
+test('snapshot: git listing failures fail closed and duplicate records are read once', (t) => {
+  const r = makeRepo(t);
+  const run = (script, opts = {}) => r.capture({}, { env: fakeGitEnv(r, script), ...opts });
+  assert.throws(() => run('exec sleep 30', { timeoutMs: 250 }), { code: 'ETIMEDOUT' });
+  assert.throws(() => run('echo boom >&2; exit 3'), /git ls-files failed: boom/);
+  assert.throws(() => run(`printf '${TARGET}\\000${TEST_FILE}'`), /not NUL-terminated/);
+  assert.throws(() => run("printf 'bad\\377name\\000'"), /not valid UTF-8/);
+  assertDrifted(run('exit 0'), /missing or excluded/);
+  const dup = run(`printf '${TARGET}\\000${TARGET}\\000${TEST_FILE}\\000${TARGET}\\000'`, { maxFiles: 2 });
+  assert.deepEqual([...dup.files.keys()], [TARGET, TEST_FILE]);
 });
