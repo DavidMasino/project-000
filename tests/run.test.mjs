@@ -22,7 +22,7 @@ import {
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
-  parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState, resolveOriginPushTargets,
+  parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState, resolveOriginPushTargets, checkBranchPrPushGuard,
 } from '../lib/runner.mjs';
 import { makeSleepGuardStub, armSleepGuardStub, GUARDED } from './sleep-guard-stub.mjs';
 
@@ -715,16 +715,17 @@ test('isGitAuthError: matches credential/prompt failures only', () => {
 
 test('non-interactive git guard: git runs with GIT_TERMINAL_PROMPT=0; a push auth failure logs PR_ERROR with the gh auth setup-git hint', () => {
   const s = setup();
-  // Fake `fake::` remote transport: records the env it was spawned with, then fails like a missing credential.
-  // (No PRELUDE: a remote helper must not block reading stdin until EOF.)
-  fs.writeFileSync(path.join(s.binDir, 'git-remote-fake'), `#!${NODE}
+  // Fake ssh transport to a clean non-GitHub host: records the env it was spawned with, then fails like a missing credential.
+  // (No PRELUDE: a transport must not block reading stdin until EOF.)
+  const fakeSsh = path.join(s.binDir, 'fake-ssh');
+  fs.writeFileSync(fakeSsh, `#!${NODE}
 require('node:fs').writeFileSync(require('node:path').join(process.env.MOCK_STATE, 'helper.env'), String(process.env.GIT_TERMINAL_PROMPT));
 process.stderr.write("fatal: could not read Username for 'https://github.com': terminal prompts disabled\\n");
 process.exit(128);
 `, { mode: 0o755 });
-  s.env.PATH = `${s.binDir}${path.delimiter}${s.env.PATH}`;
+  s.env.GIT_SSH_COMMAND = `'${fakeSsh}'`;
   delete s.env.GIT_TERMINAL_PROMPT; // prove the runner sets it, not the caller
-  s.g(['remote', 'add', 'origin', 'fake::nowhere']);
+  s.g(['remote', 'add', 'origin', 'ssh://git@git.example.test/org/repo.git']);
   s.g(['update-ref', 'refs/remotes/origin/main', 'main']); // verified base for --pr (as if fetched earlier)
   const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/push-auth', '--sandbox', 'none', '--pr', '--no-sync');
   assert.equal(res.status, 1, res.stdout + res.stderr);
@@ -736,6 +737,23 @@ process.exit(128);
   assert.equal(entry.verdict, 'PR_ERROR');
   assert.match(entry.issue, /^git push failed: .*\(hint: run 'gh auth setup-git' and retry\)$/);
   assert.equal(entry.last_blockers, entry.issue);
+});
+
+test('P2A: --pr with a remote-helper origin is refused at preflight, before auto-sync can even run the helper', () => {
+  const s = setup();
+  fs.writeFileSync(path.join(s.binDir, 'git-remote-fake'), `#!${NODE}
+require('node:fs').writeFileSync(require('node:path').join(process.env.MOCK_STATE, 'helper.ran'), 'yes');
+process.exit(128);
+`, { mode: 0o755 });
+  s.env.PATH = `${s.binDir}${path.delimiter}${s.env.PATH}`;
+  s.g(['remote', 'add', 'origin', 'fake::nowhere']);
+  s.g(['update-ref', 'refs/remotes/origin/main', 'main']);
+  const res = s.cli('run', s.repo, '--brief', s.brief, '--branch', 'feat/helper', '--sandbox', 'none', '--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /^ERROR {2}Git remote helper destinations .* cannot be verified safely$/m);
+  assert.deepEqual(['claude', 'codex', 'gh'].map(s.count), [0, 0, 0]);
+  assert.equal(fs.existsSync(path.join(s.state, 'helper.ran')), false, 'git-remote-fake never executed');
+  assert.equal(fs.existsSync(s.logFile), false, 'nothing logged');
 });
 
 test('v2.2.2: Codex prompt carries verified local check receipts, sandbox guidance, and the expanded tamper rule; Builder footer asks for plain-English cards', () => {
@@ -6703,16 +6721,16 @@ test('P1B-1: invalid inputs fail closed before gh is ever spawned', () => {
 
 test('P1B-1: no PR or an open same-repo PR allows the push', () => {
   const none = prGuard();
-  assert.deepEqual(none.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: null });
+  assert.deepEqual(none.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: null, openPrUrl: null });
   assert.equal(none.calls(), 2);
 
   const older = prItem({ number: 3, state: 'MERGED' });
   const open = prGuard({ open: [prItem({ number: 42 })], all: [older, prItem({ number: 42 })] });
-  assert.deepEqual(open.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: 42 });
+  assert.deepEqual(open.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: 42, openPrUrl: prItem().url });
   assert.equal(open.calls(), 1, 'an open PR is authoritative: history is never queried');
 
   const race = prGuard({ all: [older, prItem({ number: 43 })] });
-  assert.deepEqual(race.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: 43 });
+  assert.deepEqual(race.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: 43, openPrUrl: prItem().url });
   assert.equal(race.calls(), 2);
 });
 
@@ -6737,7 +6755,7 @@ test('P1B-1: fork PRs and other head branches neither approve nor block', () => 
   for (const other of [{ isCrossRepository: true }, { headRefName: 'feat/a-2' }, { headRefName: 'Feat/A' }]) {
     const all = ['OPEN', 'MERGED', 'CLOSED'].map((state, i) => prItem({ number: i + 1, state, ...other }));
     const q = prGuard({ open: [all[0]], all });
-    assert.deepEqual(q.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: null }, JSON.stringify(other));
+    assert.deepEqual(q.query(), { ok: true, blocked: false, repo: 'org/repo', openPrNumber: null, openPrUrl: null }, JSON.stringify(other));
     assert.equal(q.calls(), 2);
 
     const res = prGuard({ open: [all[0]], all: [...all, prItem({ number: 50, state: 'MERGED' })] }).query();
@@ -6985,5 +7003,301 @@ test('P1B-2: every GitHub push destination is resolved, rewritten and deduplicat
     const good = originPush('https://github.com/org/repo.git');
     assertOriginBlocked(originRepo({ config: [originPush('/tmp/bare.git'), originPush(bad)] }).resolve(), /./, bad);
     assertOriginBlocked(originRepo({ config: [good, originPush(bad)] }).resolve(), /./, `GitHub + ${bad}`);
+  }
+});
+
+const GITHUB_ORIGIN = 'https://github.com/org/repo.git';
+const mergedPr = (over = {}) => prItem({ number: 9, state: 'MERGED', url: 'https://github.com/org/repo/pull/9', ...over });
+// Open-PR URLs that must never be trusted for PR #7 of org/repo; EVIL marks text that must never be echoed.
+const BAD_OPEN_URLS = [
+  null, undefined, '', 'https://github.com/EVIL/repo/pull/7', 'https://github.com/org/repo/pull/8', 'https://github.com/org/repo/pull/7\u001b[31mEVIL',
+  'https://github.com/org/repo/pull/7?EVIL', 'https://github.com/org/repo/pull/7/', 'http://github.com/org/repo/pull/7', 'https://EVIL.example/org/repo/pull/7',
+];
+
+// Real temp repo (originRepo) + mock `gh pr list` (prGuard) sharing one minimal synthetic env.
+function pushGuardRepo({ config, shim, ...ghOpts } = {}) {
+  const r = originRepo({ config, shim });
+  const q = prGuard(ghOpts);
+  const env = { ...r.env, ...q.env };
+  return { ...r, env, calls: q.calls, recorded: q.recorded, check: ({ root = r.root, branch = PR_BRANCH, ...opts } = {}) => checkBranchPrPushGuard(root, branch, { env, ...opts }) };
+}
+
+test('P2A guard: invalid arguments fail closed before git or gh is ever spawned', () => {
+  const gitLog = path.join(tmp(), 'git.log');
+  const r = pushGuardRepo({ config: [originUrl(GITHUB_ORIGIN)], shim: `*) echo call >> '${gitLog}';;` });
+  const cases = {
+    root: ['', null, 42, '/tmp/a\0b'],
+    branch: ['', null, '-flag', 'feat/team drive', 'feat/a..b', 'feat/a\nb', 'feat/a\x7fb'],
+    timeoutMs: [0, -5, 1.5, '100', 2 ** 53, Infinity, NaN, null],
+    env: [null, [], 'PATH=/bin'],
+  };
+  for (const [key, values] of Object.entries(cases)) {
+    for (const value of values) assertFailedClosed(r.check({ [key]: value }), `${key}: ${JSON.stringify(value)}`);
+  }
+  assert.equal(fs.existsSync(gitLog), false, 'zero git calls');
+  assert.equal(r.calls(), 0, 'zero gh calls');
+  assert.equal(r.check().ok, true);
+  assert.equal(fs.existsSync(gitLog), true, 'control: a valid call is recorded by the same shim');
+});
+
+test('P2A guard: an absent or local origin skips without asking GitHub', () => {
+  const skipped = (reason) => ({ ok: true, blocked: false, skipped: true, reason, checkedRepos: [], openPrs: [] });
+  for (const [config, reason] of [[[], 'no-origin'], [[originUrl('/tmp/bare.git')], 'non-github-origin']]) {
+    const r = pushGuardRepo({ config, all: [mergedPr()] });
+    assert.deepEqual(r.check(), skipped(reason));
+    assert.equal(r.calls(), 0);
+  }
+});
+
+test('P2A guard: every GitHub push destination is checked, and one merged branch blocks them all', () => {
+  const config = [originPush('https://github.com/org/repo-a.git'), originPush('https://github.com/org/repo-b.git')];
+  const url = 'https://github.com/org/repo-b/pull/9';
+  const r = pushGuardRepo({
+    config,
+    body: `const hit = args[args.indexOf('--repo') + 1] === 'github.com/org/repo-b' && args[args.indexOf('--state') + 1] === 'all';
+process.stdout.write(hit ? ${JSON.stringify(JSON.stringify([mergedPr({ url })]))} : '[]');`,
+  });
+  const { error, ...rest } = r.check();
+  assert.deepEqual(rest, { ok: false, blocked: true, closedBranch: true, repo: 'org/repo-b', state: 'MERGED', prNumber: 9, prUrl: url });
+  assert.match(error, /already has a MERGED PR/);
+  const asked = Array.from({ length: r.calls() }, (_, i) => r.recorded(i + 1, 'args')[3]);
+  assert.deepEqual(asked, ['org/repo-a', 'org/repo-a', 'org/repo-b', 'org/repo-b'].map((x) => `github.com/${x}`));
+
+  assert.deepEqual(pushGuardRepo({ config }).check(), {
+    ok: true, blocked: false, skipped: false, reason: null, checkedRepos: ['org/repo-a', 'org/repo-b'], openPrs: [],
+  });
+});
+
+test('P2A guard: unverifiable origins and ambiguous repository names fail closed with zero gh calls', () => {
+  for (const config of [
+    [originUrl('https://github.com/org/a..b.git')], [originUrl('https://github.com/org/repo.git.git')],
+    [originUrl('remote.git'), ['remote.origin.vcs', 'fake']], [originUrl('https://github.com./org/repo.git')],
+  ]) {
+    const r = pushGuardRepo({ config });
+    assertFailedClosed(r.check(), JSON.stringify(config));
+    assert.equal(r.calls(), 0, JSON.stringify(config));
+  }
+});
+
+test('P2A guard: origin changing while GitHub is being asked fails closed', () => {
+  for (const next of ['https://github.com/org/other.git', '/tmp/bare.git']) {
+    const r = pushGuardRepo({
+      config: [originUrl(GITHUB_ORIGIN)],
+      body: `spawnSync('git', ['config', 'remote.origin.url', ${JSON.stringify(next)}]);\nprocess.stdout.write('[]');`,
+    });
+    const res = r.check();
+    assertFailedClosed(res, next);
+    assert.match(res.error, /destinations changed/);
+  }
+});
+
+test('P2A guard: an open PR is reported with GitHub\'s own URL casing; an unusable URL fails closed and is never echoed', () => {
+  const url = 'https://github.com/Org/Repo/pull/7';
+  assert.deepEqual(pushGuardRepo({ config: [originUrl(GITHUB_ORIGIN)], open: [prItem({ url })] }).check(), {
+    ok: true, blocked: false, skipped: false, reason: null, checkedRepos: ['org/repo'], openPrs: [{ repo: 'org/repo', prNumber: 7, prUrl: url }],
+  });
+  for (const bad of BAD_OPEN_URLS) {
+    const res = pushGuardRepo({ config: [originUrl(GITHUB_ORIGIN)], open: [prItem({ url: bad })] }).check();
+    assertFailedClosed(res, JSON.stringify(bad));
+    assert.match(res.error, /open PR #7 for org\/repo without a valid canonical PR URL/);
+    assert.doesNotMatch(res.error, /EVIL|[\x00-\x1f]/);
+  }
+});
+
+// Offline GitHub-shaped `run --pr` fixture: git resolves origin's push URL to github.com/org/repo, and a PATH `git` shim
+// records each `git push origin` and redirects only that command to the local bare repo. The shim also limits git to the
+// local file transport, so git itself refuses any other destination before connecting. `before` is what `gh pr list`
+// answers at preflight; `late` (written by the mock Reviewer) is what it answers from then on. `driftTo` repoints origin
+// during that late answer. The env is cut down to a synthetic allowlist and only GH_REPO / GH_HOST are ever recorded.
+function githubRun({ before = {}, late, driftTo, claude = BODIES.claudeEdit, branch = PR_BRANCH } = {}) {
+  const s = setup({
+    claude,
+    codex: `${BODIES.codex(['VERDICT: PASS'])}
+${late || driftTo ? `fs.writeFileSync(path.join(STATE, 'prs.json'), ${JSON.stringify(JSON.stringify({ ...late, driftTo }))});` : ''}`,
+    gh: `const ambient = Object.keys(process.env).filter((k) => /^GH_(?:REPO|HOST)$/i.test(k));
+fs.writeFileSync(path.join(STATE, 'gh-' + n + '.ambient'), JSON.stringify(ambient));
+if (args[1] === 'list') {
+  const prs = JSON.parse(fs.readFileSync(path.join(STATE, 'prs.json'), 'utf8'));
+  if (prs.driftTo) spawnSync('git', ['config', 'remote.origin.pushurl', prs.driftTo]);
+  process.stdout.write(JSON.stringify(prs[args[args.indexOf('--state') + 1]] ?? []));
+} else console.log('https://github.com/org/repo/pull/77');`,
+  });
+  const keep = /^(?:PATH|TMPDIR|MOCK_STATE|PROJECT000_(?:CLAUDE|CODEX|GH|SRT)_BIN|GIT_CONFIG_(?:GLOBAL|NOSYSTEM)|GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL))$/;
+  for (const k of Object.keys(s.env)) if (!keep.test(k)) delete s.env[k];
+  s.env.HOME = s.base;
+  const sleepGuard = makeSleepGuardStub(tmpDirs);
+  armSleepGuardStub(s.env, sleepGuard);
+  const remote = s.addRemote();
+  s.g(['config', 'remote.origin.pushurl', GITHUB_ORIGIN]);
+  fs.writeFileSync(path.join(s.state, 'prs.json'), JSON.stringify(before));
+
+  const realGit = spawnSync('which', ['git'], { env: s.env, encoding: 'utf8' }).stdout.trim();
+  const pushLog = path.join(s.state, 'push.log');
+  const shimDir = path.join(s.base, 'shim');
+  fs.mkdirSync(shimDir);
+  fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+case " $* " in
+*" push origin "*) echo "$*" >> '${pushLog}'; exec '${realGit}' -c 'url.${remote}.insteadOf=${GITHUB_ORIGIN}' "$@";;
+esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+  s.env.PATH = `${shimDir}${path.delimiter}${s.env.PATH}`;
+
+  const ghCalls = (kind) => Array.from({ length: s.count('gh') }, (_, i) => i + 1).filter((i) => s.argsOf('gh', i)[1] === kind);
+  const argv = ['run', s.repo, '--brief', s.brief, '--branch', branch, '--sandbox', 'none'];
+  return {
+    ...s, branch, sleepGuard, ghCalls, argv,
+    run: (...extra) => s.cli(...argv, ...extra),
+    pushes: () => (fs.existsSync(pushLog) ? fs.readFileSync(pushLog, 'utf8').trim().split('\n').length : 0),
+    remoteSha: () => s.g(['for-each-ref', '--format=%(objectname)', `refs/heads/${branch}`], remote),
+  };
+}
+
+function assertNothingPublished(s, label) {
+  assert.equal(s.pushes(), 0, `${label}: git push never ran`);
+  assert.equal(s.remoteSha(), '', `${label}: remote branch absent`);
+  assert.equal(s.ghCalls('create').length, 0, `${label}: gh pr create never ran`);
+}
+
+test('P2A e2e: a branch whose PR is already merged or closed is refused before any checkout, Builder spend or log entry', () => {
+  for (const state of ['MERGED', 'CLOSED']) {
+    const s = githubRun({ before: { all: [mergedPr({ state })] } });
+    const res = s.run('--pr');
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, new RegExp(`already has a ${state} PR \\(#9 .*'project000 sync' and cut a fresh branch`));
+    assert.deepEqual([s.count('claude'), s.count('codex'), s.sleepGuard.launches().length], [0, 0, 0], state);
+    assert.equal(fs.existsSync(s.logFile), false, 'no runs.jsonl entry');
+    assert.equal(s.g(['branch', '--list', s.branch]), '', 'branch never created');
+    assert.equal(s.g(['symbolic-ref', '--short', 'HEAD']), 'main');
+    assertNothingPublished(s, state);
+  }
+});
+
+test('P2A e2e: --dry-run, local-only and commit-only runs never ask GitHub, even for a merged branch', () => {
+  const before = { all: [mergedPr()] };
+  const dry = githubRun({ before });
+  const dryRes = dry.run('--pr', '--dry-run');
+  assert.equal(dryRes.status, 0, dryRes.stdout + dryRes.stderr);
+  assert.equal(dry.count('gh'), 0);
+
+  const local = githubRun({ before });
+  const localRes = local.run();
+  assert.equal(localRes.status, 0, localRes.stdout + localRes.stderr);
+  assert.equal(local.runs()[0].verdict, 'PASS');
+  assert.equal(local.count('gh'), 0);
+
+  const step = githubRun({ before });
+  const script = `import { executeRun } from ${JSON.stringify(new URL('../lib/runner.mjs', import.meta.url).href)};
+process.exitCode = executeRun(${JSON.stringify([...step.argv.slice(1), '--pr'])}, { commitOnlyOnPass: true }).exitCode;`;
+  const stepRes = spawnSync(NODE, ['--input-type=module', '-e', script], { cwd: ROOT, encoding: 'utf8', env: step.env });
+  assert.equal(stepRes.status, 0, stepRes.stdout + stepRes.stderr);
+  assert.equal(step.runs()[0].commit_sha, step.g(['rev-parse', step.branch]), 'the step was committed');
+  assert.equal(step.count('gh'), 0);
+  assertNothingPublished(step, 'commit-only');
+});
+
+test('P2A e2e: a PR merged while the run was working blocks the push but keeps the reviewed commit', () => {
+  const s = githubRun({ late: { all: [mergedPr()] } });
+  const base = s.g(['rev-parse', 'main']);
+  const res = s.run('--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.deepEqual([s.count('claude'), s.count('codex')], [1, 1]);
+  assert.equal(s.sleepGuard.launches().length, GUARDED ? 1 : 0, 'control: the sleep guard stub is wired in');
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PR_ERROR');
+  assert.equal(entry.pr_url, null);
+  assert.notEqual(entry.commit_sha, base);
+  assert.equal(entry.commit_sha, s.g(['rev-parse', s.branch]), 'the reviewed commit stays on the branch');
+  assert.match(entry.issue, /already has a MERGED PR \(#9/);
+  assert.equal(entry.last_blockers, entry.issue);
+  assertNothingPublished(s, 'late merge');
+  const next = /^NEXT .*$/m.exec(res.stdout)[0];
+  assert.ok(next.includes(`(${entry.commit_sha.slice(0, 7)}) is saved locally on ${s.branch}`), next);
+  assert.match(next, /'project000 sync'.*fresh branch/);
+  assert.doesNotMatch(next, /open the PR manually/);
+});
+
+test('P2A e2e: a late merge after a no-change PASS never tells the owner to move a commit that does not exist', () => {
+  const s = githubRun({ late: { all: [mergedPr()] }, claude: '' });
+  const res = s.run('--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('codex'), 1);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PR_ERROR');
+  assert.equal(entry.commit_sha, null);
+  assertNothingPublished(s, 'no-change');
+  const next = /^NEXT .*$/m.exec(res.stdout)[0];
+  assert.match(next, /No new commit was created.*'project000 sync'.*fresh branch/);
+  assert.doesNotMatch(next, /saved locally|move your commit|open the PR manually/);
+});
+
+test('P2A e2e: origin repointed during the pre-push check blocks the push', () => {
+  const s = githubRun({ driftTo: 'https://github.com/org/other.git' });
+  const res = s.run('--pr');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'PR_ERROR');
+  assert.match(entry.issue, /destinations changed/);
+  assert.equal(entry.commit_sha, s.g(['rev-parse', s.branch]));
+  assertNothingPublished(s, 'drift');
+  assert.doesNotMatch(res.stdout, /merged\/closed PR/, 'closed-branch advice is reserved for a confirmed closed PR');
+
+  // Control: had the guard missed the drift, the push would be counted and git would refuse it without connecting.
+  // (.invalid never resolves, so this control stays offline even if the transport limit is lost.)
+  s.g(['config', 'remote.origin.pushurl', 'https://github.invalid/org/other.git']);
+  const stray = spawnSync('git', ['push', 'origin', s.branch], { cwd: s.repo, encoding: 'utf8', env: s.env });
+  assert.notEqual(stray.status, 0);
+  assert.match(stray.stderr, /transport 'https' not allowed/);
+  assert.equal(s.pushes(), 1, 'a stray push is still counted');
+});
+
+test('P2A e2e: a clean GitHub branch is pushed and its PR is pinned to the verified repository', () => {
+  const s = githubRun();
+  Object.assign(s.env, { GH_REPO: 'evil/repo', GH_HOST: 'evil.example' });
+  const res = s.run('--pr', '--title', 'feat: pinned');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.pushes(), 1);
+  assert.equal(s.remoteSha(), s.g(['rev-parse', s.branch]));
+  assert.equal(s.ghCalls('list').length, 4, 'open + all, at preflight and again before the push');
+  const [created, ...more] = s.ghCalls('create');
+  assert.equal(more.length, 0);
+  const args = s.argsOf('gh', created);
+  assert.deepEqual(args.slice(0, 6), ['pr', 'create', '--repo', 'github.com/org/repo', '--title', 'feat: pinned']);
+  assert.deepEqual(args.slice(-2), ['--head', s.branch]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.state, `gh-${created}.ambient`), 'utf8')), [], 'ambient GH_REPO / GH_HOST stripped');
+  assert.deepEqual([s.runs()[0].verdict, s.runs()[0].pr_url], ['PASS', 'https://github.com/org/repo/pull/77']);
+});
+
+test('P2A e2e: an existing open PR is updated by the push, never duplicated, and keeps GitHub\'s exact URL', () => {
+  const url = 'https://github.com/Org/Repo/pull/42';
+  const s = githubRun({ before: { open: [prItem({ number: 42, url })] } });
+  const res = s.run('--pr');
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(s.pushes(), 1);
+  assert.equal(s.remoteSha(), s.g(['rev-parse', s.branch]));
+  assert.equal(s.ghCalls('create').length, 0);
+  assert.ok(res.stdout.includes(`NEXT   Review PR ${url} and give merge GO.`), res.stdout);
+  assert.deepEqual([s.runs()[0].verdict, s.runs()[0].pr_url], ['PASS', url]);
+});
+
+test('P2A e2e: an open PR without a trustworthy URL blocks at preflight and again right before the push', () => {
+  const early = githubRun({ before: { open: [prItem({ url: null })] } });
+  const earlyRes = early.run('--pr');
+  assert.equal(earlyRes.status, 1, earlyRes.stdout + earlyRes.stderr);
+  assert.equal(early.count('claude'), 0);
+  assertNothingPublished(early, 'preflight');
+
+  for (const bad of [null, 'https://github.com/EVIL/repo/pull/7', 'https://github.com/org/repo/pull/8', 'https://github.com/org/repo/pull/7\u001b[31mEVIL']) {
+    const label = JSON.stringify(bad);
+    const s = githubRun({ late: { open: [prItem({ url: bad })] } });
+    const res = s.run('--pr');
+    assert.equal(res.status, 1, label + res.stdout + res.stderr);
+    const [entry] = s.runs();
+    assert.equal(entry.verdict, 'PR_ERROR', label);
+    assert.match(entry.issue, /without a valid canonical PR URL/, label);
+    assert.equal(entry.commit_sha, s.g(['rev-parse', s.branch]), label);
+    assertNothingPublished(s, label);
+    assert.doesNotMatch(res.stdout + res.stderr, /EVIL|uncommitted/, label);
   }
 });
