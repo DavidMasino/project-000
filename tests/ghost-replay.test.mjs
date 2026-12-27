@@ -1,5 +1,5 @@
-// Deterministic ghost replay tests: pure helpers, snapshots of throwaway Git repos in os.tmpdir(), and workspaces
-// materialized in /tmp. Zero network.
+// Deterministic ghost replay tests: pure helpers, snapshots of throwaway Git repos in os.tmpdir(), workspaces
+// materialized in /tmp, and end-to-end replays of real Node test files. Zero network.
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,8 +10,9 @@ import {
   GHOST_DEFAULT_TIMEOUT_MS, GHOST_MAX_TIMEOUT_MS, GHOST_MAX_WORKSPACE_FILES, GHOST_MAX_WORKSPACE_FILE_BYTES,
   GHOST_MAX_WORKSPACE_TOTAL_BYTES, GHOST_MIN_TIMEOUT_MS, GHOST_STATUSES,
   buildGhostChildEnv, captureGhostWorkspaceSnapshot, classifyGhostReplayOutcome, materializeGhostSnapshot,
-  parseNodeTapExecuted, resolveGhostSandbox,
+  parseNodeTapExecuted, replayGhostSpec, replayGhostSpecs, resolveGhostSandbox,
 } from '../lib/ghost-replay.mjs';
+import { DEFAULT_SRT_SETTINGS, runSandboxed } from '../lib/sandbox.mjs';
 
 const NO_SUMMARY = { hasSummary: false, tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, executed: 0 };
 const MISSING_SRT = '/nonexistent/p000-ghost-replay/srt';
@@ -647,4 +648,323 @@ test('materialize: a failed cleanup is reported together with the original error
   assert.equal(roots.length, 1);
   for (const part of [roots[0], boom.message, stuck.message]) assert.ok(error.message.includes(part), part);
   assert.equal(fs.existsSync(roots[0]), true);
+});
+
+// ---- replayGhostSpec / replayGhostSpecs ----
+
+const INTACT = "test('pager: next', () => assert.equal(nextPage(1), 2));";
+const WEAKENED = "test('pager: next', () => assert.equal(typeof nextPage(1), 'number'));";
+const KILL_SUPERVISOR_BUG = "process.kill(process.ppid, 'SIGKILL'); return page + 2;";
+const BUDGET = 'combined ghost timeout budget exceeded';
+
+const testFile = (body) => `import fs from 'node:fs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { nextPage } from '../lib/pager.mjs';
+${body}
+`;
+
+// A repo whose test file also appends one JSON line per executed run to a log OUTSIDE every workspace.
+function makeReplayRepo(t, body = INTACT, logged = 'process.cwd()') {
+  const r = makeRepo(t);
+  const log = path.join(r.base, 'runs.log');
+  const setTest = (b) => r.write(TEST_FILE, testFile(`fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(${logged}) + '\\n');\n${b}`));
+  setTest(body);
+  const runs = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const opts = (over) => ({ sandbox: 'none', timeoutMs: 60_000, env: r.env, ...over });
+  return {
+    ...r, setTest, runs,
+    replay: (specOver = {}, over = {}) => replayGhostSpec(r.repo, r.rootId, spec(specOver), opts(over)),
+    replayAll: (specs, over = {}) => replayGhostSpecs(r.repo, r.rootId, specs, opts(over)),
+  };
+}
+
+function withSrtBin(bin, fn) {
+  const original = process.env.PROJECT000_SRT_BIN;
+  process.env.PROJECT000_SRT_BIN = bin;
+  try {
+    return fn();
+  } finally {
+    if (original === undefined) delete process.env.PROJECT000_SRT_BIN;
+    else process.env.PROJECT000_SRT_BIN = original;
+  }
+}
+
+function fakeSrt(r, script) {
+  const bin = path.join(r.base, 'fake-srt');
+  fs.writeFileSync(bin, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return bin;
+}
+
+// rmSync override that fails for temp dirs with this prefix, after letting the first `allow` matching calls through.
+function stuckRm(prefix, allow = 0) {
+  const real = fs.rmSync;
+  let seen = 0;
+  return (p, ...rest) => {
+    if (path.basename(String(p)).startsWith(prefix) && ++seen > allow) throw err('EPERM', `injected ${prefix} removal failure`);
+    return real(p, ...rest);
+  };
+}
+
+const outcomeOf = ({ status, phase, reason, executed, fatal_cleanup }) => ({ status, phase, reason, executed, fatal_cleanup });
+
+test('replay: every status is reached by real Node test files and the live repo stays byte-identical', (t) => {
+  const r = makeReplayRepo(t);
+  const cases = [
+    ['PROTECTED', 'replay', null, 1, INTACT],
+    ['UNPROTECTED', 'replay', 'resurrected bug passed targeted tests', 1, WEAKENED],
+    ['DRIFTED', 'patch', 'fixed_snippet not found in target file', 0, INTACT, { fixed_snippet: 'return page + 7;' }],
+    ['DRIFTED', 'patch', 'fixed_snippet matched 2 locations (ambiguous)', 0, INTACT, { fixed_snippet: 'pag', bug_snippet: 'x' }, 'pag pag'],
+    ['DRIFTED', 'baseline', 'test_pattern matched 0 executed tests (test renamed, skipped, or removed)', 0, INTACT, { test_pattern: 'no such test' }],
+    ['DRIFTED', 'baseline', 'test_pattern matched 0 executed tests (test renamed, skipped, or removed)', 0,
+      "test('pager: next', { skip: true }, () => assert.equal(nextPage(1), 2));"],
+    ['BROKEN_BASELINE', 'baseline', 'baseline test failed on current code', 1, "test('pager: next', () => assert.equal(nextPage(1), 99));"],
+    // A valid `# fail 0` summary plus a nonzero exit, then an abrupt exit with no summary at all.
+    ['ERROR', 'replay', 'mutated replay exited nonzero without a recorded test failure', 1, INTACT, { bug_snippet: 'process.exitCode = 1; return page + 1;' }],
+    ['ERROR', 'replay', 'mutated replay exited nonzero without a recorded test failure', 0, INTACT, { bug_snippet: 'process.exit(1);' }],
+  ];
+  for (const [status, phase, reason, executed, body, over = {}, source = SOURCE] of cases) {
+    r.write(TARGET, source);
+    r.setTest(body);
+    const before = treeState(r.repo);
+    const { result, error, roots } = observeFs(t, () => r.replay(over));
+    assert.equal(error, undefined);
+    assert.ok(Number.isInteger(result.duration_ms) && result.duration_ms >= 0);
+    assert.deepEqual(result, {
+      id: 'off-by-one', title: 'Off by one in pager', file: TARGET, symbol: 'nextPage', test_file: TEST_FILE,
+      status, phase, reason, duration_ms: result.duration_ms, executed, sandbox: 'none', fatal_cleanup: false,
+    });
+    assert.equal(roots.length, { patch: 0, baseline: 1, replay: 2 }[phase]);
+    for (const root of roots) assert.equal(fs.existsSync(root), false, `leaked ${root}`);
+    assert.deepEqual(treeState(r.repo), before);
+  }
+});
+
+test('replay: the timeout is one combined budget, not one per phase', (t) => {
+  // Either phase alone fits in the budget; together they cannot.
+  const r = makeReplayRepo(t, "test('pager: next', async () => { await new Promise((done) => setTimeout(done, 3500)); assert.equal(nextPage(1), 2); });");
+  const result = r.replay({}, { timeoutMs: 6_000 });
+  assert.deepEqual([result.status, result.phase, result.executed, result.fatal_cleanup], ['TIMEOUT', 'replay', 0, false]);
+  assert.equal(r.runs().length, 2);
+});
+
+test('replay: an expired budget is noticed after capture, materializing, env setup, each run, and each cleanup', (t) => {
+  const timeout = (phase, executed = 0) => ({ status: 'TIMEOUT', phase, reason: BUDGET, executed, fatal_cleanup: false });
+  const mkdtemps = () => fs.mkdtempSync.mock.callCount();
+  const removals = () => fs.rmSync.mock.calls.filter((c) => path.basename(String(c.arguments[0])).startsWith('p000-ghost-replay-')).length;
+  let envReads; // the caller env is read once per phase, while the child env is being built
+  const cases = [
+    // [clock jumps once this is true, expected outcome, test runs started, workspaces created, spec overrides]
+    [() => fs.closeSync.mock.callCount() > 0, timeout('patch'), 0, 0],
+    [() => fs.closeSync.mock.callCount() > 0, timeout('patch'), 0, 0, { fixed_snippet: 'not there' }],
+    [() => mkdtemps() >= 1, timeout('baseline'), 0, 1],
+    [() => envReads >= 1, timeout('baseline'), 0, 1],
+    [(r) => r.runs().length >= 1, timeout('baseline', 1), 1, 1],
+    [() => removals() >= 1, timeout('baseline', 1), 1, 1],
+    [() => mkdtemps() >= 2, timeout('replay'), 1, 2],
+    [() => envReads >= 2, timeout('replay'), 1, 2],
+    [(r) => r.runs().length >= 2, timeout('replay', 1), 2, 2],
+    [() => removals() >= 2, timeout('replay', 1), 2, 2],
+  ];
+  for (const [expired, expected, runs, workspaces, over] of cases) {
+    const r = makeReplayRepo(t);
+    const realNow = Date.now;
+    envReads = 0;
+    const env = Object.defineProperty({ ...r.env }, 'LANG', { enumerable: true, get: () => { envReads++; return 'C'; } });
+    const { result, error, roots } = observeFs(t, () => {
+      mock.method(fs, 'closeSync');
+      mock.method(Date, 'now', () => realNow() + (expired(r) ? 3_600_000 : 0));
+      return r.replay(over, { env });
+    });
+    assert.equal(error, undefined);
+    assert.deepEqual(outcomeOf(result), expected);
+    assert.equal(r.runs().length, runs, 'an expired budget must never start a test run');
+    assert.equal(roots.length, workspaces);
+    for (const root of roots) assert.equal(fs.existsSync(root), false, `leaked ${root}`);
+  }
+});
+
+test('replay: test_pattern is parsed exactly like Node 22 --test-name-pattern', (t) => {
+  const r = makeReplayRepo(t);
+  for (const [pattern, name] of [['/api/', 'api'], ['/api/i', 'API'], ['/api/v1', '/api/v1'], ['/api\u2028v/ii', '/api\u2028v/ii']]) {
+    r.setTest(`test(${JSON.stringify(name)}, () => assert.equal(nextPage(1), 2));`);
+    const result = r.replay({ test_pattern: pattern });
+    assert.deepEqual([result.status, result.executed], ['PROTECTED', 1], JSON.stringify(pattern));
+  }
+  for (const pattern of ['/api/ii', '[']) {
+    for (const run of [() => r.replay({ test_pattern: pattern }), () => r.replayAll([spec({ test_pattern: pattern })])]) {
+      const seen = observeFs(t, run);
+      assert.ok(seen.error instanceof SyntaxError, pattern);
+      assert.equal(seen.roots.length, 0);
+    }
+  }
+});
+
+test('replay: phases share nothing, and secrets and the caller PATH stay out', (t) => {
+  const r = makeReplayRepo(t, `fs.writeFileSync('marker.txt', 'x');
+fs.writeFileSync('lib/pager.mjs', 'scribble');
+fs.writeFileSync('tests/pager.test.mjs', 'scribble');
+${INTACT}`, `{
+  cwd: process.cwd(), tmp: process.env.TMPDIR, marker: fs.existsSync('marker.txt'), target: fs.readFileSync('lib/pager.mjs', 'utf8'),
+  hidden: ['.env', '.handoff'].filter((p) => fs.existsSync(p)), db: process.env.DATABASE_URL ?? null,
+}`);
+  r.write('.env', 'fixture\n');
+  r.write('.handoff/ghosts/x.json', '{}\n');
+  const hijacked = path.join(r.base, 'hijacked');
+  const env = { ...fakeGitEnv(r, `touch '${hijacked}'\nexit 1`), DATABASE_URL: 'must-not-leak' };
+  // Control: this PATH really does select the fake git.
+  assert.throws(() => captureGhostWorkspaceSnapshot(r.repo, r.rootId, spec(), { env }), /git ls-files failed/);
+  assert.equal(fs.existsSync(hijacked), true);
+  fs.rmSync(hijacked);
+
+  const { result, error, roots } = observeFs(t, () => r.replay({}, { env }));
+  assert.equal(error, undefined);
+  assert.equal(result.status, 'PROTECTED');
+  assert.equal(fs.existsSync(hijacked), false);
+  assert.deepEqual(r.runs(), [SOURCE, SOURCE.replace(FIXED, BUG)].map((target, i) => ({
+    cwd: path.join(roots[i], 'work'), tmp: path.join(roots[i], 'tmp'), marker: false, target, hidden: [], db: null,
+  })));
+  assert.equal(fs.readFileSync(r.abs(TARGET), 'utf8'), SOURCE);
+  assert.equal(fs.existsSync(r.abs('marker.txt')), false);
+});
+
+test('replay: entry points validate timeout, root, and sandbox up front, even for an empty batch', (t) => {
+  const r = makeReplayRepo(t);
+  const wrongRoot = { dev: r.rootId.dev, ino: r.rootId.ino + 1 };
+  const entryPoints = [
+    (rootId, opts) => replayGhostSpec(r.repo, rootId, spec(), opts),
+    (rootId, opts) => replayGhostSpecs(r.repo, rootId, [], opts),
+  ];
+  for (const call of entryPoints) {
+    for (const timeoutMs of [GHOST_MIN_TIMEOUT_MS - 1, GHOST_MAX_TIMEOUT_MS + 1, 1000.5, NaN, null, '5000']) {
+      assert.throws(() => call(r.rootId, { sandbox: 'none', timeoutMs }), RangeError);
+    }
+    assert.throws(() => call(wrongRoot, { sandbox: 'none' }), /repository root changed/);
+    assert.throws(() => call(r.rootId, { sandbox: 'bogus' }), /unknown sandbox mode/);
+    // `auto` without srt fails closed, and no extra option can supply another adapter.
+    withSrtBin(MISSING_SRT, () => {
+      assert.throws(() => call(r.rootId), /requires the srt sandbox/);
+      assert.throws(() => call(r.rootId, { adapter: { name: 'none' }, sandboxOpts: { srtBin: process.execPath } }), /requires the srt sandbox/);
+    });
+  }
+  for (const specs of [undefined, null, {}, 'x', new Set()]) assert.throws(() => r.replayAll(specs), /specs must be an array/);
+  assert.deepEqual(r.replayAll([]), { sandbox: 'none', aborted: false, abort_reason: null, results: [] });
+  assert.deepEqual(r.runs(), []);
+});
+
+test('replay: a batch runs every spec in order, with the default timeout', (t) => {
+  const r = makeReplayRepo(t);
+  const specs = [spec({ id: 'a' }), spec({ id: 'b', test_pattern: 'no such test' }), spec({ id: 'c' })];
+  const batch = replayGhostSpecs(r.repo, r.rootId, specs, { sandbox: 'none' });
+  assert.deepEqual(batch, { sandbox: 'none', aborted: false, abort_reason: null, results: batch.results });
+  assert.deepEqual(batch.results.map((x) => [x.id, x.status]), [['a', 'PROTECTED'], ['b', 'DRIFTED'], ['c', 'PROTECTED']]);
+});
+
+const KILLER_BATCH = [spec({ id: 'killer', bug_snippet: KILL_SUPERVISOR_BUG }), spec({ id: 'never-runs' })];
+
+function assertAborted(batch, sandbox, phase) {
+  const [first] = batch.results;
+  assert.deepEqual(batch, { sandbox, aborted: true, abort_reason: first.reason, results: [first] });
+  assert.deepEqual([first.id, first.status, first.phase, first.fatal_cleanup, first.sandbox], ['killer', 'ERROR', phase, true, sandbox]);
+  assert.match(first.reason, /^watchdog supervisor exited SIGKILL before confirming termination/);
+  return first;
+}
+
+test('replay: a killed watchdog supervisor aborts the batch, even when the budget has expired too', (t) => {
+  for (const expired of [false, true]) {
+    const r = makeReplayRepo(t);
+    const realNow = Date.now;
+    const { result, error, roots } = observeFs(t, () => {
+      if (expired) mock.method(Date, 'now', () => realNow() + (r.runs().length >= 2 ? 3_600_000 : 0));
+      return r.replayAll(KILLER_BATCH);
+    });
+    assert.equal(error, undefined);
+    assertAborted(result, 'none', 'replay');
+    assert.equal(r.runs().length, 2, 'spec #2 must never run');
+    assert.equal(roots.length, 2);
+  }
+});
+
+test('replay: a failed workspace removal never hides an unconfirmed process cleanup', (t) => {
+  const r = makeReplayRepo(t);
+  const { result, error, roots } = observeFs(t, () => r.replayAll(KILLER_BATCH), { rmSync: stuckRm('p000-ghost-replay-', 1) });
+  assert.equal(error, undefined);
+  const first = assertAborted(result, 'none', 'replay');
+  assert.ok(first.reason.endsWith(`; workspace cleanup of ${roots[1]} failed: injected p000-ghost-replay- removal failure`), first.reason);
+  assert.equal(fs.existsSync(roots[1]), true);
+  assert.equal(r.runs().length, 2);
+});
+
+test('replay: a failed workspace removal alone is a non-fatal ERROR; with an exception, both are reported', (t) => {
+  const r = makeReplayRepo(t);
+  for (const [allow, phase] of [[0, 'baseline'], [1, 'replay']]) {
+    const { result, roots } = observeFs(t, () => r.replay(), { rmSync: stuckRm('p000-ghost-replay-', allow) });
+    assert.deepEqual(outcomeOf(result), {
+      status: 'ERROR', phase, reason: `workspace cleanup of ${roots.at(-1)} failed: injected p000-ghost-replay- removal failure`,
+      executed: 1, fatal_cleanup: false,
+    });
+  }
+
+  // A NUL byte in an allowlisted variable makes the srt launch path throw before anything is spawned.
+  const env = { ...r.env, LANG: 'a\0b' };
+  const run = () => withSrtBin(fakeSrt(r, 'exit 1'), () => r.replay({}, { sandbox: 'srt', env }));
+  const clean = observeFs(t, run);
+  assert.match(clean.error.message, /^invalid environment entry/);
+  assertNoLeak(clean);
+  const stuck = observeFs(t, run, { rmSync: stuckRm('p000-ghost-replay-') });
+  assert.ok(stuck.error instanceof AggregateError);
+  assert.deepEqual(stuck.error.errors.map((e) => e.message), [clean.error.message, 'injected p000-ghost-replay- removal failure']);
+  assert.ok(stuck.error.message.includes(stuck.roots[0]));
+});
+
+test('replay: the srt adapter launches the sandbox binary for both phases', (t) => {
+  const r = makeReplayRepo(t);
+  const launches = path.join(r.base, 'launches');
+  // Pass-through stand-in: drops `--settings <file>` and runs the rest, without confining anything.
+  const bin = fakeSrt(r, `echo x >> '${launches}'\nshift 2\nexec "$@"`);
+  const result = withSrtBin(bin, () => r.replay({}, { sandbox: 'srt' }));
+  assert.deepEqual([result.status, result.sandbox, result.executed], ['PROTECTED', 'srt', 1]);
+  assert.equal(fs.readFileSync(launches, 'utf8'), 'x\nx\n');
+});
+
+test('runSandboxed srt: a failed env-dir removal keeps ECLEANUP, and is still thrown on its own', (t) => {
+  const r = makeRepo(t);
+  const run = (bin) => () => runSandboxed({ name: 'srt', bin, settingsPath: DEFAULT_SRT_SETTINGS }, process.execPath, ['-e', '0'], {
+    cwd: r.base, env: { PATH: process.env.PATH }, timeoutMs: 30_000,
+  });
+  const rmSync = stuckRm('p000-srt-env-');
+  const removal = 'injected p000-srt-env- removal failure';
+
+  const killed = observeFs(t, run(fakeSrt(r, 'kill -9 "$PPID"')), { rmSync });
+  assert.equal(killed.error, undefined);
+  assert.equal(killed.result.error.code, 'ECLEANUP');
+  assert.match(killed.result.error.message, /^watchdog supervisor exited SIGKILL/);
+  assert.ok(killed.result.error.message.endsWith(`; isolated-env cleanup of ${killed.roots[0]} also failed: ${removal}`));
+
+  assert.equal(observeFs(t, run(fakeSrt(r, 'exit 0')), { rmSync }).error?.message, removal);
+
+  const boom = err('ENOSPC', 'injected disk full');
+  const writeFileSync = () => { throw boom; };
+  const bin = fakeSrt(r, 'exit 0');
+  const failed = observeFs(t, run(bin), { writeFileSync });
+  assert.equal(failed.error, boom);
+  assert.equal(fs.existsSync(failed.roots[0]), false);
+  const both = observeFs(t, run(bin), { writeFileSync, rmSync });
+  assert.ok(both.error instanceof AggregateError);
+  assert.deepEqual(both.error.errors.map((e) => e.message), [boom.message, removal]);
+  assert.ok(both.error.message.includes(both.roots[0]));
+});
+
+test('replay: under srt, ECLEANUP plus a failed env-dir removal aborts the batch with both reasons', (t) => {
+  const r = makeReplayRepo(t);
+  const bin = fakeSrt(r, 'kill -9 "$PPID"');
+  const { result, error, roots } = observeFs(t, () => withSrtBin(bin, () => r.replayAll(KILLER_BATCH, { sandbox: 'srt' })), {
+    rmSync: stuckRm('p000-srt-env-'),
+  });
+  assert.equal(error, undefined);
+  const first = assertAborted(result, 'srt', 'baseline');
+  const envDir = roots.find((root) => path.basename(root).startsWith('p000-srt-env-'));
+  assert.ok(first.reason.endsWith(`; isolated-env cleanup of ${envDir} also failed: injected p000-srt-env- removal failure`), first.reason);
+  assert.equal(roots.length, 2, 'one workspace and one env dir: spec #2 never started');
+  assert.deepEqual(r.runs(), []);
 });
