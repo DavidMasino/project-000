@@ -12,7 +12,7 @@ import {
   buildGhostChildEnv, captureGhostWorkspaceSnapshot, classifyGhostReplayOutcome, materializeGhostSnapshot,
   parseNodeTapExecuted, replayGhostSpec, replayGhostSpecs, resolveGhostSandbox,
 } from '../lib/ghost-replay.mjs';
-import { DEFAULT_SRT_SETTINGS, runSandboxed } from '../lib/sandbox.mjs';
+import { DEFAULT_SRT_SETTINGS, runSandboxed, sanitizedChildEnv } from '../lib/sandbox.mjs';
 
 const NO_SUMMARY = { hasSummary: false, tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, executed: 0 };
 const MISSING_SRT = '/nonexistent/p000-ghost-replay/srt';
@@ -173,7 +173,7 @@ test('classifyGhostReplayOutcome: baseline phase', () => {
     [1, tapOf({ tests: 2, pass: 1, fail: 1 }), 'BROKEN_BASELINE', broken, 2],
     [0, tapOf({ tests: 1, fail: 1 }), 'BROKEN_BASELINE', broken, 1],
     [1, NO_SUMMARY, 'BROKEN_BASELINE', broken, 0],
-    [0, NO_SUMMARY, 'DRIFTED', drifted, 0],
+    [0, NO_SUMMARY, 'ERROR', 'baseline test output missing valid TAP summary', 0],
     [0, tapOf({}), 'DRIFTED', drifted, 0],
     [0, tapOf({ tests: 1, skipped: 1 }), 'DRIFTED', drifted, 0],
     [0, tapOf({ tests: 2, pass: 2 }), 'BASELINE_OK', null, 2],
@@ -194,7 +194,7 @@ test('classifyGhostReplayOutcome: replay is PROTECTED only with a recorded test 
     [1, tapOf({ tests: 1, cancelled: 1 }), 'ERROR', nonzero, 0],
     [1, NO_SUMMARY, 'ERROR', nonzero, 0],
     [1, { ...NO_SUMMARY, fail: 1 }, 'ERROR', nonzero, 0],
-    [0, NO_SUMMARY, 'DRIFTED', drifted, 0],
+    [0, NO_SUMMARY, 'ERROR', 'mutated replay output missing valid TAP summary', 0],
     [0, tapOf({ tests: 1, skipped: 1 }), 'DRIFTED', drifted, 0],
     [0, tapOf({ tests: 1, pass: 1 }), 'UNPROTECTED', 'resurrected bug passed targeted tests', 1],
   ];
@@ -229,7 +229,7 @@ function makeRepo(t) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
   const env = { ...inherited, HOME: base, XDG_CONFIG_HOME: base };
   const git = (...args) => {
-    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8', env });
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: repo, encoding: 'utf8', env });
     assert.equal(r.status, 0, r.stderr);
     return r.stdout;
   };
@@ -690,6 +690,17 @@ function withSrtBin(bin, fn) {
   }
 }
 
+// Swaps in a synthetic parent env, so code that copies process.env can never write the developer's real credentials to disk.
+function withParentEnv(env, fn) {
+  const original = process.env;
+  process.env = { ...env };
+  try {
+    return fn();
+  } finally {
+    process.env = original;
+  }
+}
+
 function fakeSrt(r, script) {
   const bin = path.join(r.base, 'fake-srt');
   fs.writeFileSync(bin, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
@@ -925,6 +936,61 @@ test('replay: the srt adapter launches the sandbox binary for both phases', (t) 
   const result = withSrtBin(bin, () => r.replay({}, { sandbox: 'srt' }));
   assert.deepEqual([result.status, result.sandbox, result.executed], ['PROTECTED', 'srt', 1]);
   assert.equal(fs.readFileSync(launches, 'utf8'), 'x\nx\n');
+});
+
+test('replay: trailing exit-handler output hides the TAP summary and is an ERROR, never DRIFTED', (t) => {
+  const r = makeReplayRepo(t);
+  // The handler prints either only once the bug is back (baseline stays readable) or on every run.
+  for (const [phase, guard] of [['replay', 'if (nextPage(1) !== 2) '], ['baseline', '']]) {
+    r.setTest(`process.on('exit', () => { ${guard}console.log('cleanup complete'); });\n${WEAKENED}`);
+    assert.deepEqual(outcomeOf(r.replay()), {
+      status: 'ERROR', phase, executed: 0, fatal_cleanup: false,
+      reason: phase === 'replay' ? 'mutated replay output missing valid TAP summary' : 'baseline test output missing valid TAP summary',
+    });
+  }
+});
+
+test('runSandboxed srt: preserveProxyEnv: false keeps the proxy variables srt sets out of the command and of ghost replays', (t) => {
+  const r = makeReplayRepo(t, INTACT, 'Object.fromEntries(Object.entries(process.env).filter(([k]) => /proxy/i.test(k)))');
+  const bin = fakeSrt(r, 'shift 2\nexport HTTP_PROXY=http://proxy.invalid NO_PROXY=localhost all_proxy=http://proxy.invalid\nexec "$@"');
+  const adapter = { name: 'srt', bin, settingsPath: DEFAULT_SRT_SETTINGS };
+  const childEnv = { PATH: process.env.PATH, KEPT: 'yes' };
+  const run = (opts) => {
+    const res = runSandboxed(adapter, process.execPath, ['-p', 'JSON.stringify(process.env)'], { cwd: r.base, timeoutMs: 30_000, ...opts });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  const proxies = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => /^(?:https?|no|all)_proxy$/i.test(k)));
+
+  for (const opts of [{}, { preserveProxyEnv: true }]) {
+    const seen = run({ env: childEnv, ...opts });
+    assert.deepEqual([seen.HTTP_PROXY, seen.NO_PROXY, seen.all_proxy, seen.KEPT], ['http://proxy.invalid', 'localhost', 'http://proxy.invalid', 'yes']);
+  }
+  const scrubbed = run({ env: childEnv, preserveProxyEnv: false });
+  assert.deepEqual([proxies(scrubbed), scrubbed.KEPT], [{}, 'yes']);
+  // An env equal to the sanitized parent env normally skips the trampoline; opting out must still go through it.
+  const parentEnv = { ...childEnv, TMPDIR: TMP_BASE };
+  const same = withParentEnv(parentEnv, () => {
+    assert.deepEqual(sanitizedChildEnv(), parentEnv);
+    return observeFs(t, () => run({ env: sanitizedChildEnv(), preserveProxyEnv: false }));
+  });
+  assert.equal(same.error, undefined);
+  assert.deepEqual([proxies(same.result), same.result.KEPT], [{}, 'yes']);
+  assert.deepEqual(same.calls.writeFileSync.map((c) => JSON.parse(c.arguments[1]).env), [parentEnv], 'only the synthetic env reaches disk');
+
+  const result = withSrtBin(bin, () => r.replay({}, { sandbox: 'srt' }));
+  assert.deepEqual([result.status, result.sandbox], ['PROTECTED', 'srt']);
+  assert.deepEqual(r.runs(), [{}, {}], 'baseline and replay');
+});
+
+test('runSandboxed: preserveProxyEnv: false without an explicit env throws before anything is written', (t) => {
+  for (const adapter of [{ name: 'srt', bin: MISSING_SRT, settingsPath: DEFAULT_SRT_SETTINGS }, { name: 'none' }]) {
+    for (const env of [undefined, null]) {
+      const { error, calls } = observeFs(t, () => runSandboxed(adapter, process.execPath, ['-e', '0'], { env, preserveProxyEnv: false }));
+      assert.equal(error?.message, 'preserveProxyEnv: false requires an explicit scrubbed env object');
+      assert.deepEqual([calls.mkdtempSync, calls.writeFileSync], [[], []]);
+    }
+  }
 });
 
 test('runSandboxed srt: a failed env-dir removal keeps ECLEANUP, and is still thrown on its own', (t) => {

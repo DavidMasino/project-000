@@ -682,6 +682,32 @@ test('isProtectedPath: case-insensitive .env.example exemption is consistent acr
   assert.equal(searchBm25(idx, 'public_placeholder_value')[0].file, 'dir/.env.Example');
 });
 
+test('buildRepoIndex: ?query and #hash specifiers resolve to the real file and to a literal filename when one exists', () => {
+  const { repo } = makeRepo({
+    'cfg.mjs': 'export const c = 1;\n',
+    'cfg.mjs#local.cjs': 'module.exports = 1;\n',
+    'cfg#local.cjs': 'module.exports = 2;\n',
+    'dir/index.mjs': 'export const d = 1;\n',
+    'dir/self.mjs': "import './?v=1';\nimport './self.mjs?again';\n",
+    'query.mjs': "import './cfg.mjs?v=1';\n",
+    'hash.mjs': "import './cfg.mjs#frag';\n",
+    'only#local.cjs': 'module.exports = 3;\n',
+    'literal.cjs': "require('./only#local.cjs');\n",
+    'literal-and-stem.cjs': "require('./cfg#local.cjs');\n", // the fragment-free reading `./cfg` finds cfg.mjs
+    'both.mjs': "import './cfg.mjs#local.cjs';\n",
+    'bare.mjs': "import 'cfg.mjs?v=1';\nimport '#cfg.mjs';\n",
+  });
+  const g = buildRepoIndex(repo).graph;
+  assert.deepEqual(g.get('query.mjs').imports, ['cfg.mjs']);
+  assert.deepEqual(g.get('hash.mjs').imports, ['cfg.mjs']);
+  assert.deepEqual(g.get('literal.cjs').imports, ['only#local.cjs']);
+  assert.deepEqual(g.get('literal-and-stem.cjs').imports, ['cfg#local.cjs', 'cfg.mjs']);
+  assert.deepEqual(g.get('both.mjs').imports, ['cfg.mjs', 'cfg.mjs#local.cjs']);
+  assert.deepEqual(g.get('dir/self.mjs').imports, ['dir/index.mjs']);
+  assert.deepEqual(g.get('bare.mjs').imports, []);
+  assert.deepEqual(g.get('cfg.mjs').imported_by, ['both.mjs', 'hash.mjs', 'literal-and-stem.cjs', 'query.mjs']);
+});
+
 test('Codex S1 edge cases: default-exported JSX, TS Record<K, V>, ASI export let, mixed Py __init__, UTF-8 BOM, export default from', () => {
   const { repo } = makeRepo({
     'ghost.js': 'export const g = 1;\n',
