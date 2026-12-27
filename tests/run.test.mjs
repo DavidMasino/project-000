@@ -22,6 +22,7 @@ import {
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
+  appendAttemptLog, validateAttemptLogPath, validateHandoffPaths,
   parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState, resolveOriginPushTargets, checkBranchPrPushGuard,
   formatTwoLayerPrBody,
 } from '../lib/runner.mjs';
@@ -4063,11 +4064,12 @@ test('v2.4.0: buildClaudeSettings — dual .env/credential deny always; sandbox 
   for (const rule of ['WebFetch', 'WebSearch', 'Bash(git commit *)', 'Bash(git push *)', 'Bash(git checkout *)', 'Bash(git switch *)',
     'Bash(git reset *)', 'Bash(git rebase *)', 'Bash(rm -rf /*)',
     'Edit(.git/**)', 'Write(.git/**)', 'Edit(/**/.git/**)', 'Write(/**/.git/**)',
-    'Edit(.handoff/runs.jsonl)', 'Write(.handoff/runs.jsonl)', 'Edit(**/.handoff/runs.jsonl)', 'Write(**/.handoff/runs.jsonl)']) {
+    'Edit(.handoff/runs.jsonl)', 'Write(.handoff/runs.jsonl)', 'Edit(**/.handoff/runs.jsonl)', 'Write(**/.handoff/runs.jsonl)',
+    'Edit(.handoff/attempts.jsonl)', 'Write(.handoff/attempts.jsonl)', 'Edit(**/.handoff/attempts.jsonl)', 'Write(**/.handoff/attempts.jsonl)']) {
     assert.ok(deny.includes(rule), rule);
   }
-  assert.equal(deny.length, 68);
-  assert.equal(new Set(deny).size, 68);
+  assert.equal(deny.length, 72);
+  assert.equal(new Set(deny).size, 72);
 
   const boxed = buildClaudeSettings({ sandboxed: true });
   assert.deepEqual(boxed.permissions, none.permissions, 'file-tool deny rules are identical with and without the sandbox');
@@ -4083,7 +4085,8 @@ test('v2.4.0: buildClaudeSettings — dual .env/credential deny always; sandbox 
         '~/.npmrc', '~/.git-credentials', '~/.netrc', '~/.pypirc', '~/.docker/config.json', '~/.kube/config',
       ],
       allowWrite: ['.', '/tmp', '/private/tmp'],
-      denyWrite: ['.env', '**/.env', '**/.env.*', '.git/hooks', '.git/config', '.handoff/runs.jsonl', '**/.handoff/runs.jsonl'],
+      denyWrite: ['.env', '**/.env', '**/.env.*', '.git/hooks', '.git/config', '.handoff/runs.jsonl', '**/.handoff/runs.jsonl',
+        '.handoff/attempts.jsonl', '**/.handoff/attempts.jsonl'],
     },
     network: { allowLocalBinding: false, allowedDomains: [], deniedDomains: ['*'] },
   });
@@ -4308,21 +4311,22 @@ test('v2.4.0 live srt: kernel sandbox blocks reading synthetic .env.* and keeps 
   assert.equal(r.status, 0, `srt kernel check failed: ${r.stdout} ${r.stderr} ${r.error?.message ?? ''}`);
   assert.match(r.stdout, /KERNEL_OK/);
 
-  // The run logbook can be neither overwritten nor appended to; a sibling file stays writable, so the denial is specific.
+  // The run logbook and attempt journal can be neither overwritten nor appended to; a sibling file stays writable, so the
+  // denial is specific.
   const handoff = path.join(dir, '.handoff');
-  const log = path.join(handoff, 'runs.jsonl');
+  const logs = ['runs.jsonl', 'attempts.jsonl'].map((name) => path.join(handoff, name));
   const sibling = path.join(handoff, 'sibling.txt');
   const sentinel = '{"run_id":"sentinel","verdict":"PASS"}\n';
   fs.mkdirSync(handoff);
-  fs.writeFileSync(log, sentinel);
+  for (const log of logs) fs.writeFileSync(log, sentinel);
   const w = runSandboxedShell(
     adapter,
-    `'${NODE}' -e 'const fs=require("node:fs"); const log=${JSON.stringify(log)}; fs.writeFileSync(${JSON.stringify(sibling)},"ok"); for (const op of ["writeFileSync","appendFileSync"]) { let code="NOT_BLOCKED"; try { fs[op](log,"forged"); } catch (e) { code=e.code; } if (!["EPERM","EACCES","EROFS"].includes(code)) { console.error(op+" "+code); process.exit(2); } } console.log("LOG_DENIED");'`,
+    `'${NODE}' -e 'const fs=require("node:fs"); fs.writeFileSync(${JSON.stringify(sibling)},"ok"); for (const log of ${JSON.stringify(logs)}) for (const op of ["writeFileSync","appendFileSync"]) { let code="NOT_BLOCKED"; try { fs[op](log,"forged"); } catch (e) { code=e.code; } if (!["EPERM","EACCES","EROFS"].includes(code)) { console.error(op+" "+log+" "+code); process.exit(2); } } console.log("LOG_DENIED");'`,
     { cwd: dir, env, timeoutMs: 20000 },
   );
-  assert.equal(w.status, 0, `srt runs.jsonl check failed: ${w.stdout} ${w.stderr} ${w.error?.message ?? ''}`);
+  assert.equal(w.status, 0, `srt .handoff log check failed: ${w.stdout} ${w.stderr} ${w.error?.message ?? ''}`);
   assert.match(w.stdout, /LOG_DENIED/);
-  assert.equal(fs.readFileSync(log, 'utf8'), sentinel, 'logbook unchanged');
+  for (const log of logs) assert.equal(fs.readFileSync(log, 'utf8'), sentinel, `${path.basename(log)} unchanged`);
   assert.equal(fs.readFileSync(sibling, 'utf8'), 'ok');
 });
 
@@ -6474,6 +6478,192 @@ test('6B-2a appendLog: an unterminated last record survives and both records sta
   appendLog(s.repo, { verdict: 'BUILDER_ERROR' });
   assert.equal(fs.readFileSync(s.logFile, 'utf8'), `${JSON.stringify(s.rec())}\n{"verdict":"NEEDS_HUMAN"}\n{"verdict":"BUILDER_ERROR"}\n`);
   assert.deepEqual(s.load(), s.count10);
+});
+
+// ── Attempt journal (.handoff/attempts.jsonl) ──
+const POSIX = process.platform !== 'win32';
+const modeOf = (p) => fs.statSync(p).mode & 0o777;
+function journalRepo() {
+  const s = setup();
+  s.handoff = path.join(s.repo, '.handoff');
+  s.journal = path.join(s.handoff, 'attempts.jsonl');
+  fs.rmSync(s.handoff, { recursive: true, force: true });
+  return s;
+}
+// A directory holding a 0644 sentinel attempts.jsonl that must never be appended to or chmodded.
+function sentinelDir(dir) {
+  const file = path.join(dir, 'attempts.jsonl');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(file, 'SENTINEL\n');
+  fs.chmodSync(file, 0o644);
+  return (at = file) => {
+    assert.equal(fs.readFileSync(at, 'utf8'), 'SENTINEL\n', 'sentinel content unchanged');
+    if (POSIX) assert.equal(modeOf(at), 0o644, 'sentinel permissions unchanged');
+  };
+}
+
+test('A1 appendAttemptLog: creates .handoff/, appends JSONL, enforces 0600, and repairs a missing trailing newline', () => {
+  const s = journalRepo();
+  const real = fs.realpathSync(s.repo);
+  assert.deepEqual(validateAttemptLogPath(s.repo), {
+    realTarget: real, handoffDir: path.join(real, '.handoff'), attemptsFile: path.join(real, '.handoff', 'attempts.jsonl'),
+  });
+  assert.equal(fs.existsSync(s.handoff), false, 'validation never creates anything');
+  appendAttemptLog(s.repo, { round: 1 });
+  appendAttemptLog(s.repo, { round: 2, note: 'a\nb' });
+  assert.equal(fs.readFileSync(s.journal, 'utf8'), '{"round":1}\n{"round":2,"note":"a\\nb"}\n');
+  if (POSIX) assert.equal(modeOf(s.journal), 0o600);
+
+  fs.writeFileSync(s.journal, '{"round":1}');
+  fs.chmodSync(s.journal, 0o644);
+  appendAttemptLog(s.repo, { round: 2 });
+  assert.equal(fs.readFileSync(s.journal, 'utf8'), '{"round":1}\n{"round":2}\n');
+  if (POSIX) assert.equal(modeOf(s.journal), 0o600, 'a loose pre-existing file is tightened');
+  assert.equal(CONCURRENT_HANDOFF_OUTPUTS.has('.handoff/attempts.jsonl'), false, 'the tamper hash still covers the journal');
+});
+
+test('A1 attempt journal: symlinks, hard links, non-regular paths, and Git-tracked or un-ignored journals are refused', () => {
+  const s = journalRepo();
+  const refused = (re, target = s.repo) => {
+    assert.throws(() => validateAttemptLogPath(target), re);
+    assert.throws(() => appendAttemptLog(target, { round: 1 }), re);
+  };
+  const link = path.join(s.base, 'repo-link');
+  fs.symlinkSync(s.repo, link);
+  refused(/target is a symlink \(refusing to follow\)/, link);
+  refused(/target is not a directory/, s.brief);
+  refused(/target is not a directory/, path.join(s.base, 'missing'));
+
+  const outside = path.join(s.base, 'outside');
+  const intact = sentinelDir(outside);
+  const sentinel = path.join(outside, 'attempts.jsonl');
+  fs.symlinkSync(outside, s.handoff);
+  refused(/refusing to use symlinked \.handoff\//);
+  fs.unlinkSync(s.handoff);
+  fs.writeFileSync(s.handoff, 'x');
+  refused(/\.handoff exists and is not a directory/);
+  fs.unlinkSync(s.handoff);
+
+  fs.mkdirSync(s.handoff);
+  fs.symlinkSync(sentinel, s.journal);
+  refused(/refusing to use symlinked attempts\.jsonl/);
+  fs.unlinkSync(s.journal);
+  fs.linkSync(sentinel, s.journal);
+  refused(/refusing hard-linked attempts\.jsonl/);
+  fs.unlinkSync(s.journal);
+  fs.mkdirSync(s.journal);
+  refused(/attempts\.jsonl is not a regular file/);
+  fs.rmdirSync(s.journal);
+  intact();
+
+  fs.writeFileSync(s.journal, '{"round":0}\n');
+  s.g(['add', '-f', '.handoff/attempts.jsonl']);
+  assert.throws(() => appendAttemptLog(s.repo, { round: 1 }), /attempts\.jsonl is tracked by Git — refusing to write the attempt journal/);
+  assert.equal(fs.readFileSync(s.journal, 'utf8'), '{"round":0}\n');
+  s.g(['rm', '-q', '--cached', '.handoff/attempts.jsonl']);
+  fs.rmSync(s.handoff, { recursive: true });
+  const gitignore = path.join(s.repo, '.gitignore');
+  fs.writeFileSync(gitignore, fs.readFileSync(gitignore, 'utf8').replace(/^\.handoff\/\n/m, ''));
+  assert.throws(() => appendAttemptLog(s.repo, { round: 1 }), /attempts\.jsonl is not gitignored/);
+  assert.equal(fs.existsSync(s.handoff), false, 'no un-ignored .handoff/ is created');
+});
+
+test('A1 appendAttemptLog TOCTOU: .handoff/ replaced during Git verification (symlink or new real directory) is refused, sentinel untouched', () => {
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(path.isAbsolute(realGit), realGit);
+  for (const kind of ['symlink', 'real directory']) {
+    const s = journalRepo();
+    fs.mkdirSync(s.handoff);
+    const swapIn = path.join(s.base, 'swap-in');
+    const intact = sentinelDir(swapIn);
+    const marker = path.join(s.base, 'swapped');
+    const wrapDir = path.join(s.base, 'git-wrap');
+    fs.mkdirSync(wrapDir);
+    // Swap only AFTER the last Git check has answered "safe", so Git itself cannot be what refuses the write.
+    fs.writeFileSync(path.join(wrapDir, 'git'), `#!/bin/sh
+'${realGit}' "$@"
+rc=$?
+case "$*" in *ls-files*)
+  mv '${s.handoff}' '${s.base}/old-handoff'
+  ${kind === 'symlink' ? 'ln -s' : 'mv'} '${swapIn}' '${s.handoff}'
+  : > '${marker}' ;;
+esac
+exit $rc
+`, { mode: 0o755 });
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${wrapDir}${path.delimiter}${prevPath}`;
+    try {
+      assert.throws(() => appendAttemptLog(s.repo, { round: 1 }), /\.handoff\/ changed while preparing the attempt journal/, kind);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    assert.ok(fs.existsSync(marker), `${kind}: the swap really happened`);
+    assert.equal(fs.lstatSync(s.handoff).isSymbolicLink(), kind === 'symlink');
+    intact(s.journal);
+    assert.deepEqual(fs.readdirSync(path.join(s.base, 'old-handoff')), [], `${kind}: nothing written to the original directory`);
+  }
+});
+
+test('A1 appendAttemptLog TOCTOU: a root, parent, or file swapped around the open is refused before any chmod or write', (t) => {
+  for (const [kind, when, re] of [
+    ['parent symlink', 'before', /parent directory changed while opening/],
+    ['parent directory', 'before', /parent directory changed while opening/],
+    ['root', 'before', /parent directory changed while opening/],
+    ['file', 'after', /attempts\.jsonl changed while opening/],
+  ]) {
+    const s = journalRepo();
+    fs.mkdirSync(s.handoff);
+    const old = path.join(s.base, 'old');
+    const swapIn = path.join(s.base, 'swap-in');
+    if (kind === 'root') fs.mkdirSync(swapIn);
+    const intact = sentinelDir(kind === 'root' ? path.join(swapIn, '.handoff') : swapIn);
+    const swap = () => {
+      if (kind === 'file') {
+        fs.renameSync(s.journal, old);
+        fs.renameSync(path.join(swapIn, 'attempts.jsonl'), s.journal);
+        return;
+      }
+      const at = kind === 'root' ? s.repo : s.handoff;
+      fs.renameSync(at, old);
+      if (kind === 'parent symlink') fs.symlinkSync(swapIn, at);
+      else fs.renameSync(swapIn, at);
+    };
+    const realOpen = fs.openSync;
+    let hits = 0;
+    const m = t.mock.method(fs, 'openSync', (p, ...rest) => {
+      if (!String(p).endsWith('attempts.jsonl') || hits++ > 0) return realOpen(p, ...rest);
+      if (when === 'before') swap();
+      const fd = realOpen(p, ...rest);
+      if (when === 'after') swap();
+      return fd;
+    });
+    try {
+      assert.throws(() => appendAttemptLog(s.repo, { round: 1 }), re, kind);
+    } finally {
+      m.mock.restore();
+    }
+    assert.equal(hits, 1, kind);
+    intact(s.journal);
+    if (kind === 'file') assert.equal(fs.readFileSync(old, 'utf8'), '', 'the record never reaches the swapped-out file');
+  }
+});
+
+test('A1: an unsafe attempts.jsonl never blocks validateHandoffPaths or `logs` from reading runs.jsonl', () => {
+  const s = journalRepo();
+  fs.mkdirSync(s.handoff);
+  fs.writeFileSync(s.logFile, `${JSON.stringify({ branch: 'feat/readable', verdict: 'PASS' })}\n`);
+  const outside = path.join(s.base, 'outside.jsonl');
+  fs.writeFileSync(outside, '');
+  for (const make of [fs.symlinkSync, fs.linkSync]) {
+    make(outside, s.journal);
+    assert.throws(() => validateAttemptLogPath(s.repo), /(?:symlinked|hard-linked) attempts\.jsonl/);
+    assert.equal(validateHandoffPaths(s.repo).logFile, s.logFile);
+    const res = s.cli('logs', s.repo);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /feat\/readable/);
+    assert.equal(res.stderr, '');
+    fs.unlinkSync(s.journal);
+  }
 });
 
 test('6B-2a: allow_test_count_drop frontmatter is a strict boolean, off by default, shown in --dry-run only when true', () => {
