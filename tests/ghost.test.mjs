@@ -473,7 +473,8 @@ test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () =
     assert.equal(r.stdout, '');
     assert.match(r.stderr, re);
   };
-  for (const cmd of ['capture', 'haunt']) expectFail(s.cli(cmd), /not yet implemented/);
+  expectFail(s.cli('capture'), /not yet implemented/);
+  for (const flag of ['--changed', '--sandbox', '--timeout']) expectFail(s.cli('haunt', flag, '--help'), new RegExp(flag));
   for (const flag of ['--id', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern', '--changed']) {
     expectFail(s.cli('capture', flag, '--help'), /not yet implemented/); // a flag's value is never a help request
   }

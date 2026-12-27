@@ -138,10 +138,20 @@ Commands:
           status). Zero disk writes, zero Git mutations, zero network; doctor never executes gh/codex/claude. In server
           mode stdout carries JSON-RPC frames only (diagnostics on stderr). See antigravity-plugin/README.md.
           --root <dir>            Pin every tool call to this repository root (other targets are refused).
-  ghost   Ghost specs: captured past bugs stored in <target-dir>/.handoff/ghosts/*.json. Strictly read-only in this version.
+  ghost   Ghost specs: captured past bugs stored in <target-dir>/.handoff/ghosts/*.json.
           list [target-dir]       Validate and list every ghost spec (any unsafe or invalid spec fails the command).
-          --json                  Print { target, ghosts } as a single JSON object.
-          capture | haunt         Not yet implemented (exit 1).
+          haunt [target-dir]      Put each past bug back in a throwaway copy and check that your tests still catch it:
+                                  PROTECTED (caught), UNPROTECTED (missed), DRIFTED (code or test changed since capture).
+                                  Exits 0 when every ghost is PROTECTED or DRIFTED; anything else exits 1.
+          --id <id>               haunt: only this ghost (repeatable; an unknown id fails).
+          --changed <path>        haunt: only ghosts touching this repo-relative path or its direct importers/imports
+                                  (repeatable; selects every ghost when the import graph is incomplete).
+          --all                   haunt: every ghost (the default). --all, --id, and --changed cannot be combined.
+          --sandbox <mode>        haunt: auto | srt | none (default auto; auto refuses to run when srt is unavailable —
+                                  pass --sandbox none to opt in to unsandboxed replay).
+          --timeout <sec>         haunt: whole seconds allowed per ghost, 1 to 300 (default 30).
+          --json                  Print a single JSON object (list: { target, ghosts }; haunt: summary + results).
+          capture                 Not yet implemented (exit 1); coming next.
   queue   Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.
