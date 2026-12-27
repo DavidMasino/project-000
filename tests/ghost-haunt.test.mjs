@@ -128,6 +128,16 @@ test('haunt: each outcome has its founder label and exit code, and the live repo
   }
 });
 
+test('haunt: a passing mutated replay with trailing exit-handler output is an ERROR and exits 1', () => {
+  const noisy = `${WEAK}process.on('exit', () => { if (nextPage(1) !== 2) console.log('cleanup complete'); });\n`;
+  const s = makeRepo({ files: { 'tests/pager.test.mjs': noisy } });
+  const r = s.haunt('--sandbox', 'none', '--json');
+  assert.equal(r.status, 1, r.stderr);
+  const { summary, results } = JSON.parse(r.stdout);
+  assert.deepEqual(summary, { ...NO_COUNTS, error: 1 });
+  assert.deepEqual([results[0].status, results[0].phase], ['ERROR', 'replay']);
+});
+
 test('haunt: a timed-out replay exits 1', () => {
   const s = makeRepo({ files: { 'tests/pager.test.mjs': pagerTest('pager: next', 'while (nextPage(1)) {}') } });
   const r = s.haunt('--sandbox', 'none', '--timeout', '1', '--json');
@@ -257,6 +267,36 @@ test('select: changed code missing from the index selects every ghost and warns'
   assert.match(human.stdout, /^WARN .*ALL ghosts.*import graph is incomplete/m);
   const json = s.haunt('--sandbox', 'none', '--changed', 'lib/new.mjs', '--json');
   assert.equal(JSON.parse(json.stdout).fallback_all, true);
+});
+
+test('select: changed JSON and mixed-case code extensions select every ghost; docs do not', () => {
+  const s = makeRepo({ files: { 'cfg.json': '{}\n', 'package.json': '{}\n' }, ghosts: [spec({ id: 'a' }), spec({ id: 'b' })] });
+  for (const changed of ['cfg.json', 'package.json', 'lib/deleted.JSON', 'lib/gone.MJS']) {
+    const sel = s.select(['README.md', changed]);
+    assert.deepEqual({ ...sel, selected: ids(sel) }, {
+      selected: ['a', 'b'], truncated: false, fallbackAll: true, fallbackReason: 'unindexed_changed_code',
+      matchedBy: { a: 'unindexed_changed_fallback', b: 'unindexed_changed_fallback' },
+    }, changed);
+  }
+  assert.deepEqual(s.select(['README.md']), NONE_SELECTED);
+  const r = s.haunt('--sandbox', 'none', '--changed', 'cfg.json', '--json');
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual([out.fallback_all, out.summary], [true, { ...NO_COUNTS, protected: 2 }]);
+});
+
+test('select: a target importing a changed file with a ?query is a 1-hop match', () => {
+  const s = makeRepo({
+    files: {
+      'lib/cfg.mjs': 'export const ONE = 1;\n',
+      'lib/pager.mjs': "import { ONE } from './cfg.mjs?v=1';\nexport function nextPage(page) {\n  return page + ONE;\n}\n",
+    },
+  });
+  const sel = s.select(['lib/cfg.mjs']);
+  assert.deepEqual([sel.matchedBy, sel.fallbackAll], [{ 'off-by-one': '1-hop-seam' }, false]);
+  const r = s.haunt('--sandbox', 'none', '--changed', 'lib/cfg.mjs', '--json');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).summary, { ...NO_COUNTS, protected: 1 });
 });
 
 test('select: a ghost whose own code is missing from the index is selected conservatively', () => {
