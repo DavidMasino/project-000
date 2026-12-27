@@ -1,4 +1,5 @@
-// Deterministic ghost replay tests: pure helpers, plus snapshots of throwaway Git repos in os.tmpdir(). Zero network.
+// Deterministic ghost replay tests: pure helpers, snapshots of throwaway Git repos in os.tmpdir(), and workspaces
+// materialized in /tmp. Zero network.
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,8 @@ import { spawnSync } from 'node:child_process';
 import {
   GHOST_DEFAULT_TIMEOUT_MS, GHOST_MAX_TIMEOUT_MS, GHOST_MAX_WORKSPACE_FILES, GHOST_MAX_WORKSPACE_FILE_BYTES,
   GHOST_MAX_WORKSPACE_TOTAL_BYTES, GHOST_MIN_TIMEOUT_MS, GHOST_STATUSES,
-  buildGhostChildEnv, captureGhostWorkspaceSnapshot, classifyGhostReplayOutcome, parseNodeTapExecuted, resolveGhostSandbox,
+  buildGhostChildEnv, captureGhostWorkspaceSnapshot, classifyGhostReplayOutcome, materializeGhostSnapshot,
+  parseNodeTapExecuted, resolveGhostSandbox,
 } from '../lib/ghost-replay.mjs';
 
 const NO_SUMMARY = { hasSummary: false, tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, executed: 0 };
@@ -448,4 +450,201 @@ test('snapshot: git listing failures fail closed and duplicate records are read 
   assertDrifted(run('exit 0'), /missing or excluded/);
   const dup = run(`printf '${TARGET}\\000${TARGET}\\000${TEST_FILE}\\000${TARGET}\\000'`, { maxFiles: 2 });
   assert.deepEqual([...dup.files.keys()], [TARGET, TEST_FILE]);
+});
+
+// ---- materializeGhostSnapshot ----
+
+const TMP_BASE = fs.realpathSync(process.platform === 'win32' ? os.tmpdir() : '/tmp');
+const fileEntry = (text = 'x\n', mode = 0o644) => ({ bytes: Buffer.from(text), mode });
+const snapOf = (...rels) => ({ files: new Map(rels.map((rel) => [rel, fileEntry(`${rel}\n`)])) });
+
+// Runs fn with fs spies (plus optional failing overrides) and reports exactly the temp roots THIS call created, so
+// unrelated concurrent runs that share /tmp cannot affect the leak assertions.
+function observeFs(t, fn, overrides = {}) {
+  const calls = {};
+  let result;
+  let error;
+  try {
+    const spies = ['mkdtempSync', 'mkdirSync', 'writeFileSync', 'rmSync'].map((name) => [name, mock.method(fs, name, overrides[name] ?? fs[name])]);
+    try {
+      result = fn();
+    } catch (e) {
+      error = e;
+    }
+    for (const [name, spy] of spies) calls[name] = [...spy.mock.calls];
+  } finally {
+    mock.restoreAll();
+  }
+  const roots = calls.mkdtempSync.map((c) => c.result);
+  t.after(() => roots.forEach((root) => fs.rmSync(root, { recursive: true, force: true })));
+  return { result, error, calls, roots };
+}
+
+function assertNoLeak({ roots }) {
+  assert.equal(roots.length, 1);
+  assert.ok(roots[0].startsWith(path.join(TMP_BASE, 'p000-ghost-replay-')), roots[0]);
+  assert.equal(fs.existsSync(roots[0]), false, `leaked ${roots[0]}`);
+}
+
+const filesUnder = (dir) => fs.readdirSync(dir, { recursive: true }).filter((rel) => fs.statSync(path.join(dir, rel)).isFile())
+  .map((rel) => rel.split(path.sep).join('/')).sort();
+
+test('materialize: one snapshot yields two isolated workspaces that differ only in the target', (t) => {
+  const r = makeRepo(t);
+  r.write(TARGET, Buffer.concat([BOM, Buffer.from(SOURCE)]));
+  r.write('bin/run.sh', '#!/bin/sh\n', 0o755);
+  r.write('new dir/data.bin', Buffer.from([0, 255, 1, 254]));
+  const before = treeState(r.repo);
+  const snap = r.capture();
+  const make = (opts) => {
+    const mat = materializeGhostSnapshot(snap, opts);
+    t.after(mat.cleanup);
+    return mat;
+  };
+  let baseline;
+  let mutated;
+  const umask = process.umask(0o077); // exact modes must not depend on it
+  try {
+    baseline = make();
+    mutated = make({ overrideFile: { rel: snap.targetRel, bytes: snap.patchedBytes } });
+  } finally {
+    process.umask(umask);
+  }
+
+  for (const key of ['tmpRoot', 'workDir', 'tmpSubdir']) assert.notEqual(baseline[key], mutated[key]);
+  for (const mat of [baseline, mutated]) {
+    assert.equal(path.dirname(mat.tmpRoot), TMP_BASE);
+    assert.deepEqual([mat.workDir, mat.tmpSubdir], [path.join(mat.tmpRoot, 'work'), path.join(mat.tmpRoot, 'tmp')]);
+    assert.deepEqual(fs.readdirSync(mat.tmpSubdir), []);
+    assert.deepEqual(filesUnder(mat.workDir), [...snap.files.keys()].sort());
+    for (const [rel, entry] of snap.files) {
+      const file = path.join(mat.workDir, rel);
+      const expected = mat === mutated && rel === TARGET ? snap.patchedBytes : entry.bytes;
+      assert.ok(fs.readFileSync(file).equals(expected), rel);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o7777, rel === 'bin/run.sh' ? 0o755 : 0o644, rel);
+    }
+    if (process.platform !== 'win32') {
+      for (const dir of [mat.tmpRoot, mat.workDir, mat.tmpSubdir]) assert.equal(fs.statSync(dir).mode & 0o7777, 0o700, dir);
+    }
+  }
+  const bug = fs.readFileSync(path.join(mutated.workDir, TARGET));
+  assert.ok(bug.equals(Buffer.concat([BOM, Buffer.from(SOURCE.replace(FIXED, BUG))])));
+
+  fs.writeFileSync(path.join(baseline.workDir, TARGET), 'scribble\n');
+  fs.rmSync(path.join(baseline.workDir, TEST_FILE));
+  assert.ok(fs.readFileSync(path.join(mutated.workDir, TARGET)).equals(snap.patchedBytes));
+  assert.equal(snap.files.get(TARGET).bytes.toString('utf8'), `\uFEFF${SOURCE}`);
+  assert.deepEqual(treeState(r.repo), before);
+
+  baseline.cleanup();
+  assert.equal(fs.existsSync(baseline.tmpRoot), false);
+  assert.equal(fs.existsSync(mutated.tmpRoot), true);
+  mutated.cleanup();
+  assert.equal(fs.existsSync(mutated.tmpRoot), false);
+  baseline.cleanup();
+  mutated.cleanup();
+});
+
+test('materialize: invalid snapshots, overrides, modes, paths, and file/directory conflicts create no temp directory', (t) => {
+  const withEntry = (entry, rel = 'a.js') => ({ files: new Map([['ok.js', fileEntry()], [rel, entry]]) });
+  const bytes = Buffer.from('y');
+  const cases = [
+    ...[undefined, null, {}, { files: null }, { files: {} }, { files: [['a.js', fileEntry()]] }].map((s) => [s, undefined, /files Map is required/]),
+    ...[false, 'a.js', {}, { bytes }, { rel: 1, bytes }, { rel: 'a.js' }, { rel: 'a.js', bytes: 'y' }, { rel: 'a.js', bytes: new Uint8Array(1) }]
+      .map((overrideFile) => [snapOf('a.js'), { overrideFile }, /overrideFile must be/]),
+    [snapOf('a.js'), { overrideFile: { rel: 'b.js', bytes } }, /not in the workspace snapshot/],
+    ...[null, undefined, {}, { bytes: 'x', mode: 0o644 }, { bytes: new Uint8Array(1), mode: 0o644 }].map((e) => [{ files: new Map([['a.js', e]]) }, undefined, /bytes must be a Buffer/]),
+    ...[undefined, 0, 0o600, 0o777, 0o4755, 0o2755, 0o100644, '644'].map((mode) => [withEntry({ bytes, mode }), undefined, /mode must be 0644 or 0755/]),
+    ...['../escape', '/abs.js', 'a//b.js', './a.js', 'a\\b.js', '', 42, '.env', 'sub/.env.local', '.key', 'certs/x.key', '.git/config', '.handoff/x.md', '.ssh/config']
+      .map((rel) => [withEntry(fileEntry(), rel), undefined, /unsafe or protected path/]),
+    ...[['src/foo', 'src/foo/bar.js'], ['src/foo/bar.js', 'src/foo'], ['src/foo', 'src/foo/deep/bar.js'], ['src/foo/deep/bar.js', 'src/foo']]
+      .map((rels) => [snapOf(...rels), undefined, /both a file and a directory: "src\/foo"/]),
+  ];
+  for (const [snapshot, opts, expected] of cases) {
+    const seen = observeFs(t, () => materializeGhostSnapshot(snapshot, opts));
+    assert.match(String(seen.error?.message), expected);
+    assert.equal(seen.calls.mkdtempSync.length, 0, `temp directory created before: ${seen.error.message}`);
+  }
+});
+
+test('materialize: shared parents are created once, non-recursively, and every write is exclusive', (t) => {
+  const { result, error, calls } = observeFs(t, () => materializeGhostSnapshot(snapOf('src/foo/a.js', 'src/foo/b.js', 'src/c.js')));
+  assert.equal(error, undefined);
+  const inWork = (...segs) => path.join(result.workDir, ...segs);
+  assert.deepEqual(calls.mkdirSync.map((c) => c.arguments[0]), [result.workDir, result.tmpSubdir, inWork('src'), inWork('src', 'foo')]);
+  for (const c of calls.mkdirSync) assert.deepEqual(c.arguments[1], { mode: 0o700 });
+  assert.deepEqual(calls.writeFileSync.map((c) => c.arguments[0]), [inWork('src', 'foo', 'a.js'), inWork('src', 'foo', 'b.js'), inWork('src', 'c.js')]);
+  for (const c of calls.writeFileSync) assert.equal(c.arguments[2].flag, 'wx');
+  assert.deepEqual(filesUnder(result.workDir), ['src/c.js', 'src/foo/a.js', 'src/foo/b.js']);
+  result.cleanup();
+});
+
+test('materialize: an injected EEXIST from mkdir or write fails closed with zero leak', (t) => {
+  for (const [name, snapshot, collides] of [
+    ['mkdirSync', snapOf('src/Foo/a.js', 'src/foo/b.js'), path.join('work', 'src', 'foo')],
+    ['writeFileSync', snapOf('src/Foo.js', 'src/foo.js'), path.join('work', 'src', 'foo.js')],
+  ]) {
+    const real = fs[name];
+    const eexist = err('EEXIST', `EEXIST: injected by ${name}`);
+    const seen = observeFs(t, () => materializeGhostSnapshot(snapshot), {
+      [name]: (p, ...rest) => {
+        if (String(p).endsWith(path.sep + collides)) throw eexist;
+        return real(p, ...rest);
+      },
+    });
+    assert.equal(seen.error, eexist);
+    assertNoLeak(seen);
+  }
+});
+
+test('materialize: spellings this filesystem treats as equal fail closed; genuinely distinct ones stay separate', (t) => {
+  const probe = fs.mkdtempSync(path.join(TMP_BASE, 'p000-ghost-probe-'));
+  t.after(() => fs.rmSync(probe, { recursive: true, force: true }));
+  // ASCII case, Unicode NFC/NFD, Greek final sigma, sharp s.
+  for (const [i, [a, b]] of [['Foo', 'foo'], ['caf\u00e9', 'cafe\u0301'], ['\u03c3', '\u03c2'], ['\u00df', '\u1e9e']].entries()) {
+    const dir = path.join(probe, String(i));
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, a), '');
+    const equivalent = fs.existsSync(path.join(dir, b));
+    for (const rels of [[`src/${a}.js`, `src/${b}.js`], [`src/${a}/a.js`, `src/${b}/b.js`], [`src/${a}`, `src/${b}/b.js`], [`src/${a}/a.js`, `src/${b}`]]) {
+      const seen = observeFs(t, () => materializeGhostSnapshot(snapOf(...rels)));
+      if (equivalent) {
+        assert.equal(seen.error?.code, 'EEXIST', rels.join(' + '));
+        assertNoLeak(seen);
+      } else {
+        assert.equal(seen.error, undefined);
+        for (const rel of rels) assert.equal(fs.readFileSync(path.join(seen.result.workDir, rel), 'utf8'), `${rel}\n`);
+        seen.result.cleanup();
+      }
+    }
+  }
+});
+
+test('materialize: a failure after the temp root exists rethrows the original error and removes the root', (t) => {
+  const boom = err('ENOSPC', 'injected disk full');
+  const realWrite = fs.writeFileSync;
+  const seen = observeFs(t, () => materializeGhostSnapshot(snapOf('a.js', 'src/b.js')), {
+    writeFileSync: (p, ...rest) => {
+      if (path.basename(p) === 'b.js') throw boom;
+      return realWrite(p, ...rest);
+    },
+  });
+  assert.equal(seen.error, boom);
+  assert.equal(seen.calls.writeFileSync.length, 2);
+  for (const c of seen.calls.writeFileSync) assert.equal(c.arguments[2].flag, 'wx');
+  assertNoLeak(seen);
+});
+
+test('materialize: a failed cleanup is reported together with the original error and the leftover path', (t) => {
+  const boom = err('ENOSPC', 'injected disk full');
+  const stuck = err('EPERM', 'injected cleanup failure');
+  const { error, roots } = observeFs(t, () => materializeGhostSnapshot(snapOf('a.js')), {
+    writeFileSync: () => { throw boom; },
+    rmSync: () => { throw stuck; },
+  });
+  assert.ok(error instanceof AggregateError);
+  assert.deepEqual(error.errors, [boom, stuck]);
+  assert.equal(roots.length, 1);
+  for (const part of [roots[0], boom.message, stuck.message]) assert.ok(error.message.includes(part), part);
+  assert.equal(fs.existsSync(roots[0]), true);
 });
