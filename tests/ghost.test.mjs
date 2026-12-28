@@ -1,15 +1,15 @@
 // Deterministic `project000 ghost` tests: temp Git repos in os.tmpdir(), zero network, zero LLM calls.
-import { test, after } from 'node:test';
+import { mock, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   GHOST_MAX_SPEC_BYTES, GHOST_SCHEMA_VERSION, applyGhostPatch, assertPinnedRoot, isSafeGhostId, isStrictIsoTimestamp,
-  loadAllGhostSpecs, normalizeRepoRelPath, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
+  loadAllGhostSpecs, normalizeRepoRelPath, prepareGhostCapture, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
 } from '../lib/ghost.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'project000.mjs');
@@ -483,4 +483,210 @@ test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () =
   expectFail(s.cli('list', '--nope'), /--nope/);
   expectFail(s.cli('list', '.', 'extra'), /at most one/);
   assert.deepEqual(fs.readdirSync(s.repo), ['.git']);
+});
+
+// ---- 5. Capture preparation ----------------------------------------------------------------------------------------
+const TARGET = spec().file;
+const TEST_FILE = spec().test_file;
+const SOURCE = `// café\nexport function nextPage(page) {\n  ${spec().fixed_snippet}\n}\n`;
+
+// A repo with an untracked target + test file (no commit yet). HOME is the fixture, so no user-level gitignore applies.
+function makeCaptureRepo() {
+  const s = makeRepo();
+  const env = { ...s.env, HOME: s.base, XDG_CONFIG_HOME: s.base };
+  const abs = (rel) => path.join(s.repo, ...rel.split('/'));
+  const put = (rel, content) => {
+    fs.mkdirSync(path.dirname(abs(rel)), { recursive: true });
+    fs.writeFileSync(abs(rel), content);
+  };
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: s.repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const commit = () => {
+    git('add', '-A');
+    git('commit', '-q', '-m', 'fixture');
+    return git('rev-parse', 'HEAD');
+  };
+  const prepare = (over = {}, opts = {}) => {
+    const input = spec(over);
+    if (!Object.hasOwn(over, 'captured_commit')) delete input.captured_commit;
+    return prepareGhostCapture(s.repo, input, { env, ...opts });
+  };
+  put(TARGET, SOURCE);
+  put(TEST_FILE, '// pager test\n');
+  return { ...s, env, abs, put, commit, prepare };
+}
+
+// Asserts the refusal and returns every path inside the repo that was opened along the way.
+function openedDuringRefusal(s, fn, expected) {
+  const opens = mock.method(fs, 'openSync');
+  let opened;
+  try {
+    assert.throws(fn, expected);
+    opened = opens.mock.calls.map((c) => String(c.arguments[0]));
+  } finally {
+    mock.restoreAll();
+  }
+  return opened.filter((p) => p.startsWith(s.repo + path.sep));
+}
+
+const assertNothingOpened = (s, fn, expected) => assert.deepEqual(openedDuringRefusal(s, fn, expected), []);
+// The other file may legitimately have been read first; `rel` itself must never be.
+const assertNotOpened = (s, rel, expected) => assert.equal(openedDuringRefusal(s, () => s.prepare(), expected).includes(s.abs(rel)), false);
+
+test('modules: lib/ghost.mjs and lib/ghost-replay.mjs load in either order', () => {
+  const url = (name) => JSON.stringify(pathToFileURL(path.join(path.dirname(CLI), '..', 'lib', name)).href);
+  for (const order of [['ghost.mjs', 'ghost-replay.mjs'], ['ghost-replay.mjs', 'ghost.mjs']]) {
+    const code = `${order.map((n) => `await import(${url(n)});`).join('\n')}\nconsole.log('loaded');`;
+    const r = spawnSync(NODE, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${order[0]} first: ${r.stderr}`);
+    assert.equal(r.stdout, 'loaded\n');
+  }
+});
+
+test('capture: a committed repo yields the canonical spec at HEAD with zero writes', () => {
+  const s = makeCaptureRepo();
+  const sha = s.commit();
+  const before = snapshot(s.repo);
+  const out = s.prepare({ schema_version: undefined, runner: undefined, extra: 'dropped' });
+  assert.deepEqual(snapshot(s.repo), before);
+  assert.equal(fs.existsSync(path.join(s.repo, '.handoff')), false);
+
+  assert.match(sha, /^[0-9a-f]{40}$/);
+  const expected = spec({ captured_commit: sha });
+  const jsonText = `${JSON.stringify(expected, null, 2)}\n`;
+  const st = fs.lstatSync(s.repo);
+  assert.deepEqual(out, {
+    realRoot: s.repo,
+    rootId: { dev: st.dev, ino: st.ino },
+    spec: expected,
+    jsonText,
+    bytes: Buffer.byteLength(jsonText),
+    patch: applyGhostPatch(SOURCE, expected),
+  });
+  assert.equal(out.patch.status, 'APPLIED');
+  assert.equal(s.prepare({ captured_commit: null }).spec.captured_commit, null, 'an explicit null is kept');
+
+  const early = Date.now();
+  const stamped = Date.parse(s.prepare({ captured_at: undefined }).spec.captured_at);
+  assert.ok(stamped >= early && stamped <= Date.now());
+});
+
+test('capture: unborn repos, literal glob characters, and a BOM are supported', () => {
+  const s = makeCaptureRepo();
+  assert.equal(s.prepare().spec.captured_commit, null);
+  s.put('src/[id]/ok.mjs', SOURCE);
+  assert.equal(s.prepare({ file: 'src/[id]/ok.mjs' }).spec.file, 'src/[id]/ok.mjs');
+  s.put(TARGET, `\uFEFF${SOURCE}`);
+  assert.equal(s.prepare().patch.offset, SOURCE.indexOf(spec().fixed_snippet));
+});
+
+test('capture: invalid options and specs are refused', () => {
+  const s = makeCaptureRepo();
+  for (const maxFileBytes of [0, -1, 1.5, NaN, '10', null, 16 * 1024 * 1024 + 1]) {
+    assert.throws(() => s.prepare({}, { maxFileBytes }), /maxFileBytes must be an integer/);
+  }
+  for (const timeoutMs of [0, -1, 1.5, '10', null]) assert.throws(() => s.prepare({}, { timeoutMs }), /timeoutMs must be a positive integer/);
+  for (const bad of [undefined, null, {}, [], 'x']) assert.throws(() => prepareGhostCapture(s.repo, bad, { env: s.env }), /invalid ghost spec: id/);
+  assert.throws(() => s.prepare({ captured_commit: 'abc' }), /invalid ghost spec: captured_commit/);
+  assertNothingOpened(s, () => s.prepare({ test_pattern: '/foo/xyz' }), /Invalid flags/);
+  assertNothingOpened(s, () => s.prepare({ bug_snippet: '\uD800' }), /unpaired UTF-16 surrogates/);
+  assertNothingOpened(s, () => s.prepare({ fixed_snippet: '\uDC00' }), /unpaired UTF-16 surrogates/);
+});
+
+test('capture: protected, missing, and ignored files are refused before either file is opened', () => {
+  const s = makeCaptureRepo();
+  s.put('.gitignore', 'ignored-*\n');
+  s.put('ignored-small.mjs', SOURCE);
+  s.put('ignored-big.mjs', SOURCE + ' '.repeat(1024 * 1024));
+  const excluded = ['.env.example', 'credentials-prod.json', '.key'];
+  for (const rel of excluded) s.put(rel, SOURCE);
+  for (const field of ['file', 'test_file']) {
+    for (const rel of excluded) assertNothingOpened(s, () => s.prepare({ [field]: rel }), /protected/);
+    for (const rel of ['lib/none.mjs', 'lib', 'ignored-small.mjs', 'ignored-big.mjs']) {
+      assertNothingOpened(s, () => s.prepare({ [field]: rel }), new RegExp(`missing or ignored by Git: ${rel}$`));
+    }
+  }
+  // Still in the index, but gone from disk.
+  fs.rmSync(s.abs('.env.example'));
+  s.commit();
+  fs.rmSync(s.abs(TEST_FILE));
+  assert.throws(() => s.prepare(), /file does not exist: tests\/pager\.test\.mjs/);
+});
+
+test('capture: a target that replay could not patch is refused', () => {
+  const s = makeCaptureRepo();
+  const cases = [
+    ['rewritten\n', /^cannot capture ghost "off-by-one": fixed_snippet not found in target file$/],
+    [SOURCE + SOURCE, /^cannot capture ghost "off-by-one": fixed_snippet matched 2 locations \(ambiguous\)$/],
+    [`${SOURCE}\0`, /NUL bytes \(binary\)/],
+    [Buffer.concat([Buffer.from(SOURCE), Buffer.from([0xff, 0xfe])]), /not valid UTF-8/],
+  ];
+  for (const [content, message] of cases) {
+    s.put(TARGET, content);
+    assert.throws(() => s.prepare(), { message });
+  }
+});
+
+test('capture: the size cap applies to both files at the exact boundary', () => {
+  const cap = 1024 * 1024;
+  for (const rel of [TARGET, TEST_FILE]) {
+    const s = makeCaptureRepo();
+    const pad = cap - Buffer.byteLength(SOURCE);
+    s.put(rel, SOURCE + ' '.repeat(pad));
+    assert.equal(s.prepare().patch.status, 'APPLIED');
+    s.put(rel, SOURCE + ' '.repeat(pad + 1));
+    assertNotOpened(s, rel, /file exceeds 1048576 bytes/);
+    assert.equal(s.prepare({}, { maxFileBytes: cap + 1 }).patch.status, 'APPLIED');
+  }
+});
+
+test('capture: linked files and unsafe parent directories are refused', () => {
+  for (const [rel, dir] of [[TARGET, 'lib'], [TEST_FILE, 'tests']]) {
+    const nested = makeCaptureRepo();
+    nested.commit(); // tracked first, so Git still lists the file and the ancestor check is what refuses it
+    fs.mkdirSync(nested.abs(`${dir}/.git`));
+    assertNotOpened(nested, rel, /its own Git repository/);
+
+    if (process.platform !== 'win32') {
+      const hard = makeCaptureRepo();
+      fs.linkSync(hard.abs(rel), path.join(hard.base, 'alias'));
+      assertNotOpened(hard, rel, /hard-linked file/);
+
+      const soft = makeCaptureRepo();
+      fs.renameSync(soft.abs(rel), path.join(soft.base, 'real'));
+      fs.symlinkSync(path.join(soft.base, 'real'), soft.abs(rel));
+      assertNotOpened(soft, rel, /symlinked file/);
+
+      const linkedDir = makeCaptureRepo();
+      linkedDir.commit();
+      fs.renameSync(linkedDir.abs(dir), path.join(linkedDir.base, 'moved'));
+      fs.symlinkSync(path.join(linkedDir.base, 'moved'), linkedDir.abs(dir));
+      assertNotOpened(linkedDir, rel, /parent directory is missing, symlinked/);
+    }
+  }
+});
+
+test('capture: Git gets literal pathspecs, and a malformed or failing listing is refused', () => {
+  if (process.platform !== 'win32') {
+    const s = makeCaptureRepo();
+    const bin = path.join(s.base, 'fake-bin');
+    const argLog = path.join(s.base, 'ls-args');
+    fs.mkdirSync(bin);
+    // Only the listing is faked; root resolution must still succeed to reach it.
+    const run = (script, over = {}) => {
+      fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase " $* " in\n*' ls-files '*) printf '%s\\n' "$@" > '${argLog}'; ${script} ;;\n*' --show-toplevel '*) echo '${s.repo}' ;;\n*) exit 1 ;;\nesac\n`, { mode: 0o755 });
+      return s.prepare(over, { env: { ...s.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    };
+    assertNothingOpened(s, () => run(`printf '${TARGET}\\000${TEST_FILE}'`), /not NUL-terminated/);
+    assertNothingOpened(s, () => run("printf 'bad\\377name\\000'"), /not valid UTF-8/);
+    assertNothingOpened(s, () => run('echo boom >&2; exit 3'), /git ls-files failed: boom/);
+    assertNothingOpened(s, () => run('exit 0', { file: 'src/[id]/*.mjs' }), /missing or ignored by Git/);
+    const args = fs.readFileSync(argLog, 'utf8').trimEnd().split('\n');
+    assert.deepEqual(args.slice(args.indexOf('--')), ['--', ':(literal)src/[id]/*.mjs', `:(literal)${TEST_FILE}`]);
+    // Positive control: the same stub with a well-formed listing succeeds.
+    assert.equal(run(`printf '${TARGET}\\000${TEST_FILE}\\000'`).patch.status, 'APPLIED');
+  }
 });
