@@ -151,7 +151,18 @@ Commands:
                                   pass --sandbox none to opt in to unsandboxed replay).
           --timeout <sec>         haunt: whole seconds allowed per ghost, 1 to 300 (default 30).
           --json                  Print a single JSON object (list: { target, ghosts }; haunt: summary + results).
-          capture                 Not yet implemented (exit 1); coming next.
+          capture [target-dir]    Save a fixed bug as a ghost spec. Runs no tests; .handoff/ must be Git-ignored. Every flag
+                                  below is required except --force and --json. Use --flag=<value> if a value starts with "-".
+          --id <id>               capture: spec name (lowercase letters, digits, ".", "_", "-"; max 64 characters).
+          --title <text>          capture: one-line description of the bug.
+          --file <path>           capture: repo-relative source file that holds the fix.
+          --symbol <name>         capture: function or symbol name (display only).
+          --fixed <snippet>       capture: exact fixed code; must occur exactly once in --file.
+          --bug <snippet>         capture: buggy code that haunt swaps in for --fixed.
+          --test-file <path>      capture: repo-relative node:test file that guards the fix.
+          --test-pattern <regex>  capture: name pattern of the guarding test(s) in --test-file.
+          --force                 capture: overwrite an existing ghost with the same id.
+          --json                  capture: print { target, path, spec, bytes, overwritten }.
   queue   Gear 1 Overnight Queue: run 1–10 independent <target-dir>/.handoff/queue/*.md briefs in order, each on
           its own feature branch cut fresh from main/master (optional frontmatter: branch, title, test_cmd,
           max_rounds, model_build, model_review). Refuses dirty trees; validates every brief before brief #1.

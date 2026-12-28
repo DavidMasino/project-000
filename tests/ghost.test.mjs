@@ -1,15 +1,15 @@
 // Deterministic `project000 ghost` tests: temp Git repos in os.tmpdir(), zero network, zero LLM calls.
-import { test, after } from 'node:test';
+import { mock, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  GHOST_MAX_SPEC_BYTES, GHOST_SCHEMA_VERSION, applyGhostPatch, assertPinnedRoot, isSafeGhostId, isStrictIsoTimestamp,
-  loadAllGhostSpecs, normalizeRepoRelPath, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
+  GHOST_MAX_SPEC_BYTES, GHOST_SCHEMA_VERSION, _unlinkOwnedGhostFile, applyGhostPatch, assertPinnedRoot, captureGhostSpec,
+  isSafeGhostId, isStrictIsoTimestamp, loadAllGhostSpecs, normalizeRepoRelPath, prepareGhostCapture, resolveGhostRepoRoot, serializeGhostSpec, validateGhostSpec,
 } from '../lib/ghost.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'project000.mjs');
@@ -459,11 +459,15 @@ test('loader: symlinked or non-directory .handoff and .handoff/ghosts fail close
 });
 
 // ---- 4. CLI --------------------------------------------------------------------------------------------------------
-test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () => {
+const CAPTURE_VALUE_FLAGS = ['--id', '--title', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern'];
+
+test('CLI: help, unknown subcommands, and bad arguments', () => {
   const s = makeRepo();
   const help = spawnSync(NODE, [CLI, '--help'], { encoding: 'utf8', env: s.env });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /project000 ghost <list\|capture\|haunt> \[target-dir\] \[options\]/);
+  assert.match(help.stdout, /^ +capture \[target-dir\] /m);
+  for (const flag of [...CAPTURE_VALUE_FLAGS, '--force', '--json']) assert.match(help.stdout, new RegExp(`^ +${flag} .*capture: `, 'm'));
   const sub = s.cli('--help');
   assert.equal(sub.status, 0);
   assert.match(sub.stdout, /Usage:/);
@@ -473,14 +477,679 @@ test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () =
     assert.equal(r.stdout, '');
     assert.match(r.stderr, re);
   };
-  expectFail(s.cli('capture'), /not yet implemented/);
+  expectFail(s.cli('capture'), /^ERROR {2}invalid ghost spec: id/);
+  // A flag's value is never a global help request; strict parsing then refuses the ambiguous value.
   for (const flag of ['--changed', '--sandbox', '--timeout']) expectFail(s.cli('haunt', flag, '--help'), new RegExp(flag));
-  for (const flag of ['--id', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern', '--changed']) {
-    expectFail(s.cli('capture', flag, '--help'), /not yet implemented/); // a flag's value is never a help request
-  }
+  for (const flag of CAPTURE_VALUE_FLAGS) expectFail(s.cli('capture', flag, '--help'), new RegExp(flag));
   expectFail(s.cli(), /missing ghost subcommand.*usage: project000 ghost/);
   expectFail(s.cli('boo'), /unknown ghost subcommand: boo.*usage: project000 ghost/);
   expectFail(s.cli('list', '--nope'), /--nope/);
   expectFail(s.cli('list', '.', 'extra'), /at most one/);
   assert.deepEqual(fs.readdirSync(s.repo), ['.git']);
+});
+
+// ---- 5. Capture preparation ----------------------------------------------------------------------------------------
+const TARGET = spec().file;
+const TEST_FILE = spec().test_file;
+const SOURCE = `// café\nexport function nextPage(page) {\n  ${spec().fixed_snippet}\n}\n`;
+
+// A repo with an untracked target + test file (no commit yet). HOME is the fixture, so no user-level gitignore applies.
+function makeCaptureRepo() {
+  const s = makeRepo();
+  const env = { ...s.env, HOME: s.base, XDG_CONFIG_HOME: s.base };
+  const abs = (rel) => path.join(s.repo, ...rel.split('/'));
+  const put = (rel, content) => {
+    fs.mkdirSync(path.dirname(abs(rel)), { recursive: true });
+    fs.writeFileSync(abs(rel), content);
+  };
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: s.repo, encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const commit = () => {
+    git('add', '-A');
+    git('commit', '-q', '-m', 'fixture');
+    return git('rev-parse', 'HEAD');
+  };
+  const prepare = (over = {}, opts = {}) => {
+    const input = spec(over);
+    if (!Object.hasOwn(over, 'captured_commit')) delete input.captured_commit;
+    return prepareGhostCapture(s.repo, input, { env, ...opts });
+  };
+  put(TARGET, SOURCE);
+  put(TEST_FILE, '// pager test\n');
+  return { ...s, env, abs, put, git, commit, prepare };
+}
+
+// Asserts the refusal and returns every path inside the repo that was opened along the way.
+function openedDuringRefusal(s, fn, expected) {
+  const opens = mock.method(fs, 'openSync');
+  let opened;
+  try {
+    assert.throws(fn, expected);
+    opened = opens.mock.calls.map((c) => String(c.arguments[0]));
+  } finally {
+    mock.restoreAll();
+  }
+  return opened.filter((p) => p.startsWith(s.repo + path.sep));
+}
+
+const assertNothingOpened = (s, fn, expected) => assert.deepEqual(openedDuringRefusal(s, fn, expected), []);
+// The other file may legitimately have been read first; `rel` itself must never be.
+const assertNotOpened = (s, rel, expected) => assert.equal(openedDuringRefusal(s, () => s.prepare(), expected).includes(s.abs(rel)), false);
+
+test('modules: lib/ghost.mjs and lib/ghost-replay.mjs load in either order', () => {
+  const url = (name) => JSON.stringify(pathToFileURL(path.join(path.dirname(CLI), '..', 'lib', name)).href);
+  for (const order of [['ghost.mjs', 'ghost-replay.mjs'], ['ghost-replay.mjs', 'ghost.mjs']]) {
+    const code = `${order.map((n) => `await import(${url(n)});`).join('\n')}\nconsole.log('loaded');`;
+    const r = spawnSync(NODE, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${order[0]} first: ${r.stderr}`);
+    assert.equal(r.stdout, 'loaded\n');
+  }
+});
+
+test('capture: a committed repo yields the canonical spec at HEAD with zero writes', () => {
+  const s = makeCaptureRepo();
+  const sha = s.commit();
+  const before = snapshot(s.repo);
+  const out = s.prepare({ schema_version: undefined, runner: undefined, extra: 'dropped' });
+  assert.deepEqual(snapshot(s.repo), before);
+  assert.equal(fs.existsSync(path.join(s.repo, '.handoff')), false);
+
+  assert.match(sha, /^[0-9a-f]{40}$/);
+  const expected = spec({ captured_commit: sha });
+  const jsonText = `${JSON.stringify(expected, null, 2)}\n`;
+  const st = fs.lstatSync(s.repo);
+  assert.deepEqual(out, {
+    realRoot: s.repo,
+    rootId: { dev: st.dev, ino: st.ino },
+    spec: expected,
+    jsonText,
+    bytes: Buffer.byteLength(jsonText),
+    patch: applyGhostPatch(SOURCE, expected),
+  });
+  assert.equal(out.patch.status, 'APPLIED');
+  assert.equal(s.prepare({ captured_commit: null }).spec.captured_commit, null, 'an explicit null is kept');
+
+  const early = Date.now();
+  const stamped = Date.parse(s.prepare({ captured_at: undefined }).spec.captured_at);
+  assert.ok(stamped >= early && stamped <= Date.now());
+});
+
+test('capture: unborn repos, literal glob characters, and a BOM are supported', () => {
+  const s = makeCaptureRepo();
+  assert.equal(s.prepare().spec.captured_commit, null);
+  s.put('src/[id]/ok.mjs', SOURCE);
+  assert.equal(s.prepare({ file: 'src/[id]/ok.mjs' }).spec.file, 'src/[id]/ok.mjs');
+  s.put(TARGET, `\uFEFF${SOURCE}`);
+  assert.equal(s.prepare().patch.offset, SOURCE.indexOf(spec().fixed_snippet));
+});
+
+test('capture: invalid options and specs are refused', () => {
+  const s = makeCaptureRepo();
+  for (const maxFileBytes of [0, -1, 1.5, NaN, '10', null, 16 * 1024 * 1024 + 1]) {
+    assert.throws(() => s.prepare({}, { maxFileBytes }), /maxFileBytes must be an integer/);
+  }
+  for (const timeoutMs of [0, -1, 1.5, '10', null]) assert.throws(() => s.prepare({}, { timeoutMs }), /timeoutMs must be a positive integer/);
+  for (const bad of [undefined, null, {}, [], 'x']) assert.throws(() => prepareGhostCapture(s.repo, bad, { env: s.env }), /invalid ghost spec: id/);
+  assert.throws(() => s.prepare({ captured_commit: 'abc' }), /invalid ghost spec: captured_commit/);
+  assertNothingOpened(s, () => s.prepare({ test_pattern: '/foo/xyz' }), /Invalid flags/);
+  assertNothingOpened(s, () => s.prepare({ bug_snippet: '\uD800' }), /unpaired UTF-16 surrogates/);
+  assertNothingOpened(s, () => s.prepare({ fixed_snippet: '\uDC00' }), /unpaired UTF-16 surrogates/);
+});
+
+test('capture: protected, missing, and ignored files are refused before either file is opened', () => {
+  const s = makeCaptureRepo();
+  s.put('.gitignore', 'ignored-*\n');
+  s.put('ignored-small.mjs', SOURCE);
+  s.put('ignored-big.mjs', SOURCE + ' '.repeat(1024 * 1024));
+  const excluded = ['.env.example', 'credentials-prod.json', '.key'];
+  for (const rel of excluded) s.put(rel, SOURCE);
+  for (const field of ['file', 'test_file']) {
+    for (const rel of excluded) assertNothingOpened(s, () => s.prepare({ [field]: rel }), /protected/);
+    for (const rel of ['lib/none.mjs', 'lib', 'ignored-small.mjs', 'ignored-big.mjs']) {
+      assertNothingOpened(s, () => s.prepare({ [field]: rel }), new RegExp(`missing or ignored by Git: ${rel}$`));
+    }
+  }
+  // Still in the index, but gone from disk.
+  fs.rmSync(s.abs('.env.example'));
+  s.commit();
+  fs.rmSync(s.abs(TEST_FILE));
+  assert.throws(() => s.prepare(), /file does not exist: tests\/pager\.test\.mjs/);
+});
+
+test('capture: a target that replay could not patch is refused', () => {
+  const s = makeCaptureRepo();
+  const cases = [
+    ['rewritten\n', /^cannot capture ghost "off-by-one": fixed_snippet not found in target file$/],
+    [SOURCE + SOURCE, /^cannot capture ghost "off-by-one": fixed_snippet matched 2 locations \(ambiguous\)$/],
+    [`${SOURCE}\0`, /NUL bytes \(binary\)/],
+    [Buffer.concat([Buffer.from(SOURCE), Buffer.from([0xff, 0xfe])]), /not valid UTF-8/],
+  ];
+  for (const [content, message] of cases) {
+    s.put(TARGET, content);
+    assert.throws(() => s.prepare(), { message });
+  }
+});
+
+test('capture: the size cap applies to both files at the exact boundary', () => {
+  const cap = 1024 * 1024;
+  for (const rel of [TARGET, TEST_FILE]) {
+    const s = makeCaptureRepo();
+    const pad = cap - Buffer.byteLength(SOURCE);
+    s.put(rel, SOURCE + ' '.repeat(pad));
+    assert.equal(s.prepare().patch.status, 'APPLIED');
+    s.put(rel, SOURCE + ' '.repeat(pad + 1));
+    assertNotOpened(s, rel, /file exceeds 1048576 bytes/);
+    assert.equal(s.prepare({}, { maxFileBytes: cap + 1 }).patch.status, 'APPLIED');
+  }
+});
+
+test('capture: linked files and unsafe parent directories are refused', () => {
+  for (const [rel, dir] of [[TARGET, 'lib'], [TEST_FILE, 'tests']]) {
+    const nested = makeCaptureRepo();
+    nested.commit(); // tracked first, so Git still lists the file and the ancestor check is what refuses it
+    fs.mkdirSync(nested.abs(`${dir}/.git`));
+    assertNotOpened(nested, rel, /its own Git repository/);
+
+    if (process.platform !== 'win32') {
+      const hard = makeCaptureRepo();
+      fs.linkSync(hard.abs(rel), path.join(hard.base, 'alias'));
+      assertNotOpened(hard, rel, /hard-linked file/);
+
+      const soft = makeCaptureRepo();
+      fs.renameSync(soft.abs(rel), path.join(soft.base, 'real'));
+      fs.symlinkSync(path.join(soft.base, 'real'), soft.abs(rel));
+      assertNotOpened(soft, rel, /symlinked file/);
+
+      const linkedDir = makeCaptureRepo();
+      linkedDir.commit();
+      fs.renameSync(linkedDir.abs(dir), path.join(linkedDir.base, 'moved'));
+      fs.symlinkSync(path.join(linkedDir.base, 'moved'), linkedDir.abs(dir));
+      assertNotOpened(linkedDir, rel, /parent directory is missing, symlinked/);
+    }
+  }
+});
+
+test('capture: Git gets literal pathspecs, and a malformed or failing listing is refused', () => {
+  if (process.platform !== 'win32') {
+    const s = makeCaptureRepo();
+    const bin = path.join(s.base, 'fake-bin');
+    const argLog = path.join(s.base, 'ls-args');
+    fs.mkdirSync(bin);
+    // Only the listing is faked; root resolution must still succeed to reach it.
+    const run = (script, over = {}) => {
+      fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase " $* " in\n*' ls-files '*) printf '%s\\n' "$@" > '${argLog}'; ${script} ;;\n*' --show-toplevel '*) echo '${s.repo}' ;;\n*) exit 1 ;;\nesac\n`, { mode: 0o755 });
+      return s.prepare(over, { env: { ...s.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    };
+    assertNothingOpened(s, () => run(`printf '${TARGET}\\000${TEST_FILE}'`), /not NUL-terminated/);
+    assertNothingOpened(s, () => run("printf 'bad\\377name\\000'"), /not valid UTF-8/);
+    assertNothingOpened(s, () => run('echo boom >&2; exit 3'), /git ls-files failed: boom/);
+    assertNothingOpened(s, () => run('exit 0', { file: 'src/[id]/*.mjs' }), /missing or ignored by Git/);
+    const args = fs.readFileSync(argLog, 'utf8').trimEnd().split('\n');
+    assert.deepEqual(args.slice(args.indexOf('--')), ['--', ':(literal)src/[id]/*.mjs', `:(literal)${TEST_FILE}`]);
+    // Positive control: the same stub with a well-formed listing succeeds.
+    assert.equal(run(`printf '${TARGET}\\000${TEST_FILE}\\000'`).patch.status, 'APPLIED');
+  }
+});
+
+// ---- 6. Capture store ----------------------------------------------------------------------------------------------
+const DEST = '.handoff/ghosts/my-bug.json';
+const LOCK = '.handoff/ghosts/.tmp-lock-my-bug.lock';
+
+// A capture repo that ignores .handoff/. capture() returns the result; hooks and force go in opts.
+function makeStoreRepo(gitignore = '.handoff/\n') {
+  const s = makeCaptureRepo();
+  s.put('.gitignore', gitignore);
+  const capture = (opts = {}, over = {}) => {
+    const input = spec({ id: 'my-bug', ...over });
+    if (!Object.hasOwn(over, 'captured_commit')) delete input.captured_commit;
+    return captureGhostSpec(s.repo, input, { env: s.env, ...opts });
+  };
+  const read = (rel) => fs.readFileSync(s.abs(rel), 'utf8');
+  const leftovers = () => fs.readdirSync(s.ghosts).filter((n) => n.startsWith('.tmp-'));
+  return { ...s, capture, read, leftovers };
+}
+
+// Swaps .handoff/ghosts for a new directory; the original stays on disk so its inode cannot be reused.
+function swapGhostsDir({ ghostsDir }) {
+  fs.renameSync(ghostsDir, `${ghostsDir}-moved`);
+  fs.mkdirSync(ghostsDir);
+}
+
+// Replaces a file with a different inode, or rewrites the same inode in place.
+function replaceFile(p, content) {
+  fs.writeFileSync(`${p}.new`, content);
+  fs.renameSync(`${p}.new`, p);
+}
+function overwriteInPlace(p, content) {
+  const { ino } = fs.lstatSync(p);
+  fs.writeFileSync(p, content);
+  assert.equal(fs.lstatSync(p).ino, ino);
+}
+
+function errorFrom(fn) {
+  try {
+    fn();
+  } catch (e) {
+    return e;
+  }
+  return assert.fail('expected an error');
+}
+
+const boom = () => {
+  throw new Error('boom');
+};
+
+test('store: a capture is saved privately, atomically, and loads back identically', () => {
+  const s = makeStoreRepo();
+  const unborn = s.capture({}, { id: 'unborn' });
+  assert.equal(unborn.spec.captured_commit, null);
+  const sha = s.commit();
+  const out = s.capture();
+  const expected = spec({ id: 'my-bug', captured_commit: sha });
+  const text = `${JSON.stringify(expected, null, 2)}\n`;
+  assert.match(sha, /^[0-9a-f]{40}$/);
+  assert.deepEqual(out, { target: s.repo, path: DEST, spec: expected, bytes: Buffer.byteLength(text), overwritten: false });
+  assert.equal(s.read(DEST), text);
+  const st = fs.lstatSync(s.abs(DEST));
+  assert.equal(st.nlink, 1);
+  assert.equal(st.size, out.bytes);
+  if (process.platform !== 'win32') {
+    assert.equal(st.mode & 0o777, 0o600);
+    assert.equal(fs.lstatSync(s.ghosts).mode & 0o777, 0o700);
+  }
+  assert.deepEqual(s.leftovers(), []);
+  assert.deepEqual(s.load(), [expected, unborn.spec]);
+});
+
+test('store: duplicates need force, and force replaces only a plain single-link file', () => {
+  const s = makeStoreRepo();
+  s.capture();
+  const before = s.read(DEST);
+  assert.throws(() => s.capture({}, { title: 'New' }), /ghost "my-bug" already exists at \.handoff\/ghosts\/my-bug\.json \(pass --force/);
+  assert.equal(s.read(DEST), before);
+  assert.deepEqual(s.leftovers(), []);
+
+  const out = s.capture({ force: true }, { title: 'New' });
+  assert.equal(out.overwritten, true);
+  assert.equal(JSON.parse(s.read(DEST)).title, 'New');
+  assert.equal(fs.lstatSync(s.abs(DEST)).nlink, 1);
+  assert.deepEqual(s.leftovers(), []);
+  assert.equal(s.capture({ force: true }, { id: 'fresh' }).overwritten, false);
+
+  if (process.platform !== 'win32') {
+    const outside = path.join(s.base, 'outside.json');
+    for (const kind of ['symlink', 'hard link']) {
+      fs.writeFileSync(outside, 'keep');
+      fs.rmSync(s.abs(DEST));
+      if (kind === 'symlink') fs.symlinkSync(outside, s.abs(DEST));
+      else fs.linkSync(outside, s.abs(DEST));
+      assert.throws(() => s.capture({ force: true }), /refusing to overwrite unsafe destination/, kind);
+      assert.equal(fs.readFileSync(outside, 'utf8'), 'keep');
+      assert.equal(fs.lstatSync(s.abs(DEST)).isSymbolicLink(), kind === 'symlink');
+      assert.deepEqual(s.leftovers(), []);
+    }
+  }
+});
+
+test('store: a held lock fails closed and is never touched', () => {
+  const s = makeStoreRepo();
+  s.capture();
+  const before = s.read(DEST);
+  fs.writeFileSync(s.abs(LOCK), 'someone else');
+  const { ino } = fs.lstatSync(s.abs(LOCK));
+  for (const force of [false, true]) {
+    assert.throws(() => s.capture({ force }), /another capture for ghost "my-bug" is already in progress \(lock \.handoff\/ghosts\/\.tmp-lock-my-bug\.lock exists\)/);
+  }
+  assert.equal(s.read(LOCK), 'someone else');
+  assert.equal(fs.lstatSync(s.abs(LOCK)).ino, ino);
+  assert.equal(s.read(DEST), before);
+  // A lock covers one ID only.
+  assert.equal(s.capture({}, { id: 'other' }).path, '.handoff/ghosts/other.json');
+
+  // A second capture started while the first is mid-flight is refused, and the first still completes.
+  const r = makeStoreRepo();
+  let inner;
+  const beforePublish = () => {
+    inner = errorFrom(() => r.capture({ force: true }));
+  };
+  assert.equal(r.capture({ _hooks: { beforePublish } }).overwritten, false);
+  assert.match(inner.message, /already in progress/);
+  assert.deepEqual(r.leftovers(), []);
+});
+
+test('store: a destination that appears before publication is preserved', () => {
+  const s = makeStoreRepo();
+  const beforePublish = ({ destPath }) => fs.writeFileSync(destPath, 'theirs');
+  assert.throws(() => s.capture({ _hooks: { beforePublish } }), /already exists/);
+  assert.equal(s.read(DEST), 'theirs');
+  assert.deepEqual(s.leftovers(), []);
+
+  if (process.platform !== 'win32') {
+    const f = makeStoreRepo();
+    const outside = path.join(f.base, 'outside.json');
+    fs.writeFileSync(outside, 'keep');
+    const plantLink = ({ destPath }) => fs.symlinkSync(outside, destPath);
+    assert.throws(() => f.capture({ force: true, _hooks: { beforePublish: plantLink } }), /unsafe destination/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'keep');
+    assert.deepEqual(f.leftovers(), []);
+  }
+});
+
+test('store: a displaced lock stops publication and the replacement lock is left alone', () => {
+  const foreign = `${'0'.repeat(32)}\n`; // same length as a real token
+  for (const force of [false, true]) {
+    for (const change of [replaceFile, overwriteInPlace, (p) => fs.rmSync(p)]) {
+      const s = makeStoreRepo();
+      if (force) s.capture();
+      const before = force ? s.read(DEST) : null;
+      let ino = null;
+      const beforePublish = ({ lockPath }) => {
+        change(lockPath, foreign);
+        if (fs.existsSync(lockPath)) ino = fs.lstatSync(lockPath).ino;
+      };
+      assert.throws(() => s.capture({ force, _hooks: { beforePublish } }, { title: 'New' }), { message: 'capture lock for ghost "my-bug" was lost before publication' });
+      assert.equal(fs.existsSync(s.abs(DEST)) ? s.read(DEST) : null, before);
+      if (ino === null) {
+        assert.deepEqual(s.leftovers(), []);
+      } else {
+        assert.deepEqual(s.leftovers(), [path.basename(LOCK)]);
+        assert.equal(s.read(LOCK), foreign);
+        assert.equal(fs.lstatSync(s.abs(LOCK)).ino, ino);
+      }
+    }
+  }
+});
+
+test('store: a temp file changed before publication is never published or deleted', () => {
+  for (const change of [replaceFile, overwriteInPlace]) {
+    const s = makeStoreRepo();
+    const beforePublish = ({ tmpPath }) => change(tmpPath, 'tampered');
+    assert.throws(() => s.capture({ _hooks: { beforePublish } }), { message: 'temp file for ghost "my-bug" changed before publication' });
+    assert.equal(fs.existsSync(s.abs(DEST)), false);
+    const left = s.leftovers();
+    assert.equal(left.length, 1, 'only the foreign temp file remains; the lock is gone');
+    assert.equal(s.read(`.handoff/ghosts/${left[0]}`), 'tampered');
+  }
+});
+
+test('store: a destination changed right after publication is reported without a temp-file diagnostic', () => {
+  const changes = [
+    ['same bytes, new inode', (p) => replaceFile(p, fs.readFileSync(p))],
+    ['same inode, same length', (p) => overwriteInPlace(p, fs.readFileSync(p, 'utf8').replace('Off by one', 'Off by two'))],
+    ['same inode, longer', (p) => overwriteInPlace(p, `${fs.readFileSync(p, 'utf8')} `)],
+    ['deleted', (p) => fs.rmSync(p)],
+  ];
+  for (const force of [false, true]) {
+    for (const [label, change] of changes) {
+      const s = makeStoreRepo();
+      if (force) s.capture();
+      const afterPublish = ({ destPath }) => change(destPath);
+      const err = errorFrom(() => s.capture({ force, _hooks: { afterPublish } }));
+      assert.match(err.message, /^published ghost "my-bug" failed identity\/content verification/, label);
+      assert.doesNotMatch(err.message, /temp|additionally/, label);
+      assert.deepEqual(s.leftovers(), [], label);
+    }
+  }
+});
+
+test('store: lock setup and cleanup failures are reported, never hidden or forced', () => {
+  const a = makeStoreRepo();
+  assert.throws(() => a.capture({ _hooks: { afterLockFstat: boom } }), { message: 'boom' });
+  assert.deepEqual(fs.readdirSync(a.ghosts), []);
+
+  const b = makeStoreRepo();
+  assert.throws(() => b.capture({ _hooks: { fstatLock: boom } }), { message: /^failed to verify newly created lock identity .*left in place without blind unlink.*: boom$/ });
+  assert.deepEqual(fs.readdirSync(b.ghosts), [path.basename(LOCK)]);
+
+  const c = makeStoreRepo();
+  assert.throws(() => c.capture({ _hooks: { beforeLockCleanup: swapGhostsDir } }), { message: /^capture published \.handoff\/ghosts\/my-bug\.json but failed to remove lock .*\(status=dir_changed\)$/ });
+  assert.deepEqual(fs.readdirSync(`${c.ghosts}-moved`).sort(), [path.basename(LOCK), 'my-bug.json']);
+
+  const d = makeStoreRepo();
+  assert.throws(() => d.capture({ _hooks: { beforePublish: boom, beforeLockCleanup: swapGhostsDir } }), { message: /^boom \(additionally, lock cleanup for .* did not complete: status=dir_changed\)$/ });
+});
+
+test('store: temp-file setup and cleanup failures keep the original error', () => {
+  const a = makeStoreRepo();
+  assert.throws(() => a.capture({ _hooks: { fstatTmp: boom } }), { message: /^boom \(additionally, temp file identity at .* could not be verified; left in place without blind unlink\)$/ });
+  assert.equal(a.leftovers().length, 1);
+  assert.match(a.leftovers()[0], /^\.tmp-my-bug-[0-9a-f]{12}\.json$/);
+
+  const b = makeStoreRepo();
+  assert.throws(() => b.capture({ _hooks: { beforePublish: boom, beforeTmpCleanup: swapGhostsDir } }), { message: /^boom \(additionally, temp cleanup for \S+ did not complete: status=dir_changed\)/ });
+
+  const c = makeStoreRepo();
+  assert.throws(() => c.capture({ _hooks: { beforePublish: boom } }), { message: 'boom' });
+  assert.deepEqual(fs.readdirSync(c.ghosts), []);
+});
+
+test('store: unsafe .handoff directories are refused before anything is created inside them', () => {
+  const s = makeStoreRepo();
+  fs.mkdirSync(s.abs('.handoff/.git'), { recursive: true });
+  assert.throws(() => s.capture(), /its own Git repository/);
+  assert.deepEqual(fs.readdirSync(s.abs('.handoff')), ['.git']);
+
+  const inner = makeStoreRepo();
+  fs.mkdirSync(path.join(inner.ghosts, '.git'), { recursive: true });
+  assert.throws(() => inner.capture(), /its own Git repository/);
+  assert.deepEqual(fs.readdirSync(inner.ghosts), ['.git']);
+
+  if (process.platform !== 'win32') {
+    for (const rel of ['.handoff', '.handoff/ghosts']) {
+      const l = makeStoreRepo();
+      const outside = path.join(l.base, 'outside');
+      fs.mkdirSync(outside);
+      fs.mkdirSync(path.dirname(l.abs(rel)), { recursive: true });
+      fs.symlinkSync(outside, l.abs(rel));
+      assert.throws(() => l.capture(), /symlink|symbolic link/, rel);
+      assert.deepEqual(fs.readdirSync(outside), []);
+    }
+  }
+});
+
+test('store: a directory swapped before the lock is created receives no files', () => {
+  const s = makeStoreRepo();
+  const { randomBytes } = crypto;
+  let swaps = 0;
+  // The 16-byte lock token is generated after the directories are validated and before the lock is opened.
+  const mocked = mock.method(crypto, 'randomBytes', (size) => {
+    if (size === 16) {
+      swaps++;
+      swapGhostsDir({ ghostsDir: s.ghosts });
+    }
+    return randomBytes(size);
+  });
+  try {
+    assert.throws(() => s.capture(), /directory changed during capture/);
+  } finally {
+    mocked.mock.restore();
+  }
+  assert.equal(swaps, 1);
+  assert.deepEqual(fs.readdirSync(s.ghosts), []);
+  assert.deepEqual(fs.readdirSync(`${s.ghosts}-moved`), []);
+});
+
+test('store: a repository or directory swapped mid-capture stops publication', () => {
+  const s = makeStoreRepo();
+  assert.throws(() => s.capture({ _hooks: { beforePublish: swapGhostsDir } }), /directory changed during capture/);
+  assert.deepEqual(fs.readdirSync(s.ghosts), []);
+
+  const r = makeStoreRepo();
+  const swapRoot = () => {
+    fs.renameSync(r.repo, `${r.repo}-moved`);
+    fs.mkdirSync(r.repo);
+  };
+  assert.throws(() => r.capture({ _hooks: { beforePublish: swapRoot } }), /repository root changed/);
+  assert.deepEqual(fs.readdirSync(r.repo), []);
+});
+
+test('store: owned-file cleanup deletes only the exact file it created', () => {
+  const s = makeStoreRepo();
+  fs.mkdirSync(s.ghosts, { recursive: true });
+  const id = (p) => {
+    const { dev, ino } = fs.lstatSync(p);
+    return { dev, ino };
+  };
+  const rootId = id(s.repo);
+  const dirIds = { handoffId: id(s.abs('.handoff')), ghostsId: id(s.ghosts) };
+  const p = path.join(s.ghosts, '.tmp-x');
+  const mine = Buffer.from('mine');
+  const unlink = (fileId, bytes) => _unlinkOwnedGhostFile(s.repo, rootId, dirIds, p, fileId, bytes);
+
+  fs.writeFileSync(p, mine);
+  const own = id(p);
+  assert.equal(unlink({ ...own, ino: own.ino + 1 }, mine), 'foreign');
+  for (const other of ['mind', 'min', 'mine!', 'much longer']) assert.equal(unlink(own, Buffer.from(other)), 'foreign', other);
+  assert.equal(fs.readFileSync(p, 'utf8'), 'mine');
+  assert.deepEqual(id(p), own);
+  assert.equal(unlink(own, mine), 'removed');
+  assert.equal(fs.existsSync(p), false);
+  assert.equal(unlink(own, mine), 'missing');
+
+  fs.writeFileSync(p, 'partial');
+  assert.equal(unlink(id(p)), 'removed', 'identity alone is enough when no bytes were confirmed written');
+
+  fs.writeFileSync(p, mine);
+  const last = id(p);
+  const denied = mock.method(fs, 'unlinkSync', () => {
+    throw Object.assign(new Error('denied'), { code: 'EPERM' });
+  });
+  try {
+    assert.equal(unlink(last, mine), 'failed');
+  } finally {
+    denied.mock.restore();
+  }
+  swapGhostsDir({ ghostsDir: s.ghosts });
+  fs.writeFileSync(p, mine);
+  assert.equal(unlink(id(p), mine), 'dir_changed');
+  assert.equal(fs.readFileSync(p, 'utf8'), 'mine');
+});
+
+test('store: every generated path must be ignored and untracked before anything is written', () => {
+  const only = (...exempt) => ['.handoff/*', '!.handoff/ghosts/', '.handoff/ghosts/*', ...exempt.map((n) => `!.handoff/${n}`), ''].join('\n');
+  const unignored = [
+    ['nothing ignored', '', /\.handoff\/probe\.md is not Git-ignored/],
+    ['probe', only('probe.md'), /\.handoff\/probe\.md is not Git-ignored/],
+    ['destination', only('ghosts/my-bug.json'), /\.handoff\/ghosts\/my-bug\.json is not Git-ignored/],
+    ['temp file', only('ghosts/.tmp-my-bug-*'), /\.tmp-my-bug-[0-9a-f]{12}\.json is not Git-ignored/],
+    ['lock', only('ghosts/.tmp-lock-*'), /\.tmp-lock-my-bug\.lock is not Git-ignored/],
+  ];
+  for (const [label, gitignore, expected] of unignored) {
+    const s = makeStoreRepo(gitignore);
+    assert.throws(() => s.capture(), expected, label);
+    assert.equal(fs.existsSync(s.abs('.handoff')), false, label);
+  }
+  // Positive control: the same layered rules with nothing exempted are accepted.
+  assert.equal(makeStoreRepo(only()).capture().path, DEST);
+
+  const tracked = [
+    ['.handoff/probe.md', /\.handoff\/probe\.md is tracked by Git/],
+    [DEST, /my-bug\.json is tracked by Git/],
+    [LOCK, /\.tmp-lock-my-bug\.lock is tracked by Git/],
+    ['.handoff/ghosts/MY-BUG.json', /case-insensitive alias of \.handoff\/ghosts\/my-bug\.json is tracked/],
+    ['.HANDOFF/ghosts/my-bug.json', /case-insensitive alias of \.handoff\/ghosts\/my-bug\.json is tracked/],
+  ];
+  for (const [rel, expected] of tracked) {
+    const s = makeStoreRepo();
+    s.put(rel, 'tracked');
+    s.git('add', '-f', '--', rel);
+    fs.rmSync(s.abs(rel.split('/')[0]), { recursive: true }); // still in the index, so any new file is the capture's
+    for (const force of [false, true]) assert.throws(() => s.capture({ force }), expected, rel);
+    assert.equal(fs.existsSync(s.abs('.handoff')), false, rel);
+  }
+});
+
+// ---- 7. `ghost capture` CLI ----------------------------------------------------------------------------------------
+const CAPTURE_FLAGS = {
+  '--id': 'my-bug', '--title': spec().title, '--file': TARGET, '--symbol': spec().symbol,
+  '--fixed': spec().fixed_snippet, '--bug': spec().bug_snippet, '--test-file': TEST_FILE, '--test-pattern': spec().test_pattern,
+};
+
+// Every required flag with its value; `over` replaces a value, or drops the flag when the value is undefined.
+const captureArgs = (over = {}) => Object.entries({ ...CAPTURE_FLAGS, ...over }).flatMap(([flag, v]) => (v === undefined ? [] : [flag, v]));
+
+function makeCliRepo() {
+  const s = makeStoreRepo();
+  const cli = (...args) => spawnSync(NODE, [CLI, 'ghost', ...args], { cwd: s.repo, encoding: 'utf8', env: s.env });
+  const ok = (...args) => {
+    const r = cli(...args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    return r.stdout;
+  };
+  const refused = (args, re) => {
+    const r = cli('capture', ...args);
+    assert.equal(r.status, 1, r.stdout);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, re);
+  };
+  const listed = () => JSON.parse(ok('list', '--json')).ghosts;
+  return { ...s, cli, ok, refused, listed };
+}
+
+test('CLI capture: saves the spec, reports its exact size, and list returns it unchanged', () => {
+  const s = makeCliRepo();
+  const sha = s.commit();
+  const out = s.ok('capture', ...captureArgs());
+  const text = s.read(DEST);
+  assert.equal(out, `CAPTURED  my-bug → ${DEST} (${Buffer.byteLength(text)} bytes)\n`);
+  const saved = JSON.parse(text);
+  assert.deepEqual(saved, spec({ id: 'my-bug', captured_at: saved.captured_at, captured_commit: sha }));
+  assert.deepEqual(s.listed(), [saved]);
+  assert.deepEqual(s.leftovers(), []);
+  assert.match(s.ok('capture', s.repo, ...captureArgs(), '--force'), /^CAPTURED {2}my-bug → .* bytes\) \[overwritten\]\n$/);
+});
+
+test('CLI capture: --title=--help is a literal title, not a help request', () => {
+  const s = makeCliRepo();
+  assert.match(s.ok('capture', ...captureArgs({ '--title': undefined }), '--title=--help'), /^CAPTURED {2}my-bug /);
+  assert.equal(JSON.parse(s.read(DEST)).title, '--help');
+});
+
+test('CLI capture: --json reports the result, and overwriting needs --force', () => {
+  const s = makeCliRepo();
+  const first = JSON.parse(s.ok('capture', ...captureArgs(), '--json'));
+  const text = s.read(DEST);
+  assert.deepEqual(first, { target: s.repo, path: DEST, spec: JSON.parse(text), bytes: Buffer.byteLength(text), overwritten: false });
+
+  s.refused([...captureArgs({ '--title': 'New' }), '--json'], /already exists .*--force/);
+  assert.equal(s.read(DEST), text);
+
+  const second = JSON.parse(s.ok('capture', ...captureArgs({ '--title': 'New' }), '--force', '--json'));
+  assert.equal(second.overwritten, true);
+  assert.equal(second.spec.title, 'New');
+  assert.deepEqual(JSON.parse(s.read(DEST)), second.spec);
+});
+
+test('CLI capture: unknown flags, extra targets, and missing flags are refused with zero writes', () => {
+  const s = makeCliRepo();
+  s.refused([...captureArgs(), '--nope'], /--nope/);
+  s.refused(['.', 'extra', ...captureArgs()], /ghost capture takes at most one \[target-dir\]/);
+  const fields = { '--fixed': 'fixed_snippet', '--bug': 'bug_snippet', '--test-file': 'test_file', '--test-pattern': 'test_pattern' };
+  for (const flag of CAPTURE_VALUE_FLAGS) {
+    s.refused(captureArgs({ [flag]: undefined }), new RegExp(`invalid ghost spec: ${fields[flag] ?? flag.slice(2)} `));
+  }
+  assert.equal(fs.existsSync(s.abs('.handoff')), false);
+});
+
+test('CLI capture → list → haunt: a captured bug is replayed and reported PROTECTED', () => {
+  const s = makeCliRepo();
+  s.put(TEST_FILE, `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { nextPage } from '../lib/pager.mjs';
+test('pager: next', () => assert.equal(nextPage(1), 2));
+`);
+  s.commit();
+  const captured = JSON.parse(s.ok('capture', ...captureArgs(), '--json')).spec;
+  assert.deepEqual(s.listed(), [captured]);
+
+  const { summary, results } = JSON.parse(s.ok('haunt', '--all', '--sandbox', 'none', '--json'));
+  assert.deepEqual(results.map((r) => [r.id, r.status]), [['my-bug', 'PROTECTED']]);
+  assert.equal(summary.protected, 1);
+  assert.deepEqual(s.listed(), [captured]);
+  assert.equal(s.read(TARGET), SOURCE);
+  assert.equal(s.git('status', '--porcelain'), '');
 });
