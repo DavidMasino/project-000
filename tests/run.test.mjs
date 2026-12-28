@@ -22,7 +22,7 @@ import {
   scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
-  appendAttemptLog, validateAttemptLogPath, validateHandoffPaths,
+  appendAttemptLog, validateAttemptLogPath, validateHandoffPaths, maskAttemptText, maskAttemptDiagnostics,
   parseGithubRepoSlug, classifyOriginPushUrl, queryGithubBranchPrState, resolveOriginPushTargets, checkBranchPrPushGuard,
   formatTwoLayerPrBody,
 } from '../lib/runner.mjs';
@@ -4602,7 +4602,8 @@ test('PR53: -c core.fsmonitor=false — a repo fsmonitor command never runs duri
 });
 
 // `git` shim on PATH: logs every argv as one JSON line; the Builder mock appends "BUILDER_DONE" to the same log.
-function gitCallLog(s) {
+// `hook` (optional CommonJS source) runs inside the shim after logging and before the real git.
+function gitCallLog(s, hook = '') {
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
   assert.ok(realGit, 'real git found on PATH');
   const shimDir = path.join(s.base, 'git-log-shim');
@@ -4610,6 +4611,7 @@ function gitCallLog(s) {
   const log = path.join(s.base, 'git-calls.log');
   fs.writeFileSync(path.join(shimDir, 'git'), `#!${NODE}
 require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+${hook}
 const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
 process.exit(r.status ?? 1);
 `, { mode: 0o755 });
@@ -6663,6 +6665,358 @@ test('A1: an unsafe attempts.jsonl never blocks validateHandoffPaths or `logs` f
     assert.match(res.stdout, /feat\/readable/);
     assert.equal(res.stderr, '');
     fs.unlinkSync(s.journal);
+  }
+});
+
+// ── Attempt journal wiring: one record per completed round of `project000 run` ──
+const HEX64 = /^[0-9a-f]{64}$/;
+const journalOf = (s) => path.join(s.repo, '.handoff', 'attempts.jsonl');
+const attemptsOf = (s) => (fs.existsSync(journalOf(s)) ? fs.readFileSync(journalOf(s), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+const reasons = (s) => attemptsOf(s).map((a) => a.reason_code);
+const runArgv = (s, branch, ...extra) => [s.repo, '--brief', s.brief, '--branch', branch, '--sandbox', 'none', ...extra];
+// Publishing modes of the same run: local PASS, --pr, and the queue's in-process commitOnlyOnPass.
+const RUN_MODES = {
+  local: (s, branch, ...extra) => s.cli('run', ...runArgv(s, branch, ...extra)),
+  pr: (s, branch, ...extra) => s.cli('run', ...runArgv(s, branch, '--pr', ...extra)),
+  commitOnly: (s, branch, ...extra) => spawnSync(NODE, ['--input-type=module', '-e',
+    `import { executeRun } from ${JSON.stringify(new URL('../lib/runner.mjs', import.meta.url).href)};
+process.exitCode = executeRun(${JSON.stringify(runArgv(s, branch, ...extra))}, { commitOnlyOnPass: true }).exitCode;`],
+  { cwd: ROOT, encoding: 'utf8', env: s.env }),
+};
+const remoteHas = (s, remote, branch) => spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: remote, env: s.env }).status === 0;
+function assertNothingCommitted(s, remote, branch, label) {
+  assert.equal(s.g(['rev-list', '--count', `main..${branch}`]), '0', `${label}: nothing committed`);
+  assert.equal(s.g(['diff', '--cached', '--name-only']), '', `${label}: nothing staged`);
+  assert.equal(remoteHas(s, remote, branch), false, `${label}: nothing pushed`);
+  assert.equal(s.count('gh'), 0, `${label}: no PR`);
+}
+// The Builder leaves a directory where the journal file belongs, so every later append fails.
+const BREAK_JOURNAL = `fs.mkdirSync('.handoff/attempts.jsonl', { recursive: true });`;
+// Shim hook: runs `body` on the nth `git symbolic-ref` after the Reviewer ran (1 = post-review HEAD check, 2 = Step 4).
+const afterReview = (s, nth, body) => `{
+  const fs = require('node:fs');
+  const counter = ${JSON.stringify(path.join(s.base, 'symref.count'))};
+  if (fs.existsSync(${JSON.stringify(path.join(s.state, 'codex.count'))}) && process.argv.includes('symbolic-ref')) {
+    fs.appendFileSync(counter, 'x');
+    if (fs.statSync(counter).size === ${nth}) { ${body} }
+  }
+}`;
+
+test('A2 maskAttemptText / maskAttemptDiagnostics: every line masked, newlines kept, masking always precedes the clip', () => {
+  assert.equal(maskAttemptText('  ok\n\x1b[31mGH_TOKEN=ghp_abc123\x1b[0m\r\nuse Bearer secretval now\nkey sk-abc123 end'),
+    '  ok\nGH_TOKEN=***\nuse Bearer *** now\nkey sk-*** end');
+  assert.equal(maskAttemptText(null), '');
+  const long = 'plain words '.repeat(400).trim();
+  assert.equal(maskAttemptText(long), long, 'never clipped');
+  // The naive tail clip keeps the value and drops the name that identifies it.
+  const raw = `GH_TOKEN=${'q7Zx'.repeat(100)}\n${'filler line\n'.repeat(25)}`.trim();
+  assert.match(raw.slice(-500), /^(?!.*GH_TOKEN)[\s\S]*q7Zx/);
+  const clipped = maskAttemptDiagnostics(`${'pad '.repeat(200)}\n${raw}`, 500);
+  assert.ok(clipped.length <= 500);
+  assert.doesNotMatch(clipped, /q7Zx/);
+  assert.match(clipped, /GH_TOKEN=\*\*\*/);
+  // A huge unbroken line (minified / base64 output) must stay linear.
+  assert.equal(maskAttemptText(`${'a'.repeat(200_000)}_KEY=v`), `${'a'.repeat(200_000)}_KEY=***`);
+});
+
+test('A2 e2e: Round-1 Reviewer FAIL then Round-2 PASS keeps the blocker in attempts.jsonl while runs.jsonl stays a clean PASS (local, --pr, commit-only, empty change set)', () => {
+  const cases = [['local', true], ['pr', true], ['commitOnly', true], ['pr', false], ['commitOnly', false]];
+  for (const [mode, edits] of cases) {
+    const label = `${mode}${edits ? '' : ' (empty change set)'}`;
+    const s = setup({
+      claude: edits ? BODIES.claudeEdit : '',
+      codex: BODIES.codex(['VERDICT: FAIL\n1. [S1] README leaks sk-testsecret123 to readers', 'VERDICT: PASS']),
+    });
+    const remote = s.addRemote();
+    const branch = 'feat/journal';
+    const res = RUN_MODES[mode](s, branch);
+    assert.equal(res.status, 0, `${label}: ${res.stdout}${res.stderr}`);
+
+    const [entry, ...others] = s.runs();
+    assert.equal(others.length, 0, label);
+    assert.deepEqual([entry.verdict, entry.issue, entry.last_blockers, entry.rounds], ['PASS', null, null, 2], label);
+
+    const text = fs.readFileSync(journalOf(s), 'utf8');
+    assert.doesNotMatch(text, /testsecret123/, label);
+    if (POSIX) assert.equal(modeOf(journalOf(s)), 0o600, label);
+    const [one, two, ...rest] = attemptsOf(s);
+    assert.equal(rest.length, 0, `${label}: one line per round`);
+    assert.deepEqual(Object.keys(one), ['schema_version', 'attempt_run_id', 'attempt', 'max_rounds', 'timestamp', 'repo', 'branch', 'queue_id',
+      'brief', 'brief_sha256', 'head_sha', 'reviewed_hash', 'model_build', 'model_review', 'sandbox', 'stage', 'outcome', 'reason_code',
+      'check_passed', 'tests_passed', 'issue', 'blockers', 'security_alerts', 'radar_blocked', 'duration_ms'], label);
+    assert.equal(one.attempt_run_id, two.attempt_run_id, label);
+    assert.match(one.attempt_run_id, /-feat-journal-[0-9a-f]{8}$/, label);
+    for (const [i, a] of [one, two].entries()) {
+      assert.deepEqual([a.schema_version, a.attempt, a.max_rounds, a.branch, a.brief_sha256, a.head_sha, a.stage, a.check_passed, a.tests_passed],
+        [1, i + 1, 2, branch, sha256File(s.brief), s.g(['rev-parse', 'main']), 'reviewer', true, null], label);
+      assert.match(a.reviewed_hash, HEX64, label);
+    }
+    assert.deepEqual([one.outcome, one.reason_code], ['FAIL', 'REVIEWER_FAIL'], label);
+    assert.match(one.blockers, /^VERDICT: FAIL\n1\. \[S1\] README leaks sk-\*\*\* to readers$/, label);
+    assert.equal(one.issue, 'reviewer FAIL: 1. [S1] README leaks sk-*** to readers', label);
+    assert.deepEqual([two.outcome, two.reason_code, two.issue, two.blockers], ['PASS', 'REVIEWER_PASS', null, null], label);
+    assert.equal(two.reviewed_hash, entry.reviewed_hash, `${label}: the PASS line names the approved snapshot`);
+
+    assert.equal(s.g(['rev-list', '--count', `main..${branch}`]), mode !== 'local' && edits ? '1' : '0', label);
+    assert.equal(remoteHas(s, remote, branch), mode === 'pr', label);
+    assert.equal(s.count('gh'), mode === 'pr' ? 1 : 0, label);
+  }
+});
+
+test('A2 e2e: a failing test command is journaled with every credential masked, even one whose name falls outside the clip window', () => {
+  const s = setup();
+  const value = 'q7Zx'.repeat(100);
+  const raw = [
+    'padding before the credential\n'.repeat(100).trim(), `GH_TOKEN=${value}`,
+    'using sk-testsecret123', 'GH_TOKEN=ghp_abc123', 'header Bearer secretval', 'harmless trailing output\n'.repeat(70).trim(),
+  ].join('\n');
+  assert.match(raw.slice(-2000), /^[q7Zx]{20,}\n/, 'control: the plain 2000-char tail starts inside the value, without its name');
+  const verify = path.join(s.base, 'verify.cjs');
+  const once = path.join(s.base, 'failed-once');
+  fs.writeFileSync(verify, `const fs = require('fs');
+if (fs.existsSync(${JSON.stringify(once)})) process.exit(0);
+fs.writeFileSync(${JSON.stringify(once)}, '');
+process.stdout.write(${JSON.stringify(raw)});
+process.exitCode = 1;`);
+  const res = RUN_MODES.local(s, 'feat/journal-tests', '--test-cmd', `'${NODE}' '${verify}'`);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.deepEqual([s.runs()[0].verdict, s.runs()[0].last_blockers], ['PASS', null]);
+  const [one, two] = attemptsOf(s);
+  assert.deepEqual([one.stage, one.outcome, one.reason_code, one.reviewed_hash, one.check_passed, one.tests_passed],
+    ['local_verification', 'FAIL', 'LOCAL_TESTS_FAILED', null, true, false]);
+  assert.deepEqual([two.reason_code, two.tests_passed], ['REVIEWER_PASS', true]);
+  assert.ok(one.blockers.length <= 2000);
+  assert.match(one.blockers, /^### Test command FAILED/);
+  assert.match(one.blockers, /GH_TOKEN=\*\*\*\nusing sk-\*\*\*\nGH_TOKEN=\*\*\*\nheader Bearer \*\*\*\n/);
+  assert.doesNotMatch(fs.readFileSync(journalOf(s), 'utf8'), /q7Zx|testsecret123|ghp_abc123|secretval/);
+});
+
+test('A2 e2e: Builder stderr, skip-radar alerts, and Reviewer text are masked in issue, blockers, security_alerts, and radar_blocked', () => {
+  const s = setup({
+    claude: `const leak = 'sk-radarleak42';
+if (n === 1) { console.error('denied: Bearer topsecret999 for sk-issueleak42'); process.exit(3); }
+if (n === 2) { fs.mkdirSync(leak); fs.writeFileSync(leak + '/pytest.ini', '[pytest]\\naddopts = --deselect tests/test_a.py\\n'); }
+if (n === 3) { fs.rmSync(leak, { recursive: true }); ${BODIES.claudeEdit} }`,
+    codex: BODIES.codex(['VERDICT: FAIL\n1. [S0] prints Bearer topsecret999 and sk-issueleak42']),
+  });
+  const res = RUN_MODES.local(s, 'feat/journal-mask', '--max-rounds', '3');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.runs()[0].verdict, 'NEEDS_HUMAN');
+  assert.deepEqual(reasons(s), ['BUILDER_ERROR', 'TEST_SKIP_RADAR', 'REVIEWER_FAIL']);
+  const [build, radar, review] = attemptsOf(s);
+  assert.equal(build.issue, 'builder failed (exit 3): denied: Bearer *** for sk-***');
+  assert.equal(build.blockers, 'denied: Bearer *** for sk-***');
+  assert.deepEqual([build.check_passed, build.reviewed_hash], [null, null]);
+  for (const field of ['security_alerts', 'radar_blocked']) {
+    assert.ok(radar[field].some((a) => a.includes('sk-***')), `${field}: ${JSON.stringify(radar[field])}`);
+  }
+  assert.match(radar.issue, /^test-skip radar blocked .*sk-\*\*\*/);
+  assert.equal(review.issue, 'reviewer FAIL: 1. [S0] prints Bearer *** and sk-***');
+  assert.doesNotMatch(fs.readFileSync(journalOf(s), 'utf8'), /topsecret999|issueleak42|radarleak42/);
+});
+
+test('A2 e2e: Reviewer error summaries mask credentials crossing the 200-char boundary before slicing (CLI error + unparseable verdict)', () => {
+  // Place AKIAXYZ1234567890 at index 192 so slice(0, 199) cuts right after AKIAXYZ (3 chars after AKIA) if unmasked first,
+  // while masking first yields AKIA*** at 192..199 before slicing.
+  const line = `ERROR: ${'x'.repeat(184)} AKIAXYZ1234567890 tail`;
+  const cliErr = setup({
+    codex: `console.error(${JSON.stringify(line)}); process.exit(2);`,
+  });
+  const cliRes = RUN_MODES.local(cliErr, 'feat/journal-rev-err', '--max-rounds', '1');
+  assert.equal(cliRes.status, 1, cliRes.stdout + cliRes.stderr);
+  assert.equal(cliErr.runs()[0].verdict, 'REVIEWER_ERROR');
+  const [a1] = attemptsOf(cliErr);
+  assert.equal(a1.reason_code, 'REVIEWER_ERROR');
+  assert.match(a1.issue, /AKIA\*\*\*/);
+  assert.doesNotMatch(fs.readFileSync(journalOf(cliErr), 'utf8'), /AKIAXYZ|1234567890/);
+
+  const unparse = setup({
+    codex: `fs.writeFileSync(args[args.indexOf('-o') + 1], ${JSON.stringify(line)});`,
+  });
+  const unpRes = RUN_MODES.local(unparse, 'feat/journal-rev-unp', '--max-rounds', '1');
+  assert.equal(unpRes.status, 1, unpRes.stdout + unpRes.stderr);
+  assert.equal(unparse.runs()[0].verdict, 'NEEDS_HUMAN');
+  const [a2] = attemptsOf(unparse);
+  assert.equal(a2.reason_code, 'REVIEWER_UNPARSEABLE');
+  assert.match(a2.issue, /AKIA\*\*\*/);
+  assert.doesNotMatch(fs.readFileSync(journalOf(unparse), 'utf8'), /AKIAXYZ|1234567890/);
+
+  // Credential-shaped model banners from Builder / Reviewer stderr are masked in model_build & model_review too.
+  const bannerRun = setup({
+    claude: `console.error('model: sk-buildbanner42'); ${BODIES.claudeEdit}`,
+    codex: `console.error('model: sk-reviewbanner99'); process.exit(2);`,
+  });
+  const banRes = RUN_MODES.local(bannerRun, 'feat/journal-model-mask', '--max-rounds', '1');
+  assert.equal(banRes.status, 1, banRes.stdout + banRes.stderr);
+  const [a3] = attemptsOf(bannerRun);
+  assert.equal(a3.model_build, 'sk-***');
+  assert.equal(a3.model_review, 'sk-***');
+  assert.doesNotMatch(fs.readFileSync(journalOf(bannerRun), 'utf8'), /buildbanner42|reviewbanner99/);
+});
+
+test('A2 e2e: a Reviewer edit to attempts.jsonl is REVIEWER_TAMPER, and the tampered round is itself journaled', () => {
+  const s = setup({
+    codex: `${BODIES.codex(['VERDICT: FAIL\n1. [S1] fix it', 'VERDICT: PASS'])}
+if (n === 2) fs.appendFileSync('.handoff/attempts.jsonl', '{"reason_code":"FORGED"}\\n');`,
+  });
+  const res = RUN_MODES.local(s, 'feat/journal-forged');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const [entry] = s.runs();
+  assert.equal(entry.verdict, 'REVIEWER_TAMPER');
+  assert.notEqual(entry.tamper_before_hash, entry.tamper_after_hash);
+  assert.deepEqual(reasons(s), ['REVIEWER_FAIL', 'FORGED', 'REVIEWER_TAMPER']);
+  assert.equal(attemptsOf(s)[2].reviewed_hash, entry.tamper_after_hash);
+});
+
+test('A2 e2e: a journal write failure is appended to REVIEWER_TAMPER / WATCHDOG_CLEANUP_FAILED / full-length blockers, never replacing them', () => {
+  // Tamper + unconfirmed reviewer cleanup + a journal swapped for a symlink, all in one round.
+  const outside = path.join(tmp(), 'outside.jsonl');
+  fs.writeFileSync(outside, 'SENTINEL\n');
+  const tamper = setup({
+    codex: `fs.symlinkSync(${JSON.stringify(outside)}, '.handoff/attempts.jsonl');
+${BODIES.codex(['VERDICT: PASS'])}
+process.kill(process.ppid, 'SIGKILL');`,
+  });
+  const tamperRes = RUN_MODES.local(tamper, 'feat/journal-tamper');
+  assert.equal(tamperRes.status, 1, tamperRes.stdout + tamperRes.stderr);
+  const [t] = tamper.runs();
+  assert.equal(t.verdict, 'REVIEWER_TAMPER');
+  assert.match(t.tamper_before_hash, HEX64);
+  assert.match(t.tamper_after_hash, HEX64);
+  assert.match(t.issue, /^working tree changed .*stray process may still be active.* · attempt journal write failed: refusing to use symlinked attempts\.jsonl/);
+  assert.match(t.last_blockers, /stray process may still be active[^\n]*\nattempt journal write failed: /);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'SENTINEL\n');
+  assert.match(tamperRes.stderr, /^ERROR {2}attempt journal write failed: /m);
+
+  const cleanup = setup({ claude: `${BODIES.claudeEdit}\n${BREAK_JOURNAL}`, srt: `process.kill(process.ppid, 'SIGKILL');` });
+  const cleanupRes = cleanup.cli('run', cleanup.repo, '--brief', cleanup.brief, '--branch', 'feat/journal-cleanup', '--sandbox', 'srt', '--step-timeout', '10');
+  assert.equal(cleanupRes.status, 1, cleanupRes.stdout + cleanupRes.stderr);
+  const [c] = cleanup.runs();
+  assert.equal(c.verdict, 'WATCHDOG_CLEANUP_FAILED');
+  assert.match(c.issue, /process group still alive.* · attempt journal write failed: attempts\.jsonl is not a regular file/);
+  assert.match(c.last_blockers, /process group still alive[^\n]*\nattempt journal write failed: /);
+  assert.equal(cleanup.count('claude'), 1, 'no retry');
+
+  const full = setup({ claude: `${BODIES.claudeEdit}\n${BREAK_JOURNAL}` });
+  const verify = path.join(full.base, 'verify.cjs');
+  const failures = Array.from({ length: 80 }, (_, i) => `not ok ${i + 5} - ${i ? 'later' : 'early'} failure with plenty of padding text`).join('\n');
+  fs.writeFileSync(verify, `process.stdout.write(${JSON.stringify(failures)}); process.exitCode = 1;`);
+  const fullRes = RUN_MODES.local(full, 'feat/journal-full', '--max-rounds', '1', '--test-cmd', `'${NODE}' '${verify}'`);
+  assert.equal(fullRes.status, 1, fullRes.stdout + fullRes.stderr);
+  const [f] = full.runs();
+  assert.equal(f.verdict, 'NEEDS_HUMAN');
+  assert.ok(f.last_blockers.length > 1500 && f.last_blockers.length <= 2000, `length ${f.last_blockers.length}`);
+  assert.match(f.last_blockers, /^### Test command FAILED[\s\S]*not ok 5 - early failure[\s\S]*\nattempt journal write failed: attempts\.jsonl is not a regular file[^\n]*$/);
+});
+
+test('A2 e2e: --dry-run and a preflight abort on an unsafe attempts.jsonl write nothing and never start the Builder', () => {
+  const s = setup();
+  const dry = RUN_MODES.local(s, 'feat/journal-dry', '--dry-run');
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  assert.equal(fs.existsSync(journalOf(s)), false);
+
+  const outside = path.join(s.base, 'outside.jsonl');
+  fs.writeFileSync(outside, 'SENTINEL\n');
+  fs.mkdirSync(path.dirname(journalOf(s)), { recursive: true });
+  fs.symlinkSync(outside, journalOf(s));
+  for (const extra of [[], ['--dry-run']]) {
+    const res = RUN_MODES.local(s, 'feat/journal-dry', ...extra);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, /refusing to use symlinked attempts\.jsonl/);
+  }
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'SENTINEL\n');
+  assert.equal(s.count('claude'), 0);
+  assert.equal(fs.existsSync(s.logFile), false);
+  assert.equal(s.g(['branch', '--list', 'feat/journal-dry']), '');
+});
+
+test('A2 e2e: BUILDER_GIT_TAMPER journals nothing for its round, keeps earlier rounds, and makes zero further git calls (finish() fallback included)', () => {
+  const TAMPER = `require('node:fs').appendFileSync('.git/config', '\\n[alias]\\n\\tinjected = status\\n');`;
+  for (const round of [1, 2]) {
+    const s = setup({ codex: BODIES.codex(['VERDICT: FAIL\n1. [S1] fix it']) });
+    const gl = gitCallLog(s);
+    writeMock(s.binDir, 'claude', `${BODIES.claudeEdit}\nif (n === ${round}) { ${TAMPER} }\n${gl.mark('BUILDER_DONE')}`);
+    const res = RUN_MODES.local(s, 'feat/journal-git-tamper');
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stdout, /^FAIL {4}BUILDER_GIT_TAMPER: /m);
+    assert.equal(s.count('claude'), round);
+    assert.deepEqual(reasons(s), round === 1 ? [] : ['REVIEWER_FAIL'], `tamper in round ${round}`);
+    assert.equal(fs.existsSync(s.logFile), false);
+    assert.deepEqual(gl.callsAfter('BUILDER_DONE'), GIT_TAMPER_DETECTION_CALLS);
+  }
+
+  // Tampered in Step 4, after the final gate: the run bails out through finish(), whose fallback flush must notice first.
+  const s = setup();
+  const remote = s.addRemote();
+  const log = path.join(s.base, 'git-calls.log');
+  const gl = gitCallLog(s, afterReview(s, 2, `${TAMPER} fs.appendFileSync(${JSON.stringify(log)}, '"TAMPERED"\\n'); console.log('elsewhere'); process.exit(0);`));
+  assert.equal(gl.log, log);
+  const res = RUN_MODES.pr(s, 'feat/journal-late-tamper');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /^FAIL {4}BUILDER_GIT_TAMPER: \.git config\/hooks changed before writing attempt journal$/m);
+  assert.deepEqual(gl.callsAfter('TAMPERED'), GIT_TAMPER_DETECTION_CALLS);
+  assert.deepEqual(attemptsOf(s), []);
+  assert.equal(fs.existsSync(s.logFile), false);
+  assertNothingCommitted(s, remote, 'feat/journal-late-tamper', 'late tamper');
+});
+
+test('A2 e2e: a PASS rejected after review still journals its REVIEWER_PASS, and nothing is committed', () => {
+  // After the final Git-metadata gate, the next `git status` lists a name too long for any lstat (fails even as root).
+  const unscannable = (s) => `${afterReview(s, 1, `fs.writeFileSync(counter + '.reviewed', '');`)}
+{
+  const fs = require('node:fs');
+  const reviewed = ${JSON.stringify(path.join(s.base, 'symref.count.reviewed'))};
+  const gated = reviewed + '.gated';
+  if (fs.existsSync(reviewed) && process.argv.includes('core.hooksPath')) fs.writeFileSync(gated, '');
+  if (fs.existsSync(gated) && process.argv.includes('status')) { fs.rmSync(gated); fs.writeSync(1, '?? ' + 'x'.repeat(300) + '\\0'); }
+}`;
+  const cases = {
+    'tree changed': { hook: (s) => afterReview(s, 2, `fs.appendFileSync('README.md', 'late edit\\n');`), verdict: 'APPROVED_STATE_CHANGED', issue: /^working tree differs/ },
+    'no bound tree': {
+      hook: () => `if (process.env.GIT_INDEX_FILE && process.argv.includes('write-tree')) process.exit(1);`,
+      verdict: 'APPROVED_STATE_CHANGED', issue: /^could not bind the reviewed snapshot to a Git tree — nothing committed/,
+    },
+    'hard link': {
+      claude: `fs.writeFileSync('one.txt', 'x\\n'); fs.linkSync('one.txt', 'two.txt');`, hook: () => '', verdict: 'SECRET_GUARD_BLOCKED', issue: /hard-linked or symlink-ancestor/,
+    },
+    'alias scan error': { hook: unscannable, verdict: 'SNAPSHOT_ERROR', issue: /^hard-link \/ symlink scan incomplete — ENAMETOOLONG/ },
+    'binding error': {
+      hook: (s) => `${afterReview(s, 1, `fs.writeFileSync(counter + '.fail', '');`)}
+const failOnce = ${JSON.stringify(path.join(s.base, 'symref.count.fail'))};
+if (process.argv.includes('status') && require('node:fs').existsSync(failOnce)) { require('node:fs').rmSync(failOnce); process.exit(1); }`,
+      verdict: 'SNAPSHOT_ERROR', issue: /^could not bind the reviewed snapshot — git status failed/,
+    },
+  };
+  for (const [label, c] of Object.entries(cases)) {
+    const s = setup({ claude: c.claude ?? BODIES.claudeEdit });
+    const remote = s.addRemote();
+    gitCallLog(s, c.hook(s));
+    const res = RUN_MODES.pr(s, 'feat/journal-rejected');
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    const [entry] = s.runs();
+    assert.equal(entry.verdict, c.verdict, `${label}: ${entry.issue}`);
+    assert.match(entry.issue, c.issue, label);
+    const [pass, ...rest] = attemptsOf(s);
+    assert.equal(rest.length, 0, label);
+    assert.deepEqual([pass.reason_code, pass.outcome, pass.issue, pass.blockers], ['REVIEWER_PASS', 'PASS', null, null], label);
+    assert.match(pass.reviewed_hash, HEX64, label);
+    assertNothingCommitted(s, remote, 'feat/journal-rejected', label);
+  }
+});
+
+test('A2 e2e: a journal write failure on PASS stops the run before staging, commit, push, or PR', () => {
+  for (const [mode, run] of Object.entries(RUN_MODES)) {
+    const s = setup({ claude: `${BODIES.claudeEdit}\n${BREAK_JOURNAL}` });
+    const remote = s.addRemote();
+    const res = run(s, 'feat/journal-broken');
+    assert.equal(res.status, 1, `${mode}: ${res.stdout}${res.stderr}`);
+    assert.equal(s.count('codex'), 1, mode);
+    const [entry] = s.runs();
+    assert.deepEqual([entry.verdict, entry.reviewed_hash, entry.commit_sha], ['ERROR', null, null], mode);
+    assert.match(entry.issue, /^attempt journal write failed: attempts\.jsonl is not a regular file/, mode);
+    assert.equal(entry.last_blockers, entry.issue, mode);
+    assert.match(res.stdout, /^NEXT {3}The attempt journal could not be written/m, mode);
+    assertNothingCommitted(s, remote, 'feat/journal-broken', mode);
   }
 });
 
