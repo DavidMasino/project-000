@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/STUDIO-v2.7-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v2.7" />
   <img src="https://img.shields.io/badge/NODE-%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/LICENSE-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License" />
+  <img src="https://img.shields.io/badge/LICENSE-Apache_2.0-64748B?style=flat-square&labelColor=0F172A" alt="Apache 2.0 License" />
 </p>
 
 <p align="center">
@@ -186,4 +186,4 @@ Project 000 splits repo memory into **Layer 1 Always-On (`<= 200` lines total)**
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

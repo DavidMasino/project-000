@@ -12,7 +12,7 @@ Master-Teacher Whitepaper · One human in command of AI crews.
 
 > **In short.** Project 000 puts crew rules, round limits, OS sandboxes, and teaching summaries into tested code rather than polite prompt prose. One founder can direct multiple AI models across multiple repositories without becoming a full-time copy-paste postman or merging code blind.
 
-Project 000 is an open-source, MIT-licensed operating layer ([GitHub Repository](https://github.com/DavidMasino/project-000)) built for founders, solo builders, and lean teams shipping real software with AI coding tools. Every repository shares the same four seats, the same lightweight Markdown brain, and the same code-enforced safety gates.
+Project 000 is an open-source, Apache-2.0-licensed operating layer ([GitHub Repository](https://github.com/DavidMasino/project-000)) built for founders, solo builders, and lean teams shipping real software with AI coding tools. Every repository shares the same four seats, the same lightweight Markdown brain, and the same code-enforced safety gates.
 
 - **Core idea:** Replace fragile prose instructions ("please stay small and don't skip tests") with executable Steel Doors written in zero-dependency code.
 - **Main user:** Founders, operators, and technical leads running multiple AI models across real repositories who want high speed without surrendering command.
@@ -285,7 +285,7 @@ project000 workbook . --both
 > **In short.** A new wave of founders and domain experts is building real software with multi-AI crews, yet almost every developer tool still assumes a full-time staff engineer babysitting raw diffs. Project 000 compounds across four clear pillars.
 
 **Four compounding pillars:**
-1. **Open-Core Zero Layer CLI (`project-000`):** MIT-licensed, zero-dependency 17-command OS that installs in 60 seconds and governs repos in any programming language.
+1. **Open-Core Zero Layer CLI (`project-000`):** Apache-2.0-licensed, zero-dependency 18-command OS that installs in 60 seconds and governs repos in any programming language.
 2. **Master-Teacher Living Whitepapers:** Any `WORKBOOK.md` in Git compiles natively into clickable Light & Dark Word whitepapers — bridging technical codebases and non-technical stakeholders.
 3. **Mission Studio (`project000 studio`):** A calm visual founder cockpit layered directly on top of the CLI and `.handoff/runs.jsonl` logbook.
 4. **Build-in-Public Proof:** Real shipping receipts, honest 3-LLM Model Audits, and plain-English engineering literacy shared openly.
