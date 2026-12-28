@@ -459,11 +459,15 @@ test('loader: symlinked or non-directory .handoff and .handoff/ghosts fail close
 });
 
 // ---- 4. CLI --------------------------------------------------------------------------------------------------------
-test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () => {
+const CAPTURE_VALUE_FLAGS = ['--id', '--title', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern'];
+
+test('CLI: help, unknown subcommands, and bad arguments', () => {
   const s = makeRepo();
   const help = spawnSync(NODE, [CLI, '--help'], { encoding: 'utf8', env: s.env });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /project000 ghost <list\|capture\|haunt> \[target-dir\] \[options\]/);
+  assert.match(help.stdout, /^ +capture \[target-dir\] /m);
+  for (const flag of [...CAPTURE_VALUE_FLAGS, '--force', '--json']) assert.match(help.stdout, new RegExp(`^ +${flag} .*capture: `, 'm'));
   const sub = s.cli('--help');
   assert.equal(sub.status, 0);
   assert.match(sub.stdout, /Usage:/);
@@ -473,11 +477,10 @@ test('CLI: help, unimplemented and unknown subcommands, and bad arguments', () =
     assert.equal(r.stdout, '');
     assert.match(r.stderr, re);
   };
-  expectFail(s.cli('capture'), /not yet implemented/);
+  expectFail(s.cli('capture'), /^ERROR {2}invalid ghost spec: id/);
+  // A flag's value is never a global help request; strict parsing then refuses the ambiguous value.
   for (const flag of ['--changed', '--sandbox', '--timeout']) expectFail(s.cli('haunt', flag, '--help'), new RegExp(flag));
-  for (const flag of ['--id', '--file', '--symbol', '--fixed', '--bug', '--test-file', '--test-pattern', '--changed']) {
-    expectFail(s.cli('capture', flag, '--help'), /not yet implemented/); // a flag's value is never a help request
-  }
+  for (const flag of CAPTURE_VALUE_FLAGS) expectFail(s.cli('capture', flag, '--help'), new RegExp(flag));
   expectFail(s.cli(), /missing ghost subcommand.*usage: project000 ghost/);
   expectFail(s.cli('boo'), /unknown ghost subcommand: boo.*usage: project000 ghost/);
   expectFail(s.cli('list', '--nope'), /--nope/);
@@ -1057,4 +1060,96 @@ test('store: every generated path must be ignored and untracked before anything 
     for (const force of [false, true]) assert.throws(() => s.capture({ force }), expected, rel);
     assert.equal(fs.existsSync(s.abs('.handoff')), false, rel);
   }
+});
+
+// ---- 7. `ghost capture` CLI ----------------------------------------------------------------------------------------
+const CAPTURE_FLAGS = {
+  '--id': 'my-bug', '--title': spec().title, '--file': TARGET, '--symbol': spec().symbol,
+  '--fixed': spec().fixed_snippet, '--bug': spec().bug_snippet, '--test-file': TEST_FILE, '--test-pattern': spec().test_pattern,
+};
+
+// Every required flag with its value; `over` replaces a value, or drops the flag when the value is undefined.
+const captureArgs = (over = {}) => Object.entries({ ...CAPTURE_FLAGS, ...over }).flatMap(([flag, v]) => (v === undefined ? [] : [flag, v]));
+
+function makeCliRepo() {
+  const s = makeStoreRepo();
+  const cli = (...args) => spawnSync(NODE, [CLI, 'ghost', ...args], { cwd: s.repo, encoding: 'utf8', env: s.env });
+  const ok = (...args) => {
+    const r = cli(...args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    return r.stdout;
+  };
+  const refused = (args, re) => {
+    const r = cli('capture', ...args);
+    assert.equal(r.status, 1, r.stdout);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, re);
+  };
+  const listed = () => JSON.parse(ok('list', '--json')).ghosts;
+  return { ...s, cli, ok, refused, listed };
+}
+
+test('CLI capture: saves the spec, reports its exact size, and list returns it unchanged', () => {
+  const s = makeCliRepo();
+  const sha = s.commit();
+  const out = s.ok('capture', ...captureArgs());
+  const text = s.read(DEST);
+  assert.equal(out, `CAPTURED  my-bug → ${DEST} (${Buffer.byteLength(text)} bytes)\n`);
+  const saved = JSON.parse(text);
+  assert.deepEqual(saved, spec({ id: 'my-bug', captured_at: saved.captured_at, captured_commit: sha }));
+  assert.deepEqual(s.listed(), [saved]);
+  assert.deepEqual(s.leftovers(), []);
+  assert.match(s.ok('capture', s.repo, ...captureArgs(), '--force'), /^CAPTURED {2}my-bug → .* bytes\) \[overwritten\]\n$/);
+});
+
+test('CLI capture: --title=--help is a literal title, not a help request', () => {
+  const s = makeCliRepo();
+  assert.match(s.ok('capture', ...captureArgs({ '--title': undefined }), '--title=--help'), /^CAPTURED {2}my-bug /);
+  assert.equal(JSON.parse(s.read(DEST)).title, '--help');
+});
+
+test('CLI capture: --json reports the result, and overwriting needs --force', () => {
+  const s = makeCliRepo();
+  const first = JSON.parse(s.ok('capture', ...captureArgs(), '--json'));
+  const text = s.read(DEST);
+  assert.deepEqual(first, { target: s.repo, path: DEST, spec: JSON.parse(text), bytes: Buffer.byteLength(text), overwritten: false });
+
+  s.refused([...captureArgs({ '--title': 'New' }), '--json'], /already exists .*--force/);
+  assert.equal(s.read(DEST), text);
+
+  const second = JSON.parse(s.ok('capture', ...captureArgs({ '--title': 'New' }), '--force', '--json'));
+  assert.equal(second.overwritten, true);
+  assert.equal(second.spec.title, 'New');
+  assert.deepEqual(JSON.parse(s.read(DEST)), second.spec);
+});
+
+test('CLI capture: unknown flags, extra targets, and missing flags are refused with zero writes', () => {
+  const s = makeCliRepo();
+  s.refused([...captureArgs(), '--nope'], /--nope/);
+  s.refused(['.', 'extra', ...captureArgs()], /ghost capture takes at most one \[target-dir\]/);
+  const fields = { '--fixed': 'fixed_snippet', '--bug': 'bug_snippet', '--test-file': 'test_file', '--test-pattern': 'test_pattern' };
+  for (const flag of CAPTURE_VALUE_FLAGS) {
+    s.refused(captureArgs({ [flag]: undefined }), new RegExp(`invalid ghost spec: ${fields[flag] ?? flag.slice(2)} `));
+  }
+  assert.equal(fs.existsSync(s.abs('.handoff')), false);
+});
+
+test('CLI capture → list → haunt: a captured bug is replayed and reported PROTECTED', () => {
+  const s = makeCliRepo();
+  s.put(TEST_FILE, `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { nextPage } from '../lib/pager.mjs';
+test('pager: next', () => assert.equal(nextPage(1), 2));
+`);
+  s.commit();
+  const captured = JSON.parse(s.ok('capture', ...captureArgs(), '--json')).spec;
+  assert.deepEqual(s.listed(), [captured]);
+
+  const { summary, results } = JSON.parse(s.ok('haunt', '--all', '--sandbox', 'none', '--json'));
+  assert.deepEqual(results.map((r) => [r.id, r.status]), [['my-bug', 'PROTECTED']]);
+  assert.equal(summary.protected, 1);
+  assert.deepEqual(s.listed(), [captured]);
+  assert.equal(s.read(TARGET), SOURCE);
+  assert.equal(s.git('status', '--porcelain'), '');
 });
