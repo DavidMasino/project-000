@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeKaizen, analyzeKaizenAsync, canonicalModelId, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence, wilsonInterval, detectCusumDrift, WILSON_Z_95, CUSUM_MIN_RUNS, CUSUM_MIN_BASELINE, CUSUM_DEFAULT_K, CUSUM_DEFAULT_H } from '../lib/kaizen.mjs';
+import { analyzeKaizen, analyzeKaizenAsync, canonicalModelId, classifyRun, formatKaizenReport, isReviewSkipped, hasRenewalEvidence, wilsonInterval, sampleConfidence, rankByWilsonLowerBound, CONFIDENCE_MIN_RUNS, detectCusumDrift, WILSON_Z_95, CUSUM_MIN_RUNS, CUSUM_MIN_BASELINE, CUSUM_DEFAULT_K, CUSUM_DEFAULT_H } from '../lib/kaizen.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -353,7 +353,7 @@ test('kaizen: Planner summary (plan-reviews.jsonl), Gear/Reviewer counts, 4-colu
   assert.match(text, /2 passed local tests → sent to Reviewer/);
   assert.match(text, /PAIRING\s+REVIEWED\s+APPROVED\s+1ST TRY\s+CAUGHT\s+TYPICAL TIME/);
   assert.match(text, /\(not recorded\) → gpt-6\.2-astra/);
-  assert.match(text, /opus-5\.5 → gpt-6\.2-astra/);
+  assert.match(text, /claude-opus-5-5 → gpt-6\.2-astra/);
   assert.match(text, /Quick Guide/);
   assert.match(text, /lock ONE strict Reviewer/);
   assert.match(text, /Buffered gardening: park non-urgent friction notes in \.handoff\/garden\.md .*Weekly Kaizen/);
@@ -763,4 +763,148 @@ test('[Brick C1] kaizen: "opus" and "claude-opus-5-5" builder logs merge into on
   assert.deepEqual(report.cusum_alerts.map((c) => [c.seat, c.model, c.runs]), [['builder', 'claude-opus-5-5', 8], ['reviewer', 'r', 8]]);
   assert.ok(report.drift_alerts.every((a) => !/\(opus\)/.test(a)), 'no drift alert names the bare alias');
   assert.deepEqual(report.planner.by_model.map((r) => [r.model, r.reviews]), [['(not recorded)', 2], ['r', 2]]);
+});
+
+// The Kelvin sign looks like "K" and lowercases to an ASCII "k", but an ID containing it is a custom ID, not a GPT one.
+const KELVIN = String.fromCodePoint(0x212a);
+
+test('[Brick S1a] canonicalModelId: versioned shorthands (builder only), dated snapshots (both seats), legacy meanings frozen', () => {
+  const aliases = {
+    opus: 'claude-opus-5-5', fable: 'claude-fable-5-2',
+    'opus-5-6': 'claude-opus-5-6', 'opus-5.6': 'claude-opus-5-6', 'sonnet-5-6': 'claude-sonnet-5-6', 'sonnet-5.6': 'claude-sonnet-5-6',
+    'opus-5-5': 'claude-opus-5-5', 'opus-5.5': 'claude-opus-5-5', 'sonnet-5-5': 'claude-sonnet-5-5', 'sonnet-5.5': 'claude-sonnet-5-5',
+    'fable-5-2': 'claude-fable-5-2', 'fable-5.2': 'claude-fable-5-2',
+  };
+  for (const [slug, id] of Object.entries(aliases)) {
+    assert.equal(canonicalModelId(slug, 'builder'), id, slug);
+    assert.equal(canonicalModelId(` ${slug.toUpperCase()} `, 'builder'), id, `${slug}: trimmed, case-insensitive`);
+    assert.equal(canonicalModelId(slug, 'reviewer'), slug, `${slug}: aliases never apply to the reviewer seat`);
+  }
+  const ids = {
+    'claude-opus-5-6': 'claude-opus-5-6',
+    'claude-opus-5-6-20261224': 'claude-opus-5-6',
+    'CLAUDE-OPUS-5.6-20261224': 'claude-opus-5-6',
+    'CLAUDE-SONNET-5-6-2026-12-24': 'claude-sonnet-5-6',
+    ' claude-haiku-5.5 ': 'claude-haiku-5-5',
+    // Major-only IDs: the date must not be misread as a minor version.
+    'claude-opus-5': 'claude-opus-5',
+    'claude-opus-5-20261224': 'claude-opus-5',
+    'claude-opus-5-2026-12-24': 'claude-opus-5',
+    'gpt-6.3-astra': 'gpt-6.3-astra',
+    'GPT-6.3-ASTRA-20261215': 'gpt-6.3-astra',
+    'gpt-6.3-astra-2026-12-15': 'gpt-6.3-astra',
+    'gpt-6-astra-mini-20261215': 'gpt-6-astra-mini',
+    // Anything else is left exactly as logged.
+    sonnet: 'sonnet', Sonnet: 'Sonnet', b: 'b', r: 'r', 'My-Custom-Model-20261224': 'My-Custom-Model-20261224',
+    'claude-opus-5-6-preview': 'claude-opus-5-6-preview', 'GPT-6.3': 'GPT-6.3',
+    [`gpt-6.3-32${KELVIN}-20261215`]: `gpt-6.3-32${KELVIN}-20261215`, 'GPT-6.3-32K-20261215': 'gpt-6.3-32k',
+  };
+  for (const seat of ['builder', 'reviewer']) {
+    for (const [raw, id] of Object.entries(ids)) assert.equal(canonicalModelId(raw, seat), id, `${seat}: ${raw}`);
+    for (const k of ['constructor', '__proto__', 'toString']) assert.equal(canonicalModelId(k, seat), k);
+  }
+});
+
+test('[Brick S1a] kaizen: dated + undated Opus 5.6 runs merge into one row while legacy "opus" stays Opus 5.5 (sync/async parity)', async () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-28T12:00:00Z');
+  const mk = (model_build, model_review, i) => ({ timestamp: iso(nowMs - i * 3600_000), model_build, model_review, verdict: 'PASS', rounds: 1, duration_ms: 1000 });
+  writeRuns(repo, [
+    mk('claude-opus-5-6', 'gpt-6.3-astra', 1),
+    mk('claude-opus-5-6-20261224', 'GPT-6.3-ASTRA-20261215', 2),
+    mk('opus-5.6', 'gpt-6.3-astra-2026-12-15', 3),
+    mk('opus', 'gpt-6.3-astra', 4),
+  ]);
+  const report = analyzeKaizen(repo, { nowMs });
+  assert.equal(JSON.stringify(await analyzeKaizenAsync(repo, { nowMs })), JSON.stringify(report));
+  const rows = (xs) => xs.map((r) => [r.model, r.runs]);
+  assert.deepEqual(rows(report.models.builder), [['claude-opus-5-6', 3], ['claude-opus-5-5', 1]]);
+  assert.deepEqual(rows(report.models.reviewer), [['gpt-6.3-astra', 4]]);
+  assert.deepEqual(rows(report.pairings), [['claude-opus-5-6 → gpt-6.3-astra', 3], ['claude-opus-5-5 → gpt-6.3-astra', 1]]);
+});
+
+test('[Brick S1a] kaizen: a look-alike custom reviewer ID never merges with the real GPT ID (sync/async parity)', async () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-28T12:00:00Z');
+  const lookAlike = `gpt-6.3-32${KELVIN}-20261215`;
+  const mk = (model_review, verdict, i) => ({
+    timestamp: iso(nowMs - i * 3600_000), model_build: 'b', model_review, verdict, rounds: 1, duration_ms: 1000,
+    issue: verdict === 'PASS' ? null : 'reviewer FAIL: x',
+  });
+  writeRuns(repo, [mk('gpt-6.3-32k', 'PASS', 1), mk(lookAlike, 'NEEDS_HUMAN', 2)]);
+  const report = analyzeKaizen(repo, { nowMs });
+  assert.equal(JSON.stringify(await analyzeKaizenAsync(repo, { nowMs })), JSON.stringify(report));
+  const rows = (xs) => xs.map((r) => [r.model, r.runs, r.pass_rate]);
+  assert.deepEqual(rows(report.models.reviewer), [['gpt-6.3-32k', 1, 100], [lookAlike, 1, 0]]);
+  assert.deepEqual(rows(report.pairings), [['b → gpt-6.3-32k', 1, 100], [`b → ${lookAlike}`, 1, 0]]);
+});
+
+test('[Brick S1a] sampleConfidence: null on invalid input, early below 10 runs, supported from 10', () => {
+  assert.equal(CONFIDENCE_MIN_RUNS, 10);
+  for (const bad of [-1, NaN, 1.5, '10', null, undefined, Infinity]) assert.equal(sampleConfidence(bad), null, String(bad));
+  for (const n of [0, 1, 9]) assert.deepEqual(sampleConfidence(n), { tier: 'early', label: 'Early Sample (<10)', supported: false, min_runs: 10, n });
+  for (const n of [10, 25]) assert.deepEqual(sampleConfidence(n), { tier: 'supported', label: 'Supported (10+)', supported: true, min_runs: 10, n });
+});
+
+test('[Brick S1a] rankByWilsonLowerBound: every tie-breaker in order, unrecorded models last, input never mutated', () => {
+  const row = (model, round1_lb, pass_lb, runs) => ({ model, round1_lb, pass_lb, runs });
+  const expected = [
+    row('z-best', 0.7, 0.7, 5),
+    row('y-pass', 0.5, 0.9, 5),
+    row('x-runs', 0.5, 0.6, 9),
+    row('B', 0.5, 0.6, 5), // ASCII order: uppercase before lowercase, whatever the locale
+    row('a', 0.5, 0.6, 5),
+    row('zero', 0, 0, 1),
+    row('no-bound', null, 0.9, 50), // a missing bound ranks below a real 0
+    row('nan-bound', NaN, null, 50),
+    row('(not recorded) → r', 0.9, 0.9, 99),
+    row('b → (not recorded)', 0.8, 0.9, 99),
+    row('(not recorded)', 0.7, 0.9, 99),
+  ];
+  const input = Object.freeze([...expected].reverse());
+  const snapshot = [...input];
+  const ranked = rankByWilsonLowerBound(input);
+  assert.deepEqual(ranked.map((r) => r.model), expected.map((r) => r.model));
+  assert.notEqual(ranked, input);
+  assert.deepEqual(input, snapshot);
+  assert.deepEqual(rankByWilsonLowerBound([]), []);
+});
+
+test('[Brick S1a] kaizen: 18/20 outranks a lucky 1/1, unrecorded rows sort last, and the report shows both confidence labels', async () => {
+  const { repo } = freshRepo();
+  const nowMs = Date.parse('2026-12-28T12:00:00Z');
+  let i = 0;
+  const mk = (model_build, ok, rounds = 1) => ({
+    timestamp: iso(nowMs - ++i * 60_000), model_build, model_review: 'r', verdict: ok ? 'PASS' : 'NEEDS_HUMAN', rounds, duration_ms: 1000,
+    issue: ok ? null : 'reviewer FAIL: x',
+  });
+  writeRuns(repo, [
+    ...Array.from({ length: 30 }, () => mk(null, true)),
+    mk('lucky', true),
+    // 19 of 20 approved, 18 of them on the first try: the two bounds must not be mixed up.
+    ...Array.from({ length: 20 }, (_, n) => mk('steady', n < 19, n < 18 ? 1 : 2)),
+  ]);
+  const report = analyzeKaizen(repo, { nowMs });
+  assert.equal(JSON.stringify(await analyzeKaizenAsync(repo, { nowMs })), JSON.stringify(report), 'sync/async byte-identical');
+  assert.deepEqual(report.models.builder.map((r) => [r.model, r.runs]), [['steady', 20], ['lucky', 1], ['(not recorded)', 30]]);
+  assert.deepEqual(report.pairings.map((r) => r.model), ['steady → r', 'lucky → r', '(not recorded) → r']);
+
+  const steady = report.pairings[0];
+  const passCi = wilsonInterval(19, 20);
+  const round1Ci = wilsonInterval(18, 20);
+  assert.deepEqual(
+    [steady.pass_rate, steady.pass_lb, steady.pass_lb_pct, steady.round1_rate, steady.round1_lb, steady.round1_lb_pct],
+    [95, passCi.low, passCi.low_pct, 90, round1Ci.low, round1Ci.low_pct],
+  );
+  assert.deepEqual(steady.confidence, sampleConfidence(20));
+  assert.deepEqual(report.pairings[1].confidence, sampleConfidence(1));
+
+  const text = formatKaizenReport(report);
+  const line = (r) => `  95% Wilson CI (1st try): ${r.model} ${r.round1_ci.low_pct}–${r.round1_ci.high_pct}% (n=${r.runs})`;
+  const lines = text.split('\n');
+  assert.ok(lines.includes(`${line(steady)} · Supported (10+)`), text);
+  assert.ok(lines.includes(`${line(report.pairings[1])} · Early Sample (<10)`), text);
+  // A report object without the new field still renders the original line.
+  const older = formatKaizenReport({ ...report, pairings: report.pairings.map(({ confidence, ...r }) => r) });
+  assert.ok(older.split('\n').includes(line(steady)), older);
 });
