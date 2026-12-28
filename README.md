@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/ARCHITECT-GEMINI%204%20NEON%20(HIGH)-38BDF8?style=flat-square&labelColor=0F172A" alt="Architect: Gemini 4 Neon (High)" />
-  <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20OPUS%205.5-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Opus 5.5" />
+  <img src="https://img.shields.io/badge/BUILDER-CLAUDE%20OPUS%205.6-F59E0B?style=flat-square&labelColor=0F172A" alt="Builder: Claude Opus 5.6" />
   <img src="https://img.shields.io/badge/REVIEWER-CODEX%20GPT--6.3%20ASTRA%20(HIGH)-A78BFA?style=flat-square&labelColor=0F172A" alt="Reviewer: Codex GPT-6.3 Astra (High)" />
   <img src="https://img.shields.io/badge/GATE-HUMAN%20FINAL%20GO-10B981?style=flat-square&labelColor=0F172A" alt="Gate: Human Final GO" />
 </p>
@@ -36,7 +36,7 @@
 Prose rules in `AGENTS.md` break down the moment an AI coding loop hits multi-round pressure. Project 000 puts the circuit breakers in **executable code**, not polite wishes:
 
 1. **You hold final GO — never blind merges.** Work happens on isolated feature branches behind explicit human approvals. Passing PRs include a plain-English **30-Second Learning Card** (*What changed / How it works / Why it matters / Watch out for*) whenever markers are present, so you can audit and merge safely even from your phone.
-2. **No model grades its own homework.** Three separate frontier labs split **Plan**, **Build**, and **Audit** (`Antigravity · Gemini 4 Neon` Architect, `Claude Code · Claude Opus 5.5` Builder, `Codex · GPT-6.3 Astra` read-only Reviewer), reducing same-family self-preference risk.
+2. **No model grades its own homework.** Three separate frontier labs split **Plan**, **Build**, and **Audit** (`Antigravity · Gemini 4 Neon` Architect with local read-only `project000 mcp`, `Claude Code · Claude Opus 5.6` Builder, `Codex · GPT-6.3 Astra` read-only Reviewer), reducing same-family self-preference risk.
 3. **Hard breakers stop runaway loops.** Risk-gated **Green / Yellow / Red** `plan-review` catches architectural blockers before code is written (and flags oversized monoliths to split via *Big Map, Small Bricks*). Then `project000 run` enforces **Single-Pass Build Review · Max 2 Attempts** (`--max-rounds` `1–3`, default `2`) with 10-minute idle and 60-minute hard process-group watchdogs, halting cleanly on `NEEDS_HUMAN`.
 4. **One calm local cockpit (`project000 studio`).** Launch Gear 1 single runs, Gear 2 independent queues, or Gear 3 linked missions from `127.0.0.1`, track 4-week cycles, inspect zero-LLM Weekly Kaizen scorecards, and export clickable Word Project Whitepapers without terminal glue.
 5. **Lean Git-first memory, zero dependencies.** Always-on Layer 1 repo memory is hard-capped at `<= 200` lines (`project000 check --strict`), runs on pure Node.js `>= 22` with zero npm packages, and keeps run receipts in `.handoff/runs.jsonl`.
@@ -68,8 +68,8 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop hits multi-ro
 </p>
 
 - **Boss (Human Owner):** Vision, priorities, and explicit final GO on every plan, write, merge, deploy, or spend.
-- **Architect (Antigravity · Gemini 4 Neon · High):** Bounded plans, zero-placeholder `.handoff/builder.md` briefs, and 3-LLM model audits.
-- **Builder (Claude Code · default `opus` alias / Claude Opus 5.5):** Implements approved briefs on feature branches inside OS sandbox rails and returns real diffs + test receipts.
+- **Architect (Antigravity · Gemini 4 Neon · High):** Bounded plans grounded by read-only `project000 mcp`, zero-placeholder `.handoff/builder.md` briefs, and 3-LLM model audits.
+- **Builder (Claude Code · default `opus` alias / Claude Opus 5.6):** Implements approved briefs on feature branches inside SawStop OS sandbox rails and returns real diffs + test receipts.
 - **Reviewer (Codex · default `gpt-6.3-astra` · High):** Read-only pre-build plan audit (`plan-review`) and **Single-Pass Build Review · Max 2 Attempts** (`run`) → crisp `PASS` or concrete `[S0]`/`[S1]` blockers. Never edits files.
 
 *(See [AGENTS.md](AGENTS.md) and [WORKBOOK.md](WORKBOOK.md) for Adaptive Builder, Big Map Small Bricks, Zero-Amnesia Capture, and Release Sync laws.)*
@@ -126,7 +126,7 @@ project000 studio
 ```
 
 <details>
-<summary><strong>All 17 CLI Commands (`project000` v2.5.0 Reference)</strong></summary>
+<summary><strong>All 18 CLI Commands (`project000` v2.5.0 Reference)</strong></summary>
 
 | Command | Purpose |
 | :--- | :--- |
@@ -147,6 +147,7 @@ project000 studio
 | `project000 register --scan <parent-dir>` / `--list` | Manages the shared local repo registry used by `upgrade --all` and `studio` |
 | `project000 map [<dir>] [--seams <path>] [--query <text>]` | Read-only CS Context Engine: code overview + top hubs, 1-hop import seams, and BM25 function search over Git-tracked files |
 | `project000 mcp [--root <dir>]` | Offline, read-only stdio MCP bridge exposing `map`, `doctor`, and status tools to the Antigravity Architect seat (see `antigravity-plugin/`) |
+| `project000 ghost <capture\|list\|haunt> [dir]` | `000 / GHOSTS` bug-replay verification: capture fixed bugs privately and replay them in throwaway `srt`-sandboxed copies (`PROTECTED` / `UNPROTECTED` / `DRIFTED`) |
 
 </details>
 
@@ -178,9 +179,9 @@ Project 000 splits repo memory into **Layer 1 Always-On (`<= 200` lines total)**
 
 ## Roadmap
 
-- **Shipped (`CLI v2.5.0` · `OS v2.2` · `Studio v2.7`):** 17-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Weekly Kaizen, headless-Chrome `ui-check`, live-tested `ONBOARDING.md`, Tri-Lab Zero Ribbon brand identity, overnight reliability guards, and PRs #73–#77: Mission Studio `v2.7` Calm Cockpit & Live Engine, `plan-review` sleep guard & `--branch`, Gear 3 shared rubrics, the deterministic `0.01s` Test-Skip Radar, and the clickable Master-Teacher `.docx` Project Whitepaper engine, plus `v2.5.0` Bricks A–D (PRs #79–#82): the `map` CS Context Engine, the read-only `mcp` Local MCP Bridge + Antigravity plugin, Quant-Grade Kaizen (Wilson 95% CI + CUSUM drift), and Mission Studio data-grain & Whitepaper polish. *(Full PR-by-PR history in [WORKBOOK.md](WORKBOOK.md) Chapter 9.)*
-- **Next:** Weekly X batch & reply hunt and the `T06.8` 3D/Remotion X-Ray launch video (separate zero-dep launch repo).
-- **Conditional / Post-Launch:** Google Stitch `v3.0` Studio visual refresh, Guided Spotlight Tour, and (triggered only by real external demand or queue runtimes) Swappable Seats / Local Open-Weight Models, parallel Gear 2 worktrees, and Mission Studio Pro / Cloud.
+- **Shipped (`CLI v2.5.0` · `OS v2.2` · `Studio v2.7` · `Apache 2.0`):** 18-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Quant Kaizen (Wilson 95% CI + Page's CUSUM), headless-Chrome `ui-check`, clickable Master-Teacher `.docx` Project Whitepaper engine, `map` CS Context Engine, read-only `mcp` Local MCP Bridge + Antigravity plugin, Test-Skip Radar v2 + Test-Count Delta Guard, Full Push Guard, Simple Instant Upgrade UX (`upgrade . --commit`), Auto 2-Layer PR Drawer, OS-wide private append-only `.handoff/attempts.jsonl` journal, full `000 / GHOSTS` MVP (`capture`/`list`/`haunt`), and the locked Single A-to-Z Blueprint ([docs/BLUEPRINT.md](docs/BLUEPRINT.md)).
+- **Next (`v3.0` Wave):** Flat calm Swiss 2D Mission Studio `v3.0` Living Mirror (10-Node Spine + Standby Rail + honest PR playback + OS-wide Delta/Full-Day Wraps + Ghost Cards + Model Picker), Bible-grade A-to-Z Whitepaper rewrite, `npm` + Antigravity Marketplace public launch, and voiceover Launch Video (`T06.8`).
+- **Conditional / Post-Launch (`v3.1+`):** Narrow `GHOSTS` Right Alarm pilot, timeboxed synthetic Chronos exam, strictly-separate *Déjà Vu* 3D Live-Engine Hologram showcase, and demand-gated `Project 000 Teams` / `Zero Proof` / Swappable Seats.
 
 ---
 
