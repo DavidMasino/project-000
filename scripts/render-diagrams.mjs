@@ -86,7 +86,7 @@ body{
 </style></head><body>
   <div class="top">
     <div class="badge"><span class="dot"></span>OPEN-SOURCE · THE ZERO LAYER</div>
-    <div class="meta">Node.js ≥ 22 · Zero Dependencies · OS Sandboxed (srt) · MIT</div>
+    <div class="meta">Node.js ≥ 22 · Zero Dependencies · OS Sandboxed (srt) · Apache 2.0</div>
   </div>
   <div class="mid">
     <div class="brand">

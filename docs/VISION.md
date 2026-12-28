@@ -47,7 +47,7 @@ The core verifier (`project000 verify` / ~150-line open-source checker) stays **
 
 | Tier | Model | Scope |
 | :--- | :--- | :--- |
-| **Project 000 Open Core (MIT)** | Free forever | Zero-dep CLI (`npm`), Antigravity Marketplace Plugin, local Mission Studio, Test-Skip Radar v2, free open-source `Zero Proof` verifier, GitHub Starter Missions, DIY `Zero Key` firmware. |
+| **Project 000 Open Core (Apache 2.0)** | Free forever | Zero-dep CLI (`npm`), Antigravity Marketplace Plugin, local Mission Studio, Test-Skip Radar v2, free open-source `Zero Proof` verifier, GitHub Starter Missions, DIY `Zero Key` firmware. |
 | **Teams Starter** | `$149/mo` per org *(experimental)* | Multi-repo receipt collection, centralized policy visibility, exception tracking. |
 | **Teams Pro** | `$499/mo` per org *(168 orgs = `$1M` ARR)* | Release enforcement, **`Zero Challenge`**, **`Zero Recall`**, **`Zero Standard Library`** client/agency audit packs. |
 | **Enterprise** | Custom *(post-pilots)* | SSO/RBAC, retention policies, self-hosted / dedicated deployment options. |
