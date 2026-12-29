@@ -2579,6 +2579,24 @@ test('classifyBoardRuns (pure): unknown Git fails open; GitHub-closed-unmerged a
   assert.equal(unknown.activeRuns.length, 1);
 });
 
+test('S2h classifyBoardRuns: a PASS never makes a different commit on its PR "ready", whatever the clocks say', () => {
+  const url = 'https://github.com/x/y/pull/115';
+  const at = '2026-12-10T10:00:00Z';
+  const board = (run, pr) => classifyBoardRuns(
+    [{ timestamp: at, branch: 'feat/a', verdict: 'PASS', pr_url: url, commit_sha: 'a'.repeat(40), ...run }], {},
+    { status: 'ok', closedPrs: [], openPrs: [{ number: 115, headRefName: 'feat/a', url, state: 'OPEN', isDraft: false, headRefOid: 'b'.repeat(40), updatedAt: at, ...pr }] },
+  ).activeRuns[0].board;
+  for (const [name, run, pr] of [
+    ['same second', {}, {}], ['pull request clock behind', {}, { updatedAt: '2026-12-10T09:00:00Z' }], ['unreadable receipt time', { timestamp: 'soon' }, {}],
+  ]) {
+    const b = board(run, pr);
+    assert.deepEqual([b.status, b.codeUpdatedSinceRun, b.metadataUpdatedSinceRun], ['changes_since_review', true, false], name);
+  }
+  assert.equal(board({}, { headRefOid: 'A'.repeat(40) }).status, 'ready', 'the reviewed commit itself');
+  assert.equal(board({ commit_sha: 'a'.repeat(7) }, { headRefOid: 'a'.repeat(40) }).status, 'ready', 'a short sha of it');
+  for (const verdict of ['NEEDS_HUMAN', 'PR_ERROR']) assert.equal(board({ verdict }, {}).codeUpdatedSinceRun, false, verdict);
+});
+
 test('[S1] GitHub results arrive in the background after a cold load and after a forced refresh; a replacement PR never inherits an old PASS or its link', async () => {
   const base = tmp();
   const env = studioEnv(base);
@@ -3370,7 +3388,9 @@ test('v2.7 parseFutureTasks: active section only, indented items, Markdown strip
   assert.ok([...ft.open, ...ft.done].every((s) => !/\n|`|\]\(|backlog|preamble/.test(s)));
 
   fs.writeFileSync(path.join(repo, 'TASKS.md'), '# Tasks\n\n## Next Up\n\n## Later\n- [ ] later\n');
-  assert.deepEqual(parseFutureTasks(repo), { open: [], done: [] }, 'an empty active section never borrows the next one');
+  assert.deepEqual(parseFutureTasks(repo), { open: ['later'], done: [] }, 'a blank first section never hides a later open task');
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), '# Tasks\n\n## Next Up\n\n## Done\n- [x] old\n');
+  assert.deepEqual(parseFutureTasks(repo), { open: [], done: [] }, 'nothing open anywhere: Done items are never borrowed');
 
   const elsewhere = tmp();
   fs.writeFileSync(path.join(elsewhere, 'TASKS.md'), '## Leak\n- [ ] outside item\n');
@@ -3394,6 +3414,31 @@ test('v2.7 parseFutureTasks: active section only, indented items, Markdown strip
   assert.equal(fast.open[0].length, 160);
   assert.equal(fast.open[1].length, 160);
   assert.equal(fast.open[2], 'Keep Link A and Link B clean');
+});
+
+test('S2h active section: finished and Done sections are passed over by both activeTask and futureTasks', async () => {
+  const { parseFutureTasks } = await import('../lib/studio.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const read = async (...lines) => {
+    fs.writeFileSync(path.join(repo, 'TASKS.md'), ['# Tasks', '', ...lines, ''].join('\n'));
+    const { json } = await call('GET', `/api/projects/${projectId(repo)}/state`);
+    assert.deepEqual(json.futureTasks, parseFutureTasks(repo));
+    return [json.activeTask, json.futureTasks.open, json.futureTasks.done];
+  };
+  const wave = ['## v2.5 Wave', '- [x] shipped'];
+  const queue = ['## Active Queue', '- [x] started', '- [ ] next brick'];
+  assert.deepEqual(await read(...wave, ...queue, '## Done', '- [x] old'), ['Active Queue', ['next brick'], ['started']]);
+  assert.deepEqual(await read('## DONE', '- [ ] never picked', ...queue), ['Active Queue', ['next brick'], ['started']]);
+  assert.deepEqual(await read('## Done', '- [x] old', ...wave, '## Later', '- [x] also shipped'), ['v2.5 Wave', [], ['shipped']], 'nothing open: first section that is not Done');
+  for (const body of ['- plain bullet', 'Some prose.', '### Notes']) {
+    assert.deepEqual(await read('## Now', body, ...queue), ['Active Queue', ['next brick'], ['started']], `"${body}" never hides a later open task`);
+  }
+  assert.deepEqual(await read('## Now', '- plain bullet', ...wave), ['Now', [], []], 'nothing open anywhere: the first section stands');
+  assert.deepEqual(await read('## Now', '', ...queue), ['Active Queue', ['next brick'], ['started']], 'a blank first section never hides a later open task');
+  assert.deepEqual(await read('## Done', '- [x] old'), [null, [], []]);
 });
 
 test('v2.7 state API: futureTasks from the live TASKS.md and a truthful git.statusOk', async () => {

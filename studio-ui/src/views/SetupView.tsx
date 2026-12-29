@@ -2,11 +2,11 @@
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api } from '../api/client';
-import type { DoctorCheck, Job, OsUpdate, PlanReviewSummary, ProjectState, UpgradeResponse } from '../api/types';
+import type { DoctorCheck, Job, LiveState, OsUpdate, PlanReviewSummary, ProjectState, UpgradeResponse } from '../api/types';
 import { currentPlanApproval,type PlanApproval, type Tone } from '../lib/models';
 import { GhostsPanel } from './GhostsPanel';
 import { ModelPickerPanel } from './ModelPickerPanel';
-import { ActionNote, useAction, type ActionMessage } from './QueueView';
+import { ActionNote, isOutsideRun, useAction, type ActionMessage } from './QueueView';
 
 function Row({ title, badge, tone = 'muted', children, actions }: {
   title: string; badge?: string; tone?: Tone; children?: ComponentChildren; actions?: ComponentChildren;
@@ -72,7 +72,7 @@ function osFace(update: OsUpdate): { label: string; tone: Tone } {
   return update.repoVersion ? { label: 'Up to date', tone: 'ok' } : { label: 'Version not recorded', tone: 'warn' };
 }
 
-function UpgradeRow({ projectId, update, running, onChanged }: { projectId: string; update: OsUpdate; running: boolean; onChanged: () => Promise<void> }): JSX.Element {
+function UpgradeRow({ projectId, update, running, busyOutside, onChanged }: { projectId: string; update: OsUpdate; running: boolean; busyOutside: boolean; onChanged: () => Promise<void> }): JSX.Element {
   const { busy, message, run } = useAction();
   const [output, setOutput] = useState('');
   const [asking, setAsking] = useState(false);
@@ -90,8 +90,8 @@ function UpgradeRow({ projectId, update, running, onChanged }: { projectId: stri
       title="Project 000 rules" badge={label} tone={tone}
       actions={(
         <>
-          <button type="button" class="btn" disabled={busy !== null || running} onClick={() => void upgrade(true)}>{busy === 'preview' ? 'Checking' : 'Preview'}</button>
-          <button type="button" class={update.updateAvailable ? 'btn primary' : 'btn'} disabled={busy !== null || running || asking} onClick={() => setAsking(true)}>{busy === 'upgrade' ? 'Upgrading' : 'Upgrade'}</button>
+          <button type="button" class="btn" disabled={busy !== null || running || busyOutside} onClick={() => void upgrade(true)}>{busy === 'preview' ? 'Checking' : 'Preview'}</button>
+          <button type="button" class={update.updateAvailable ? 'btn primary' : 'btn'} disabled={busy !== null || running || busyOutside || asking} onClick={() => setAsking(true)}>{busy === 'upgrade' ? 'Upgrading' : 'Upgrade'}</button>
         </>
       )}
     >
@@ -101,7 +101,7 @@ function UpgradeRow({ projectId, update, running, onChanged }: { projectId: stri
           {/* The same 5 files as ZONE1_FILES in lib/zone1.mjs. */}
           <p>This updates the 5 shared rule files: AGENTS.md, PROFILE.md, GEMINI.md, CLAUDE.md and .github/pull_request_template.md. SECURITY.md is not touched. Your custom project-specific blocks are preserved, and nothing is committed.</p>
           <div class="controls">
-            <button type="button" class="btn primary" disabled={busy !== null || running} onClick={() => void upgrade(false)}>Confirm upgrade</button>
+            <button type="button" class="btn primary" disabled={busy !== null || running || busyOutside} onClick={() => void upgrade(false)}>Confirm upgrade</button>
             <button type="button" class="btn" disabled={busy !== null} onClick={() => setAsking(false)}>Cancel</button>
           </div>
         </div>
@@ -125,7 +125,7 @@ function UpgradeRow({ projectId, update, running, onChanged }: { projectId: stri
 
 // ── Sync and plan review ──
 
-function SyncRow({ projectId, running, onChanged }: { projectId: string; running: boolean; onChanged: () => Promise<void> }): JSX.Element {
+function SyncRow({ projectId, running, busyOutside, onChanged }: { projectId: string; running: boolean; busyOutside: boolean; onChanged: () => Promise<void> }): JSX.Element {
   const { busy, message, run } = useAction();
   const [output, setOutput] = useState('');
   const sync = () => run('sync', async () => {
@@ -138,7 +138,7 @@ function SyncRow({ projectId, running, onChanged }: { projectId: string; running
       : { text: reply.reason ?? 'Sync stopped before finishing. Developer View has the details.', tone: 'warn' };
   });
   return (
-    <Row title="Sync and clean up" actions={<button type="button" id="syncbtn" class="btn" disabled={busy !== null || running} onClick={() => void sync()}>{busy ? 'Syncing' : 'Sync'}</button>}>
+    <Row title="Sync and clean up" actions={<button type="button" id="syncbtn" class="btn" disabled={busy !== null || running || busyOutside} onClick={() => void sync()}>{busy ? 'Syncing' : 'Sync'}</button>}>
       <p class="meta">After you merge a pull request: downloads the merged work, removes merged branches and archives the finished brief.</p>
       <ActionNote message={message} />
       {output && <pre class="dev-only">{output}</pre>}
@@ -166,8 +166,8 @@ function planJobFace(job: Job, approval: PlanApproval): { label: string; tone: T
   return approval;
 }
 
-function PlanReviewRow({ projectId, state, job, jobRefreshing, onJob }: {
-  projectId: string; state: ProjectState; job: Job | null; jobRefreshing: boolean; onJob: SetupViewProps['onJob'];
+function PlanReviewRow({ projectId, state, job, busyOutside, jobRefreshing, onJob }: {
+  projectId: string; state: ProjectState; job: Job | null; busyOutside: boolean; jobRefreshing: boolean; onJob: SetupViewProps['onJob'];
 }): JSX.Element {
   const { busy, message, run } = useAction();
   const { project } = state;
@@ -184,7 +184,7 @@ function PlanReviewRow({ projectId, state, job, jobRefreshing, onJob }: {
     return null;
   });
   return (
-    <Row title="Check the plan first" badge={face.label} tone={face.tone} actions={<button type="button" id="planbtn" class="btn" disabled={busy !== null || running || !ready} onClick={() => void start()}>{busy ? 'Starting' : 'Check plan'}</button>}>
+    <Row title="Check the plan first" badge={face.label} tone={face.tone} actions={<button type="button" id="planbtn" class="btn" disabled={busy !== null || running || busyOutside || !ready} onClick={() => void start()}>{busy ? 'Starting' : 'Check plan'}</button>}>
       <p class="meta">
         {ready ? `The Reviewer reads “${project.builderBriefTitle ?? 'the current brief'}” and looks for problems before any code is written.` : 'This unlocks when your Architect writes a fresh brief.'}
       </p>
@@ -256,6 +256,8 @@ function RemoveProjectRow({ name, running, onRemove }: { name: string; running: 
 export interface SetupViewProps {
   // Null when no project is registered: only "Add a project" is shown then.
   current: { id: string; state: ProjectState; job: Job | null } | null;
+  // The live pulse, which also covers runs that were not started from Studio.
+  live: LiveState | null;
   // A run just ended here, so what it saved may not be in `current.state` yet.
   jobRefreshing: boolean;
   onAddProject: (path: string) => Promise<void>;
@@ -267,8 +269,9 @@ export interface SetupViewProps {
   onJob: (projectId: string, job: Job) => void;
 }
 
-export function SetupView({ current, jobRefreshing, onAddProject, onBrowseFolder, onRemoveProject, onChanged, onJob }: SetupViewProps): JSX.Element {
+export function SetupView({ current, live, jobRefreshing, onAddProject, onBrowseFolder, onRemoveProject, onChanged, onJob }: SetupViewProps): JSX.Element {
   const running = current?.job?.status === 'running';
+  const busyOutside = isOutsideRun(live, current?.job);
   return (
     <>
       <div class="phead"><h2>Setup &amp; Updates</h2></div>
@@ -279,11 +282,12 @@ export function SetupView({ current, jobRefreshing, onAddProject, onBrowseFolder
           <h3 class="sect">This project</h3>
           <div class="list block">
             {/* Keyed, so an open confirmation never carries over to another project. */}
-            <UpgradeRow key={current.id} projectId={current.id} update={current.state.project.osUpdate} running={running} onChanged={onChanged} />
-            <SyncRow projectId={current.id} running={running} onChanged={onChanged} />
-            <PlanReviewRow projectId={current.id} state={current.state} job={current.job} jobRefreshing={jobRefreshing} onJob={onJob} />
+            <UpgradeRow key={current.id} projectId={current.id} update={current.state.project.osUpdate} running={running} busyOutside={busyOutside} onChanged={onChanged} />
+            <SyncRow projectId={current.id} running={running} busyOutside={busyOutside} onChanged={onChanged} />
+            <PlanReviewRow projectId={current.id} state={current.state} job={current.job} busyOutside={busyOutside} jobRefreshing={jobRefreshing} onJob={onJob} />
           </div>
           {running && <p class="meta block">Upgrade, sync, plan check and remove unlock when the current run ends.</p>}
+          {busyOutside && <p class="meta block">A run is in progress outside Studio. Upgrade, sync and plan check unlock when it ends.</p>}
 
           <h3 class="sect">Readiness <span class={`badge ${current.state.doctor.ok ? 'ok' : 'err'}`}>{current.state.doctor.ok ? 'Ready to run' : 'Needs attention'}</span></h3>
           <div class="list block">{current.state.doctor.checks.map((check) => <DoctorRow key={check.id} check={check} />)}</div>

@@ -10,7 +10,7 @@ import {
   bucketBoardRuns, cleanupUnconfirmed, currentPlanApproval, endedUnclean, fmtDuration, fmtRelative,
   type BoardItem, type FutureItem, type PlanApproval, type Tone,
 } from '../lib/models';
-import { ActionNote, queueProblem, useAction } from './QueueView';
+import { ActionNote, OUTSIDE_RUN_PROBLEM, gearConsequence, isOutsideRun, queueProblem, useAction } from './QueueView';
 import { WrapsPanel } from './WrapsPanel';
 
 // ── Cards hidden in this browser (same storage key and card keys as Studio v2.7) ──
@@ -220,7 +220,7 @@ function JobPanel({ projectId, job, approval, onJob }: { projectId: string; job:
   );
 }
 
-function LaunchEngine({ projectId, state, job, jobRefreshing, onJob }: Pick<BoardViewProps, 'projectId' | 'state' | 'job' | 'jobRefreshing' | 'onJob'>): JSX.Element {
+function LaunchEngine({ projectId, state, live, job, jobRefreshing, onJob }: Pick<BoardViewProps, 'projectId' | 'state' | 'live' | 'job' | 'jobRefreshing' | 'onJob'>): JSX.Element {
   const { project, queue } = state;
   const running = job?.status === 'running';
   const freshBrief = project.hasBuilderBrief && !project.briefClosedReason;
@@ -239,9 +239,12 @@ function LaunchEngine({ projectId, state, job, jobRefreshing, onJob }: Pick<Boar
 
   const singleValue = typedBranch?.briefId === briefId ? typedBranch.value : (freshBrief && project.builderBriefBranch) || '';
   const branch = (gear === 'single' ? singleValue : missionBranch).trim();
-  // A plan check covers the current brief. Gear 2 has no branch field, so there the brief's own branch counts.
-  const approval = currentPlanApproval(state.planReview, (gear !== 'queue' && branch) || project.builderBriefBranch, jobRefreshing);
+  // A plan check covers the current single brief only, so its result is never shown under Gear 2 or Gear 3.
+  const approval = currentPlanApproval(state.planReview, singleValue.trim() || project.builderBriefBranch, jobRefreshing);
+  const shownJob = job?.mode === 'plan-review' && !running && gear !== 'single' ? null : job;
+  const consequence = gearConsequence(gear, pr);
   const problem = running ? 'A run is already in progress for this project.'
+    : isOutsideRun(live, job) ? OUTSIDE_RUN_PROBLEM
     : (gear === 'single' ? singleProblem(project) : queueProblem(state, gear))
       ?? (gear !== 'queue' && !branch ? 'Enter a branch name first.' : null);
 
@@ -283,6 +286,7 @@ function LaunchEngine({ projectId, state, job, jobRefreshing, onJob }: Pick<Boar
             <label class="check"><input type="checkbox" checked={pr} onChange={(e) => setPr(e.currentTarget.checked)} />Open a pull request on PASS</label>
             <label class="check"><input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.currentTarget.checked)} />Dry run</label>
           </div>
+          {consequence && <p class="meta">{consequence}</p>}
           <div class="controls">
             <button type="button" id="runbtn" class="btn primary" disabled={busy !== null || problem !== null} onClick={() => void launch()}>
               {busy ? 'Starting' : `Run ${GEARS[gear].name}`}
@@ -290,7 +294,7 @@ function LaunchEngine({ projectId, state, job, jobRefreshing, onJob }: Pick<Boar
             {problem && <span class="meta grow">{problem}</span>}
           </div>
           <ActionNote message={message} />
-          {job && <JobPanel projectId={projectId} job={job} approval={approval} onJob={onJob} />}
+          {shownJob && <JobPanel projectId={projectId} job={shownJob} approval={approval} onJob={onJob} />}
         </>
       )}
     </section>
@@ -302,6 +306,8 @@ function LaunchEngine({ projectId, state, job, jobRefreshing, onJob }: Pick<Boar
 export interface BoardViewProps {
   projectId: string;
   state: ProjectState;
+  // Why the last reload failed, or null. `state` is then the last one that did load.
+  stateError: string | null;
   live: LiveState | null;
   job: Job | null;
   // A run just ended and the reload that followed has not finished, or could not read the project.
@@ -344,12 +350,13 @@ export function BoardView(props: BoardViewProps): JSX.Element {
 
   const gitUnknown = !project.statusOk || !state.git.statusOk;
   const checkingGithub = github.status === 'loading' || github.refreshing;
-  const outsideRun = live?.active === true && job?.status !== 'running';
+  const outsideRun = isOutsideRun(live, job);
+  const historyUnreadable = state.playback?.runsStatus === 'error';
   // Said only when every source agrees. Anything unknown, or merely hidden in this browser, is never shown as clear.
   const otherwiseClear = board.present.length === 0 && !gitUnknown && project.dirtyCount === 0 && github.status === 'ok' && !checkingGithub
     && !project.osUpdate.updateAvailable && !live?.active && !cleanupUnconfirmed(job);
   const runUnsettled = jobRefreshing || endedUnclean(job);
-  const allClear = otherwiseClear && !runUnsettled;
+  const allClear = otherwiseClear && !runUnsettled && !historyUnreadable && !props.stateError;
 
   return (
     <>
@@ -367,6 +374,7 @@ export function BoardView(props: BoardViewProps): JSX.Element {
           {cleanupUnconfirmed(job) && <div class="bnote warn" role="alert"><span>{job?.cleanupWarning ?? 'The last run had to be force-stopped. Check for leftover processes before starting another.'}</span></div>}
           {otherwiseClear && runUnsettled && <div class="bnote warn" role="status"><span>{jobRefreshing ? 'Updating the board after the last run…' : 'The last run stopped and needs your eye.'}</span></div>}
           {outsideRun && <div class="bnote"><span>A run is in progress on {live?.branch ?? 'this project'}.</span><button type="button" class="btn" onClick={() => onOpenTab('engine')}>Watch it</button></div>}
+          {historyUnreadable && <div class="bnote warn"><span>Run history could not be read cleanly, so Studio cannot confirm everything is clear.</span></div>}
           {gitUnknown && <div class="bnote warn"><span>Git status could not be read, so Studio cannot confirm that everything is saved.</span></div>}
           {!gitUnknown && project.dirtyCount > 0 && <div class="bnote warn"><span>{project.dirtyCount} file{project.dirtyCount === 1 ? '' : 's'} on {project.branch ?? 'this branch'} not saved to Git yet.</span></div>}
           {project.osUpdate.updateAvailable && <div class="bnote"><span>Project 000 v{project.osUpdate.cliVersion} is ready for this project.</span><button type="button" class="btn" onClick={() => onOpenTab('setup')}>See update</button></div>}
@@ -382,7 +390,7 @@ export function BoardView(props: BoardViewProps): JSX.Element {
         </div>
       </Section>
 
-      <LaunchEngine projectId={projectId} state={state} job={job} jobRefreshing={jobRefreshing} onJob={props.onJob} />
+      <LaunchEngine projectId={projectId} state={state} live={live} job={job} jobRefreshing={jobRefreshing} onJob={props.onJob} />
 
       <Section id="future" title="Future" note="Planned ahead"><FuturePlan items={board.future} /></Section>
 

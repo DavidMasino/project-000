@@ -48,14 +48,20 @@ interface RunRefresh {
   stateRead: boolean;
 }
 
-// Follows the project's live pulse. The browser reconnects by itself after a dropped line; a stream the server refused is
-// opened again after a pause. A hidden tab holds no stream, because browsers allow only a few open ones per site.
-function useLivePulse(projectId: string | null, onRunEnded: () => void): LiveState | null {
+const pulseMs = (live: LiveState | null): number => Date.parse(live?.updated_at ?? '') || 0;
+
+// Follows the project's live pulse, starting from the last loaded state. This is the page's only live stream. The browser
+// reconnects by itself after a dropped line; a stream the server refused is opened again after a pause. Until a pulse
+// arrives again, `interrupted` is true and whichever pulse is newer is shown. A hidden tab holds no stream, because
+// browsers allow only a few open ones per site.
+function useLivePulse(projectId: string | null, loaded: LiveState | null, onRunEnded: () => void): { live: LiveState | null; interrupted: boolean } {
   const [pulse, setPulse] = useState<{ id: string; live: LiveState | null } | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
   const ended = useRef(onRunEnded);
   ended.current = onRunEnded;
 
   useEffect(() => {
+    setInterrupted(false);
     if (projectId === null) return undefined;
     let source: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
@@ -79,12 +85,14 @@ function useLivePulse(projectId: string | null, onRunEnded: () => void): LiveSta
           return; // An unreadable pulse is ignored: the next one replaces it.
         }
         setPulse({ id: projectId, live });
+        setInterrupted(false);
         // Also notices a run that started and ended while this tab was hidden.
         const mark = `${live?.active}|${live?.started_at}|${live?.verdict}`;
         if (last !== null && last !== mark && !live?.active) ended.current();
         last = mark;
       });
       stream.onerror = () => {
+        setInterrupted(true);
         if (stream.readyState !== EventSource.CLOSED) return;
         close();
         retry = setTimeout(open, STREAM_RETRY_MS);
@@ -100,7 +108,8 @@ function useLivePulse(projectId: string | null, onRunEnded: () => void): LiveSta
     };
   }, [projectId]);
 
-  return pulse?.id === projectId ? pulse.live : null;
+  if (pulse === null || pulse.id !== projectId) return { live: loaded, interrupted };
+  return { live: interrupted && pulseMs(loaded) > pulseMs(pulse.live) ? loaded : pulse.live, interrupted };
 }
 
 export function App(): JSX.Element {
@@ -318,8 +327,7 @@ export function App(): JSX.Element {
     return () => clearInterval(timer);
   }, [othersRunning]);
 
-  const pulse = useLivePulse(activeId, () => void reload());
-  const live = pulse ?? state?.liveState ?? null;
+  const { live, interrupted } = useLivePulse(activeId, state?.liveState ?? null, () => void reload());
 
   // ── Kaizen ──
 
@@ -389,7 +397,7 @@ export function App(): JSX.Element {
   const view = (): JSX.Element => {
     if (tab === 'guide') return <GuideView onStartTour={startTour} />;
     if (projects !== null && activeId === null) {
-      if (tab === 'setup') return <SetupView current={null} jobRefreshing={false}onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
+      if (tab === 'setup') return <SetupView current={null} live={null} jobRefreshing={false} onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
       return (
         <div class="empty stack">
           <p>No projects yet. Add your first one to see it here.</p>
@@ -404,9 +412,9 @@ export function App(): JSX.Element {
     }
     const { id } = current;
     switch (tab) {
-      case 'engine': return <LiveEngineView projectId={id} liveState={live} playback={state.playback} />;
+      case 'engine': return <LiveEngineView projectId={id} live={live} interrupted={interrupted} playback={state.playback} />;
       case 'cycles': return <CyclesView key={id} projectId={id} state={state} onSaved={onCyclesSaved} />;
-      case 'queue': return <QueueView key={id} projectId={id} state={state} job={job} onJob={onJob} />;
+      case 'queue': return <QueueView key={id} projectId={id} state={state} live={live} job={job} onJob={onJob} />;
       case 'workbooks': return <WhitepaperView projectId={id} project={state.project} />;
       case 'kaizen': return (
         <KaizenView
@@ -414,10 +422,10 @@ export function App(): JSX.Element {
           onRetry={() => setKaizenTry((n) => n + 1)} advisory={state.kaizenAdvisory}
         />
       );
-      case 'setup': return <SetupView key={id} current={current} jobRefreshing={endedIn === id}onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
+      case 'setup': return <SetupView key={id} current={current} live={live} jobRefreshing={endedIn === id} onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
       default: return (
         <BoardView
-          key={id} projectId={id} state={state} live={live} job={job} jobRefreshing={endedIn === id}
+          key={id} projectId={id} state={state} stateError={stateError} live={live} job={job} jobRefreshing={endedIn === id}
           wraps={wraps} wrapsError={wrapsError} onRefreshWraps={loadWraps} onRefresh={() => reload(true)}
           onJob={onJob} onOpenTab={setTab} onHiddenChange={() => redraw((n) => n + 1)}
         />

@@ -378,7 +378,7 @@ function presentFace(run: BoardRun): Face {
   const active = (label: string, tone: Tone, summary: string): Face => ({ kind: 'active', label, tone, summary });
   switch (run.board?.status) {
     case 'ready':
-      return { kind: 'ready-to-merge', label: `${pr} Ready for Decision`, tone: 'ok', summary: 'Checks and review passed. The merge decision is yours.' };
+      return { kind: 'ready-to-merge', label: `${pr} Ready for Decision`, tone: 'ok', summary: 'Local checks and review passed. Confirm GitHub CI, then merge.' };
     case 'parked':
       return { kind: 'needs-attention', label: 'Work Parked · Review Needed', tone: 'warn', summary: 'Unfinished work from a queue run is parked in a local Git stash on this branch.' };
     case 'passed_local':

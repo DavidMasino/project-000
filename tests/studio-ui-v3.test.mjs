@@ -111,6 +111,7 @@ test('board: a run without board facts asks for attention and is never called go
 test('board: ready PR → ready to merge, with its number and link', () => {
   const item = present({ status: 'ready', pr: ghPr(7) });
   assert.deepEqual([item.kind, item.label, item.tone, item.prNumber, item.prUrl], ['ready-to-merge', 'PR #7 Ready for Decision', 'ok', 7, ghPr(7).url]);
+  assert.equal(item.summary, 'Local checks and review passed. Confirm GitHub CI, then merge.', 'Studio never reads the GitHub CI result');
 });
 
 test('board: a failed run needs the founder and never quotes raw output', () => {
@@ -683,7 +684,7 @@ class FakeNode {
   constructor(localName, data = '') {
     Object.assign(this, {
       localName, data, nodeType: localName ? 1 : 3, namespaceURI: 'http://www.w3.org/1999/xhtml',
-      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null,
+      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null,
     });
   }
   get firstChild() { return this.childNodes[0] ?? null; }
@@ -713,10 +714,9 @@ class FakeNode {
     }
     return null;
   }
-  click(id) {
-    const button = this.find((n) => n.attrs.id === id);
-    button.listeners.click.call(button, { type: 'click' });
-  }
+  showModal() {}
+  fire(type, value) { this.listeners[type].call(this, { type, currentTarget: { value } }); }
+  click(id) { this.find((n) => n.attrs.id === id).fire('click'); }
 }
 
 const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -756,7 +756,7 @@ async function appAfterPlanCheck(t, tab) {
     ...over,
   });
   // A null state makes that request fail.
-  const app = { state: stateWith({ job }), done, stateWith, held: null, root: new FakeNode('div') };
+  const app = { state: stateWith({ job }), done, stateWith, held: null, root: new FakeNode('div'), streams: [] };
   const route = (url) => {
     if (url === '/api/projects') return ['projects', () => list];
     if (url === '/api/wraps') return ['wraps', () => wraps];
@@ -781,7 +781,10 @@ async function appAfterPlanCheck(t, tab) {
     window: { addEventListener() {}, removeEventListener() {} },
     localStorage: { getItem: (key) => (key === 'p000-tab' ? tab : null), setItem() {} },
     EventSource: class {
-      addEventListener() {}
+      static CLOSED = 2;
+      readyState = 0; // CONNECTING: after an error the browser retries by itself, so the page starts no timer of its own.
+      constructor() { app.streams.push(this); }
+      addEventListener(_type, fn) { this.send = (live) => fn({ data: JSON.stringify(live) }); }
       close() {}
     },
     fetch: async (url) => {
@@ -844,6 +847,123 @@ for (const [tab, stale] of [['board', 'Plan approved'], ['setup', 'Approved']]) 
     assert.ok(!app.root.text.includes(stale));
   });
 }
+
+// ── Trust and honesty in the real built app (S2h) ──
+
+// The same app once the plan check has ended and every reload has finished.
+async function settledApp(t, tab, over = () => ({})) {
+  const app = await appAfterPlanCheck(t, tab);
+  app.state = app.stateWith({ job: app.done });
+  Object.assign(app.state, over(app.state));
+  for (const kind of ['state', 'projects', 'wraps', 'settings']) await app.release(kind);
+  app.held = null;
+  app.disabled = (match) => app.root.find((n) => n.localName === 'button' && (n.attrs.id === match || n.text === match)).attrs.disabled !== undefined;
+  return app;
+}
+const livePulse = (over = {}) => ({
+  schema: 1, active: true, stale: false, phase: 'build', stage: 'build', verdict: null, branch: 'feat/terminal', brief: 'Terminal run', round: 1, max_rounds: 2,
+  started_at: new Date().toISOString(), updated_at: new Date().toISOString(), pr_url: null, sandbox: null, sandbox_checks: { check: null, tests: null }, queue: null, stream: [], ...over,
+});
+
+test('outside run: Launch is blocked until it ends', async (t) => {
+  const NOTE = 'A run is already in progress outside Studio. Wait for it to finish before launching here.';
+  const board = await settledApp(t, 'board');
+  const blocked = () => [board.disabled('runbtn'), board.root.text.includes(NOTE)];
+  assert.deepEqual(blocked(), [false, false]);
+  board.streams.at(-1).send(livePulse());
+  await pause(RENDER_MS);
+  assert.deepEqual(blocked(), [true, true]);
+});
+
+test('outside run: Preview, Upgrade, Sync, and Check plan are blocked until it ends', async (t) => {
+  const setup = await settledApp(t, 'setup');
+  const BUTTONS = ['Preview', 'Upgrade', 'syncbtn', 'planbtn'];
+  const states = () => BUTTONS.map((button) => setup.disabled(button));
+  assert.deepEqual(states(), [false, false, false, false]);
+  setup.streams.at(-1).send(livePulse());
+  await pause(RENDER_MS);
+  assert.deepEqual(states(), [true, true, true, true]);
+  assert.ok(setup.root.text.includes('A run is in progress outside Studio.'));
+  setup.streams.at(-1).send(null);
+  await pause(RENDER_MS);
+  assert.deepEqual(states(), [false, false, false, false]);
+});
+
+test('all clear: never claimed while run history is unreadable', async (t) => {
+  const broken = await settledApp(t, 'board', (state) => ({ playback: { ...state.playback, runsStatus: 'error' } }));
+  assert.ok(!broken.root.text.includes('All clear'));
+  assert.ok(broken.root.text.includes('Run history could not be read cleanly, so Studio cannot confirm everything is clear.'));
+});
+
+test('all clear: withdrawn when a refresh fails', async (t) => {
+  const app = await settledApp(t, 'board');
+  assert.ok(app.root.text.includes('All clear'));
+  app.state = null;
+  app.root.click('refresh');
+  await until('the failed refresh', () => app.root.text.includes('What you see may be out of date.'));
+  assert.ok(!app.root.text.includes('All clear'));
+});
+
+test('gears: the single-brief approval stays under Gear 1, and Gears 2 and 3 state their consequences', async (t) => {
+  const { root } = await settledApp(t, 'board');
+  const pick = async (name) => {
+    root.find((n) => n.localName === 'button' && n.text.startsWith(name)).fire('click');
+    await pause(RENDER_MS);
+  };
+  const GEAR_2 = 'Without "Open a pull request on PASS", Gear 2 stops after the first local pass and skips remaining briefs.';
+  const GEAR_3 = 'Linked mission commits each passing brick locally on the mission branch, even with PR unchecked.';
+  const shown = () => ['Plan approved', GEAR_2, GEAR_3].map((text) => root.text.includes(text));
+  assert.deepEqual(shown(), [true, false, false]);
+  await pick('Gear 2');
+  assert.deepEqual(shown(), [false, true, false]);
+  await pick('Gear 3');
+  assert.deepEqual(shown(), [false, false, true]);
+  await pick('Gear 1');
+  assert.deepEqual(shown(), [true, false, false]);
+});
+
+test('Live Engine: shares the one live stream, and a merged run never claims a local sync', async (t) => {
+  const source = fs.readFileSync(path.join(ROOT, 'studio-ui', 'src', 'views', 'LiveEngineView.tsx'), 'utf8');
+  assert.doesNotMatch(source, /new EventSource/);
+  const { root, streams } = await settledApp(t, 'engine', ({ playback }) => {
+    const [first, ...rest] = playback.items;
+    const spine_nodes = first.spine_nodes.map((node) => (node.id === '09' ? { ...node, status: 'completed', detail: 'PR #12 merged' } : node));
+    const linked_pr = { ...first.linked_pr, pr_number: 12, pr_url: ghPr(12).url, pr_state: 'MERGED' };
+    return { playback: { ...playback, items: [{ ...first, spine_nodes, linked_pr }, ...rest] } };
+  });
+  assert.equal(streams.length, 1);
+  streams[0].send(livePulse());
+  await pause(RENDER_MS);
+  assert.ok(root.text.includes('Live · Builder writing code'));
+  const DROPPED = 'Live updates are interrupted.';
+  assert.ok(!root.text.includes(DROPPED));
+  streams[0].onerror();
+  await pause(RENDER_MS);
+  assert.ok(root.text.includes(DROPPED));
+  streams[0].send(livePulse());
+  await pause(RENDER_MS);
+  assert.ok(!root.text.includes(DROPPED));
+
+  const station = () => root.find((n) => n.attrs['data-node'] === '09');
+  const dialog = () => root.find((n) => n.localName === 'dialog');
+  station().fire('click');
+  await pause(RENDER_MS);
+  assert.ok(dialog().text.includes('Right now') && !dialog().text.includes('In this run'));
+  const select = root.find((n) => n.attrs.id === 'engine-run');
+  const option = select.find((n) => n.localName === 'option' && n.text.startsWith('PR #12'));
+  select.fire('change', option.value ?? option.attrs.value);
+  await pause(RENDER_MS);
+  assert.ok(dialog().text.includes('In this run') && !dialog().text.includes('Right now'));
+  const HONEST = 'Merged on GitHub (local Sync not verified from logs).';
+  assert.ok(dialog().text.includes(HONEST));
+  assert.ok(station().text.endsWith('Merged'), station().text);
+  for (let i = 0; i < 40 && !root.find((n) => n.attrs.class === 'playback-title').text.startsWith('09'); i++) {
+    root.find((n) => n.localName === 'button' && n.text === 'Next').fire('click');
+    await pause(20);
+  }
+  await pause(RENDER_MS); // Preact's delayed effects must finish before the fake page is taken away.
+  assert.ok(root.find((n) => n.attrs.class === 'playback-step').text.includes(HONEST));
+});
 
 test('fixture: the seeded journal is private and everything is removed on close', async () => {
   const fx = await createStudioFixture(ROOT, process.env, { bind: false });

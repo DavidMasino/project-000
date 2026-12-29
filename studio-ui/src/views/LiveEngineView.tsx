@@ -13,6 +13,8 @@ type NodeState = 'idle' | 'active' | 'passed' | 'blocked' | 'waiting' | 'skipped
 
 interface NodeFace {
   state: NodeState;
+  // Shown instead of the state's usual label when that would claim more than the evidence proves.
+  label?: string;
   detail: string;
 }
 
@@ -137,34 +139,6 @@ function liveHeadline(live: LiveState | null): { label: string; tone: Tone } {
   return { label: 'Idle', tone: 'muted' };
 }
 
-const pulseMs = (live: LiveState | null): number => Date.parse(live?.updated_at ?? '') || 0;
-
-// The project's live stream, starting from the last loaded state. EventSource reconnects by itself after a dropped line;
-// until it does, whichever pulse is newer is shown and `interrupted` says so.
-function useLiveState(projectId: string, loaded: LiveState | null): { live: LiveState | null; interrupted: boolean } {
-  const [streamed, setStreamed] = useState<{ id: string; live: LiveState | null } | null>(null);
-  const [interrupted, setInterrupted] = useState(false);
-  useEffect(() => {
-    setInterrupted(false);
-    const source = new EventSource(`/api/projects/${encodeURIComponent(projectId)}/live`);
-    source.addEventListener('live', (event: MessageEvent<string>) => {
-      try {
-        const live: unknown = JSON.parse(event.data);
-        setStreamed({ id: projectId, live: live !== null && typeof live === 'object' ? (live as LiveState) : null });
-        setInterrupted(false);
-      } catch {
-        // An unreadable pulse is ignored: the next one replaces it.
-      }
-    });
-    source.onerror = () => setInterrupted(true);
-    return () => source.close();
-  }, [projectId]);
-
-  const current = streamed?.id === projectId ? streamed : null;
-  if (!current) return { live: loaded, interrupted };
-  return { live: interrupted && pulseMs(loaded) > pulseMs(current.live) ? loaded : current.live, interrupted };
-}
-
 // ── Recorded run → stations and steps ──
 
 const RECORDED_STATE: Record<PlaybackSummary['nodes'][number]['status'], NodeState> = {
@@ -173,6 +147,14 @@ const RECORDED_STATE: Record<PlaybackSummary['nodes'][number]['status'], NodeSta
 
 const GITHUB_PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 const githubPrUrl = (url: string | null | undefined): string | null => (url && GITHUB_PR_URL.test(url) ? url : null);
+
+// Station 09 covers both the merge and the local sync. GitHub proves only the merge, and no receipt records a sync.
+function recordedFace(item: PlaybackItem, node: PlaybackSummary['nodes'][number]): NodeFace {
+  const state = RECORDED_STATE[node.status];
+  return node.id === '09' && item.linked_pr.pr_state === 'MERGED'
+    ? { state, label: 'Merged', detail: 'Merged on GitHub (local Sync not verified from logs).' }
+    : { state, detail: node.detail };
+}
 
 interface Step {
   nodeId: string;
@@ -202,15 +184,15 @@ function prSentence(pr: LinkedPr): string {
 // The stations in order. Plan reviews follow station 02 and recorded rounds follow station 03, where they really happened.
 function playbackSteps(item: PlaybackItem, summary: PlaybackSummary): Step[] {
   return summary.nodes.flatMap((node): Step[] => {
-    const face = NODE_FACE[RECORDED_STATE[node.status]];
+    const face = recordedFace(item, node);
     const showsPr = (node.id === '08' || node.id === '09') && item.linked_pr.pr_url !== null;
     const station: Step = {
       nodeId: node.id,
       title: `${node.num} · ${node.title}`,
-      label: face.label,
-      tone: face.tone,
+      label: face.label ?? NODE_FACE[face.state].label,
+      tone: NODE_FACE[face.state].tone,
       // A blocked station's detail is often raw tool output.
-      body: showsPr ? prSentence(item.linked_pr) : node.status === 'blocked' ? 'This run stopped here.' : node.detail,
+      body: face.label ? face.detail : showsPr ? prSentence(item.linked_pr) : node.status === 'blocked' ? 'This run stopped here.' : node.detail,
       raw: showsPr || node.status === 'blocked' ? node.detail : null,
       prUrl: showsPr ? githubPrUrl(item.linked_pr.pr_url) : null,
     };
@@ -259,7 +241,7 @@ function runLabel(item: PlaybackItem, now: number): string {
 
 // ── Pieces ──
 
-function AnatomyDialog({ station, face, onClose }: { station: SpineStation; face: NodeFace; onClose: () => void }): JSX.Element {
+function AnatomyDialog({ station, face, isPlayback, onClose }: { station: SpineStation; face: NodeFace; isPlayback: boolean; onClose: () => void }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     dialog.current?.showModal();
@@ -282,8 +264,8 @@ function AnatomyDialog({ station, face, onClose }: { station: SpineStation; face
         <p>{station.plainEnglish}</p>
         <h3>What It Does NOT Do</h3>
         <p>{station.boundary}</p>
-        <h3>Right now</h3>
-        <p><span class={`badge ${tone}`}>{label}</span></p>
+        <h3>{isPlayback ? 'In this run' : 'Right now'}</h3>
+        <p><span class={`badge ${tone}`}>{face.label ?? label}</span></p>
         <details>
           <summary>Real code and receipts</summary>
           <p class="mono anatomy-code">{station.realCode}</p>
@@ -415,8 +397,10 @@ function playbackProblem(playback: Playback): string | null {
 
 export interface LiveEngineViewProps {
   projectId: string;
-  // From GET /api/projects/:id/state. The view then follows the live stream by itself.
-  liveState: LiveState | null;
+  // The newest live pulse. App holds the page's only live stream, so this view never opens its own.
+  live: LiveState | null;
+  // The live stream dropped, so `live` may be behind.
+  interrupted: boolean;
   // Null until it has loaded.
   playback: Playback | null;
 }
@@ -426,8 +410,7 @@ export function LiveEngineView(props: LiveEngineViewProps): JSX.Element {
   return <Engine key={props.projectId} {...props} />;
 }
 
-function Engine({ projectId, liveState, playback }: LiveEngineViewProps): JSX.Element {
-  const { live, interrupted } = useLiveState(projectId, liveState);
+function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Element {
   const [selectedKey, setSelectedKey] = useState('');
   const [stepIndex, setStepIndex] = useState(0);
   const [openNode, setOpenNode] = useState<string | null>(null);
@@ -450,8 +433,8 @@ function Engine({ projectId, liveState, playback }: LiveEngineViewProps): JSX.El
   const steps = item && summary ? playbackSteps(item, summary) : [];
   const index = Math.min(stepIndex, Math.max(0, steps.length - 1));
 
-  const faces = summary
-    ? new Map(summary.nodes.map((node): [string, NodeFace] => [node.id, { state: RECORDED_STATE[node.status], detail: node.detail }]))
+  const faces = item && summary
+    ? new Map(summary.nodes.map((node): [string, NodeFace] => [node.id, recordedFace(item, node)]))
     : liveFaces(live, items);
   const faceOf = (id: string): NodeFace => faces.get(id) ?? { state: 'unrecorded', detail: 'Not recorded' };
   const headline = item ? { label: 'Playback · recorded run', tone: 'info' as const } : liveHeadline(live);
@@ -490,8 +473,8 @@ function Engine({ projectId, liveState, playback }: LiveEngineViewProps): JSX.El
         <div class="engine-circuit" role="group" aria-label="10-node engine spine">
           <ol class="spine">
             {BLUEPRINT_SPINE_ANATOMY.map((station) => {
-              const { state } = faceOf(station.id);
-              const { label, tone } = NODE_FACE[state];
+              const { state, label = NODE_FACE[state].label } = faceOf(station.id);
+              const { tone } = NODE_FACE[state];
               const current = item !== null && steps[index]?.nodeId === station.id;
               return (
                 <li key={station.id}>
@@ -531,7 +514,7 @@ function Engine({ projectId, liveState, playback }: LiveEngineViewProps): JSX.El
         </div>
       </section>
 
-      {openStation && <AnatomyDialog key={openStation.id} station={openStation} face={faceOf(openStation.id)} onClose={() => setOpenNode(null)} />}
+      {openStation && <AnatomyDialog key={openStation.id} station={openStation} face={faceOf(openStation.id)} isPlayback={item !== null} onClose={() => setOpenNode(null)} />}
     </>
   );
 }
