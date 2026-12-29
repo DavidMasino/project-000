@@ -34,6 +34,7 @@ const TAB_GROUPS: readonly { title: string; tabs: readonly TabDef[] }[] = [
   },
 ];
 const TABS = TAB_GROUPS.flatMap((group) => group.tabs);
+const isDevOnly = (id: TabId): boolean => TABS.find((t) => t.id === id)?.devOnly === true;
 
 // ── Saved choices ──
 
@@ -175,7 +176,8 @@ export interface ShellProps {
   projects: ProjectSummary[];
   activeProjectId: string | null;
   tab: TabId;
-  onSelectTab: (tab: TabId) => void;
+  // Takes a tab, or a function of the tab chosen by then, like a useState setter.
+  onSelectTab: (tab: TabId | ((current: TabId) => TabId)) => void;
   onSelectProject: (id: string) => void;
   // A rejected promise is shown inside the form.
   onAddProject: (path: string) => void | Promise<void>;
@@ -200,11 +202,17 @@ export function Shell(props: ShellProps): JSX.Element {
   const project = projects.find((p) => p.id === activeProjectId) ?? null;
   const projectName = project?.name ?? 'No project selected';
 
-  // Founder View has no Queue, whether it was just switched on or the tab was restored from last time.
-  const allowed = dev || !TABS.find((t) => t.id === tab)?.devOnly;
+  // Founder View has no Queue. #devbtn leaves it in the same click; the effect covers a tab restored from last time.
+  // The effect runs late, so it checks the tab chosen by then and never overrides a newer click.
+  const allowed = dev || !isDevOnly(tab);
+  const toggleDev = () => {
+    const next = !dev;
+    setDev(next);
+    if (!next && isDevOnly(tab)) onSelectTab('board');
+  };
   useEffect(() => {
     if (allowed) save('p000-tab', tab);
-    else onSelectTab('board');
+    else onSelectTab((current) => (isDevOnly(current) ? 'board' : current));
   }, [tab, allowed]);
   useEffect(() => {
     if (activeProjectId !== null) save('p000-project', activeProjectId);
@@ -231,7 +239,7 @@ export function Shell(props: ShellProps): JSX.Element {
         <button type="button" id="guidebtn" class="icon-btn" aria-label="Open Mission Studio Guide" title="Mission Studio Guide" onClick={() => onSelectTab('guide')}>
           <Icon name="help" />
         </button>
-        <button type="button" id="devbtn" class="pill" aria-label="Developer View" aria-pressed={dev} title="Show branches, models, and raw commands" onClick={() => setDev(!dev)}>
+        <button type="button" id="devbtn" class="pill" aria-label="Developer View" aria-pressed={dev} title="Show branches, models, and raw commands" onClick={toggleDev}>
           <Icon name="eye" size={16} /><span class="pill-text">Developer View</span>
         </button>
         <button type="button" id="themebtn" class="pill" aria-label="Dark theme" aria-pressed={dark} title="Switch Day / Dark" onClick={() => setDark(!dark)}>
