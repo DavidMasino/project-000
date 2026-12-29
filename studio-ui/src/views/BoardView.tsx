@@ -1,0 +1,399 @@
+// Mission Board: Present, Future and Past for the founder. Developer View adds the Launch Engine and fix prompts.
+// The data-board-section, .bhead, .gear and .launcher-panel contracts are read by lib/ui-check.mjs.
+import type { ComponentChildren, JSX } from 'preact';
+import { useState } from 'preact/hooks';
+import { api } from '../api/client';
+import type { Gear, Job, LiveState, ProjectState, WrapsResponse } from '../api/types';
+import { Icon } from '../components/Icons';
+import type { TabId } from '../components/Shell';
+import { bucketBoardRuns, fmtDuration, fmtRelative, type BoardItem, type FutureItem, type Tone } from '../lib/models';
+import { ActionNote, queueProblem, useAction } from './QueueView';
+import { WrapsPanel } from './WrapsPanel';
+
+// ── Cards hidden in this browser (same storage key and card keys as Studio v2.7) ──
+
+const hiddenKey = (projectId: string) => `p000-dismissed-${projectId}`;
+const MAX_HIDDEN = 300;
+
+export function hiddenCards(projectId: string): Set<string> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(hiddenKey(projectId)) ?? '[]');
+    return new Set(Array.isArray(saved) ? saved.filter((key): key is string => typeof key === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function setCardHidden(projectId: string, key: string, hide: boolean): void {
+  const keys = hiddenCards(projectId);
+  if (hide) keys.add(key);
+  else keys.delete(key);
+  try {
+    localStorage.setItem(hiddenKey(projectId), JSON.stringify([...keys].slice(-MAX_HIDDEN)));
+  } catch {
+    // Storage is blocked: the card stays where it is.
+  }
+}
+
+// ── Cards ──
+
+// Built only from curated card text, never from raw run output, which can quote logs.
+function fixPrompt(item: BoardItem, projectName: string): string {
+  return [
+    `Project: ${projectName}`,
+    `Task: ${item.title}`,
+    `Branch: ${item.branch ?? '(not recorded)'}`,
+    `Status on the Mission Board: ${item.label}`,
+    ...(item.prUrl ? [`Pull request: ${item.prUrl}`] : []),
+    `What happened: ${item.summary}`,
+    '',
+    item.run?.board.status === 'parked'
+      ? 'Inspect the parked stash and branch read-only, tell me whether this work is still needed, and propose the cleanest way to resolve it safely.'
+      : 'Inspect this branch and its latest run receipt read-only, explain the root cause in plain English, and propose the cleanest next brick or fix.',
+  ].join('\n');
+}
+
+function CopyFixPrompt({ prompt }: { prompt: string }): JSX.Element {
+  const [note, setNote] = useState('');
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setNote('Copied. Paste it to your Architect.');
+    } catch {
+      setNote('The browser blocked copying.');
+    }
+  };
+  return (
+    <>
+      <button type="button" class="btn dev-only" data-action="copy-fix-prompt" onClick={() => void copy()}>Copy Fix Prompt</button>
+      <span class="meta dev-only" role="status">{note}</span>
+    </>
+  );
+}
+
+function RunCard({ item, projectName, onHide, onRestore }: {
+  item: BoardItem; projectName: string; onHide?: () => void; onRestore?: () => void;
+}): JSX.Element {
+  const { run } = item;
+  const took = typeof run?.duration_ms === 'number' ? ` · took ${fmtDuration(run.duration_ms)}` : '';
+  const learning = run?.learning;
+  const needsEye = item.kind === 'needs-attention';
+  return (
+    <article class="card" data-needs-eye={needsEye ? 'true' : undefined}>
+      <div class="head">
+        <span class={`badge ${item.tone}`}>{item.label}</span>
+        {item.timestamp && <span class="meta num">{fmtRelative(item.timestamp, Date.now())}{took}</span>}
+      </div>
+      <p class="ctitle">{item.title}</p>
+      <p class="muted">{item.summary}</p>
+      {learning && (
+        <details class="learn">
+          <summary>30-second Learning Card</summary>
+          <dl>
+            <dt>What changed</dt><dd>{learning.what || 'Not recorded'}</dd>
+            <dt>How it works</dt><dd>{learning.how || 'Not recorded'}</dd>
+            <dt>Why it matters</dt><dd>{learning.why || 'Not recorded'}</dd>
+            <dt>Watch out for</dt><dd>{learning.watch || 'Not recorded'}</dd>
+          </dl>
+        </details>
+      )}
+      <div class="dev-only">
+        <p class="mono muted">{item.branch ?? 'No branch recorded'}{run?.verdict ? ` · ${run.verdict}` : ''}{run?.rounds ? ` · round ${run.rounds} of ${run.max_rounds ?? '?'}` : ''}</p>
+        {run?.issue && <p class="mono muted">{run.issue}</p>}
+      </div>
+      {(item.prUrl || needsEye || onHide || onRestore) && (
+        <div class="foot">
+          {item.prUrl && <a class="btn primary" href={item.prUrl} target="_blank" rel="noopener noreferrer">Open {item.prNumber === null ? 'pull request' : `PR #${item.prNumber}`}</a>}
+          {needsEye && <CopyFixPrompt prompt={fixPrompt(item, projectName)} />}
+          {onHide && <button type="button" class="btn quiet" title="Hides this card in this browser only" onClick={onHide}>Hide</button>}
+          {onRestore && <button type="button" class="btn quiet" onClick={onRestore}>Put back</button>}
+        </div>
+      )}
+    </article>
+  );
+}
+
+function Section({ id, title, note, children }: { id: string; title: string; note: string; children: ComponentChildren }): JSX.Element {
+  return (
+    <section class="bsect" data-board-section={id} aria-labelledby={`bsect-${id}`}>
+      <div class="bhead"><h3 id={`bsect-${id}`}>{title}</h3><span class="meta">{note}</span></div>
+      {children}
+    </section>
+  );
+}
+
+const FUTURE_LABEL: Partial<Record<FutureItem['kind'], string>> = { 'north-star': 'North Star', cycle: 'Current cycle', 'next-priority': 'Next priority' };
+
+function FuturePlan({ items }: { items: FutureItem[] }): JSX.Element {
+  if (items.length === 0) return <div class="card empty">Nothing planned yet. Set a North Star on Cycles &amp; Weeks to start.</div>;
+  const planned = items.filter((item) => item.kind === 'planned' || item.kind === 'queued');
+  return (
+    <div class="card future">
+      {items.map((item) => FUTURE_LABEL[item.kind] && (
+        <div key={item.key}>
+          <div class="flabel">{FUTURE_LABEL[item.kind]}{item.kind === 'north-star' ? ` · ${item.summary}` : ''}</div>
+          <p>{item.title}</p>
+        </div>
+      ))}
+      {planned.length > 0 && (
+        <div>
+          <div class="flabel">Planned next</div>
+          <ul>{planned.map((item) => <li key={item.key}>{item.title} <span class="meta">{item.summary}</span></li>)}</ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Launch Engine (Developer View) ──
+
+const GEARS: Record<Gear, { name: string; desc: string }> = {
+  single: { name: 'Gear 1 · Single Run', desc: 'One brief, one branch, one reviewed pull request' },
+  queue: { name: 'Gear 2 · Queue', desc: 'Unrelated briefs, each on its own branch' },
+  mission: { name: 'Gear 3 · Linked Mission', desc: 'Dependent briefs stacked in order on one branch' },
+};
+const GEAR_IDS: readonly Gear[] = ['single', 'queue', 'mission'];
+
+function singleProblem(project: ProjectState['project']): string | null {
+  if (!project.hasBuilderBrief) return 'No brief is waiting. Approve one with your Architect first.';
+  if (project.briefClosedReason) return 'The last brief already ran and its branch is closed. Gear 1 unlocks with a fresh brief.';
+  if (project.builderBriefUnverifiable) return 'This brief is too large for Studio to verify. Run it from the terminal instead.';
+  return null;
+}
+
+const STEPS = [['sync', 'Sync'], ['build', 'Build'], ['check', 'Checks'], ['test', 'Tests'], ['review', 'Review'], ['pr', 'Pull request']] as const;
+const STEP_TONE: ReadonlyMap<string, Tone> = new Map([['done', 'ok'], ['running', 'info'], ['failed', 'err'], ['unknown', 'warn']]);
+
+const cleanupUnconfirmed = (job: Job | null): boolean => Boolean(job && (job.cleanupWarning || job.forcedKill));
+
+function jobOutcome(job: Job): { label: string; tone: Tone } {
+  if (job.status === 'running') return job.cancelled || job.stopping ? { label: 'Stopping', tone: 'warn' } : { label: 'Running', tone: 'info' };
+  if (cleanupUnconfirmed(job)) return { label: 'Cleanup not confirmed', tone: 'err' };
+  if (job.cancelled) return { label: 'Stopped', tone: 'muted' };
+  if (job.status !== 'done') return { label: 'Needs your eye', tone: 'warn' };
+  if (job.dryRun) return { label: 'Dry run finished', tone: 'ok' };
+  if (job.mode === 'plan-review') {
+    // An approval that never reached the saved card is not one to rely on. Setup says the same.
+    if (job.planVerdict === 'APPROVE' && job.exitCode === 0) return job.planSaved ? { label: 'Plan approved', tone: 'ok' } : { label: 'Plan approved (not saved)', tone: 'warn' };
+    // A completed REVISE exits 1, so it is never 'done'. One that exits 0 is not a clean revision.
+    return { label: 'Plan review did not finish', tone: 'warn' };
+  }
+  if (job.prUrl) return { label: 'Pull request ready', tone: 'ok' };
+  return job.pr ? { label: 'Finished, no pull request confirmed', tone: 'warn' } : { label: 'Passed locally', tone: 'ok' };
+}
+
+function JobPanel({ projectId, job, onJob }: { projectId: string; job: Job; onJob: BoardViewProps['onJob'] }): JSX.Element {
+  const { busy, message, run } = useAction();
+  const outcome = jobOutcome(job);
+  const stopping = job.cancelled || job.stopping;
+  const cancel = () => run('cancel', async () => {
+    const { job: next } = await api.cancelJob(projectId, job.jobId);
+    onJob(projectId, next);
+    return null;
+  });
+  return (
+    <div class="stack">
+      <div class="controls">
+        <span class={`badge ${outcome.tone}`}>{outcome.label}</span>
+        <span class="meta num">{job.mode === 'plan-review' ? 'Plan review' : GEARS[job.mode].name} · started {fmtRelative(job.startedAt, Date.now())}</span>
+        {job.branch && <span class="mono muted">{job.branch}</span>}
+        <span class="spacer" />
+        {job.status === 'running' && (
+          <button type="button" id="stopbtn" class="btn" disabled={busy !== null || stopping} onClick={() => void cancel()}>{stopping ? 'Stopping' : 'Cancel run'}</button>
+        )}
+      </div>
+      {job.stepStatus && !job.dryRun && (
+        <div class="controls">
+          {STEPS.map(([key, label]) => {
+            const status = job.stepStatus?.[key] ?? 'unknown';
+            return <span key={key} class={`badge ${STEP_TONE.get(status) ?? ''}`}>{label} · {status}</span>;
+          })}
+        </div>
+      )}
+      <ActionNote message={message} />
+      <pre id="joblog" aria-label="Run log">{job.logTail.length > 0 ? job.logTail.join('\n') : 'No output yet.'}</pre>
+    </div>
+  );
+}
+
+function LaunchEngine({ projectId, state, job, onJob }: Pick<BoardViewProps, 'projectId' | 'state' | 'job' | 'onJob'>): JSX.Element {
+  const { project, queue } = state;
+  const running = job?.status === 'running';
+  const freshBrief = project.hasBuilderBrief && !project.briefClosedReason;
+  // Opens by itself when there is something to launch or watch, until the toggle is used.
+  const [chosenOpen, setChosenOpen] = useState<boolean | null>(null);
+  const open = chosenOpen ?? (running || freshBrief || queue.pending.length > 0);
+  const [gear, setGear] = useState<Gear>('single');
+  // A typed Gear 1 branch belongs to the brief it was typed for: any other brief starts from its own branch again.
+  // Gear 1 and Gear 3 never share a typed branch.
+  const briefId = freshBrief ? `${project.builderBriefSha256}|${project.builderBriefBranch}` : null;
+  const [typedBranch, setTypedBranch] = useState<{ briefId: string | null; value: string } | null>(null);
+  const [missionBranch, setMissionBranch] = useState('');
+  const [pr, setPr] = useState(false);
+  const [dryRun, setDryRun] = useState(false);
+  const { busy, message, run } = useAction();
+
+  const singleValue = typedBranch?.briefId === briefId ? typedBranch.value : (freshBrief && project.builderBriefBranch) || '';
+  const branch = (gear === 'single' ? singleValue : missionBranch).trim();
+  const problem = running ? 'A run is already in progress for this project.'
+    : (gear === 'single' ? singleProblem(project) : queueProblem(state, gear))
+      ?? (gear !== 'queue' && !branch ? 'Enter a branch name first.' : null);
+
+  const launch = () => run('launch', async () => {
+    const { job: started } = await api.launch(projectId, {
+      mode: gear, pr, dryRun,
+      ...(gear === 'queue' ? {} : { branch }),
+      // The run refuses to start if the brief changed after this page showed it.
+      ...(gear === 'single' ? { expectedBriefSha256: project.builderBriefSha256 } : {}),
+    });
+    onJob(projectId, started);
+    return null;
+  });
+
+  return (
+    <section class="panel stack launcher-panel dev-only" aria-labelledby="launcher-title">
+      <div class="phead">
+        <h3 id="launcher-title" class="panel-title">Launch Engine</h3>
+        <span class="spacer" />
+        <button type="button" id="launcher-toggle" class="btn" aria-expanded={open} onClick={() => setChosenOpen(!open)}>{open ? 'Collapse' : 'Expand'}</button>
+      </div>
+      {open && (
+        <>
+          <div class="gears" role="group" aria-label="Gear">
+            {GEAR_IDS.map((id) => (
+              <button key={id} type="button" class={id === gear ? 'gear sel' : 'gear'} aria-pressed={id === gear} onClick={() => setGear(id)}>
+                <strong>{GEARS[id].name}</strong><span class="gdesc">{GEARS[id].desc}</span>
+              </button>
+            ))}
+          </div>
+          <p class="meta">
+            {gear === 'single'
+              ? freshBrief ? `Next brief: ${project.builderBriefTitle ?? 'Untitled brief'}` : 'No fresh brief'
+              : `Waiting in the queue: ${queue.pending.map((item) => item.title).join(', ') || 'nothing yet'}`}
+          </p>
+          <div class="controls">
+            {gear === 'single' && <input type="text" class="mono" aria-label="Gear 1 branch name" placeholder="feat/my-next-task" maxLength={200} value={singleValue} onInput={(e) => setTypedBranch({ briefId, value: e.currentTarget.value })} />}
+            {gear === 'mission' && <input type="text" class="mono" aria-label="Gear 3 mission branch name" placeholder="feat/my-mission" maxLength={200} value={missionBranch} onInput={(e) => setMissionBranch(e.currentTarget.value)} />}
+            <label class="check"><input type="checkbox" checked={pr} onChange={(e) => setPr(e.currentTarget.checked)} />Open a pull request on PASS</label>
+            <label class="check"><input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.currentTarget.checked)} />Dry run</label>
+          </div>
+          <div class="controls">
+            <button type="button" id="runbtn" class="btn primary" disabled={busy !== null || problem !== null} onClick={() => void launch()}>
+              {busy ? 'Starting' : `Run ${GEARS[gear].name}`}
+            </button>
+            {problem && <span class="meta grow">{problem}</span>}
+          </div>
+          <ActionNote message={message} />
+          {job && <JobPanel projectId={projectId} job={job} onJob={onJob} />}
+        </>
+      )}
+    </section>
+  );
+}
+
+// ── View ──
+
+export interface BoardViewProps {
+  projectId: string;
+  state: ProjectState;
+  live: LiveState | null;
+  job: Job | null;
+  wraps: WrapsResponse | null;
+  wrapsError: string | null;
+  onRefreshWraps: () => Promise<void>;
+  // Reloads the project and asks the server to check GitHub again.
+  onRefresh: () => Promise<void>;
+  onJob: (projectId: string, job: Job) => void;
+  onOpenTab: (tab: TabId) => void;
+  // A card was hidden or put back, so counts elsewhere may have changed.
+  onHiddenChange: () => void;
+}
+
+const PAST_SHOWN = 5;
+
+export function BoardView(props: BoardViewProps): JSX.Element {
+  const { projectId, state, live, job, onOpenTab } = props;
+  const { project, github } = state;
+  const [showAllPast, setShowAllPast] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const board = bucketBoardRuns({ ...state, job });
+  const hidden = hiddenCards(projectId);
+  const isHidden = (item: BoardItem) => item.kind !== 'running' && hidden.has(item.key);
+  const present = board.present.filter((item) => !isHidden(item));
+  const hiddenItems = board.present.filter(isHidden);
+  const past = [...hiddenItems, ...board.past];
+  const pastTotal = hiddenItems.length + board.counts.past;
+  const setHidden = (item: BoardItem, hide: boolean) => {
+    setCardHidden(projectId, item.key, hide);
+    props.onHiddenChange();
+  };
+  const refresh = async () => {
+    setRefreshing(true);
+    await props.onRefresh();
+    setRefreshing(false);
+  };
+
+  const gitUnknown = !project.statusOk || !state.git.statusOk;
+  const checkingGithub = github.status === 'loading' || github.refreshing;
+  const outsideRun = live?.active === true && job?.status !== 'running';
+  // Said only when every source agrees. Anything unknown, or merely hidden in this browser, is never shown as clear.
+  const allClear = board.present.length === 0 && !gitUnknown && project.dirtyCount === 0 && github.status === 'ok' && !checkingGithub
+    && !project.osUpdate.updateAvailable && !live?.active && !cleanupUnconfirmed(job);
+
+  return (
+    <>
+      <div class="phead">
+        <h2>Mission Board</h2>
+        <span class="spacer" />
+        <button type="button" id="refresh" class="btn" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? 'Refreshing' : 'Refresh'}</button>
+      </div>
+      <p class="lede">What is waiting on you now, what is planned next, and what already shipped.</p>
+
+      <div class="board-wraps"><WrapsPanel wraps={props.wraps} loadError={props.wrapsError} onRefresh={props.onRefreshWraps} /></div>
+
+      <Section id="present" title="Present" note="Waiting on you">
+        <div class="bnotes">
+          {cleanupUnconfirmed(job) && <div class="bnote warn" role="alert"><span>{job?.cleanupWarning ?? 'The last run had to be force-stopped. Check for leftover processes before starting another.'}</span></div>}
+          {outsideRun && <div class="bnote"><span>A run is in progress on {live?.branch ?? 'this project'}.</span><button type="button" class="btn" onClick={() => onOpenTab('engine')}>Watch it</button></div>}
+          {gitUnknown && <div class="bnote warn"><span>Git status could not be read, so Studio cannot confirm that everything is saved.</span></div>}
+          {!gitUnknown && project.dirtyCount > 0 && <div class="bnote warn"><span>{project.dirtyCount} file{project.dirtyCount === 1 ? '' : 's'} on {project.branch ?? 'this branch'} not saved to Git yet.</span></div>}
+          {project.osUpdate.updateAvailable && <div class="bnote"><span>Project 000 v{project.osUpdate.cliVersion} is ready for this project.</span><button type="button" class="btn" onClick={() => onOpenTab('setup')}>See update</button></div>}
+          {checkingGithub && <div class="bnote"><span>Checking GitHub for pull requests.</span></div>}
+          {!checkingGithub && github.status !== 'ok' && <div class="bnote"><span>GitHub is not available right now, so open pull requests may be missing here.</span></div>}
+        </div>
+        <div class="cards">
+          {allClear && <div class="card allclear" role="status"><Icon name="check" /><span>All clear on {project.branch ?? 'this branch'}. Nothing is waiting on you.</span></div>}
+          {present.map((item) => <RunCard key={item.key} item={item} projectName={project.name} onHide={item.kind === 'running' ? undefined : () => setHidden(item, true)} />)}
+          {!allClear && present.length === 0 && (
+            <div class="card empty">{hiddenItems.length > 0 ? `No open cards here. ${hiddenItems.length} hidden in this browser, listed under Past.` : 'No open cards right now.'}</div>
+          )}
+        </div>
+      </Section>
+
+      <LaunchEngine projectId={projectId} state={state} job={job} onJob={props.onJob} />
+
+      <Section id="future" title="Future" note="Planned ahead"><FuturePlan items={board.future} /></Section>
+
+      <Section id="past" title="Past" note={`Shipped and archived · ${pastTotal}`}>
+        <div class="cards">
+          {past.length === 0 && <div class="card empty">Nothing shipped yet. Finished work lands here.</div>}
+          {(showAllPast ? past : past.slice(0, PAST_SHOWN)).map((item) => {
+            const wasHidden = hiddenItems.includes(item);
+            return (
+              <RunCard
+                key={item.key} projectName={project.name}
+                item={wasHidden ? { ...item, kind: 'past', label: `Hidden · ${item.label}`, tone: 'muted' } : item}
+                onRestore={wasHidden ? () => setHidden(item, false) : undefined}
+              />
+            );
+          })}
+        </div>
+        {past.length > PAST_SHOWN && (
+          <button type="button" class="btn quiet" aria-expanded={showAllPast} onClick={() => setShowAllPast(!showAllPast)}>{showAllPast ? 'Show fewer' : `Show ${past.length - PAST_SHOWN} more`}</button>
+        )}
+        {pastTotal > past.length && (showAllPast || past.length <= PAST_SHOWN) && <p class="meta">Showing the newest {past.length} of {pastTotal}.</p>}
+      </Section>
+    </>
+  );
+}

@@ -379,6 +379,38 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .lanes { display: grid; gap: 10px; min-width: 0; margin: 4px 0 0; padding: 0; border: none; }
 .lanes legend { padding: 0 0 4px; font-weight: 600; }
 
+/* ── Shared by the cockpit views ── */
+.block { margin-bottom: 18px; }
+.list.block, .controls.block { margin-bottom: 24px; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.sect { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 10px; font-size: 16px; }
+.sect-note { margin: -4px 0 10px; }
+.check { display: inline-flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.check input { flex: none; margin: 4px 0 0; accent-color: var(--info); }
+.field-label { color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.additem { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.additem input { flex: 1 1 140px; }
+.note .btn { flex: none; }
+
+/* ── Board, Guide and Setup details ── */
+.board-wraps .wraps { gap: 10px; padding: 16px 20px; }
+.board-wraps .wrap-chip { padding: 8px 12px; }
+.board-wraps .wrap-chip dd { font-size: 17px; }
+.bnotes:empty { display: none; }
+.bsect > .btn { margin-top: 10px; }
+.learn { margin-top: 10px; }
+.learn dl { margin: 8px 0 0; }
+.learn dt { color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.learn dd { margin: 0 0 8px; overflow-wrap: anywhere; }
+.items { display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; }
+.items li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.item-acts { display: inline-flex; flex: none; }
+.item-acts .icon-btn { width: 26px; height: 26px; }
+.guide { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 14px; }
+.guide-card ul { display: grid; gap: 6px; margin: 10px 0 0; padding-left: 18px; }
+.release { margin-top: 8px; }
+.release ul { margin: 4px 0 0; padding-left: 18px; }
+
 /* ── Narrower screens ── */
 @media (max-width: 1100px) {
   /* The inspector moves below the canvas and the page scrolls as one. */
