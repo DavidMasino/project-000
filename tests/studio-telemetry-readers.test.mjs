@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { LIVE_PR_URL_RE } from '../lib/runner.mjs';
 import {
-  BLUEPRINT_SPINE_NODES, GHOST_REPLAY_DISCLAIMER, GITHUB_PR_URL_RE, MAX_ATTEMPTS_BYTES, MAX_PLAN_REVIEWS_BYTES,
-  ROUND_HISTORY_MISSING_NOTE, parseDigestPrMeta, readAttemptsSafe, readGhostsSafe, readPlanReviewsSafe,
+  BLUEPRINT_SPINE_NODES, GHOST_REPLAY_DISCLAIMER, GITHUB_PR_URL_RE, MAX_ATTEMPTS_BYTES, MAX_PLAN_REVIEWS_BYTES, MAX_RUNS_BYTES,
+  ROUND_HISTORY_MISSING_NOTE, parseDigestPrMeta, readAttemptsSafe, readGhostsSafe, readPlanReviewsSafe, readRunsSafe,
 } from '../lib/studio-telemetry-readers.mjs';
 
 const tmpDirs = [];
@@ -66,6 +66,7 @@ function swapDir(dir) {
 }
 
 test('constants: caps, notes, PR rule, and the 10 frozen spine nodes match the blueprint', () => {
+  assert.equal(MAX_RUNS_BYTES, 16 * 1024 * 1024);
   assert.equal(MAX_ATTEMPTS_BYTES, 16 * 1024 * 1024);
   assert.equal(MAX_PLAN_REVIEWS_BYTES, 2 * 1024 * 1024);
   assert.equal(ROUND_HISTORY_MISSING_NOTE, 'Round-level history not recorded');
@@ -80,7 +81,8 @@ test('constants: caps, notes, PR rule, and the 10 frozen spine nodes match the b
   assert.deepEqual(BLUEPRINT_SPINE_NODES.map(({ id, title }) => ({ id, title })), stations);
 });
 
-for (const [name, read, relFile, cap] of [
+for (const [name, read, relFile, cap, newestFirst = false] of [
+  ['readRunsSafe', readRunsSafe, 'runs.jsonl', MAX_RUNS_BYTES, true],
   ['readAttemptsSafe', readAttemptsSafe, 'attempts.jsonl', MAX_ATTEMPTS_BYTES],
   ['readPlanReviewsSafe', readPlanReviewsSafe, 'plan-reviews.jsonl', MAX_PLAN_REVIEWS_BYTES],
 ]) {
@@ -97,7 +99,8 @@ for (const [name, read, relFile, cap] of [
   test(`${name}: parses plain objects and counts malformed lines`, () => {
     const { root } = mkRoot();
     fs.writeFileSync(fileIn(root), '{"a":1}\n\n  \nnot json\n[1]\nnull\n"text"\n7\n{"b":"é🎯"}\r\n{"torn":');
-    const expected = { status: 'ok', entries: [{ a: 1 }, { b: 'é🎯' }], malformed: 6, error: null };
+    const entries = newestFirst ? [{ b: 'é🎯' }, { a: 1 }] : [{ a: 1 }, { b: 'é🎯' }];
+    const expected = { status: 'ok', entries, malformed: 6, error: null };
     assert.deepEqual(read(root), expected);
     assert.deepEqual(read(root, { expectedRootId: idOf(root) }), expected);
   });
@@ -226,7 +229,7 @@ test('all filesystem readers return an error for bad, absent, file, and symlinke
   const file = path.join(base, 'file');
   fs.symlinkSync(root, link);
   fs.writeFileSync(file, '');
-  for (const read of [readAttemptsSafe, readPlanReviewsSafe, readGhostsSafe]) {
+  for (const read of [readRunsSafe, readAttemptsSafe, readPlanReviewsSafe, readGhostsSafe]) {
     for (const bad of [undefined, null, 42, '', 'a\0b', path.join(base, 'absent'), file, link, `${link}/`, `${link}//`, `${link}/.`, `${link}/./`]) {
       const res = read(bad);
       assert.equal(res.status, 'error', `${read.name}(${JSON.stringify(bad)})`);
@@ -241,7 +244,7 @@ test('all filesystem readers check the root path exactly as supplied, before any
   const file = path.join(base, 'file');
   fs.writeFileSync(file, '');
   fs.mkdirSync(path.join(root, 'sub'));
-  for (const read of [readAttemptsSafe, readPlanReviewsSafe, readGhostsSafe]) {
+  for (const read of [readRunsSafe, readAttemptsSafe, readPlanReviewsSafe, readGhostsSafe]) {
     // Each of these cleans up to a real directory, but the filesystem itself refuses the path.
     for (const [bad, code] of [
       [`${file}/..`, /ENOTDIR/], [`${file}/../repo`, /ENOTDIR/], [`${root}/absent/..`, /ENOENT/], [`${base}/absent/../repo`, /ENOENT/],

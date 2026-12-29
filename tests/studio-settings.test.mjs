@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_MODEL_REVIEW, resolveBuildModel } from '../lib/runner.mjs';
 import {
-  BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL, MAX_SETTINGS_BYTES, buildOsWraps, defaultProjectModelSettings, defaultStudioSettings,
+  ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL, MAX_SETTINGS_BYTES, buildOsWraps, defaultProjectModelSettings, defaultStudioSettings,
   isStrictIsoTimestamp, projectSettingsFor, readStudioSettings, resolveEffectiveBuilderModel, settingsPathFor, updateProjectSettings,
   updateWrapWatermark, validateProjectModelSettings,
 } from '../lib/studio-settings.mjs';
@@ -398,6 +398,71 @@ test('wraps: a mission digest finished after the cutoff gives no PR credit in ei
   assert.deepEqual(facts(iso(NOW + 1)), [uncredited, uncredited]);
   assert.deepEqual(facts(iso(NOW + 2 * MIN), [...runs, step(NOW + MIN, 'c')]), [uncredited, uncredited], 'the final step also ran after the cutoff');
   for (const undated of [null, undefined, 'soon']) assert.deepEqual(facts(undated), [uncredited, uncredited], 'an undated digest proves nothing');
+});
+
+test('wraps: ack_timestamp is the newest event seen, and null when nothing was seen', () => {
+  for (const snaps of [[], [snap('a')], [snap('a', { runs: [mkRun({ timestamp: iso(NOW + 1) }), mkRun({ timestamp: 'soon' })] })]]) {
+    const w = wrap(snaps);
+    assert.deepEqual([w.ack_timestamp, w.latest_observed_at, w.incomplete, w.read_errors_count], [null, null, false, 0]);
+    assert.match(w.delta.plain_english_summary[0], /^All quiet/);
+  }
+  const runs = [mkRun({ timestamp: ago(3 * DAY) }), mkRun({ timestamp: ago(2 * DAY) })];
+  assert.equal(wrap([snap('a', { runs })]).ack_timestamp, ago(2 * DAY), 'events outside both windows count too');
+  const w = wrap([snap('a', { runs }), snap('b', { planReviews: [{ timestamp: ago(MIN), verdict: 'APPROVE' }] })]);
+  assert.deepEqual([w.ack_timestamp, w.latest_observed_at, w.generated_at], [ago(MIN), ago(MIN), iso(NOW)], 'plan reviews count too');
+});
+
+test('wraps: a run stamped before the wrap but written after it survives the acknowledgement', () => {
+  const first = mkRun({ run_id: 'run-1', timestamp: ago(60 * MIN) });
+  const delayed = mkRun({ run_id: 'run-delayed', timestamp: ago(50) });
+  const { ack_timestamp } = wrap([snap('a', { runs: [first] })]);
+  assert.equal(ack_timestamp, first.timestamp);
+  const next = buildOsWraps([snap('a', { runs: [delayed, first] })], { watermarkIso: ack_timestamp, now: NOW + MIN });
+  assert.deepEqual(next.delta.projects[0].technical_receipts.run_ids, ['run-delayed']);
+});
+
+test('wraps: a fresh event in one project never lets the acknowledgement hide a delayed run in another', () => {
+  const seen = mkRun({ run_id: 'run-a', timestamp: ago(60 * MIN) });
+  const fresh = { runs: [mkRun({ run_id: 'run-b', timestamp: ago(20) })], planReviews: [{ timestamp: ago(10), verdict: 'APPROVE' }] };
+  const delayed = mkRun({ run_id: 'run-delayed', timestamp: ago(50) });
+  const w = wrap([snap('a', { runs: [seen] }), snap('b', fresh)]);
+  assert.deepEqual([w.latest_observed_at, w.ack_timestamp], [ago(10), seen.timestamp]);
+  const next = buildOsWraps([snap('a', { runs: [delayed, seen] }), snap('b', fresh)], { watermarkIso: w.ack_timestamp, now: NOW + MIN });
+  assert.deepEqual(next.delta.projects.flatMap((p) => p.technical_receipts.run_ids).sort(), ['run-b', 'run-delayed']);
+  assert.equal(next.ack_timestamp, ago(10), 'once settled, the fresh events can be acknowledged');
+
+  const onlyFresh = wrap([snap('b', fresh)]);
+  assert.deepEqual([onlyFresh.ack_timestamp, onlyFresh.incomplete, onlyFresh.delta.runs], [null, false, 1]);
+  for (const [age, expected] of [[ACK_SETTLE_MS, ago(ACK_SETTLE_MS)], [ACK_SETTLE_MS - 1, null]]) {
+    assert.equal(wrap([snap('a', { runs: [mkRun({ timestamp: ago(age) })] })]).ack_timestamp, expected, String(age));
+  }
+});
+
+test('wraps: an error outside every project also makes the wrap incomplete', () => {
+  const w = buildOsWraps([snap('a', { runs: [mkRun()] })], { now: NOW, readErrors: [{ source: 'registry', error: 'x' }] });
+  for (const part of [w, w.delta, w.fullDay]) assert.deepEqual([part.incomplete, part.read_errors_count], [true, 1]);
+  assert.deepEqual([w.ack_timestamp, w.latest_observed_at], [null, ago(10 * MIN)]);
+  assert.match(w.delta.plain_english_summary[0], /could not be read cleanly/);
+});
+
+test('wraps: unreadable history makes the wrap incomplete, never quiet, and impossible to acknowledge', () => {
+  const readErrors = [{ source: 'runs', error: 'refusing .handoff/runs.jsonl' }, { source: 'attempts', error: 'x' }];
+  const broken = snap('broken', { readErrors });
+  const empty = wrap([broken]);
+  const busy = wrap([broken, snap('b', { runs: [mkRun()], readErrors: [] })]);
+  for (const w of [empty, busy]) {
+    for (const part of [w, w.delta, w.fullDay]) assert.deepEqual([part.incomplete, part.read_errors_count], [true, 2]);
+    assert.equal(w.ack_timestamp, null);
+    for (const win of [w.delta, w.fullDay]) {
+      assert.deepEqual(win.projects.find((p) => p.name === 'broken').read_errors, readErrors);
+      assert.match(win.plain_english_summary[0], /could not be read cleanly.*incomplete/);
+      for (const line of win.plain_english_summary) assert.doesNotMatch(line, /[Qq]uiet|[/\\`_()]|\.\w|--|[a-z][A-Z]/);
+    }
+  }
+  assert.equal(empty.latest_observed_at, null);
+  assert.equal(busy.latest_observed_at, ago(10 * MIN));
+  assert.match(busy.delta.plain_english_summary[1], /1 build ran across 1 project/);
+  assert.deepEqual(busy.delta.projects.find((p) => p.name === 'b').read_errors, []);
 });
 
 test('wraps: summaries stay plain English while details live in the receipts', () => {

@@ -7786,7 +7786,7 @@ test('[S1b] GET /playback: strict limit, matched rounds and plan reviews, missin
   assert.deepEqual([pb.items[0].linked_pr.pr_url, pb.items[0].linked_pr.pr_state], [pr.url, 'OPEN']);
   assert.deepEqual([pb.items[0].attempts.length, pb.items[0].round_history_note, pb.items[0].plan_reviews.length], [1, null, 1]);
   assert.deepEqual([pb.items[1].has_round_history, pb.items[1].round_history_note], [false, 'Round-level history not recorded']);
-  assert.deepEqual([pb.attemptsStatus, pb.planReviewsStatus], ['ok', 'ok']);
+  assert.deepEqual([pb.runsStatus, pb.runsError, pb.attemptsStatus, pb.planReviewsStatus], ['ok', null, 'ok', 'ok']);
 
   const two = (await call('GET', `${at}/playback?limit=2`)).json;
   assert.deepEqual([two.items.length, two.counts.totalRuns], [2, 3]);
@@ -8007,19 +8007,155 @@ process.exit(r.status ?? 1);`);
     assert.equal(bad.status, 400, String(timestamp));
     assert.match(bad.json.error, timestamp === future ? /future/ : /ISO-8601/);
   }
+  assert.equal(linked.latest_observed_at, linked.ack_timestamp);
+  for (const timestamp of [seen, new Date(Date.parse(linked.latest_observed_at) + 1).toISOString()]) {
+    const early = await ack({ timestamp });
+    assert.deepEqual([early.status, early.json], [409, { error: 'cannot advance watermark past the latest recorded event' }], timestamp);
+  }
   assert.equal((await wraps()).watermark.initialized, false, 'refused acks change nothing');
 
   fs.writeFileSync(armed, '');
   const during = await wraps();
   assert.equal(fs.existsSync(armed), false, 'the late run really landed during collection');
   assert.deepEqual(idsIn(during.delta), ['run-2', 'run-3'], 'the late run is newer than generated_at');
-  const acked = await ack({ timestamp: during.generated_at });
-  assert.deepEqual([acked.status, acked.json], [200, { ok: true, watermark: { lastSeenAt: during.generated_at } }]);
+  assert.ok(during.ack_timestamp < during.generated_at);
+  const acked = await ack({ timestamp: during.ack_timestamp });
+  assert.deepEqual([acked.status, acked.json], [200, { ok: true, watermark: { lastSeenAt: during.ack_timestamp } }]);
+  // Stamped before the wrap was generated, but its log line only lands now.
+  const delayed = s1bRun(0, { run_id: 'delayed-run', branch: 'feat/delayed', timestamp: new Date(Date.parse(during.generated_at) - 50).toISOString() });
+  fs.appendFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify(delayed)}\n`);
 
   const next = await wraps();
-  assert.deepEqual([next.settingsStatus, next.watermark.initialized, next.watermark.lastSeenAt], ['ok', true, during.generated_at]);
-  assert.deepEqual(idsIn(next.delta), [lateId], 'seen runs are gone, the unseen one is not');
-  assert.deepEqual(idsIn(next.fullDay), [lateId, 'run-2', 'run-3']);
+  assert.deepEqual([next.settingsStatus, next.watermark.initialized, next.watermark.lastSeenAt], ['ok', true, during.ack_timestamp]);
+  assert.deepEqual(idsIn(next.delta), ['delayed-run', lateId], 'seen runs are gone, the unseen ones are not');
+  assert.deepEqual(idsIn(next.fullDay), ['delayed-run', lateId, 'run-2', 'run-3']);
+});
+
+test('[S1b] unreadable telemetry: playback fails closed, wraps say they are incomplete, and nothing can be acknowledged', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { repo: repoB } = makeProject(path.join(base, 'second'), env);
+  const { call } = await startStudio({ projects: [repo, repoB], configPath: path.join(base, 'cfg.json'), env });
+  const ack = (timestamp) => call('POST', '/api/wraps/ack', { body: { timestamp }, headers: MUT });
+  const wraps = async () => (await call('GET', '/api/wraps')).json;
+  const outside = path.join(base, 'outside.jsonl');
+  fs.writeFileSync(outside, `${JSON.stringify(s1bRun(1))}\n`);
+  const files = ['runs', 'attempts', 'plan-reviews'].map((n) => path.join(repo, '.handoff', `${n}.jsonl`));
+  const [runs, attempts, plans] = files;
+  const seen = s1bRun(2);
+  writeJsonl(repoB, 'runs.jsonl', [seen]);
+
+  const cases = [
+    ['runs', 'oversize', /exceeds/, () => fs.writeFileSync(runs, Buffer.alloc(16 * 1024 * 1024 + 1, 0x20))],
+    ['runs', 'symlink', /symlink/, () => fs.symlinkSync(outside, runs)],
+    ['attempts', 'symlink', /symlink/, () => fs.symlinkSync(outside, attempts)],
+    ['plan_reviews', 'symlink', /symlink/, () => fs.symlinkSync(outside, plans)],
+    ['plan_reviews', 'invalid UTF-8', /not valid/, () => fs.writeFileSync(plans, Buffer.from([0x7b, 0xc3, 0x28]))],
+  ];
+  for (const [source, how, re, breakIt] of cases) {
+    const label = `${source}: ${how}`;
+    for (const file of files) fs.rmSync(file, { force: true });
+    breakIt();
+    if (source === 'runs') {
+      const pb = await call('GET', `/api/projects/${projectId(repo)}/playback`);
+      assert.deepEqual([pb.status, pb.json.runsStatus, pb.json.items], [200, 'error', []], label);
+      assert.match(pb.json.runsError, re, label);
+    }
+    const w = await wraps();
+    assert.deepEqual([w.ok, w.incomplete, w.read_errors_count, w.ack_timestamp, w.latest_observed_at], [true, true, 1, null, seen.timestamp], label);
+    const { read_errors: errors } = w.delta.projects.find((x) => x.id === projectId(repo));
+    assert.deepEqual(errors.map((e) => e.source), [source], label);
+    assert.match(errors[0].error, re, label);
+    for (const win of [w.delta, w.fullDay]) {
+      assert.match(win.plain_english_summary[0], /could not be read cleanly/, label);
+      assert.doesNotMatch(win.plain_english_summary.join(' '), /quiet/i, label);
+    }
+    const refused = await ack(seen.timestamp);
+    assert.deepEqual([refused.status, refused.json], [409, { error: 'cannot acknowledge wrap while project telemetry has read errors', incomplete: true }], label);
+    assert.equal((await wraps()).watermark.initialized, false, label);
+  }
+
+  for (const file of [...files, path.join(repoB, '.handoff', 'runs.jsonl')]) fs.rmSync(file, { force: true });
+  const empty = await wraps();
+  assert.deepEqual([empty.incomplete, empty.ack_timestamp, empty.latest_observed_at], [false, null, null]);
+  assert.match(empty.delta.plain_english_summary[0], /All quiet/);
+  const nothing = await ack(seen.timestamp);
+  assert.deepEqual([nothing.status, nothing.json], [409, { error: 'cannot advance watermark past the latest recorded event' }]);
+  assert.equal((await wraps()).watermark.initialized, false);
+
+  writeJsonl(repoB, 'runs.jsonl', [seen]);
+  assert.equal((await ack((await wraps()).ack_timestamp)).status, 200, 'readable again: the ack works');
+});
+
+test('[S1b] an ack is refused while the newest event is fresh, the project list is unverified, or a project folder is locked', async (t) => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { repo: repoB } = makeProject(path.join(base, 'second'), env);
+  const configPath = path.join(base, 'cfg.json');
+  const { call } = await startStudio({ projects: [repo, repoB], configPath, env });
+  const ack = (timestamp) => call('POST', '/api/wraps/ack', { body: { timestamp }, headers: MUT });
+  const wraps = async () => {
+    const res = await call('GET', '/api/wraps');
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    return res.json;
+  };
+  const seen = s1bRun(2);
+  const fresh = s1bRun(0, { run_id: 'fresh-run', branch: 'feat/b', timestamp: new Date(Date.now() - 20).toISOString() });
+  writeJsonl(repo, 'runs.jsonl', [seen]);
+  writeJsonl(repoB, 'runs.jsonl', [fresh]);
+
+  const w = await wraps();
+  assert.deepEqual([w.latest_observed_at, w.ack_timestamp, w.incomplete, w.registryErrors], [fresh.timestamp, seen.timestamp, false, []]);
+  const early = await ack(fresh.timestamp);
+  assert.deepEqual([early.status, early.json], [409, { error: 'cannot acknowledge events from the last minute yet' }]);
+
+  // Every lstat at or below `locked` fails the way it does inside a folder without access permission.
+  const whileLocked = async (locked, fn) => {
+    const real = fs.lstatSync;
+    const m = t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+      if (p === locked || String(p).startsWith(locked + path.sep)) throw Object.assign(new Error(`EACCES: permission denied, lstat '${p}'`), { code: 'EACCES' });
+      return real.call(fs, p, ...rest);
+    });
+    try {
+      await fn();
+    } finally {
+      m.mock.restore();
+    }
+  };
+  const assertRefused = async (label, sources) => {
+    const bad = await wraps();
+    assert.deepEqual([bad.incomplete, bad.ack_timestamp, bad.registryErrors.map((e) => e.source)], [true, null, sources], label);
+    for (const win of [bad.delta, bad.fullDay]) {
+      assert.equal(win.incomplete, true, label);
+      assert.match(win.plain_english_summary[0], /could not be read cleanly/, label);
+    }
+    const refused = await ack(seen.timestamp);
+    assert.deepEqual([refused.status, refused.json], [409, { error: 'cannot acknowledge wrap while project telemetry has read errors', incomplete: true }], label);
+    return bad;
+  };
+
+  await whileLocked(configPath, () => assertRefused('registry without access', ['registry']));
+  const good = fs.readFileSync(configPath);
+  fs.writeFileSync(configPath, 'not json');
+  await assertRefused('damaged registry', ['registry']);
+  fs.writeFileSync(configPath, good);
+  await whileLocked(repoB, () => assertRefused('project folder without access', ['project']));
+
+  await whileLocked(path.join(repoB, '.handoff'), async () => {
+    const bad = await assertRefused('history without access', []);
+    assert.deepEqual(bad.delta.projects.find((x) => x.id === projectId(repoB)).read_errors.map((e) => e.source), ['runs', 'attempts', 'plan_reviews']);
+    const pb = await call('GET', `/api/projects/${projectId(repoB)}/playback`);
+    assert.deepEqual([pb.status, pb.json.runsStatus, pb.json.attemptsStatus, pb.json.planReviewsStatus, pb.json.items], [200, 'error', 'error', 'error', []]);
+    assert.match(pb.json.runsError, /EACCES/);
+  });
+
+  assert.equal((await wraps()).watermark.initialized, false, 'refused acks change nothing');
+  fs.rmSync(repoB, { recursive: true, force: true });
+  const gone = await wraps();
+  assert.deepEqual([gone.incomplete, gone.ack_timestamp], [false, seen.timestamp], 'a deleted project never blocks the ack for good');
+  assert.equal((await ack(gone.ack_timestamp)).status, 200);
 });
 
 test('[S1b] GET /api/wraps drops a project removed while its job still runs; the job itself stays reachable', async () => {
