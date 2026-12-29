@@ -4,7 +4,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { ApiError, api } from '../api/client';
 import type { WrapsResponse, WrapWindow } from '../api/types';
 import { Icon } from '../components/Icons';
-import { evaluateWrapAck, fmtDuration, fmtRelative, type WrapAck } from '../lib/models';
+import { evaluateWrapAck, fmtDuration, fmtRelative, wrapAckForView, type WrapAck } from '../lib/models';
 
 // evaluateWrapAck plus what only the whole reply shows: unreadable settings, a wrap that was already marked as seen, and
 // a wrap whose newest event was still settling when it was taken. Only `latest_observed_at` itself is ever acknowledged:
@@ -100,7 +100,7 @@ export function WrapsPanel({ wraps, loadError = null, onRefresh }: WrapsPanelPro
     }
   });
 
-  const ack = wraps && wrapAck(wraps, now);
+  const ack = wrapAckForView(view, wraps && wrapAck(wraps, now));
   const wrap = wraps?.[view];
   const unreadable = wraps !== null && (wraps.incomplete || wraps.read_errors_count > 0);
 
@@ -119,7 +119,7 @@ export function WrapsPanel({ wraps, loadError = null, onRefresh }: WrapsPanelPro
       {loadError && <p class="note warn" role="status">The latest wrap could not be loaded. {wraps ? 'This is the last one that did.' : 'Please try again.'}</p>}
       {!wraps && !loadError && <p class="muted">Gathering your wrap.</p>}
 
-      {wraps && wrap && ack && (
+      {wraps && wrap && (
         <>
           <div class="wrap-summary">{wrap.plain_english_summary.map((line, i) => <p key={i}>{line}</p>)}</div>
           {view === 'delta' && (
@@ -152,7 +152,7 @@ export function WrapsPanel({ wraps, loadError = null, onRefresh }: WrapsPanelPro
         <button
           type="button" id="wrap-ack" class="btn primary" disabled={busy || !ack?.canAck} aria-describedby="wrap-ack-reason"
           onClick={() => {
-            if (ack?.canAck && ack.timestamp !== null) void markSeen(ack.timestamp);
+            if (view === 'delta' && ack?.canAck && ack.timestamp !== null) void markSeen(ack.timestamp);
           }}
         >
           Mark as Seen

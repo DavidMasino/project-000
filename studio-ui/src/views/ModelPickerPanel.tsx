@@ -1,10 +1,11 @@
-// Which Builder this project uses. The Reviewer is fixed, and lane presets are saved advice that Launch does not read.
+// Which Builder this project uses. The Reviewer cannot be changed here, though a brief or the environment can override it
+// at launch. Lane presets are saved advice that Launch does not read.
 import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, api } from '../api/client';
 import type { Lane, ProjectState, SaveSettingsRequest, SettingsResponse } from '../api/types';
 import { Icon } from '../components/Icons';
-import { describeModelSettings, type ModelOption } from '../lib/models';
+import { describeLaunchScope, describeModelSettings, type ModelOption } from '../lib/models';
 
 const LANES: readonly { id: Lane; label: string }[] = [
   { id: 'green', label: 'Green' },
@@ -38,6 +39,9 @@ export interface ModelPickerPanelProps {
   projectId: string;
   // `modelSettings` from the project state. Null until it has loaded.
   modelSettings: ProjectState['modelSettings'] | null;
+  // The models a launch would really use, from the project state.
+  crew?: ProjectState['crew'];
+  crewByGear?: ProjectState['crewByGear'];
   // Called after a save, so the owner can reload the project state.
   onSaved?: () => void;
 }
@@ -54,7 +58,7 @@ const REFRESH_MS = 5000;
 
 const savedMs = (from: ProjectState['modelSettings']): number => Date.parse(from.settings.updatedAt ?? '') || 0;
 
-function Picker({ projectId, modelSettings, onSaved }: ModelPickerPanelProps): JSX.Element {
+function Picker({ projectId, modelSettings, crew, crewByGear, onSaved }: ModelPickerPanelProps): JSX.Element {
   const [known, setKnown] = useState<Known | null>(null);
   const [readFailed, setReadFailed] = useState(false);
   const [pending, setPending] = useState<SaveSettingsRequest | null>(null);
@@ -115,6 +119,7 @@ function Picker({ projectId, modelSettings, onSaved }: ModelPickerPanelProps): J
   const failed = source?.status === 'error';
   const locked = !source || failed || pending !== null;
   const view = describeModelSettings(source);
+  const scope = describeLaunchScope(effective?.builderLabel ?? null, { crew, crewByGear });
   const named = (option: ModelOption): ModelOption => ({ ...option, label: source?.presets.find((preset) => preset.slug === option.value)?.label ?? option.label });
   const options = view.options.map(named);
   // A lane left empty is "no preset"; the Builder's own saved extra model is not a lane choice.
@@ -143,14 +148,16 @@ function Picker({ projectId, modelSettings, onSaved }: ModelPickerPanelProps): J
         <label for="model-builder">Builder</label>
         <ModelSelect id="model-builder" value={builder} options={options} disabled={locked} onPick={(modelBuild) => void save({ modelBuild })} />
         {effective && !failed && (
-          <p class="meta">Next launch uses <strong>{effective.builderLabel}</strong>. {SOURCE_NOTE.get(effective.source) ?? ''}</p>
+          <p class="meta">Single-brief default launch uses <strong>{effective.builderLabel}</strong>. {SOURCE_NOTE.get(effective.source) ?? ''}</p>
         )}
         {!effective && readFailed && !failed && <p class="meta">Studio could not check which Builder the next launch uses. It will try again shortly.</p>}
+        {scope.queueNote && !failed && <p class="meta">{scope.queueNote}</p>}
       </div>
       <div class="model-row">
         <span>Reviewer</span>
         <span class="controls"><span class="mono">{view.reviewerLabel}</span><span class="badge">Fixed</span></span>
-        <p class="meta">Always a different lab than the Builder, so it cannot be changed here.</p>
+        <p class="meta">{view.reviewerNote}</p>
+        {scope.activeReviewer && <p class="meta">Right now a single-brief launch uses <strong>{scope.activeReviewer}</strong> as its Reviewer.</p>}
       </div>
 
       <fieldset class="lanes">

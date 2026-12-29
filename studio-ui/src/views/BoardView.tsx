@@ -6,7 +6,10 @@ import { api } from '../api/client';
 import type { Gear, Job, LiveState, ProjectState, WrapsResponse } from '../api/types';
 import { Icon } from '../components/Icons';
 import type { TabId } from '../components/Shell';
-import { bucketBoardRuns, fmtDuration, fmtRelative, type BoardItem, type FutureItem, type Tone } from '../lib/models';
+import {
+  bucketBoardRuns, cleanupUnconfirmed, currentPlanApproval, endedUnclean, fmtDuration, fmtRelative,
+  type BoardItem, type FutureItem, type PlanApproval, type Tone,
+} from '../lib/models';
 import { ActionNote, queueProblem, useAction } from './QueueView';
 import { WrapsPanel } from './WrapsPanel';
 
@@ -164,9 +167,7 @@ function singleProblem(project: ProjectState['project']): string | null {
 const STEPS = [['sync', 'Sync'], ['build', 'Build'], ['check', 'Checks'], ['test', 'Tests'], ['review', 'Review'], ['pr', 'Pull request']] as const;
 const STEP_TONE: ReadonlyMap<string, Tone> = new Map([['done', 'ok'], ['running', 'info'], ['failed', 'err'], ['unknown', 'warn']]);
 
-const cleanupUnconfirmed = (job: Job | null): boolean => Boolean(job && (job.cleanupWarning || job.forcedKill));
-
-function jobOutcome(job: Job): { label: string; tone: Tone } {
+function jobOutcome(job: Job, approval: PlanApproval): { label: string; tone: Tone } {
   if (job.status === 'running') return job.cancelled || job.stopping ? { label: 'Stopping', tone: 'warn' } : { label: 'Running', tone: 'info' };
   if (cleanupUnconfirmed(job)) return { label: 'Cleanup not confirmed', tone: 'err' };
   if (job.cancelled) return { label: 'Stopped', tone: 'muted' };
@@ -174,7 +175,10 @@ function jobOutcome(job: Job): { label: string; tone: Tone } {
   if (job.dryRun) return { label: 'Dry run finished', tone: 'ok' };
   if (job.mode === 'plan-review') {
     // An approval that never reached the saved card is not one to rely on. Setup says the same.
-    if (job.planVerdict === 'APPROVE' && job.exitCode === 0) return job.planSaved ? { label: 'Plan approved', tone: 'ok' } : { label: 'Plan approved (not saved)', tone: 'warn' };
+    if (job.planVerdict === 'APPROVE' && job.exitCode === 0) {
+      if (!job.planSaved) return { label: 'Plan approved (not saved)', tone: 'warn' };
+      return approval.eligible ? { label: 'Plan approved', tone: 'ok' } : approval;
+    }
     // A completed REVISE exits 1, so it is never 'done'. One that exits 0 is not a clean revision.
     return { label: 'Plan review did not finish', tone: 'warn' };
   }
@@ -182,9 +186,9 @@ function jobOutcome(job: Job): { label: string; tone: Tone } {
   return job.pr ? { label: 'Finished, no pull request confirmed', tone: 'warn' } : { label: 'Passed locally', tone: 'ok' };
 }
 
-function JobPanel({ projectId, job, onJob }: { projectId: string; job: Job; onJob: BoardViewProps['onJob'] }): JSX.Element {
+function JobPanel({ projectId, job, approval, onJob }: { projectId: string; job: Job; approval: PlanApproval; onJob: BoardViewProps['onJob'] }): JSX.Element {
   const { busy, message, run } = useAction();
-  const outcome = jobOutcome(job);
+  const outcome = jobOutcome(job, approval);
   const stopping = job.cancelled || job.stopping;
   const cancel = () => run('cancel', async () => {
     const { job: next } = await api.cancelJob(projectId, job.jobId);
@@ -216,7 +220,7 @@ function JobPanel({ projectId, job, onJob }: { projectId: string; job: Job; onJo
   );
 }
 
-function LaunchEngine({ projectId, state, job, onJob }: Pick<BoardViewProps, 'projectId' | 'state' | 'job' | 'onJob'>): JSX.Element {
+function LaunchEngine({ projectId, state, job, jobRefreshing, onJob }: Pick<BoardViewProps, 'projectId' | 'state' | 'job' | 'jobRefreshing' | 'onJob'>): JSX.Element {
   const { project, queue } = state;
   const running = job?.status === 'running';
   const freshBrief = project.hasBuilderBrief && !project.briefClosedReason;
@@ -235,6 +239,8 @@ function LaunchEngine({ projectId, state, job, onJob }: Pick<BoardViewProps, 'pr
 
   const singleValue = typedBranch?.briefId === briefId ? typedBranch.value : (freshBrief && project.builderBriefBranch) || '';
   const branch = (gear === 'single' ? singleValue : missionBranch).trim();
+  // A plan check covers the current brief. Gear 2 has no branch field, so there the brief's own branch counts.
+  const approval = currentPlanApproval(state.planReview, (gear !== 'queue' && branch) || project.builderBriefBranch, jobRefreshing);
   const problem = running ? 'A run is already in progress for this project.'
     : (gear === 'single' ? singleProblem(project) : queueProblem(state, gear))
       ?? (gear !== 'queue' && !branch ? 'Enter a branch name first.' : null);
@@ -284,7 +290,7 @@ function LaunchEngine({ projectId, state, job, onJob }: Pick<BoardViewProps, 'pr
             {problem && <span class="meta grow">{problem}</span>}
           </div>
           <ActionNote message={message} />
-          {job && <JobPanel projectId={projectId} job={job} onJob={onJob} />}
+          {job && <JobPanel projectId={projectId} job={job} approval={approval} onJob={onJob} />}
         </>
       )}
     </section>
@@ -298,6 +304,8 @@ export interface BoardViewProps {
   state: ProjectState;
   live: LiveState | null;
   job: Job | null;
+  // A run just ended and the reload that followed has not finished, or could not read the project.
+  jobRefreshing: boolean;
   wraps: WrapsResponse | null;
   wrapsError: string | null;
   onRefreshWraps: () => Promise<void>;
@@ -312,7 +320,7 @@ export interface BoardViewProps {
 const PAST_SHOWN = 5;
 
 export function BoardView(props: BoardViewProps): JSX.Element {
-  const { projectId, state, live, job, onOpenTab } = props;
+  const { projectId, state, live, job, jobRefreshing, onOpenTab } = props;
   const { project, github } = state;
   const [showAllPast, setShowAllPast] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -338,8 +346,10 @@ export function BoardView(props: BoardViewProps): JSX.Element {
   const checkingGithub = github.status === 'loading' || github.refreshing;
   const outsideRun = live?.active === true && job?.status !== 'running';
   // Said only when every source agrees. Anything unknown, or merely hidden in this browser, is never shown as clear.
-  const allClear = board.present.length === 0 && !gitUnknown && project.dirtyCount === 0 && github.status === 'ok' && !checkingGithub
+  const otherwiseClear = board.present.length === 0 && !gitUnknown && project.dirtyCount === 0 && github.status === 'ok' && !checkingGithub
     && !project.osUpdate.updateAvailable && !live?.active && !cleanupUnconfirmed(job);
+  const runUnsettled = jobRefreshing || endedUnclean(job);
+  const allClear = otherwiseClear && !runUnsettled;
 
   return (
     <>
@@ -355,6 +365,7 @@ export function BoardView(props: BoardViewProps): JSX.Element {
       <Section id="present" title="Present" note="Waiting on you">
         <div class="bnotes">
           {cleanupUnconfirmed(job) && <div class="bnote warn" role="alert"><span>{job?.cleanupWarning ?? 'The last run had to be force-stopped. Check for leftover processes before starting another.'}</span></div>}
+          {otherwiseClear && runUnsettled && <div class="bnote warn" role="status"><span>{jobRefreshing ? 'Updating the board after the last run…' : 'The last run stopped and needs your eye.'}</span></div>}
           {outsideRun && <div class="bnote"><span>A run is in progress on {live?.branch ?? 'this project'}.</span><button type="button" class="btn" onClick={() => onOpenTab('engine')}>Watch it</button></div>}
           {gitUnknown && <div class="bnote warn"><span>Git status could not be read, so Studio cannot confirm that everything is saved.</span></div>}
           {!gitUnknown && project.dirtyCount > 0 && <div class="bnote warn"><span>{project.dirtyCount} file{project.dirtyCount === 1 ? '' : 's'} on {project.branch ?? 'this branch'} not saved to Git yet.</span></div>}
@@ -371,7 +382,7 @@ export function BoardView(props: BoardViewProps): JSX.Element {
         </div>
       </Section>
 
-      <LaunchEngine projectId={projectId} state={state} job={job} onJob={props.onJob} />
+      <LaunchEngine projectId={projectId} state={state} job={job} jobRefreshing={jobRefreshing} onJob={props.onJob} />
 
       <Section id="future" title="Future" note="Planned ahead"><FuturePlan items={board.future} /></Section>
 
