@@ -1,0 +1,74 @@
+/* Mission Studio design tokens: presets/ui-craft/DESIGN.md v1.1 */
+:root {
+  color-scheme: light;
+  --bg: #F5F6F8;
+  --rail: #F0F2F5;
+  --surface: #FFFFFF;
+  --elevated: #F1F3F6;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --hairline: rgba(15, 23, 42, 0.07);
+  --text: #0F172A;
+  --muted: #475569;
+  --accent: #1A56DB;
+  --accent-fg: #FFFFFF;
+  --ok: #065F46;
+  --warn: #92400E;
+  --err: #991B1B;
+  --soft: rgba(15, 23, 42, 0.045);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 16px rgba(15, 23, 42, 0.04);
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "SF Mono", Menlo, ui-monospace, monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --motion: 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111214;
+  --rail: #16181B;
+  --surface: #1C1E22;
+  --elevated: #24272C;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --hairline: rgba(255, 255, 255, 0.07);
+  --text: #F5F5F7;
+  --muted: #9CA3AF;
+  --accent: #F5F5F7;
+  --accent-fg: #111214;
+  --ok: #34D399;
+  --warn: #FBBF24;
+  --err: #F87171;
+  --soft: rgba(255, 255, 255, 0.055);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.30), 0 6px 16px rgba(0, 0, 0, 0.22);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+code, pre, kbd {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion: 0ms linear;
+  }
+
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

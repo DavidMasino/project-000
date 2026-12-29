@@ -17,3 +17,22 @@ jobs:
         run: node bin/project000.mjs check . --strict
       - name: Run full test suite
         run: npm test
+
+  studio-ui-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pinned build tools
+        working-directory: studio-ui
+        run: npm ci
+      - name: Typecheck
+        working-directory: studio-ui
+        run: npm run typecheck
+      - name: Build
+        working-directory: studio-ui
+        run: npm run build
+      - name: Verify committed assets match a fresh build
+        run: git diff --exit-code -- lib/studio-assets/
