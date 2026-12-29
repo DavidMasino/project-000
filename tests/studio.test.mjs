@@ -7665,3 +7665,407 @@ test('[Brick C1] boardAllClear stays false when a card is dismissed locally on c
   assert.equal(app.boardAllClear(legacy, []), false, 'legacy payload: a re-split without dismissals still finds the card');
   assert.deepEqual(ui.errors, []);
 });
+
+// ───────── Studio v3 S1b: playback, ghosts, project model picker, and OS-wide wraps over HTTP ─────────
+
+const S1B_HASH = 'b'.repeat(64);
+const S1B_PR = 'https://github.com/example/repo/pull/';
+const writeJsonl = (repo, name, rows) => fs.writeFileSync(path.join(repo, '.handoff', name), rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+const s1bRun = (h, over = {}) => ({
+  run_id: `run-${h}`, timestamp: hoursAgo(h), branch: 'feat/a', verdict: 'PASS', rounds: 1, max_rounds: 2, duration_ms: 60000, pr_url: null,
+  commit_sha: null, queue_id: null, brief: 'a.md', brief_sha256: S1B_HASH, issue: null, last_blockers: null, ...over,
+});
+const s1bGhost = {
+  schema_version: 1, id: 'off-by-one', title: 'Off by one in sum', file: 'lib/sum.mjs', symbol: 'sum', fixed_snippet: 'i < n', bug_snippet: 'i <= n',
+  test_file: 'tests/sum.test.mjs', test_pattern: 'sum adds', runner: 'node-test', captured_at: '2026-12-01T10:00:00.000Z', captured_commit: null,
+};
+
+// Adds an origin and a fake gh whose PR lists, delay, and call log live in the returned directory.
+function s1bGithub(base, env, repo, g, { open = [], closed = [], delay = 0 } = {}) {
+  const bare = path.join(base, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  g(['remote', 'add', 'origin', bare]);
+  const dir = path.join(base, 'gh-data');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'open.json'), JSON.stringify(open));
+  fs.writeFileSync(path.join(dir, 'closed.json'), JSON.stringify(closed));
+  fs.writeFileSync(path.join(dir, 'delay'), String(delay));
+  fs.writeFileSync(path.join(dir, 'calls.log'), '');
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-s1b', `const fs = require('node:fs');
+const dir = ${JSON.stringify(dir)};
+const delay = Number(fs.readFileSync(dir + '/delay', 'utf8'));
+if (args[0] !== 'pr') {
+  setTimeout(() => { console.log('gh version 9.9.9-fake'); process.exit(0); }, delay);
+} else {
+  const state = args[args.indexOf('--state') + 1];
+  fs.appendFileSync(dir + '/calls.log', state + '\\n');
+  setTimeout(() => process.stdout.write(fs.readFileSync(dir + '/' + state + '.json', 'utf8')), delay);
+}`);
+  return { setDelay: (ms) => fs.writeFileSync(path.join(dir, 'delay'), String(ms)), calls: () => fs.readFileSync(path.join(dir, 'calls.log'), 'utf8') };
+}
+
+// Every path below dir with its bytes and mtime, so any write at all shows up.
+function treeOf(dir) {
+  return fs.readdirSync(dir, { recursive: true }).sort().map((rel) => {
+    const st = fs.statSync(path.join(dir, rel));
+    return [rel, st.mtimeMs, st.isFile() ? sha256(fs.readFileSync(path.join(dir, rel))) : null];
+  });
+}
+
+test('[S1b] formatBuilderModel: versioned short aliases; bare opus keeps its historical label; default crew unchanged', async () => {
+  const { formatBuilderModel, crewModels } = await import('../lib/studio.mjs');
+  for (const [family, version] of [['opus', '5.6'], ['sonnet', '5.6'], ['opus', '5.5'], ['sonnet', '5.5'], ['fable', '5.2']]) {
+    const label = `Claude ${family[0].toUpperCase()}${family.slice(1)} ${version}`;
+    for (const slug of [`${family}-${version}`, `${family}-${version.replace('.', '-')}`]) assert.equal(formatBuilderModel(slug), label, slug);
+  }
+  assert.deepEqual(['opus', 'fable', 'sonnet'].map(formatBuilderModel), ['Claude Opus 5.5', 'Claude Fable 5.2', 'Claude Sonnet']);
+  assert.deepEqual(crewModels({}, {}), { builderSlug: 'opus', builderLabel: 'Claude Opus 5.5', builderSource: 'default', reviewerSlug: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerSource: 'default' });
+});
+
+test('[S1b] GET /state: additive playback, ghosts, modelSettings, kaizenAdvisory; locked shapes unchanged; a slow gh never delays it', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  s1bGithub(base, env, repo, g, { delay: 2500 });
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const t0 = Date.now();
+  const res = await call('GET', `/api/projects/${projectId(repo)}/state`);
+  const ms = Date.now() - t0;
+  assert.ok(ms < 2000, `cold GET /state took ${ms} ms`);
+  const st = res.json;
+  assert.equal(st.github.status, 'loading');
+  assert.equal(st.playback.items.length, 2);
+  assert.equal(st.playback.counts.totalRuns, 2);
+  assert.deepEqual([st.playback.attemptsStatus, st.playback.attemptsError, st.playback.planReviewsStatus, st.playback.planReviewsError], ['missing', null, 'missing', null]);
+  assert.deepEqual(st.ghosts, { status: 'ok', count: 0, specs: [], error: null });
+  assert.deepEqual([st.modelSettings.status, st.modelSettings.error, st.modelSettings.settings.modelBuild], ['missing', null, null]);
+  assert.deepEqual(st.modelSettings.settings, st.modelSettings.defaults);
+  assert.deepEqual(st.modelSettings.presets.map((x) => x.slug), ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-fable-5-2']);
+  assert.deepEqual(st.kaizenAdvisory, { cusumAdvisory: true, minSupportedRuns: 10 });
+
+  assert.deepEqual(Object.keys(st.boardSummary).sort(), ['activeCount', 'historyCount', 'needsEyeCount', 'openPrCount', 'readyCount']);
+  assert.deepEqual(Object.keys(st.weeklyReview), Object.keys(weeklyReview(st.runs)));
+  assert.equal(st.job, null);
+  assert.deepEqual(Object.keys(sanitizeJob({ logLines: [] })).sort(), [
+    'branch', 'cancelled', 'cleanupWarning', 'dryRun', 'exitCode', 'finishedAt', 'forcedKill', 'jobId', 'logTail', 'mode', 'planSaved', 'planVerdict', 'pr', 'prUrl',
+    'stage', 'startedAt', 'status', 'stepStatus', 'stopping',
+  ]);
+  // Nothing saved: the crew is exactly what brief > env > default resolves to.
+  assert.deepEqual([st.crew.builderSlug, st.crew.builderSource, st.crewByGear.queue.builderSource], ['build-model-x', 'env', 'env']);
+});
+
+test('[S1b] GET /playback: strict limit, matched rounds and plan reviews, missing-history note, cached GitHub PRs only while origin exists', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const head = 'a'.repeat(40);
+  const pr = { number: 5, url: `${S1B_PR}5`, title: 'A', state: 'OPEN', isDraft: false, headRefName: 'feat/a', headRefOid: head, updatedAt: hoursAgo(1) };
+  const github = s1bGithub(base, env, repo, g, { open: [pr] });
+  const run = s1bRun(2, { commit_sha: head });
+  const startIso = new Date(Date.parse(run.timestamp) - run.duration_ms).toISOString();
+  writeJsonl(repo, 'runs.jsonl', [s1bRun(30, { branch: 'feat/old' }), s1bRun(20, { branch: 'feat/mid' }), run]);
+  writeJsonl(repo, 'attempts.jsonl', [{
+    attempt_run_id: `${startIso}-feat-a-0badcafe`, attempt: 1, timestamp: run.timestamp, branch: 'feat/a', queue_id: null, brief_sha256: S1B_HASH,
+    stage: 'reviewer', outcome: 'PASS', reason_code: 'REVIEWER_PASS', reviewed_hash: null, issue: null,
+  }]);
+  writeJsonl(repo, 'plan-reviews.jsonl', [{ timestamp: hoursAgo(3), branch: 'feat/a', brief_sha256: S1B_HASH, verdict: 'APPROVE', acceptance_criteria: ['x'], blockers: [] }]);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const at = `/api/projects/${projectId(repo)}`;
+
+  const cold = await call('GET', `${at}/playback`);
+  assert.equal(cold.status, 200);
+  assert.equal(cold.headers.get('cache-control'), 'no-store');
+  assert.equal(cold.json.items[0].linked_pr.pr_url, null, 'nothing is cached yet');
+  assert.equal(github.calls(), '', 'playback never starts gh');
+
+  const st = (await call('GET', `${at}/state?awaitGh=1`)).json;
+  assert.equal(st.github.status, 'ok');
+  const { ok, ...pb } = (await call('GET', `${at}/playback`)).json;
+  assert.equal(ok, true);
+  assert.deepEqual(pb, st.playback, 'both routes tell the same story');
+  assert.deepEqual([pb.items[0].linked_pr.pr_url, pb.items[0].linked_pr.pr_state], [pr.url, 'OPEN']);
+  assert.deepEqual([pb.items[0].attempts.length, pb.items[0].round_history_note, pb.items[0].plan_reviews.length], [1, null, 1]);
+  assert.deepEqual([pb.items[1].has_round_history, pb.items[1].round_history_note], [false, 'Round-level history not recorded']);
+  assert.deepEqual([pb.attemptsStatus, pb.planReviewsStatus], ['ok', 'ok']);
+
+  const two = (await call('GET', `${at}/playback?limit=2`)).json;
+  assert.deepEqual([two.items.length, two.counts.totalRuns], [2, 3]);
+  assert.equal((await call('GET', `${at}/playback?limit=9999`)).json.items.length, 3);
+  for (const bad of ['0', '-1', '1.5', '2x', '', '%202']) assert.equal((await call('GET', `${at}/playback?limit=${bad}`)).status, 400, `limit=${bad}`);
+  writeJsonl(repo, 'runs.jsonl', Array.from({ length: 120 }, (_, i) => s1bRun(150 - i, { branch: `feat/n${i}` })));
+  assert.equal((await call('GET', `${at}/playback`)).json.items.length, 50, 'default');
+  assert.equal((await call('GET', `${at}/playback?limit=9999`)).json.items.length, 100, 'clamped');
+
+  writeJsonl(repo, 'runs.jsonl', [run]);
+  assert.equal((await call('GET', `${at}/playback`)).json.items[0].linked_pr.pr_url, pr.url, 'control: still cached');
+  env.PROJECT000_STUDIO_NO_GH = '1';
+  assert.equal((await call('GET', `${at}/playback`)).json.items[0].linked_pr.pr_url, null, 'GitHub checks disabled');
+  delete env.PROJECT000_STUDIO_NO_GH;
+  g(['remote', 'remove', 'origin']);
+  assert.equal((await call('GET', `${at}/playback`)).json.items[0].linked_pr.pr_url, null, 'no origin: the cached PRs are no longer evidence');
+  assert.equal((await call('POST', `${at}/playback`, { body: {}, headers: MUT })).status, 405);
+});
+
+test('[S1b] GET /ghosts: empty, a captured card without a verdict, and a corrupt ghost that never breaks /state', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const at = `/api/projects/${projectId(repo)}`;
+  assert.deepEqual((await call('GET', `${at}/ghosts`)).json, { ok: true, status: 'ok', count: 0, specs: [], error: null });
+
+  const dir = path.join(repo, '.handoff', 'ghosts');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'off-by-one.json'), JSON.stringify(s1bGhost));
+  const one = (await call('GET', `${at}/ghosts`)).json;
+  assert.deepEqual([one.status, one.count, one.specs[0]?.id, one.specs[0]?.status, one.specs[0]?.last_verdict], ['ok', 1, 'off-by-one', 'captured', null], JSON.stringify(one));
+
+  fs.writeFileSync(path.join(dir, 'zz-broken.json'), '{nope');
+  const broken = await call('GET', `${at}/ghosts`);
+  assert.deepEqual([broken.status, broken.json.status, broken.json.count], [200, 'error', 0]);
+  assert.match(broken.json.error, /not valid JSON/);
+  const st = await call('GET', `${at}/state`);
+  assert.deepEqual([st.status, st.json.ghosts.status, st.json.playback.items.length], [200, 'error', 2]);
+});
+
+test('[S1b] GET/PUT /settings: gated, validated, and saved only beside the registry', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const configPath = path.join(base, 'studio-projects.json');
+  const settingsFile = path.join(base, 'studio-settings.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const at = `/api/projects/${projectId(repo)}/settings`;
+  const handoff = treeOf(path.join(repo, '.handoff'));
+  const registry = fs.readFileSync(configPath);
+
+  const first = (await call('GET', at)).json;
+  assert.deepEqual([first.ok, first.status, first.error, first.settings.modelBuild], [true, 'missing', null, null]);
+  assert.deepEqual(first.effective, {
+    model: 'build-model-x', source: 'env', builderLabel: 'build-model-x', reviewerModel: 'gpt-6.3-astra', reviewerLabel: 'GPT-6.3 Astra (High)', reviewerFixed: true,
+  });
+
+  const body = { modelBuild: 'claude-opus-5-6' };
+  assert.equal((await call('PUT', at, { body })).status, 403, 'no studio header');
+  assert.equal((await call('PUT', at, { body, headers: { ...MUT, Origin: 'https://evil.example' } })).status, 403);
+  assert.equal((await call('PUT', at, { body, headers: { ...MUT, Host: 'evil.example' } })).status, 403);
+  for (const bad of [{ modelReview: 'gpt-6.2-astra' }, { modelBuild: '--flag' }, { modelBuild: '' }, { other: 1 }, { laneRouting: { blue: 'x' } }]) {
+    assert.equal((await call('PUT', at, { body: bad, headers: MUT })).status, 400, JSON.stringify(bad));
+  }
+  assert.equal(fs.existsSync(settingsFile), false, 'refused requests write nothing');
+
+  const saved = await call('PUT', at, { body, headers: MUT });
+  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  assert.deepEqual([saved.json.ok, saved.json.status, saved.json.settings.modelBuild, saved.json.presets.length], [true, 'ok', 'claude-opus-5-6', 3]);
+  assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).projects[repo].modelBuild, 'claude-opus-5-6');
+  const now = (await call('GET', at)).json;
+  assert.deepEqual([now.status, now.effective.model, now.effective.source, now.effective.builderLabel], ['ok', 'claude-opus-5-6', 'project_picker', 'Claude Opus 5.6']);
+  assert.deepEqual(treeOf(path.join(repo, '.handoff')), handoff, 'zero writes inside the project');
+  assert.deepEqual(fs.readFileSync(configPath), registry, 'the project registry is unchanged');
+
+  fs.writeFileSync(settingsFile, '{broken');
+  assert.equal((await call('PUT', at, { body, headers: MUT })).status, 500);
+  assert.equal(fs.readFileSync(settingsFile, 'utf8'), '{broken', 'a damaged file is never overwritten');
+  assert.equal((await call('GET', at)).json.status, 'error');
+});
+
+test('[S1b] saved project model: the displayed crew equals what each gear launches; overrides, brief pins, and guards still win', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const builder = path.join(repo, '.handoff', 'builder.md');
+  const queueDir = path.join(repo, '.handoff', 'queue');
+  fs.writeFileSync(builder, '---\nbranch: feat/one\n---\n# One\nDo it.\n');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const at = `/api/projects/${id}`;
+  const post = (body) => call('POST', `${at}/launch`, { body: { dryRun: true, ...body }, headers: MUT });
+  // Builder models printed by the real CLI's dry-run plan, e.g. ['sonnet (flag)'].
+  const launched = async (body) => {
+    const res = await post(body);
+    assert.equal(res.status, 202, JSON.stringify(res.json));
+    const job = await waitJob(call, id);
+    const log = job.logTail.join('\n');
+    assert.equal(job.status, 'done', log);
+    return [...log.matchAll(/(?:model build|models\s+build) (\S+ \([^)]*\))/g)].map((x) => x[1]);
+  };
+  const crewOf = async () => {
+    const { crew, crewByGear } = (await call('GET', `${at}/state`)).json;
+    return { crew, ...crewByGear };
+  };
+  const tag = (c) => `${c.builderSlug}:${c.builderSource}`;
+  const single = { mode: 'single', branch: 'feat/one' };
+  const mission = { mode: 'mission', branch: 'feat/mission' };
+
+  assert.deepEqual(await launched(single), ['build-model-x (env)'], 'control: nothing saved');
+  assert.equal((await call('PUT', `${at}/settings`, { body: { modelBuild: 'claude-opus-5-6' }, headers: MUT })).status, 200);
+  const c = await crewOf();
+  for (const k of ['crew', 'single', 'queue', 'mission']) {
+    assert.deepEqual([tag(c[k]), c[k].builderLabel, c[k].reviewerSource], ['claude-opus-5-6:project picker', 'Claude Opus 5.6', 'env'], k);
+  }
+  assert.deepEqual(c.queue.items.map(tag), Array(2).fill('claude-opus-5-6:project picker'));
+  assert.deepEqual(c.mission.items.map(tag), Array(2).fill('claude-opus-5-6:project picker'));
+
+  const PICKED = 'claude-opus-5-6 (env)';
+  for (const extra of [{}, { modelBuild: '' }, { modelBuild: '   ' }]) {
+    assert.deepEqual(await launched({ ...single, ...extra }), [PICKED], `single ${JSON.stringify(extra)}`);
+    assert.deepEqual(await launched({ mode: 'queue', ...extra }), [PICKED, PICKED], `queue ${JSON.stringify(extra)}`);
+    assert.deepEqual(await launched({ ...mission, ...extra }), [PICKED, PICKED], `mission ${JSON.stringify(extra)}`);
+  }
+  assert.deepEqual(await launched({ ...single, modelBuild: 'sonnet' }), ['sonnet (flag)'], 'an explicit override wins');
+  assert.deepEqual(await launched({ mode: 'queue', modelBuild: 'sonnet' }), ['sonnet (flag)', 'sonnet (flag)']);
+
+  // A brief's own model wins over the saved choice, on screen and at launch.
+  fs.writeFileSync(builder, '---\nbranch: feat/one\nmodel_build: fable\n---\n# One\nDo it.\n');
+  fs.writeFileSync(path.join(queueDir, '01-first.md'), '---\nbranch: feat/first-thing\nmodel_build: sonnet\n---\n# First Thing\nDo it.\n');
+  const pinned = await crewOf();
+  assert.deepEqual([tag(pinned.crew), tag(pinned.single)], ['fable:brief', 'fable:brief']);
+  for (const k of ['queue', 'mission']) {
+    assert.deepEqual([tag(pinned[k]), ...pinned[k].items.map(tag)], ['null:per brief', 'sonnet:brief', 'claude-opus-5-6:project picker'], k);
+  }
+  assert.deepEqual(await launched(single), ['fable (brief)']);
+  assert.deepEqual(await launched({ mode: 'queue' }), ['sonnet (brief)', PICKED]);
+  assert.deepEqual(await launched(mission), ['sonnet (brief)', PICKED]);
+
+  // The saved choice never unlocks an unverifiable batch, and mode stays required.
+  const big = path.join(queueDir, '00-big.md');
+  fs.writeFileSync(big, `---\nbranch: feat/big\n---\n# Big\n${'y'.repeat(2 * 1024 * 1024)}\n`);
+  const guarded = await crewOf();
+  assert.deepEqual([tag(guarded.queue), tag(guarded.queue.items[0]), tag(guarded.queue.items[2])], ['null:unverified', 'null:unverified', 'claude-opus-5-6:project picker']);
+  assert.equal((await post({ mode: 'queue' })).status, 400);
+  fs.rmSync(big);
+  for (const body of [{ branch: 'feat/one' }, { mode: 'auto', branch: 'feat/one' }]) assert.equal((await post(body)).status, 400);
+
+  assert.equal((await call('PUT', `${at}/settings`, { body: { modelBuild: null }, headers: MUT })).status, 200);
+  assert.equal(tag((await crewOf()).queue.items[1]), 'build-model-x:env', 'cleared: back to the environment');
+});
+
+test('[S1b] GET /api/wraps and POST /api/wraps/ack: every project, cached PRs only, and an ack never hides an unseen run', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const { repo: repoB } = makeProject(path.join(base, 'second'), env);
+  const head = 'a'.repeat(40);
+  const pr = { number: 5, url: `${S1B_PR}5`, title: 'A', state: 'OPEN', isDraft: false, headRefName: 'feat/a', headRefOid: head, updatedAt: hoursAgo(1) };
+  const github = s1bGithub(base, env, repo, g, { open: [pr], delay: 2500 });
+  writeJsonl(repo, 'runs.jsonl', [s1bRun(2, { commit_sha: head, learning: { what: 'RAW_LEARNING lib/x.mjs' } })]);
+  writeJsonl(repoB, 'runs.jsonl', [s1bRun(3, { branch: 'feat/b' })]);
+
+  // Once armed, the next git call appends a run to project B: exactly the "finished while the wrap was collected" case.
+  const armed = path.join(base, 'armed');
+  const lateId = 'late-run';
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim() || 'git';
+  const gitBin = path.join(base, 'git-bin');
+  fs.mkdirSync(gitBin);
+  fake(gitBin, 'git', `const fs = require('node:fs');
+let mine = false;
+try { fs.unlinkSync(${JSON.stringify(armed)}); mine = true; } catch {}
+if (mine) {
+  const until = Date.now() + 20;
+  while (Date.now() < until);
+  const run = { ...${JSON.stringify(s1bRun(0, { run_id: lateId, branch: 'feat/late' }))}, timestamp: new Date().toISOString() };
+  fs.appendFileSync(${JSON.stringify(path.join(repoB, '.handoff', 'runs.jsonl'))}, JSON.stringify(run) + '\\n');
+}
+const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);`);
+  env.PATH = `${gitBin}${path.delimiter}${env.PATH ?? ''}`;
+
+  const { call } = await startStudio({ projects: [repo, repoB], configPath: path.join(base, 'cfg.json'), env });
+  const wraps = async () => (await call('GET', '/api/wraps')).json;
+  const ack = (body, headers = MUT) => call('POST', '/api/wraps/ack', { body, headers });
+  const idsIn = (win) => win.projects.flatMap((x) => x.technical_receipts.run_ids).sort();
+
+  const t0 = Date.now();
+  const res = await call('GET', '/api/wraps');
+  const ms = Date.now() - t0;
+  assert.ok(ms < 2000, `cold GET /api/wraps took ${ms} ms`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.deepEqual([res.json.ok, res.json.settingsStatus, res.json.settingsError, res.json.watermark.initialized], [true, 'missing', null, false]);
+  assert.deepEqual(res.json.fullDay.projects.map((x) => x.id).sort(), [projectId(repo), projectId(repoB)].sort());
+  assert.deepEqual([res.json.delta.runs, res.json.delta.prs_linked], [2, 0]);
+  assert.equal(github.calls(), '', 'wraps never start gh');
+  assert.equal((await call('GET', '/api/wraps', { headers: { Host: 'evil.example' } })).status, 403);
+  assert.equal((await call('DELETE', '/api/wraps', { headers: MUT })).status, 405);
+
+  github.setDelay(0);
+  assert.equal((await call('GET', `/api/projects/${projectId(repo)}/state?awaitGh=1`)).json.github.status, 'ok');
+  const calls = github.calls();
+  const linked = await wraps();
+  assert.deepEqual(linked.fullDay.projects.find((x) => x.id === projectId(repo)).technical_receipts.pr_urls, [pr.url]);
+  assert.equal(github.calls(), calls, 'the cached PRs were reused');
+  const summary = linked.delta.plain_english_summary.join(' ');
+  assert.match(summary, /2 builds ran across 2 projects, and 2 passed\./);
+  assert.doesNotMatch(summary, /RAW_|\.mjs|feat\/|https?:|[0-9a-f]{7,}/);
+
+  const seen = linked.generated_at;
+  assert.equal((await ack({ timestamp: seen }, {})).status, 403, 'no studio header');
+  assert.equal((await ack({ timestamp: seen }, { ...MUT, Origin: 'https://evil.example' })).status, 403);
+  const future = new Date(Date.now() + 60000).toISOString();
+  for (const timestamp of [undefined, null, 5, '', 'yesterday', '2026-12-01', '2026-02-30T10:00:00.000Z', future]) {
+    const bad = await ack({ timestamp });
+    assert.equal(bad.status, 400, String(timestamp));
+    assert.match(bad.json.error, timestamp === future ? /future/ : /ISO-8601/);
+  }
+  assert.equal((await wraps()).watermark.initialized, false, 'refused acks change nothing');
+
+  fs.writeFileSync(armed, '');
+  const during = await wraps();
+  assert.equal(fs.existsSync(armed), false, 'the late run really landed during collection');
+  assert.deepEqual(idsIn(during.delta), ['run-2', 'run-3'], 'the late run is newer than generated_at');
+  const acked = await ack({ timestamp: during.generated_at });
+  assert.deepEqual([acked.status, acked.json], [200, { ok: true, watermark: { lastSeenAt: during.generated_at } }]);
+
+  const next = await wraps();
+  assert.deepEqual([next.settingsStatus, next.watermark.initialized, next.watermark.lastSeenAt], ['ok', true, during.generated_at]);
+  assert.deepEqual(idsIn(next.delta), [lateId], 'seen runs are gone, the unseen one is not');
+  assert.deepEqual(idsIn(next.fullDay), [lateId, 'run-2', 'run-3']);
+});
+
+test('[S1b] GET /api/wraps drops a project removed while its job still runs; the job itself stays reachable', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { repo: repoB } = makeProject(path.join(base, 'second'), env);
+  const pidFile = path.join(base, 'builder.pid');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(143));
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/busy\n---\n# Busy\nWait.\n');
+  writeJsonl(repo, 'runs.jsonl', [s1bRun(2)]);
+  writeJsonl(repoB, 'runs.jsonl', [s1bRun(3, { branch: 'feat/b' })]);
+  const configPath = path.join(base, 'cfg.json');
+  const { call } = await startStudio({ projects: [repo, repoB], configPath, env });
+  const [id, idB] = [projectId(repo), projectId(repoB)];
+  const jobStatus = async () => (await call('GET', `/api/projects/${id}/job`)).json.job?.status;
+  const wrapped = async () => {
+    const { delta, fullDay } = (await call('GET', '/api/wraps')).json;
+    return [delta, fullDay].map((win) => win.projects.map((x) => x.id).sort());
+  };
+  const both = [id, idB].sort();
+
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/busy' }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  for (const ready = Date.now() + 15000; Date.now() < ready && !fs.existsSync(pidFile); ) await sleep(50);
+  assert.ok(fs.existsSync(pidFile), 'the Builder is running');
+  assert.deepEqual(await wrapped(), [both, both], 'control: a busy registered project is included');
+
+  mutateRegistry(configPath, (list) => list.filter((p) => p !== repo)); // as another process would
+  assert.deepEqual(await wrapped(), [[idB], [idB]], 'removed: out of both windows');
+  assert.equal(await jobStatus(), 'running', 'the job is still reachable');
+  assert.deepEqual(await wrapped(), [[idB], [idB]], 'still out after another refresh');
+
+  const good = fs.readFileSync(configPath);
+  fs.writeFileSync(configPath, 'not json');
+  assert.deepEqual(await wrapped(), [[idB], [idB]], 'a damaged registry keeps the last good membership');
+  fs.writeFileSync(configPath, good);
+
+  mutateRegistry(configPath, () => []);
+  assert.deepEqual(await wrapped(), [[], []], 'nothing registered: nothing reported');
+
+  mutateRegistry(configPath, () => [repo, repoB]);
+  assert.deepEqual(await wrapped(), [both, both], 'registered again: back at once');
+  assert.equal(await jobStatus(), 'running', 'the job ran through every check above');
+  assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: started.json.job.jobId }, headers: MUT })).status, 200);
+  assert.notEqual((await waitJob(call, id)).status, 'running');
+});
