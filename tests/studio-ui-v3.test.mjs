@@ -1,0 +1,610 @@
+// Mission Studio v3.0 (Option B): the pure view-models in studio-ui/src/lib/models.ts, the GET / cutover, and the ui-check
+// fixture telemetry. Node 22 strips the types itself, so nothing needs installing. Zero network, zero browser.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Duplex } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import {
+  BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
+  bucketBoardRuns, confidenceBadge, describeModelSettings, evaluateWrapAck, fmtDuration, fmtRelative, ghostBadgeState, summarizePlaybackItem,
+} from '../studio-ui/src/lib/models.ts';
+import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
+import * as readers from '../lib/studio-telemetry-readers.mjs';
+import { ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL } from '../lib/studio-settings.mjs';
+import { createStudioFixture } from '../lib/ui-check.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'p000-ui-v3-')));
+const cleanups = [];
+after(async () => {
+  for (const fn of cleanups) await fn();
+  fs.rmSync(TMP, { recursive: true, force: true });
+});
+
+// ── Blueprint contracts ──
+
+// Table rows of one docs/BLUEPRINT.md section as plain cells: header and divider dropped, Markdown markers removed.
+const blueprint = fs.readFileSync(path.join(ROOT, 'docs', 'BLUEPRINT.md'), 'utf8');
+const bare = (s) => s.replace(/[*`]/g, '').trim();
+function blueprintRows(section) {
+  const body = blueprint.split(/^## /m).find((part) => part.startsWith(`${section}. `));
+  return body.split('\n').filter((l) => l.startsWith('|')).slice(2).map((l) => l.slice(1, l.lastIndexOf('|')).split(' | ').map(bare));
+}
+
+test('spine: 10 stations whose id, key, and title match BLUEPRINT_SPINE_NODES in order', () => {
+  assert.equal(BLUEPRINT_SPINE_ANATOMY.length, 10);
+  assert.deepEqual(BLUEPRINT_SPINE_ANATOMY.map(({ id, key, title }) => ({ id, key, title })), readers.BLUEPRINT_SPINE_NODES.map((n) => ({ ...n })));
+});
+
+const STATIONS = [
+  ['01', 'Architect Context'], ['02', 'Pre-Build Plan Audit'], ['03', 'Preflight & Lock-In'], ['04', 'Builder Workbench'],
+  ['05', 'Local Fence & Deterministic Gates'], ['06', 'Cross-Lab Diff Audit'], ['07', 'Tamper-Locked Logbooks'],
+  ['08', 'Verified Commit, Push Guard & 2-Layer PR'], ['09', 'Boss Final Merge GO & Sync'], ['10', 'Compounding Memory (Kaizen + Ghosts)'],
+];
+STATIONS.forEach(([id, title], i) => {
+  test(`spine ${id}: "${title}" is word for word from Blueprint Section 2`, () => {
+    const s = BLUEPRINT_SPINE_ANATOMY[i];
+    assert.deepEqual([s.id, s.num, s.title], [id, id, title]);
+    for (const field of ['plainEnglish', 'realCode', 'boundary']) assert.ok(s[field].trim().length > 20, field);
+    assert.deepEqual([s.num, s.title, s.plainEnglish, s.realCode, s.boundary].map(bare), blueprintRows(2)[i]);
+  });
+});
+
+test('standby: 12 safeguards with unique ids, word for word from Blueprint Section 3', () => {
+  assert.equal(STANDBY_SAFEGUARDS.length, 12);
+  assert.equal(new Set(STANDBY_SAFEGUARDS.map((s) => s.id)).size, 12);
+  assert.deepEqual(STANDBY_SAFEGUARDS.map((s) => [s.name, s.triggersWhen, s.rule, s.outcome].map(bare)), blueprintRows(3));
+});
+
+test('standby: only 000 / GHOSTS is on demand', () => {
+  assert.deepEqual(STANDBY_SAFEGUARDS.filter((s) => s.onDemand).map((s) => [s.id, s.name, s.onDemand]), [['ghosts', '000 / GHOSTS On-Demand Fire Drill', true]]);
+});
+
+['Wall 1 · SawStop OS Sandbox (srt)', 'Wall 2 · Linux CI (.github/workflows/ci.yml)', 'Wall 3 · Bare-Host MacBook (Host Process)'].forEach((name, i) => {
+  test(`boundary: ${name} is word for word from Blueprint Section 4`, () => {
+    const w = THREE_WALL_BOUNDARY[i];
+    assert.equal(THREE_WALL_BOUNDARY.length, 3);
+    assert.equal(w.wall, name);
+    assert.deepEqual([w.wall, w.runsInside, w.enforces, w.doesNotEnforce].map(bare), blueprintRows(4)[i]);
+  });
+});
+
+test('UI constants mirror the server: honesty notes, settle window, and reviewer', () => {
+  assert.equal(GHOST_REPLAY_DISCLAIMER, readers.GHOST_REPLAY_DISCLAIMER);
+  assert.equal(ROUND_HISTORY_MISSING_NOTE, readers.ROUND_HISTORY_MISSING_NOTE);
+  assert.equal(ACK_SETTLE_MS, 60_000);
+  assert.equal(describeModelSettings(null).reviewerLabel, DEFAULT_REVIEWER_MODEL);
+});
+
+// ── Mission Board ──
+
+const TS = '2026-12-10T10:00:00.000Z';
+const card = (board = {}, run = {}) => ({
+  timestamp: TS, branch: 'feat/a', verdict: 'PASS', title: 'A task', ...run,
+  board: { mode: 'active', status: 'needs_eye', closedReason: null, verifiedMerge: false, pr: null, ...board },
+});
+const ghPr = (number, over = {}) => ({
+  number, url: `https://github.com/example/repo/pull/${number}`, title: `PR ${number}`, state: 'OPEN', isDraft: false, headRefOid: null, updatedAt: null, mergedAt: null, ...over,
+});
+const present = (board, run) => bucketBoardRuns({ activeRuns: [card(board, run)] }).present[0];
+const past = (board, run) => bucketBoardRuns({ historyRuns: [card({ mode: 'closed', ...board }, run)] }).past[0];
+const EMPTY = { present: [], future: [], past: [], counts: { running: 0, needsAttention: 0, readyToMerge: 0, active: 0, planned: 0, past: 0 } };
+
+for (const [label, input] of [
+  ['null', null], ['undefined', undefined], ['an empty object', {}],
+  ['non-array lists', { activeRuns: 'x', historyRuns: 7, futureTasks: { open: null }, queue: { pending: {} }, cycles: null }],
+]) {
+  test(`board: ${label} gives empty buckets, not a crash`, () => assert.deepEqual(bucketBoardRuns(input), EMPTY));
+}
+
+test('board: a run without board facts asks for attention and is never called good', () => {
+  const item = bucketBoardRuns({ activeRuns: [{}] }).present[0];
+  assert.deepEqual([item.kind, item.tone, item.title, item.branch, item.timestamp, item.prUrl], ['needs-attention', 'warn', 'Builder run', null, null, null]);
+});
+
+test('board: ready PR → ready to merge, with its number and link', () => {
+  const item = present({ status: 'ready', pr: ghPr(7) });
+  assert.deepEqual([item.kind, item.label, item.tone, item.prNumber, item.prUrl], ['ready-to-merge', 'PR #7 Ready for Decision', 'ok', 7, ghPr(7).url]);
+});
+
+test('board: a failed run needs the founder and never quotes raw output', () => {
+  const item = present({}, { verdict: 'NEEDS_HUMAN', issue: 'reviewer FAIL: RAW_TRACE in lib/a.mjs' });
+  assert.deepEqual([item.kind, item.label, item.summary], ['needs-attention', 'Needs Your Eye', 'The Reviewer found problems that still need fixing. Nothing was merged.']);
+});
+
+test('board: parked queue work needs the founder', () => {
+  const item = present({ status: 'parked' });
+  assert.deepEqual([item.kind, item.label], ['needs-attention', 'Work Parked · Review Needed']);
+});
+
+test('board: a fix pushed after a failed run is shown calmly, like the server count', () => {
+  const item = present({ pr: ghPr(8), codeUpdatedSinceRun: true }, { verdict: 'NEEDS_HUMAN' });
+  assert.deepEqual([item.kind, item.label], ['active', 'PR #8 Open · Updated Since Last Run']);
+});
+
+for (const [status, label, tone] of [
+  ['passed_local', 'Passed Locally', 'ok'], ['pr_unverified', 'Review Passed · PR Unverified', 'info'], ['pr_not_open', 'Review Passed · PR Not Open', 'muted'],
+  ['pr_draft', 'PR #9 Draft', 'muted'], ['changes_since_review', 'PR #9 Open · Updated Since Last Run', 'info'],
+  ['pr_unreviewed', 'PR #9 Open · Not the Reviewed Code', 'warn'], ['pr_open', 'PR #9 Open', 'muted'],
+]) {
+  test(`board: status ${status} is active, never "ready to merge"`, () => {
+    const item = present({ status, pr: ghPr(9) });
+    assert.deepEqual([item.kind, item.label, item.tone], ['active', label, tone]);
+  });
+}
+
+test('board: present is ordered running, needs attention, ready, active — and counted', () => {
+  const b = bucketBoardRuns({
+    activeRuns: [card({ status: 'passed_local' }), card({ status: 'ready', pr: ghPr(1) }), card()],
+    job: { jobId: 'j1', status: 'running', mode: 'single', branch: 'feat/j', startedAt: TS },
+  });
+  assert.deepEqual(b.present.map((i) => i.kind), ['running', 'needs-attention', 'ready-to-merge', 'active']);
+  assert.deepEqual(b.counts, { running: 1, needsAttention: 1, readyToMerge: 1, active: 1, planned: 0, past: 0 });
+});
+
+test('board: a finished job is not shown as running', () => {
+  assert.deepEqual(bucketBoardRuns({ job: { jobId: 'j1', status: 'done', mode: 'single' } }).present, []);
+});
+
+test('board: a merge is claimed only with proof, naming the PR that proves it', () => {
+  const pr = ghPr(4, { state: 'MERGED', mergedAt: '2026-12-11T10:00:00.000Z' });
+  const proven = past({ verifiedMerge: true, closedReason: 'merged', pr }, { pr_url: pr.url });
+  assert.deepEqual([proven.kind, proven.label, proven.tone, proven.prNumber], ['past', 'Merged (PR #4)', 'ok', 4]);
+  const unproven = past({ closedReason: 'merged' });
+  assert.deepEqual([unproven.label, unproven.tone], ['Closed · Merge not verified', 'muted']);
+});
+
+test('board: a merge proven by Git never borrows a PR that closed without merging', () => {
+  const item = past({ verifiedMerge: true, closedReason: 'merged', pr: ghPr(5, { state: 'CLOSED' }) });
+  assert.deepEqual([item.label, item.prNumber, item.prUrl], ['Merged', null, null]);
+});
+
+for (const [name, board, label] of [
+  ['a PR closed without merging', { closedReason: 'pr_closed' }, 'Closed without merge'],
+  ['a branch that is gone', {}, 'Branch no longer local'],
+  ['a failure whose branch is gone, even if marked resolved', { resolved: true }, 'Branch no longer local'],
+  ['a superseded run', { mode: 'superseded' }, 'Older attempt'],
+  ['an archived run', { mode: 'archived' }, 'Paused'],
+]) {
+  test(`board: past shows ${name} as "${label}"`, () => {
+    const item = past(board, { verdict: 'NEEDS_HUMAN' });
+    assert.deepEqual([item.label, item.tone], [label, 'muted']);
+  });
+}
+
+test('board: past count uses the server total when only the newest history was sent', () => {
+  assert.equal(bucketBoardRuns({ historyRuns: [card({ mode: 'closed' })], boardSummary: { historyCount: 60 } }).counts.past, 60);
+});
+
+test('board: future lists North Star, next priority, open tasks, weekly items, then the queue, without repeats', () => {
+  const items = [{ id: 'a', title: 'Do `next`', done: false }, { id: 'b', title: 'Weekly', done: false }, { id: 'c', title: 'Finished', done: true }];
+  const b = bucketBoardRuns({
+    cycles: {
+      schemaVersion: 2,
+      activeCycleId: 'c1',
+      cycles: [
+        { id: 'c0', status: 'archived', northStar: 'Old star', cycleTitle: 'Old', weeks: [] },
+        { id: 'c1', status: 'active', northStar: '**New** star', cycleTitle: 'Now', weeks: [{ id: 'w1', label: 'Week 1', items }] },
+      ],
+    },
+    activeTask: 'Do next',
+    futureTasks: { open: ['Later'], done: ['Gone'] },
+    queue: { pending: [{ file: '01-q.md', title: 'Queued', eligible: true }, { file: '02-q.md', title: '', eligible: false }] },
+  });
+  assert.deepEqual(b.future.map((f) => [f.kind, f.title]), [
+    ['north-star', 'New star'], ['next-priority', 'Do next'], ['planned', 'Later'], ['planned', 'Weekly'], ['queued', 'Queued'], ['queued', '02-q.md'],
+  ]);
+  assert.equal(b.future.at(-1).summary, 'In the queue, but not ready to run yet');
+  assert.equal(b.counts.planned, 4);
+});
+
+test('board: only a real GitHub pull request address becomes a link', () => {
+  for (const url of ['javascript:alert(1)', 'https://github.com.evil.test/a/b/pull/1', 'https://example.invalid/pull/1', 'https://github.com/a/b/issues/1']) {
+    assert.equal(present({ status: 'passed_local' }, { pr_url: url }).prUrl, null, url);
+  }
+});
+
+test('board: titles come from the brief when no title is recorded, and long ones are clipped', () => {
+  assert.equal(present({}, { title: null, brief: 'queue/03-fix_the-login.md' }).title, 'Fix the login');
+  assert.equal(present({}, { title: 'x'.repeat(300) }).title.length, 140);
+});
+
+const FAILED = { timestamp: TS, branch: 'feat/x', verdict: 'NEEDS_HUMAN', title: 'Fail', rounds: 2 };
+const PR_ONLY = { ...ghPr(99), headRefName: 'feat/pr-only', updatedAt: '2026-12-09T10:00:00.000Z' };
+const serverBoard = (runs, pr = PR_ONLY) => classifyBoardRuns(runs, {}, { status: 'ok', openPrs: [pr], closedPrs: [] });
+
+test('board: card keys equal activeCardsOf on the server, so hidden cards stay hidden', () => {
+  const board = serverBoard([FAILED]);
+  const keys = activeCardsOf(board).map((c) => c.key).sort();
+  assert.deepEqual(keys, [`feat/x|${TS}`, `pr|${PR_ONLY.url}`]);
+  assert.deepEqual(bucketBoardRuns(board).present.map((i) => i.key).sort(), keys);
+});
+
+test('server activeCardsOf: a PR edit keeps the key, a newer failure gets a new one', () => {
+  const before = activeCardsOf(serverBoard([FAILED])).map((c) => c.key).sort();
+  const edited = serverBoard([FAILED], { ...PR_ONLY, title: 'Edited', updatedAt: '2026-12-12T10:00:00.000Z' });
+  assert.deepEqual(activeCardsOf(edited).map((c) => c.key).sort(), before);
+  const newer = activeCardsOf(serverBoard([{ ...FAILED, timestamp: '2026-12-13T10:00:00.000Z' }, FAILED])).find((c) => c.key.startsWith('feat/x|'));
+  assert.deepEqual([before.includes(newer.key), newer.needsEye], [false, true]);
+});
+
+// ── Kaizen confidence ──
+
+for (const [runs, label, tone] of [
+  [0, 'Early Sample (<10)', 'warn'], [1, 'Early Sample (<10)', 'warn'], [9, 'Early Sample (<10)', 'warn'], [10, 'Supported (10+)', 'ok'], [50, 'Supported (10+)', 'ok'],
+]) {
+  test(`confidence: ${runs} runs → ${label}`, () => assert.deepEqual(confidenceBadge(null, runs), { label, tone }));
+}
+
+test('confidence: a tier and a run count that disagree fall back to the cautious label', () => {
+  assert.equal(confidenceBadge('supported', 9).label, 'Early Sample (<10)');
+  assert.equal(confidenceBadge('early', 50).label, 'Early Sample (<10)');
+  assert.equal(confidenceBadge('supported', null).label, 'Supported (10+)');
+});
+
+test('confidence: missing or unusable counts are never "Supported"', () => {
+  for (const n of [null, undefined, NaN, Infinity]) assert.equal(confidenceBadge(null, n).label, 'Early Sample (<10)', String(n));
+});
+
+// ── PR Playback ──
+
+const attempt = (n, outcome, over = {}) => ({ attempt: n, max_rounds: 2, stage: 'reviewer', outcome, duration_ms: 61000, timestamp: TS, ...over });
+
+test('playback: recorded rounds become readable steps', () => {
+  const s = summarizePlaybackItem({ has_round_history: true, attempts: [attempt(1, 'FAIL'), attempt(2, 'PASS')] });
+  assert.deepEqual([s.hasRoundHistory, s.roundHistoryNote], [true, null]);
+  assert.deepEqual(s.rounds.map((r) => [r.round, r.maxRounds, r.tone, r.summary, r.duration]), [
+    [1, 2, 'warn', 'Reviewer: sent this round back', '1m 1s'], [2, 2, 'ok', 'Reviewer: passed', '1m 1s'],
+  ]);
+});
+
+test('playback: an errored or unknown round is never shown as passed', () => {
+  const s = summarizePlaybackItem({ has_round_history: true, attempts: [attempt(1, 'ERROR', { stage: 'builder' }), { outcome: null, stage: 'mystery' }] });
+  assert.deepEqual(s.rounds.map((r) => [r.stage, r.tone]), [['Builder', 'err'], ['Stage not recorded', 'muted']]);
+  assert.deepEqual([s.rounds[1].outcome, s.rounds[1].duration, s.rounds[1].round], ['Not recorded', '—', null]);
+});
+
+test('playback: without round history the note says so and no rounds are shown', () => {
+  const s = summarizePlaybackItem({ has_round_history: false, attempts: [attempt(1, 'PASS')], round_history_note: null });
+  assert.deepEqual([s.hasRoundHistory, s.roundHistoryNote, s.rounds], [false, 'Round-level history not recorded', []]);
+});
+
+test('playback: partial history keeps the server note', () => {
+  const note = 'Only 1 of 2 rounds recorded';
+  assert.equal(summarizePlaybackItem({ has_round_history: true, round_history_note: note, attempts: [attempt(2, 'PASS')] }).roundHistoryNote, note);
+});
+
+test('playback: a missing item shows 10 unrecorded stations and no safeguards', () => {
+  for (const item of [null, undefined, {}]) {
+    const s = summarizePlaybackItem(item);
+    assert.equal(s.nodes.length, 10);
+    assert.ok(s.nodes.every((n) => n.status === 'unrecorded' && n.tone === 'muted' && n.detail === 'Not recorded'));
+    assert.deepEqual([s.activeStandbyIds, s.hasRoundHistory], [[], false]);
+  }
+});
+
+test('playback: station statuses map to tones; an unknown status is unrecorded', () => {
+  const statuses = ['completed', 'blocked', 'pending', 'skipped', 'constructor'];
+  const s = summarizePlaybackItem({ spine_nodes: statuses.map((status, i) => ({ id: `0${i + 1}`, status, detail: `d${i}` })) });
+  assert.deepEqual(s.nodes.slice(0, 5).map((n) => [n.status, n.tone]), [
+    ['completed', 'ok'], ['blocked', 'err'], ['pending', 'info'], ['skipped', 'muted'], ['unrecorded', 'muted'],
+  ]);
+});
+
+test('playback: a linked PR shows on the commit and merge stations', () => {
+  const s = summarizePlaybackItem({
+    linked_pr: { pr_number: 12 },
+    spine_nodes: [{ id: '08', status: 'completed', detail: 'PR #12' }, { id: '09', status: 'pending', detail: 'PR #12 is waiting for the Boss' }],
+  });
+  assert.deepEqual(s.nodes.slice(7, 9).map((n) => [n.key, n.detail, n.tone]), [['commit_pr', 'PR #12', 'ok'], ['boss_merge', 'PR #12 is waiting for the Boss', 'info']]);
+});
+
+for (const [trigger, id] of [
+  ['round2_retry', 'round2_retry'], ['watchdog', 'watchdog'], ['reviewer_tamper', 'reviewer_guard'], ['policy_refusal', 'reviewer_guard'],
+  ['hidden_file_guard', 'hidden_file_guard'], ['radar_v2', 'radar_v2'], ['test_count_guard', 'radar_v2'], ['push_guard', 'push_guard'], ['secret_guard', 'secret_guard'],
+]) {
+  test(`playback: trigger ${trigger} lights exactly the ${id} safeguard`, () => {
+    assert.deepEqual(summarizePlaybackItem({ standby_triggered: [trigger] }).activeStandbyIds, [id]);
+  });
+}
+
+test('playback: unknown triggers light nothing; a Git tamper verdict lights its own guard', () => {
+  assert.deepEqual(summarizePlaybackItem({ standby_triggered: ['nope', 'plan_review_revise'] }).activeStandbyIds, []);
+  assert.deepEqual(summarizePlaybackItem({ verdict: 'BUILDER_GIT_TAMPER' }).activeStandbyIds, ['git_tamper']);
+});
+
+test('playback: the plan-review loop breaker needs 3 REVISE verdicts in a row on one branch', () => {
+  const ids = (verdicts, branch = 'feat/a') => summarizePlaybackItem({ plan_reviews: verdicts.map((verdict) => ({ branch, verdict })) }).activeStandbyIds;
+  assert.deepEqual(ids(['REVISE', 'REVISE']), []);
+  assert.deepEqual(ids(['REVISE', 'REVISE', 'REVISE']), ['plan_review_loop']);
+  assert.deepEqual(ids(['REVISE', 'REVISE', 'APPROVE', 'REVISE']), []);
+  assert.deepEqual(ids(['REVISE', 'ERROR', 'REVISE', 'REVISE']), ['plan_review_loop']);
+  assert.deepEqual(ids(['REVISE', 'REVISE', 'REVISE'], null), []);
+});
+
+// ── Wraps ──
+
+const NOW = Date.parse('2026-12-13T12:00:00.000Z');
+const ago = (ms) => new Date(NOW - ms).toISOString();
+const wrap = (over = {}) => ({ incomplete: false, read_errors_count: 0, latest_observed_at: ago(3_600_000), ack_timestamp: ago(3_600_000), ...over });
+
+test('wraps: a settled, complete wrap can be marked as seen up to the server timestamp', () => {
+  assert.deepEqual(evaluateWrapAck(wrap({ ack_timestamp: ago(7_200_000) }), NOW), { canAck: true, reason: null, timestamp: ago(7_200_000) });
+});
+
+test('wraps: 59,999 ms after the newest event is too early', () => {
+  const r = evaluateWrapAck(wrap({ latest_observed_at: ago(59_999) }), NOW);
+  assert.deepEqual([r.canAck, r.timestamp], [false, null]);
+  assert.match(r.reason, /less than a minute ago/);
+});
+
+test('wraps: exactly 60,000 ms after the newest event is settled', () => {
+  assert.equal(evaluateWrapAck(wrap({ latest_observed_at: ago(60_000), ack_timestamp: ago(60_000) }), NOW).canAck, true);
+});
+
+test('wraps: an incomplete wrap is blocked', () => {
+  const r = evaluateWrapAck(wrap({ incomplete: true }), NOW);
+  assert.equal(r.canAck, false);
+  assert.match(r.reason, /^Some project records could not be read/);
+});
+
+test('wraps: read errors block and are counted in plain words', () => {
+  assert.match(evaluateWrapAck(wrap({ read_errors_count: 1 }), NOW).reason, /^1 project record could not be read/);
+  assert.match(evaluateWrapAck(wrap({ read_errors_count: 3 }), NOW).reason, /^3 project records could not be read/);
+});
+
+test('wraps: a missing or invalid latest timestamp blocks', () => {
+  for (const latest of [null, undefined, '', 'yesterday-ish']) {
+    const r = evaluateWrapAck(wrap({ latest_observed_at: latest }), NOW);
+    assert.equal(r.canAck, false, String(latest));
+    assert.match(r.reason, /no recorded activity/);
+  }
+});
+
+test('wraps: a null server ack timestamp blocks; an absent one falls back to the newest event', () => {
+  assert.match(evaluateWrapAck(wrap({ ack_timestamp: null }), NOW).reason, /still settling/);
+  assert.equal(evaluateWrapAck(wrap({ ack_timestamp: undefined }), NOW).timestamp, ago(3_600_000));
+});
+
+test('wraps: no wrap yet, or an unusable clock, blocks', () => {
+  assert.match(evaluateWrapAck(null, NOW).reason, /not loaded yet/);
+  assert.equal(evaluateWrapAck(wrap(), NaN).canAck, false);
+});
+
+// ── Ghosts ──
+
+test('ghosts: a captured ghost says its replay has not run and keeps the honest disclaimer', () => {
+  const expected = { code: 'CAPTURED', label: 'Captured · Replay not yet run', tone: 'muted', disclaimer: 'a selected test failed during replay' };
+  for (const spec of [{ last_verdict: null }, {}, null]) assert.deepEqual(ghostBadgeState(spec), expected);
+});
+
+for (const [verdict, code, label, tone] of [
+  ['PROTECTED', 'PROTECTED', 'Protected', 'ok'], ['UNPROTECTED', 'UNPROTECTED', 'Unprotected', 'err'],
+  ['DRIFTED', 'DRIFTED', 'Drifted', 'warn'], ['SOMETHING_NEW', 'UNKNOWN', 'Replay result not recognized', 'muted'],
+]) {
+  test(`ghosts: verdict ${verdict} → ${label}`, () => {
+    assert.deepEqual(ghostBadgeState({ last_verdict: verdict }), { code, label, tone, disclaimer: GHOST_REPLAY_DISCLAIMER });
+  });
+}
+
+// ── Model picker ──
+
+test('model picker: the options are Project Default plus the server presets', () => {
+  const { options, selected } = describeModelSettings(null);
+  assert.deepEqual(options.map((o) => o.value), [null, ...BUILDER_MODEL_PRESETS.map((p) => p.slug)]);
+  assert.deepEqual([options[0].label, selected], ['Project Default', null]);
+});
+
+test('model picker: a saved preset is selected without adding an option', () => {
+  const view = describeModelSettings({ settings: { modelBuild: 'claude-opus-5-6' } });
+  assert.deepEqual([view.selected, view.options.length], ['claude-opus-5-6', 4]);
+});
+
+test('model picker: a saved model outside the presets is still shown', () => {
+  assert.deepEqual(describeModelSettings({ settings: { modelBuild: 'my-model' } }).options.at(-1), { value: 'my-model', label: 'my-model (saved)' });
+});
+
+test('model picker: the reviewer is locked and lane routing is labelled advisory', () => {
+  const view = describeModelSettings({ settings: { reviewerModel: 'other' } });
+  assert.deepEqual([view.reviewerLabel, view.reviewerLocked], ['gpt-6.3-astra', true]);
+  assert.equal(view.laneRoutingNote, 'Saved preset (advisory — Launch uses the selected Builder above)');
+});
+
+test('model picker: each call returns fresh options', () => {
+  describeModelSettings(null).options.length = 0;
+  assert.equal(describeModelSettings(null).options.length, 4);
+});
+
+// ── Formatting ──
+
+test('fmtDuration: seconds, minutes, and hours', () => {
+  assert.deepEqual([0, 999, 59_999, 60_000, 3_599_999, 3_600_000, 5_430_000].map(fmtDuration), ['0s', '0s', '59s', '1m 0s', '59m 59s', '1h 0m', '1h 30m']);
+});
+
+test('fmtDuration: missing or impossible values are a dash', () => {
+  for (const v of [null, undefined, -1, NaN, Infinity, '5']) assert.equal(fmtDuration(v), '—', String(v));
+});
+
+test('fmtRelative: minutes, hours, days, then a date', () => {
+  const m = 60_000;
+  assert.deepEqual(
+    [0, 59_999, m, 59 * m, 60 * m, 24 * 60 * m, 29 * 24 * 60 * m, 30 * 24 * 60 * m].map((d) => fmtRelative(ago(d), NOW)),
+    ['just now', 'just now', '1m ago', '59m ago', '1h ago', '1d ago', '29d ago', '2026-11-13'],
+  );
+});
+
+test('fmtRelative: missing or invalid times are a dash', () => {
+  for (const v of [null, undefined, '', 'soon']) assert.equal(fmtRelative(v, NOW), '—', String(v));
+  assert.equal(fmtRelative(ago(0), NaN), '—');
+});
+
+// ── GET / over HTTP ──
+
+// In-memory socket pair, so real requests reach the real server even where a sandbox forbids listen().
+function memSocketPair() {
+  const peers = new Map();
+  const mk = () => new Duplex({
+    read() {},
+    write(chunk, _enc, cb) {
+      peers.get(this).push(chunk);
+      cb();
+    },
+    final(cb) {
+      peers.get(this).push(null);
+      cb();
+    },
+  });
+  const [a, b] = [mk(), mk()];
+  peers.set(a, b).set(b, a);
+  for (const s of [a, b]) {
+    Object.assign(s, { remoteAddress: '127.0.0.1', remotePort: 0, encrypted: false });
+    for (const fn of ['setTimeout', 'setNoDelay', 'setKeepAlive', 'ref', 'unref']) s[fn] = () => s;
+  }
+  return [a, b];
+}
+const request = (server, method, p, headers = {}) => new Promise((resolve, reject) => {
+  const createConnection = () => {
+    const [client, srv] = memSocketPair();
+    server.emit('connection', srv);
+    return client;
+  };
+  const req = http.request({ host: '127.0.0.1', port: 4310, method, path: p, headers, createConnection }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    res.on('error', reject);
+  });
+  req.on('error', reject);
+  req.end();
+});
+
+let studio;
+function get(p = '/', headers = {}) {
+  if (!studio) {
+    studio = createStudioServer({ port: 0, configPath: path.join(TMP, 'studio-projects.json') });
+    cleanups.push(() => studio.close());
+  }
+  return request(studio.server, 'GET', p, headers);
+}
+
+test('GET /: 200 with exactly the built app page', async () => {
+  const res = await get();
+  assert.deepEqual([res.status, res.headers['content-type']], [200, 'text/html; charset=utf-8']);
+  assert.equal(res.body, renderStudioAppHtml());
+});
+
+test('GET /: strict CSP that allows no inline or remote script', async () => {
+  const csp = (await get()).headers['content-security-policy'];
+  assert.equal(csp, STUDIO_CSP);
+  assert.match(csp, /script-src 'self';/);
+  assert.doesNotMatch(csp, /unsafe-|\*|https?:/);
+});
+
+test('GET /: never cached, never type-sniffed', async () => {
+  const { headers } = await get();
+  assert.deepEqual([headers['cache-control'], headers['x-content-type-options']], ['no-store', 'nosniff']);
+});
+
+test('GET /: zero inline scripts, styles, or event handlers', async () => {
+  const { body } = await get();
+  const scripts = [...body.matchAll(/<script\b([^>]*)>([^]*?)<\/script>/g)];
+  assert.equal(scripts.length, 2);
+  for (const [, attrs, inner] of scripts) assert.ok(/\ssrc="\/assets\//.test(attrs) && inner === '', attrs);
+  assert.doesNotMatch(body, /<style|\sstyle=|\son[a-z]+=/i);
+});
+
+test('GET /: references the 4 page assets and every one of them loads', async () => {
+  const urls = [...(await get()).body.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(urls.slice().sort(), ['/assets/app.css', '/assets/app.js', '/assets/favicon.svg', '/assets/theme-init.js']);
+  for (const url of urls) {
+    const res = await get(url);
+    assert.ok(res.status === 200 && res.body.length > 0, url);
+  }
+});
+
+test('GET /: every file the app script imports loads too', async () => {
+  const app = (await get('/assets/app.js')).body;
+  const imports = [...app.matchAll(/(?:from|import)\s*["']\.\/([^"']+)["']/g)].map((m) => m[1]);
+  assert.ok(imports.includes('vendor.js'), String(imports));
+  for (const name of imports) assert.equal((await get(`/assets/${name}`)).status, 200, name);
+});
+
+test('GET /: a query string still serves the page; a foreign Host does not', async () => {
+  assert.equal((await get('/?tab=board')).body, renderStudioAppHtml());
+  assert.equal((await get('/', { Host: 'evil.example' })).status, 403);
+});
+
+test('cutover: the old inline page is gone', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'lib', 'studio-ui.mjs')), false);
+  assert.doesNotMatch(fs.readFileSync(path.join(ROOT, 'lib', 'studio.mjs'), 'utf8'), /studio-ui\.mjs|renderStudioHtml/);
+});
+
+// ── ui-check fixture ──
+
+let fixture;
+async function fixtureGet(route) {
+  fixture ??= createStudioFixture(ROOT, process.env, { bind: false }).then(async (fx) => {
+    cleanups.push(() => fx.close());
+    const { projects } = JSON.parse((await request(fx.server, 'GET', '/api/projects')).body);
+    return { fx, id: projects[0].id };
+  });
+  const { fx, id } = await fixture;
+  const res = await request(fx.server, 'GET', route.replace(':id', id));
+  return { status: res.status, body: res.headers['content-type'].includes('json') ? JSON.parse(res.body) : res.body };
+}
+
+test('fixture: Playback shows two real round histories beside unrecorded runs', async () => {
+  const { status, body } = await fixtureGet('/api/projects/:id/playback');
+  assert.deepEqual([status, body.runsStatus, body.attemptsStatus, body.planReviewsStatus], [200, 'ok', 'ok', 'ok']);
+  assert.deepEqual([body.counts.withRoundHistory, body.counts.withoutRoundHistory], [2, 3]);
+  const [newest, passed, ...older] = body.items;
+  assert.deepEqual([newest.branch, newest.attempts.map((a) => [a.attempt, a.outcome])], ['feat/fixture-fail', [[1, 'FAIL'], [2, 'FAIL']]]);
+  assert.deepEqual([passed.branch, passed.attempts.map((a) => [a.attempt, a.outcome])], ['feat/fixture-pass', [[1, 'PASS']]]);
+  assert.ok(older.every((item) => !item.has_round_history && item.round_history_note === ROUND_HISTORY_MISSING_NOTE));
+});
+
+test('fixture: the UI summary of the newest failure shows both rounds and the retry safeguard', async () => {
+  const { body } = await fixtureGet('/api/projects/:id/playback');
+  const s = summarizePlaybackItem(body.items[0]);
+  assert.deepEqual(s.rounds.map((r) => [r.round, r.tone]), [[1, 'warn'], [2, 'warn']]);
+  assert.ok(s.activeStandbyIds.includes('round2_retry'));
+  assert.equal(s.nodes.find((n) => n.key === 'diff_audit').status, 'blocked');
+});
+
+test('fixture: one captured ghost with no replay verdict', async () => {
+  const { status, body } = await fixtureGet('/api/projects/:id/ghosts');
+  assert.deepEqual([status, body.status, body.count, body.error], [200, 'ok', 1, null]);
+  const [ghost] = body.specs;
+  assert.deepEqual([ghost.id, ghost.last_verdict, ghost.disclaimer], ['fixture-ghost', null, 'a selected test failed during replay']);
+  assert.equal(ghostBadgeState(ghost).label, 'Captured · Replay not yet run');
+});
+
+test('fixture: settings load from a real file with Project Default selected', async () => {
+  const { status, body } = await fixtureGet('/api/projects/:id/settings');
+  assert.deepEqual([status, body.status, body.error, body.settings.modelBuild], [200, 'ok', null, null]);
+  assert.equal(describeModelSettings(body).selected, null);
+});
+
+test('fixture: wraps are complete, count the seeded runs, and can be marked as seen', async () => {
+  const { status, body } = await fixtureGet('/api/wraps');
+  assert.deepEqual([status, body.settingsStatus, body.settingsError, body.incomplete, body.read_errors_count], [200, 'ok', null, false, 0]);
+  assert.deepEqual([body.fullDay.runs, body.fullDay.passed], [5, 1]);
+  assert.equal(evaluateWrapAck(body, Date.now()).canAck, true);
+});
+
+test('fixture: GET / is the new page, so ui-check verifies the real app', async () => {
+  const { status, body } = await fixtureGet('/');
+  assert.deepEqual([status, body], [200, renderStudioAppHtml()]);
+});
+
+test('fixture: the seeded journal is private and everything is removed on close', async () => {
+  const fx = await createStudioFixture(ROOT, process.env, { bind: false });
+  const journal = path.join(fx.fixtureRepo, '.handoff', 'attempts.jsonl');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(journal).mode & 0o777, 0o600);
+  await fx.close();
+  assert.equal(fs.existsSync(path.dirname(fx.fixtureRepo)), false);
+});

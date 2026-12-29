@@ -11,7 +11,6 @@ import { execFileSync } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createStudioServer, renderStudioAppHtml, MAX_ASSET_BYTES, STUDIO_ASSET_MAP, STUDIO_CSP } from '../lib/studio.mjs';
-import { renderStudioHtml } from '../lib/studio-ui.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUILT_DIR = path.join(ROOT, 'lib', 'studio-assets');
@@ -130,11 +129,14 @@ test('unknown names, traversal, encoding, sub-paths, and non-GET methods are all
   assert.equal((await call('GET', '/assets/app.js', { Host: 'evil.example' })).status, 403, 'foreign Host');
 });
 
-test('GET / still serves the existing Studio page', async () => {
+test('GET / serves the built app page under the strict CSP', async () => {
   const call = await startStudio();
   const res = await call('GET', '/');
   assert.equal(res.status, 200);
-  assert.equal(res.body.toString('utf8'), renderStudioHtml());
+  assert.equal(res.body.toString('utf8'), renderStudioAppHtml());
+  assert.equal(res.headers['content-security-policy'], STUDIO_CSP);
+  assert.equal(res.headers['cache-control'], 'no-store');
+  assert.equal(res.headers['x-content-type-options'], 'nosniff');
 });
 
 test('a missing or symlinked assets folder is refused', async () => {
