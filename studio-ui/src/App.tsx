@@ -39,14 +39,29 @@ interface Loaded {
   job: Job | null;
 }
 
-// Follows the project's live pulse. The browser reconnects by itself after a dropped line; a stream the server refused is
-// opened again after a pause. A hidden tab holds no stream, because browsers allow only a few open ones per site.
-function useLivePulse(projectId: string | null, onRunEnded: () => void): LiveState | null {
+// A run that ended, until everything shown about it has been read again.
+interface RunRefresh {
+  id: string;
+  // Full reloads begun since the end and not finished yet.
+  reloads: number;
+  // A project state requested after the end has arrived. Stays false when that request fails.
+  stateRead: boolean;
+}
+
+const pulseMs = (live: LiveState | null): number => Date.parse(live?.updated_at ?? '') || 0;
+
+// Follows the project's live pulse, starting from the last loaded state. This is the page's only live stream. The browser
+// reconnects by itself after a dropped line; a stream the server refused is opened again after a pause. Until a pulse
+// arrives again, `interrupted` is true and whichever pulse is newer is shown. A hidden tab holds no stream, because
+// browsers allow only a few open ones per site.
+function useLivePulse(projectId: string | null, loaded: LiveState | null, onRunEnded: () => void): { live: LiveState | null; interrupted: boolean } {
   const [pulse, setPulse] = useState<{ id: string; live: LiveState | null } | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
   const ended = useRef(onRunEnded);
   ended.current = onRunEnded;
 
   useEffect(() => {
+    setInterrupted(false);
     if (projectId === null) return undefined;
     let source: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
@@ -70,12 +85,14 @@ function useLivePulse(projectId: string | null, onRunEnded: () => void): LiveSta
           return; // An unreadable pulse is ignored: the next one replaces it.
         }
         setPulse({ id: projectId, live });
+        setInterrupted(false);
         // Also notices a run that started and ended while this tab was hidden.
         const mark = `${live?.active}|${live?.started_at}|${live?.verdict}`;
         if (last !== null && last !== mark && !live?.active) ended.current();
         last = mark;
       });
       stream.onerror = () => {
+        setInterrupted(true);
         if (stream.readyState !== EventSource.CLOSED) return;
         close();
         retry = setTimeout(open, STREAM_RETRY_MS);
@@ -91,7 +108,8 @@ function useLivePulse(projectId: string | null, onRunEnded: () => void): LiveSta
     };
   }, [projectId]);
 
-  return pulse?.id === projectId ? pulse.live : null;
+  if (pulse === null || pulse.id !== projectId) return { live: loaded, interrupted };
+  return { live: interrupted && pulseMs(loaded) > pulseMs(pulse.live) ? loaded : pulse.live, interrupted };
 }
 
 export function App(): JSX.Element {
@@ -104,6 +122,8 @@ export function App(): JSX.Element {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [stateError, setStateError] = useState<string | null>(null);
+  // The project whose run just ended, until the whole reload that followed has finished. An unread state keeps it set.
+  const [endedIn, setEndedIn] = useState<string | null>(null);
   const [wraps, setWraps] = useState<WrapsResponse | null>(null);
   const [wrapsError, setWrapsError] = useState<string | null>(null);
   const [kaizenWindow, setKaizenWindow] = useState<KaizenWindow>('7d');
@@ -118,20 +138,45 @@ export function App(): JSX.Element {
   const listSeq = useRef(0);
   const wrapsSeq = useRef(0);
   const followUps = useRef(0);
+  const refreshRef = useRef<RunRefresh | null>(null);
   const loadedRef = useRef(loaded);
   loadedRef.current = loaded;
 
   // ── Loading ──
 
+  // Every caller starts a reload right after this.
+  const runEnded = (id: string) => {
+    refreshRef.current = { id, reloads: 0, stateRead: false };
+    setEndedIn(id);
+  };
+  // The ended run that a request starting now will read back, if it belongs to the open project.
+  const pendingRefresh = (): RunRefresh | null => (refreshRef.current?.id === activeRef.current ? refreshRef.current : null);
+  const settleRefresh = (refresh: RunRefresh) => {
+    if (refreshRef.current !== refresh || !refresh.stateRead || refresh.reloads > 0) return;
+    refreshRef.current = null;
+    setEndedIn(null);
+  };
+
   const loadState = async (refresh = false): Promise<void> => {
     const id = activeRef.current;
     if (id === null) return;
     const seq = ++stateSeq.current;
+    const refreshing = pendingRefresh();
     try {
       const state = await api.getState(id, { refresh });
       if (seq !== stateSeq.current) return;
+      // This reply may be the first to say that the run ended, but its run list was gathered before its job was read.
+      const before = loadedRef.current;
+      const justEnded = before?.id === id && before.job?.status === 'running' && state.job?.status !== 'running';
       setLoaded({ id, state, job: state.job });
       setStateError(null);
+      if (justEnded) {
+        runEnded(id);
+        void reload();
+      } else if (refreshing) {
+        refreshing.stateRead = true;
+        settleRefresh(refreshing);
+      }
     } catch (err) {
       if (seq !== stateSeq.current) return;
       setStateError(problemText(err));
@@ -207,7 +252,12 @@ export function App(): JSX.Element {
 
   const reload = async (refresh = false): Promise<void> => {
     followUps.current = 0;
+    const refreshing = pendingRefresh();
+    if (refreshing) refreshing.reloads++;
     await Promise.all([loadProjects(), loadState(refresh), loadWraps().catch(() => {})]);
+    if (!refreshing) return;
+    refreshing.reloads--;
+    settleRefresh(refreshing);
   };
 
   useEffect(() => {
@@ -250,6 +300,7 @@ export function App(): JSX.Element {
         if (stopped) return;
         setLoaded((prev) => (prev?.id === activeId ? { ...prev, job: next } : prev));
         if (next?.status !== 'running') {
+          runEnded(activeId);
           noteJob(activeId, next);
           void reload();
           return;
@@ -276,8 +327,7 @@ export function App(): JSX.Element {
     return () => clearInterval(timer);
   }, [othersRunning]);
 
-  const pulse = useLivePulse(activeId, () => void reload());
-  const live = pulse ?? state?.liveState ?? null;
+  const { live, interrupted } = useLivePulse(activeId, state?.liveState ?? null, () => void reload());
 
   // ── Kaizen ──
 
@@ -347,7 +397,7 @@ export function App(): JSX.Element {
   const view = (): JSX.Element => {
     if (tab === 'guide') return <GuideView onStartTour={startTour} />;
     if (projects !== null && activeId === null) {
-      if (tab === 'setup') return <SetupView current={null} onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
+      if (tab === 'setup') return <SetupView current={null} live={null} jobRefreshing={false} onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
       return (
         <div class="empty stack">
           <p>No projects yet. Add your first one to see it here.</p>
@@ -362,9 +412,9 @@ export function App(): JSX.Element {
     }
     const { id } = current;
     switch (tab) {
-      case 'engine': return <LiveEngineView projectId={id} liveState={live} playback={state.playback} />;
+      case 'engine': return <LiveEngineView projectId={id} live={live} interrupted={interrupted} playback={state.playback} />;
       case 'cycles': return <CyclesView key={id} projectId={id} state={state} onSaved={onCyclesSaved} />;
-      case 'queue': return <QueueView key={id} projectId={id} state={state} job={job} onJob={onJob} />;
+      case 'queue': return <QueueView key={id} projectId={id} state={state} live={live} job={job} onJob={onJob} />;
       case 'workbooks': return <WhitepaperView projectId={id} project={state.project} />;
       case 'kaizen': return (
         <KaizenView
@@ -372,11 +422,12 @@ export function App(): JSX.Element {
           onRetry={() => setKaizenTry((n) => n + 1)} advisory={state.kaizenAdvisory}
         />
       );
-      case 'setup': return <SetupView key={id} current={current} onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
+      case 'setup': return <SetupView key={id} current={current} live={live} jobRefreshing={endedIn === id} onAddProject={addProject} onBrowseFolder={picker} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
       default: return (
         <BoardView
-          key={id} projectId={id} state={state} live={live} job={job} wraps={wraps} wrapsError={wrapsError} onRefreshWraps={loadWraps}
-          onRefresh={() => reload(true)} onJob={onJob} onOpenTab={setTab} onHiddenChange={() => redraw((n) => n + 1)}
+          key={id} projectId={id} state={state} stateError={stateError} live={live} job={job} jobRefreshing={endedIn === id}
+          wraps={wraps} wrapsError={wrapsError} onRefreshWraps={loadWraps} onRefresh={() => reload(true)}
+          onJob={onJob} onOpenTab={setTab} onHiddenChange={() => redraw((n) => n + 1)}
         />
       );
     }

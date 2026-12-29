@@ -10,12 +10,14 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
-  bucketBoardRuns, confidenceBadge, describeModelSettings, evaluateWrapAck, fmtDuration, fmtRelative, ghostBadgeState, summarizePlaybackItem,
+  bucketBoardRuns, confidenceBadge, describeLaunchScope, describeModelSettings, endedUnclean, evaluatePlanApproval, evaluateWrapAck,
+  fmtDuration, fmtRelative, ghostBadgeState, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
 import * as readers from '../lib/studio-telemetry-readers.mjs';
 import { ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL } from '../lib/studio-settings.mjs';
 import { createStudioFixture } from '../lib/ui-check.mjs';
+import { ZONE1_FILES } from '../lib/zone1.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'p000-ui-v3-')));
@@ -109,6 +111,7 @@ test('board: a run without board facts asks for attention and is never called go
 test('board: ready PR → ready to merge, with its number and link', () => {
   const item = present({ status: 'ready', pr: ghPr(7) });
   assert.deepEqual([item.kind, item.label, item.tone, item.prNumber, item.prUrl], ['ready-to-merge', 'PR #7 Ready for Decision', 'ok', 7, ghPr(7).url]);
+  assert.equal(item.summary, 'Local checks and review passed. Confirm GitHub CI, then merge.', 'Studio never reads the GitHub CI result');
 });
 
 test('board: a failed run needs the founder and never quotes raw output', () => {
@@ -375,10 +378,59 @@ test('wraps: no wrap yet, or an unusable clock, blocks', () => {
   assert.equal(evaluateWrapAck(wrap(), NaN).canAck, false);
 });
 
+test('wraps: only the "Since You Were Away" view can mark activity as seen', () => {
+  const ack = { canAck: true, reason: null, timestamp: '2026-07-20T10:00:00.000Z' };
+  assert.deepEqual(wrapAckForView('delta', ack), ack);
+  assert.equal(wrapAckForView('delta', null), null);
+  const reason = 'Switch to "Since You Were Away" to review all unseen activity before marking it as seen.';
+  for (const any of [ack, null]) assert.deepEqual(wrapAckForView('fullDay', any), { canAck: false, reason, timestamp: null });
+});
+
+// ── Finished runs and plan approval ──
+
+test('all clear: a failed, stopped, or unconfirmed run blocks it; a clean, running, or absent one does not', () => {
+  const job = (over) => ({ status: 'done', cancelled: false, cleanupWarning: null, forcedKill: false, ...over });
+  for (const fine of [null, job(), job({ status: 'running' }), job({ status: 'running', cancelled: true })]) assert.equal(endedUnclean(fine), false);
+  for (const bad of [{ status: 'failed' }, { cancelled: true }, { forcedKill: true }, { cleanupWarning: 'left over' }]) {
+    assert.equal(endedUnclean(job(bad)), true, JSON.stringify(bad));
+  }
+});
+
+const PLAN = { verdict: 'APPROVE', branch: 'feat/a', criteriaCount: 4, briefHashMatches: true, rubricEligibleBase: true };
+for (const [name, review, branch, eligible, label, tone] of [
+  ['an eligible approval', PLAN, 'feat/a', true, 'Approved', 'ok'],
+  ['a lower-case verdict', { ...PLAN, verdict: 'approve' }, 'feat/a', true, 'Approved', 'ok'],
+  ['no known branch to compare', PLAN, null, true, 'Approved', 'ok'],
+  ['no review', null, 'feat/a', false, 'Not checked yet', 'muted'],
+  ['a mismatched brief hash', { ...PLAN, briefHashMatches: false }, 'feat/a', false, 'Brief changed since its check', 'warn'],
+  ['a REVISE', { ...PLAN, verdict: 'REVISE' }, 'feat/a', false, 'Changes requested', 'warn'],
+  ['a missing verdict', { ...PLAN, verdict: null }, 'feat/a', false, 'Did not finish', 'warn'],
+  ['the wrong branch', PLAN, 'feat/b', false, 'Approved for another branch', 'warn'],
+  ['an unrecorded branch', { ...PLAN, branch: null }, 'feat/a', false, 'Approved for another branch', 'warn'],
+  ['an empty checklist', { ...PLAN, criteriaCount: 0 }, 'feat/a', false, 'Approved (no acceptance checklist)', 'warn'],
+  ['a server that says not eligible', { ...PLAN, rubricEligibleBase: false }, 'feat/a', false, 'Approved (no acceptance checklist)', 'warn'],
+]) {
+  test(`plan approval: ${name} → ${label}`, () => {
+    assert.deepEqual(evaluatePlanApproval(review, branch), { eligible, label, tone });
+  });
+}
+
+// ── OS upgrade ──
+
+test('upgrade: the confirmation names exactly the files the engine updates, and only Confirm runs it', () => {
+  const setup = fs.readFileSync(path.join(ROOT, 'studio-ui', 'src', 'views', 'SetupView.tsx'), 'utf8');
+  const [, count, names] = /This updates the (\d+) shared rule files: (.+?)\. SECURITY\.md is not touched\./.exec(setup);
+  assert.equal(Number(count), ZONE1_FILES.length);
+  assert.deepEqual(names.split(/, | and /).sort(), [...ZONE1_FILES].sort());
+  const callers = setup.split('\n').filter((line) => line.includes('upgrade(false)'));
+  assert.equal(callers.length, 1);
+  assert.match(callers[0], />Confirm upgrade<\/button>/);
+});
+
 // ── Ghosts ──
 
-test('ghosts: a captured ghost says its replay has not run and keeps the honest disclaimer', () => {
-  const expected = { code: 'CAPTURED', label: 'Captured · Replay not yet run', tone: 'muted', disclaimer: 'a selected test failed during replay' };
+test('ghosts: a captured ghost says its replay status is not recorded and keeps the honest disclaimer', () => {
+  const expected = { code: 'CAPTURED', label: 'Captured · Replay status not recorded', tone: 'muted', disclaimer: 'a selected test failed during replay' };
   for (const spec of [{ last_verdict: null }, {}, null]) assert.deepEqual(ghostBadgeState(spec), expected);
 });
 
@@ -412,6 +464,30 @@ test('model picker: the reviewer is locked and lane routing is labelled advisory
   const view = describeModelSettings({ settings: { reviewerModel: 'other' } });
   assert.deepEqual([view.reviewerLabel, view.reviewerLocked], ['gpt-6.3-astra', true]);
   assert.equal(view.laneRoutingNote, 'Saved preset (advisory — Launch uses the selected Builder above)');
+});
+
+test('model picker: the reviewer note admits that a brief or the environment can override it', () => {
+  assert.equal(describeModelSettings(null).reviewerNote, 'Fixed to gpt-6.3-astra in Studio settings. A brief or environment override can still change the Reviewer at launch.');
+});
+
+test('launch scope: queued briefs that differ from the single-brief Builder are called out', () => {
+  const same = { batchSize: 2, mixed: false, unverified: false, builderLabel: 'Claude Opus 5.6' };
+  const note = (queue, builder = 'Claude Opus 5.6') => describeLaunchScope(builder, { crewByGear: { queue: { ...same, ...queue } } }).queueNote;
+  for (const differs of [{ mixed: true }, { unverified: true }, { builderLabel: 'Claude Sonnet 5.6' }]) {
+    assert.equal(note(differs), 'Queued briefs pin their own models (see Queue / Launch Engine).');
+    assert.equal(note({ ...differs, batchSize: 0 }), null);
+  }
+  assert.equal(note({}), null);
+  assert.equal(note({}, null), null, 'an unknown single-brief Builder is not a difference');
+  assert.deepEqual(describeLaunchScope(null, {}), { queueNote: null, activeReviewer: null });
+});
+
+test('launch scope: an overridden Reviewer is named; the fixed default is not repeated', () => {
+  const active = (reviewerSlug, reviewerLabel, reviewerSource) => describeLaunchScope(null, { crew: { reviewerSlug, reviewerLabel, reviewerSource } }).activeReviewer;
+  assert.equal(active(DEFAULT_REVIEWER_MODEL, 'GPT-6.3 Astra (High)', 'default'), null);
+  assert.equal(active('gpt-6.2-astra', 'GPT-6.2 Astra', 'env'), 'GPT-6.2 Astra');
+  assert.equal(active(DEFAULT_REVIEWER_MODEL, 'GPT-6.3 Astra (High)', 'brief'), 'GPT-6.3 Astra (High)');
+  assert.equal(active(null, 'Codex (auto)', 'auto'), 'Codex (auto)');
 });
 
 test('model picker: each call returns fresh options', () => {
@@ -580,7 +656,7 @@ test('fixture: one captured ghost with no replay verdict', async () => {
   assert.deepEqual([status, body.status, body.count, body.error], [200, 'ok', 1, null]);
   const [ghost] = body.specs;
   assert.deepEqual([ghost.id, ghost.last_verdict, ghost.disclaimer], ['fixture-ghost', null, 'a selected test failed during replay']);
-  assert.equal(ghostBadgeState(ghost).label, 'Captured · Replay not yet run');
+  assert.equal(ghostBadgeState(ghost).label, 'Captured · Replay status not recorded');
 });
 
 test('fixture: settings load from a real file with Project Default selected', async () => {
@@ -599,6 +675,294 @@ test('fixture: wraps are complete, count the seeded runs, and can be marked as s
 test('fixture: GET / is the new page, so ui-check verifies the real app', async () => {
   const { status, body } = await fixtureGet('/');
   assert.deepEqual([status, body], [200, renderStudioAppHtml()]);
+});
+
+// ── A run ending in the real built app ──
+
+// Just enough DOM for Preact to render into, so the page can be read as text without a browser.
+class FakeNode {
+  constructor(localName, data = '') {
+    Object.assign(this, {
+      localName, data, nodeType: localName ? 1 : 3, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null,
+    });
+  }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get nextSibling() { return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null; }
+  get text() { return this.nodeType === 3 ? String(this.data) : this.childNodes.map((n) => n.text).join(''); }
+  insertBefore(node, before) {
+    node.parentNode?.removeChild(node);
+    this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, node);
+    node.parentNode = this;
+    return node;
+  }
+  appendChild(node) { return this.insertBefore(node, null); }
+  removeChild(node) {
+    this.childNodes.splice(this.childNodes.indexOf(node), 1);
+    node.parentNode = null;
+    return node;
+  }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  removeAttribute(name) { delete this.attrs[name]; }
+  addEventListener(type, fn) { this.listeners[type.toLowerCase()] = fn; }
+  removeEventListener(type) { delete this.listeners[type.toLowerCase()]; }
+  find(match) {
+    if (match(this)) return this;
+    for (const child of this.childNodes) {
+      const hit = child.find(match);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  showModal() {}
+  fire(type, value) { this.listeners[type].call(this, { type, currentTarget: { value } }); }
+  click(id) { this.find((n) => n.attrs.id === id).fire('click'); }
+}
+
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const until = async (what, check) => {
+  for (const end = Date.now() + 5000; !check();) {
+    assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+    await pause(10);
+  }
+};
+const RENDER_MS = 120;
+
+let appCopies = 0;
+// Opens the built app on a quiet project whose plan check is running, then ends that check with every reload reply held.
+async function appAfterPlanCheck(t, tab) {
+  const { body: list } = await fixtureGet('/api/projects');
+  const { body: real } = await fixtureGet('/api/projects/:id/state');
+  const { body: wraps } = await fixtureGet('/api/wraps');
+  const { body: settings } = await fixtureGet('/api/projects/:id/settings');
+  const job = {
+    jobId: 'j1', mode: 'plan-review', branch: null, dryRun: false, pr: false, status: 'running', stage: 'review', exitCode: null,
+    startedAt: new Date(Date.now() - 1000).toISOString(), finishedAt: null, cancelled: false, stepStatus: null, stopping: false,
+    forcedKill: false, cleanupWarning: null, planVerdict: null, planSaved: false, prUrl: null, logTail: [],
+  };
+  const done = { ...job, status: 'done', exitCode: 0, finishedAt: new Date().toISOString(), planVerdict: 'APPROVE', planSaved: true };
+  const stateWith = (over) => ({
+    ...real,
+    activeRuns: [],
+    liveState: null,
+    git: { ...real.git, statusOk: true },
+    github: { ...real.github, status: 'ok', refreshing: false },
+    doctor: { ...real.doctor, checks: [] },
+    planReview: { ...PLAN, timestamp: '2026-07-01T00:00:00.000Z' },
+    project: {
+      ...real.project, statusOk: true, dirtyCount: 0, osUpdate: { ...real.project.osUpdate, updateAvailable: false },
+      hasBuilderBrief: true, briefClosedReason: null, builderBriefBranch: 'feat/a',
+    },
+    ...over,
+  });
+  // A null state makes that request fail.
+  const app = { state: stateWith({ job }), done, stateWith, held: null, root: new FakeNode('div'), streams: [] };
+  const route = (url) => {
+    if (url === '/api/projects') return ['projects', () => list];
+    if (url === '/api/wraps') return ['wraps', () => wraps];
+    if (/\/state(\?|$)/.test(url)) return ['state', () => app.state];
+    if (url.endsWith('/job')) return ['job', () => ({ job: done })];
+    if (url.endsWith('/settings')) return ['settings', () => settings];
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const globals = {
+    document: {
+      hidden: false,
+      documentElement: new FakeNode('html'),
+      getElementById: () => app.root,
+      addEventListener() {},
+      removeEventListener() {},
+      createElementNS: (_ns, name) => new FakeNode(name),
+      createTextNode: (data) => new FakeNode(null, data),
+    },
+    addEventListener() {},
+    // The page's repeating clocks would outlive the test and keep the process open.
+    setInterval: () => 0,
+    window: { addEventListener() {}, removeEventListener() {} },
+    localStorage: { getItem: (key) => (key === 'p000-tab' ? tab : null), setItem() {} },
+    EventSource: class {
+      static CLOSED = 2;
+      readyState = 0; // CONNECTING: after an error the browser retries by itself, so the page starts no timer of its own.
+      constructor() { app.streams.push(this); }
+      addEventListener(_type, fn) { this.send = (live) => fn({ data: JSON.stringify(live) }); }
+      close() {}
+    },
+    fetch: async (url) => {
+      const [kind, body] = route(url);
+      if (kind === 'job') app.held = { state: [], projects: [], wraps: [], settings: [] };
+      else if (app.held) await new Promise((resolve) => { app.held[kind].push(resolve); });
+      const value = body();
+      return value === null ? new Response('{}', { status: 500 }) : new Response(JSON.stringify(value));
+    },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const was = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+    t.after(() => {
+      if (was) Object.defineProperty(globalThis, key, was);
+      else delete globalThis[key];
+    });
+  }
+  app.release = async (kind) => {
+    for (const resolve of app.held[kind].splice(0)) resolve();
+    await pause(RENDER_MS);
+  };
+  await import(`../lib/studio-assets/app.js?copy=${++appCopies}`);
+  await until('all three reload requests', () => app.held?.state.length && app.held.projects.length && app.held.wraps.length);
+  await pause(RENDER_MS);
+  return app;
+}
+
+const UPDATING = 'Updating the board after the last run…';
+
+test('run end: "All clear" waits for the project, the project list, and the wraps', async (t) => {
+  const app = await appAfterPlanCheck(t, 'board');
+  app.state = app.stateWith({ job: app.done });
+  for (const kind of ['state', 'projects', 'wraps']) {
+    assert.ok(app.root.text.includes(UPDATING), `before ${kind}`);
+    assert.ok(!app.root.text.includes('All clear'), `before ${kind}`);
+    await app.release(kind);
+  }
+  assert.ok(app.root.text.includes('All clear'));
+  assert.ok(!app.root.text.includes(UPDATING));
+  assert.ok(app.root.text.includes('Plan approved'), 'the confirmed approval is shown');
+});
+
+for (const [tab, stale] of [['board', 'Plan approved'], ['setup', 'Approved']]) {
+  test(`run end: ${tab} never shows the earlier approval as the new result, even when the reload fails`, async (t) => {
+    const app = await appAfterPlanCheck(t, tab);
+    const waiting = (when) => {
+      assert.ok(app.root.text.includes('Reading the saved result'), when);
+      assert.ok(!app.root.text.includes(stale), when);
+    };
+    waiting('while the reload is pending');
+    app.state = null;
+    for (const kind of ['state', 'projects', 'wraps']) await app.release(kind);
+    waiting('after the reload failed');
+    if (tab !== 'board') return;
+    app.held = null;
+    app.state = app.stateWith({ job: app.done, planReview: { ...PLAN, branch: 'feat/b', timestamp: new Date().toISOString() } });
+    app.root.click('refresh');
+    await until('the new review', () => app.root.text.includes('Approved for another branch'));
+    assert.ok(!app.root.text.includes(stale));
+  });
+}
+
+// ── Trust and honesty in the real built app (S2h) ──
+
+// The same app once the plan check has ended and every reload has finished.
+async function settledApp(t, tab, over = () => ({})) {
+  const app = await appAfterPlanCheck(t, tab);
+  app.state = app.stateWith({ job: app.done });
+  Object.assign(app.state, over(app.state));
+  for (const kind of ['state', 'projects', 'wraps', 'settings']) await app.release(kind);
+  app.held = null;
+  app.disabled = (match) => app.root.find((n) => n.localName === 'button' && (n.attrs.id === match || n.text === match)).attrs.disabled !== undefined;
+  return app;
+}
+const livePulse = (over = {}) => ({
+  schema: 1, active: true, stale: false, phase: 'build', stage: 'build', verdict: null, branch: 'feat/terminal', brief: 'Terminal run', round: 1, max_rounds: 2,
+  started_at: new Date().toISOString(), updated_at: new Date().toISOString(), pr_url: null, sandbox: null, sandbox_checks: { check: null, tests: null }, queue: null, stream: [], ...over,
+});
+
+test('outside run: Launch is blocked until it ends', async (t) => {
+  const NOTE = 'A run is already in progress outside Studio. Wait for it to finish before launching here.';
+  const board = await settledApp(t, 'board');
+  const blocked = () => [board.disabled('runbtn'), board.root.text.includes(NOTE)];
+  assert.deepEqual(blocked(), [false, false]);
+  board.streams.at(-1).send(livePulse());
+  await pause(RENDER_MS);
+  assert.deepEqual(blocked(), [true, true]);
+});
+
+test('outside run: Preview, Upgrade, Sync, and Check plan are blocked until it ends', async (t) => {
+  const setup = await settledApp(t, 'setup');
+  const BUTTONS = ['Preview', 'Upgrade', 'syncbtn', 'planbtn'];
+  const states = () => BUTTONS.map((button) => setup.disabled(button));
+  assert.deepEqual(states(), [false, false, false, false]);
+  setup.streams.at(-1).send(livePulse());
+  await pause(RENDER_MS);
+  assert.deepEqual(states(), [true, true, true, true]);
+  assert.ok(setup.root.text.includes('A run is in progress outside Studio.'));
+  setup.streams.at(-1).send(null);
+  await pause(RENDER_MS);
+  assert.deepEqual(states(), [false, false, false, false]);
+});
+
+test('all clear: never claimed while run history is unreadable', async (t) => {
+  const broken = await settledApp(t, 'board', (state) => ({ playback: { ...state.playback, runsStatus: 'error' } }));
+  assert.ok(!broken.root.text.includes('All clear'));
+  assert.ok(broken.root.text.includes('Run history could not be read cleanly, so Studio cannot confirm everything is clear.'));
+});
+
+test('all clear: withdrawn when a refresh fails', async (t) => {
+  const app = await settledApp(t, 'board');
+  assert.ok(app.root.text.includes('All clear'));
+  app.state = null;
+  app.root.click('refresh');
+  await until('the failed refresh', () => app.root.text.includes('What you see may be out of date.'));
+  assert.ok(!app.root.text.includes('All clear'));
+});
+
+test('gears: the single-brief approval stays under Gear 1, and Gears 2 and 3 state their consequences', async (t) => {
+  const { root } = await settledApp(t, 'board');
+  const pick = async (name) => {
+    root.find((n) => n.localName === 'button' && n.text.startsWith(name)).fire('click');
+    await pause(RENDER_MS);
+  };
+  const GEAR_2 = 'Without "Open a pull request on PASS", Gear 2 stops after the first local pass and skips remaining briefs.';
+  const GEAR_3 = 'Linked mission commits each passing brick locally on the mission branch, even with PR unchecked.';
+  const shown = () => ['Plan approved', GEAR_2, GEAR_3].map((text) => root.text.includes(text));
+  assert.deepEqual(shown(), [true, false, false]);
+  await pick('Gear 2');
+  assert.deepEqual(shown(), [false, true, false]);
+  await pick('Gear 3');
+  assert.deepEqual(shown(), [false, false, true]);
+  await pick('Gear 1');
+  assert.deepEqual(shown(), [true, false, false]);
+});
+
+test('Live Engine: shares the one live stream, and a merged run never claims a local sync', async (t) => {
+  const source = fs.readFileSync(path.join(ROOT, 'studio-ui', 'src', 'views', 'LiveEngineView.tsx'), 'utf8');
+  assert.doesNotMatch(source, /new EventSource/);
+  const { root, streams } = await settledApp(t, 'engine', ({ playback }) => {
+    const [first, ...rest] = playback.items;
+    const spine_nodes = first.spine_nodes.map((node) => (node.id === '09' ? { ...node, status: 'completed', detail: 'PR #12 merged' } : node));
+    const linked_pr = { ...first.linked_pr, pr_number: 12, pr_url: ghPr(12).url, pr_state: 'MERGED' };
+    return { playback: { ...playback, items: [{ ...first, spine_nodes, linked_pr }, ...rest] } };
+  });
+  assert.equal(streams.length, 1);
+  streams[0].send(livePulse());
+  await pause(RENDER_MS);
+  assert.ok(root.text.includes('Live · Builder writing code'));
+  const DROPPED = 'Live updates are interrupted.';
+  assert.ok(!root.text.includes(DROPPED));
+  streams[0].onerror();
+  await pause(RENDER_MS);
+  assert.ok(root.text.includes(DROPPED));
+  streams[0].send(livePulse());
+  await pause(RENDER_MS);
+  assert.ok(!root.text.includes(DROPPED));
+
+  const station = () => root.find((n) => n.attrs['data-node'] === '09');
+  const dialog = () => root.find((n) => n.localName === 'dialog');
+  station().fire('click');
+  await pause(RENDER_MS);
+  assert.ok(dialog().text.includes('Right now') && !dialog().text.includes('In this run'));
+  const select = root.find((n) => n.attrs.id === 'engine-run');
+  const option = select.find((n) => n.localName === 'option' && n.text.startsWith('PR #12'));
+  select.fire('change', option.value ?? option.attrs.value);
+  await pause(RENDER_MS);
+  assert.ok(dialog().text.includes('In this run') && !dialog().text.includes('Right now'));
+  const HONEST = 'Merged on GitHub (local Sync not verified from logs).';
+  assert.ok(dialog().text.includes(HONEST));
+  assert.ok(station().text.endsWith('Merged'), station().text);
+  for (let i = 0; i < 40 && !root.find((n) => n.attrs.class === 'playback-title').text.startsWith('09'); i++) {
+    root.find((n) => n.localName === 'button' && n.text === 'Next').fire('click');
+    await pause(20);
+  }
+  await pause(RENDER_MS); // Preact's delayed effects must finish before the fake page is taken away.
+  assert.ok(root.find((n) => n.attrs.class === 'playback-step').text.includes(HONEST));
 });
 
 test('fixture: the seeded journal is private and everything is removed on close', async () => {

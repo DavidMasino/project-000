@@ -1,7 +1,8 @@
 // Pure view-models for Mission Studio. Erasable TypeScript only, with no DOM or Preact imports, so Node 22 can import this
 // file directly. Every helper tolerates null or partial input and never turns missing data into good news.
 import type {
-  BoardRun, GhostSpec, ModelSettings, PlaybackItem, ProjectState, RunReceipt, SpineStep, WrapsResponse,
+  BoardRun, Crew, GhostSpec, Job, ModelSettings, PlanReviewSummary, PlaybackItem, ProjectState, QueueCrew, RunReceipt, SpineStep,
+  WrapsResponse,
 } from '../api/types';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
@@ -377,7 +378,7 @@ function presentFace(run: BoardRun): Face {
   const active = (label: string, tone: Tone, summary: string): Face => ({ kind: 'active', label, tone, summary });
   switch (run.board?.status) {
     case 'ready':
-      return { kind: 'ready-to-merge', label: `${pr} Ready for Decision`, tone: 'ok', summary: 'Checks and review passed. The merge decision is yours.' };
+      return { kind: 'ready-to-merge', label: `${pr} Ready for Decision`, tone: 'ok', summary: 'Local checks and review passed. Confirm GitHub CI, then merge.' };
     case 'parked':
       return { kind: 'needs-attention', label: 'Work Parked · Review Needed', tone: 'warn', summary: 'Unfinished work from a queue run is parked in a local Git stash on this branch.' };
     case 'passed_local':
@@ -507,6 +508,42 @@ export function bucketBoardRuns(state: BoardInput | null | undefined): BoardBuck
       past: Math.max(past.length, finite(state?.boardSummary?.historyCount) ?? 0),
     },
   };
+}
+
+// ── Finished runs and plan approval ──
+
+export const cleanupUnconfirmed = (job: Pick<Job, 'cleanupWarning' | 'forcedKill'> | null): boolean => Boolean(job && (job.cleanupWarning || job.forcedKill));
+
+// A finished run that failed, was stopped, or may have left something running. The board is never "all clear" after one.
+export function endedUnclean(job: Pick<Job, 'status' | 'cancelled' | 'cleanupWarning' | 'forcedKill'> | null): boolean {
+  return job !== null && job.status !== 'running' && (job.status !== 'done' || job.cancelled || cleanupUnconfirmed(job));
+}
+
+export interface PlanApproval {
+  eligible: boolean;
+  label: string;
+  tone: Tone;
+}
+
+export type PlanApprovalInput = Pick<PlanReviewSummary, 'verdict' | 'branch' | 'criteriaCount' | 'briefHashMatches' | 'rubricEligibleBase'>;
+
+// Same rules as readPlanReviewSummary in lib/studio.mjs, plus the branch check it leaves to the UI: an approval counts
+// only for this exact brief, on the branch the run would really use, with an acceptance checklist.
+export function evaluatePlanApproval(review: PlanApprovalInput | null | undefined, expectedBranch: string | null | undefined): PlanApproval {
+  const not = (label: string, tone: Tone = 'warn'): PlanApproval => ({ eligible: false, label, tone });
+  if (!review) return not('Not checked yet', 'muted');
+  if (!review.briefHashMatches) return not('Brief changed since its check');
+  const verdict = review.verdict?.toUpperCase();
+  if (verdict === 'REVISE') return not('Changes requested');
+  if (verdict !== 'APPROVE') return not('Did not finish');
+  if (expectedBranch && review.branch !== expectedBranch) return not('Approved for another branch');
+  if (!review.rubricEligibleBase || !(review.criteriaCount > 0)) return not('Approved (no acceptance checklist)');
+  return { eligible: true, label: 'Approved', tone: 'ok' };
+}
+
+// While a finished run is being read back, the saved review on screen may be the one from before it: judge nothing yet.
+export function currentPlanApproval(review: PlanApprovalInput | null | undefined, expectedBranch: string | null | undefined, refreshing: boolean): PlanApproval {
+  return refreshing ? { eligible: false, label: 'Reading the saved result', tone: 'muted' } : evaluatePlanApproval(review, expectedBranch);
 }
 
 // ── Kaizen ──
@@ -669,6 +706,13 @@ export function evaluateWrapAck(wraps: WrapAckInput | null | undefined, nowMs: n
   return { canAck: true, reason: null, timestamp: timestamp ?? null };
 }
 
+export const WRAP_ACK_DELTA_ONLY = 'Switch to "Since You Were Away" to review all unseen activity before marking it as seen.';
+
+// Unseen activity can be older than 24 hours, so only the view that shows all of it may mark it as seen.
+export function wrapAckForView(view: 'delta' | 'fullDay', ack: WrapAck | null): WrapAck | null {
+  return view === 'delta' ? ack : { canAck: false, reason: WRAP_ACK_DELTA_ONLY, timestamp: null };
+}
+
 // ── Ghosts ──
 
 export interface GhostBadge {
@@ -682,7 +726,8 @@ export interface GhostBadge {
 export function ghostBadgeState(spec: (Partial<Omit<GhostSpec, 'last_verdict'>> & { last_verdict?: string | null }) | null | undefined): GhostBadge {
   const badge = (code: string, label: string, tone: GhostBadge['tone']): GhostBadge => ({ code, label, tone, disclaimer: GHOST_REPLAY_DISCLAIMER });
   const verdict = spec?.last_verdict;
-  if (verdict === null || verdict === undefined) return badge('CAPTURED', 'Captured · Replay not yet run', 'muted');
+  // Replay verdicts are not saved yet, so a missing one does not mean that no replay ever ran.
+  if (verdict === null || verdict === undefined) return badge('CAPTURED', 'Captured · Replay status not recorded', 'muted');
   switch (verdict) {
     case 'PROTECTED': return badge('PROTECTED', 'Protected', 'ok');
     case 'UNPROTECTED': return badge('UNPROTECTED', 'Unprotected', 'err');
@@ -703,8 +748,11 @@ export interface ModelSettingsView {
   selected: string | null;
   reviewerLabel: string;
   reviewerLocked: true;
+  reviewerNote: string;
   laneRoutingNote: string;
 }
+
+const FIXED_REVIEWER = 'gpt-6.3-astra';
 
 const BUILDER_OPTIONS: readonly ModelOption[] = [
   { value: null, label: 'Project Default' },
@@ -722,8 +770,34 @@ export function describeModelSettings(modelSettings: { settings?: Partial<ModelS
   return {
     options,
     selected,
-    reviewerLabel: 'gpt-6.3-astra',
+    reviewerLabel: FIXED_REVIEWER,
     reviewerLocked: true,
+    reviewerNote: `Fixed to ${FIXED_REVIEWER} in Studio settings. A brief or environment override can still change the Reviewer at launch.`,
     laneRoutingNote: 'Saved preset (advisory — Launch uses the selected Builder above)',
+  };
+}
+
+export interface LaunchScope {
+  // Set when the next batch would not simply use the single-brief Builder.
+  queueNote: string | null;
+  // The Reviewer the next single-brief launch really uses, when a brief or this computer overrides the fixed one.
+  activeReviewer: string | null;
+}
+
+export interface LaunchCrews {
+  crew?: Pick<Crew, 'reviewerSlug' | 'reviewerLabel' | 'reviewerSource'> | null;
+  crewByGear?: { queue?: Pick<QueueCrew, 'batchSize' | 'mixed' | 'unverified' | 'builderLabel'> | null } | null;
+}
+
+// `builderLabel` is the Builder a single-brief launch uses, or null while that is not known.
+export function describeLaunchScope(builderLabel: string | null, { crew, crewByGear }: LaunchCrews): LaunchScope {
+  const queue = crewByGear?.queue;
+  const queueDiffers = Boolean(queue && queue.batchSize > 0
+    && (queue.mixed || queue.unverified || (builderLabel !== null && queue.builderLabel !== builderLabel)));
+  const overridden = Boolean(crew && ((crew.reviewerSlug && crew.reviewerSlug !== FIXED_REVIEWER)
+    || crew.reviewerSource === 'brief' || crew.reviewerSource === 'auto'));
+  return {
+    queueNote: queueDiffers ? 'Queued briefs pin their own models (see Queue / Launch Engine).' : null,
+    activeReviewer: overridden && crew ? crew.reviewerLabel : null,
   };
 }

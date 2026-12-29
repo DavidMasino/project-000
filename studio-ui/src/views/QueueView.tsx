@@ -3,7 +3,7 @@
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { ApiError, api } from '../api/client';
-import type { Job, ProjectState, QueueItem } from '../api/types';
+import type { Gear, Job, LiveState, ProjectState, QueueItem } from '../api/types';
 
 // ── One button press at a time, always ending in a visible result ──
 
@@ -43,7 +43,18 @@ export function ActionNote({ message }: { message: ActionMessage | null }): JSX.
   return <div role="status">{message && <p class={`note ${message.tone}`}>{message.text}</p>}</div>;
 }
 
+// ── Runs started outside Studio, such as from the terminal ──
+
+export const OUTSIDE_RUN_PROBLEM = 'A run is already in progress outside Studio. Wait for it to finish before launching here.';
+export const isOutsideRun = (live: LiveState | null, job: Job | null | undefined): boolean => live?.active === true && job?.status !== 'running';
+
 // ── What the next batch would really be ──
+
+// What a gear does beyond its name, in one line, or null when there is nothing to add.
+export function gearConsequence(gear: Gear, pr: boolean): string | null {
+  if (gear === 'queue') return pr ? null : 'Without "Open a pull request on PASS", Gear 2 stops after the first local pass and skips remaining briefs.';
+  return gear === 'mission' ? 'Linked mission commits each passing brick locally on the mission branch, even with PR unchecked.' : null;
+}
 
 const REFUSED = /refuse to start|queue folder could not be read/;
 const UNREADABLE = /^(.+): could not be read safely$/;
@@ -96,18 +107,21 @@ export function queueProblem(state: ProjectState, mode: 'queue' | 'mission'): st
 export interface QueueViewProps {
   projectId: string;
   state: ProjectState;
+  live: LiveState | null;
   job: Job | null;
   onJob: (projectId: string, job: Job) => void;
 }
 
-export function QueueView({ projectId, state, job, onJob }: QueueViewProps): JSX.Element {
+export function QueueView({ projectId, state, live, job, onJob }: QueueViewProps): JSX.Element {
   const [pr, setPr] = useState(false);
   const [dryRun, setDryRun] = useState(false);
   const { busy, message, run } = useAction();
   const { queue } = state;
   const { batch, all } = nextBatch(queue);
   const crew = new Map(state.crewByGear.queue.items.map((item) => [item.file, item]));
-  const problem = job?.status === 'running' ? 'A run is already in progress for this project.' : queueProblem(state, 'queue');
+  const problem = job?.status === 'running' ? 'A run is already in progress for this project.'
+    : isOutsideRun(live, job) ? OUTSIDE_RUN_PROBLEM : queueProblem(state, 'queue');
+  const consequence = gearConsequence('queue', pr);
 
   const launch = () => run('launch', async () => {
     const { job: started } = await api.launch(projectId, { mode: 'queue', pr, dryRun });
@@ -154,6 +168,8 @@ export function QueueView({ projectId, state, job, onJob }: QueueViewProps): JSX
           <label class="check"><input type="checkbox" checked={pr} onChange={(e) => setPr(e.currentTarget.checked)} />Open a pull request on PASS</label>
           <label class="check"><input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.currentTarget.checked)} />Dry run</label>
         </div>
+        {consequence && <p class="meta">{consequence}</p>}
+        <p class="meta">Dependent briefs belong in Gear 3 on the Mission Board. {gearConsequence('mission', pr)}</p>
         <div class="controls">
           <button type="button" id="queue-launch" class="btn primary" disabled={busy !== null || problem !== null} onClick={() => void launch()}>
             {busy ? 'Starting' : 'Run Gear 2 · Queue'}
