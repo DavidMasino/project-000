@@ -1,0 +1,537 @@
+// Live Engine v3.0 (docs/BLUEPRINT.md): the 10-node spine, standby safeguards, and step-by-step playback of recorded runs.
+// Everything shown comes from the live pulse or a saved receipt. What neither one proves is labelled "Not recorded".
+import type { JSX } from 'preact';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import type { LinkedPr, LiveState, Playback, PlaybackItem } from '../api/types';
+import { Icon } from '../components/Icons';
+import {
+  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, summarizePlaybackItem,
+  type PlaybackSummary, type SpineStation, type Tone,
+} from '../lib/models';
+
+type NodeState = 'idle' | 'active' | 'passed' | 'blocked' | 'waiting' | 'skipped' | 'unrecorded';
+
+interface NodeFace {
+  state: NodeState;
+  detail: string;
+}
+
+const NODE_FACE: Record<NodeState, { label: string; tone: Tone }> = {
+  idle: { label: 'Idle', tone: 'muted' },
+  active: { label: 'Active', tone: 'info' },
+  passed: { label: 'Passed', tone: 'ok' },
+  blocked: { label: 'Blocked', tone: 'err' },
+  waiting: { label: 'Waiting', tone: 'info' },
+  skipped: { label: 'Skipped', tone: 'muted' },
+  unrecorded: { label: 'Not recorded', tone: 'muted' },
+};
+
+// ── Live pulse → stations ──
+
+const PHASE_LABEL: ReadonlyMap<string, string> = new Map([
+  ['architect_handoff', 'Brief handed over'],
+  ['plan_audit', 'Plan audit running'],
+  ['build', 'Builder writing code'],
+  ['sandbox_verify', 'Local checks running'],
+  ['diff_audit', 'Reviewer reading the change'],
+  ['retry_loop', 'Going back to the Builder'],
+]);
+// The first pulse of a run is written as preflight begins, so it says nothing about station 01.
+const PHASE_NODE: ReadonlyMap<string, string> = new Map([
+  ['architect_handoff', '03'], ['plan_audit', '02'], ['build', '04'], ['retry_loop', '04'], ['sandbox_verify', '05'], ['diff_audit', '06'],
+]);
+// Verdicts that name their own station win over the phase the run was in when it stopped.
+const VERDICT_NODE: ReadonlyMap<string, string> = new Map([
+  ['BUILDER_ERROR', '04'], ['REVIEWER_ERROR', '06'], ['REVIEWER_TAMPER', '06'],
+  ['PR_ERROR', '08'], ['APPROVED_STATE_CHANGED', '08'], ['SECRET_GUARD_BLOCKED', '08'],
+]);
+// Once the rounds have begun, the runner uses the plain ERROR verdict only when the attempt journal could not be written.
+const JOURNAL_STAGES: ReadonlySet<string> = new Set(['build', 'retry_loop', 'sandbox_verify', 'diff_audit']);
+// Stations 03–06 run strictly in order, so reaching one proves that the earlier ones finished.
+const ORDERED = ['03', '04', '05', '06'];
+
+// Guards that run after the Builder finished, although the runner files them under the builder stage and has not pulsed
+// `sandbox_verify` yet. Same rule as POST_BUILD_GUARD_CODES in lib/studio-telemetry.mjs.
+const POST_BUILD_GUARDS: ReadonlySet<unknown> = new Set(['HIDDEN_FILE_GUARD', 'LOCK_TESTS_ERROR', 'LOCKED_TESTS_MODIFIED']);
+const isPostBuildGuard = (attempt: PlaybackItem['attempts'][number]): boolean => attempt.stage === 'builder' && POST_BUILD_GUARDS.has(attempt.reason_code);
+
+// The closing line finish() in lib/runner.mjs writes: verdict, rounds, then the issue. Only this line is read, because
+// Builder prose and RETRY lines in the same stream may mention a guard that did not stop the run.
+const DONE_LINE = /^DONE\s+(\S+) after \d+\/\d+ round\(s\)(?: · (.*))?$/;
+// The guard's own sentence opens the issue; its exact reason code may stand anywhere in it.
+const GUARD_ISSUE = /^(?:hidden tracked-file guard|locked test file|lock_tests)/i;
+const GUARD_CODE = /\b(?:HIDDEN_FILE_GUARD|LOCK_TESTS_ERROR|LOCKED_TESTS_MODIFIED)\b/;
+
+// True when the pulse or its own saved receipt shows that a local-fence guard stopped the run right after the Builder.
+function stoppedByPostBuildGuard(live: LiveState, items: PlaybackItem[]): boolean {
+  // A queue adds its own line after the last DONE line, so the newest DONE line is searched for.
+  const done = live.stream.map((line) => DONE_LINE.exec(line)).filter((match) => match !== null).at(-1);
+  const issue = done?.[2] ?? '';
+  // These guards always stop a run as NEEDS_HUMAN; other verdicts may quote free text that only mentions one.
+  if (live.verdict === 'NEEDS_HUMAN' && done?.[1] === live.verdict && (GUARD_ISSUE.test(issue) || GUARD_CODE.test(issue))) return true;
+  // The receipt is stamped between the first and the last pulse of its run, so an older run on this branch never matches.
+  const from = Date.parse(live.started_at ?? '');
+  const to = Date.parse(live.updated_at ?? '');
+  const recorded = items.find((item) => {
+    const at = Date.parse(item.timestamp ?? '');
+    return item.branch === live.branch && item.verdict === live.verdict && item.rounds === live.round && at >= from && at <= to;
+  });
+  const last = recorded?.attempts.at(-1);
+  // Only the final round's record explains the stop.
+  return last !== undefined && last.attempt === recorded?.rounds && isPostBuildGuard(last);
+}
+
+function liveFaces(live: LiveState | null, items: PlaybackItem[]): Map<string, NodeFace> {
+  const faces = new Map<string, NodeFace>(BLUEPRINT_SPINE_ANATOMY.map(({ id }) => [id, { state: 'idle', detail: 'The live pulse does not report on this station.' }]));
+  if (!live || live.stale || live.phase === 'idle') return faces;
+  const passBefore = (id: string) => {
+    for (const earlier of ORDERED) if (earlier < id) faces.set(earlier, { state: 'passed', detail: 'Finished earlier in this run.' });
+  };
+
+  if (live.active) {
+    const at = PHASE_NODE.get(live.phase);
+    if (!at) return faces;
+    if (at !== '02') passBefore(at);
+    faces.set(at, { state: 'active', detail: PHASE_LABEL.get(live.phase) ?? 'Working now.' });
+  } else if (live.phase === 'plan_audit') {
+    faces.set('02', live.verdict === 'APPROVE' ? { state: 'passed', detail: 'The plan was approved.' } : { state: 'blocked', detail: 'The plan was not approved.' });
+  } else if (live.phase === 'passed') {
+    passBefore('07');
+    if (githubPrUrl(live.pr_url)) {
+      faces.set('08', { state: 'passed', detail: 'The pull request is open.' });
+      faces.set('09', { state: 'waiting', detail: 'The merge decision is yours.' });
+    }
+  } else if (live.phase === 'needs_human' && live.verdict === 'PASS') {
+    // finish() in lib/runner.mjs renames a PASS whose Git or pull request step failed, so only the run log can fail here.
+    passBefore('07');
+    faces.set('07', { state: 'blocked', detail: 'The Reviewer passed this change, but the run log could not be written.' });
+    if (githubPrUrl(live.pr_url)) {
+      faces.set('08', { state: 'passed', detail: 'The pull request is open.' });
+      faces.set('09', { state: 'waiting', detail: 'The merge decision is yours.' });
+    }
+  } else if (live.phase === 'needs_human' && live.verdict === 'ERROR' && JOURNAL_STAGES.has(live.stage ?? '')) {
+    // The round's own result is lost with its journal record, so the station it was in is neither passed nor blamed.
+    const reached = PHASE_NODE.get(live.stage ?? '') ?? '04';
+    passBefore(reached);
+    faces.set(reached, { state: 'unrecorded', detail: 'The result of this station could not be saved.' });
+    faces.set('07', { state: 'blocked', detail: 'The attempt journal could not be written.' });
+  } else if (live.phase === 'needs_human') {
+    let at = VERDICT_NODE.get(live.verdict ?? '');
+    if (!at) {
+      const building = live.stage === 'build' || live.stage === 'retry_loop';
+      at = building && stoppedByPostBuildGuard(live, items) ? '05' : PHASE_NODE.get(live.stage ?? '');
+    }
+    if (!at) return faces; // the pulse does not say where it stopped, so no station is blamed
+    if (at !== '02') passBefore(at);
+    faces.set(at, { state: 'blocked', detail: 'The last run stopped here.' });
+  }
+  return faces;
+}
+
+function liveHeadline(live: LiveState | null): { label: string; tone: Tone } {
+  if (live?.stale) return { label: 'Idle · last pulse went quiet', tone: 'warn' };
+  if (live?.active) return { label: `Live · ${PHASE_LABEL.get(live.phase) ?? 'Working'}`, tone: 'info' };
+  if (live?.phase === 'passed') return { label: 'Idle · last run passed', tone: 'ok' };
+  if (live?.phase === 'needs_human') return { label: 'Idle · last run needs your eye', tone: 'warn' };
+  if (live?.phase === 'plan_audit') return live.verdict === 'APPROVE' ? { label: 'Idle · plan approved', tone: 'ok' } : { label: 'Idle · plan needs changes', tone: 'warn' };
+  return { label: 'Idle', tone: 'muted' };
+}
+
+const pulseMs = (live: LiveState | null): number => Date.parse(live?.updated_at ?? '') || 0;
+
+// The project's live stream, starting from the last loaded state. EventSource reconnects by itself after a dropped line;
+// until it does, whichever pulse is newer is shown and `interrupted` says so.
+function useLiveState(projectId: string, loaded: LiveState | null): { live: LiveState | null; interrupted: boolean } {
+  const [streamed, setStreamed] = useState<{ id: string; live: LiveState | null } | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
+  useEffect(() => {
+    setInterrupted(false);
+    const source = new EventSource(`/api/projects/${encodeURIComponent(projectId)}/live`);
+    source.addEventListener('live', (event: MessageEvent<string>) => {
+      try {
+        const live: unknown = JSON.parse(event.data);
+        setStreamed({ id: projectId, live: live !== null && typeof live === 'object' ? (live as LiveState) : null });
+        setInterrupted(false);
+      } catch {
+        // An unreadable pulse is ignored: the next one replaces it.
+      }
+    });
+    source.onerror = () => setInterrupted(true);
+    return () => source.close();
+  }, [projectId]);
+
+  const current = streamed?.id === projectId ? streamed : null;
+  if (!current) return { live: loaded, interrupted };
+  return { live: interrupted && pulseMs(loaded) > pulseMs(current.live) ? loaded : current.live, interrupted };
+}
+
+// ── Recorded run → stations and steps ──
+
+const RECORDED_STATE: Record<PlaybackSummary['nodes'][number]['status'], NodeState> = {
+  completed: 'passed', blocked: 'blocked', pending: 'waiting', skipped: 'skipped', unrecorded: 'unrecorded',
+};
+
+const GITHUB_PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
+const githubPrUrl = (url: string | null | undefined): string | null => (url && GITHUB_PR_URL.test(url) ? url : null);
+
+interface Step {
+  nodeId: string;
+  title: string;
+  label: string;
+  tone: Tone;
+  body: string;
+  // Raw receipt text, for Developer View only.
+  raw: string | null;
+  prUrl: string | null;
+}
+
+// Same station rule as STAGE_NODE in lib/studio-telemetry.mjs.
+const STAGE_NODE: ReadonlyMap<unknown, string> = new Map([
+  ['pre_build', '04'], ['builder', '04'], ['local_verification', '05'], ['radar', '05'], ['pre_review', '06'], ['reviewer', '06'],
+]);
+
+const asText = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
+
+function prSentence(pr: LinkedPr): string {
+  const name = pr.pr_number === null ? 'The pull request' : `Pull request #${pr.pr_number}`;
+  const state = pr.pr_state === 'MERGED' ? 'is confirmed merged' : pr.pr_state === 'OPEN' ? 'is open' : pr.pr_state === 'CLOSED' ? 'was closed without merging' : 'is linked, but its state is not confirmed';
+  const brick = pr.is_linked_mission && pr.queue_brick_index !== null ? ` This run was brick ${pr.queue_brick_index} of ${pr.queue_brick_total ?? '?'} in a linked mission.` : '';
+  return `${name} ${state}.${brick}`;
+}
+
+// The stations in order. Plan reviews follow station 02 and recorded rounds follow station 03, where they really happened.
+function playbackSteps(item: PlaybackItem, summary: PlaybackSummary): Step[] {
+  return summary.nodes.flatMap((node): Step[] => {
+    const face = NODE_FACE[RECORDED_STATE[node.status]];
+    const showsPr = (node.id === '08' || node.id === '09') && item.linked_pr.pr_url !== null;
+    const station: Step = {
+      nodeId: node.id,
+      title: `${node.num} · ${node.title}`,
+      label: face.label,
+      tone: face.tone,
+      // A blocked station's detail is often raw tool output.
+      body: showsPr ? prSentence(item.linked_pr) : node.status === 'blocked' ? 'This run stopped here.' : node.detail,
+      raw: showsPr || node.status === 'blocked' ? node.detail : null,
+      prUrl: showsPr ? githubPrUrl(item.linked_pr.pr_url) : null,
+    };
+    if (node.id === '02') {
+      return [station, ...item.plan_reviews.map((review, i): Step => {
+        const verdict = asText(review.verdict);
+        const blockers = Array.isArray(review.blockers) ? review.blockers.length : 0;
+        return {
+          nodeId: '02',
+          title: `Plan review ${i + 1} of ${item.plan_reviews.length}`,
+          label: verdict === 'APPROVE' ? 'Approved' : verdict === 'REVISE' ? 'Changes requested' : 'No clear result',
+          tone: verdict === 'APPROVE' ? 'ok' : verdict === 'REVISE' ? 'warn' : 'muted',
+          body: blockers > 0 ? `The Reviewer listed ${blockers} problem${blockers === 1 ? '' : 's'} to fix before building.` : 'No blocking problems are recorded for this review.',
+          raw: [verdict, asText(review.timestamp)].filter(Boolean).join(' · ') || null,
+          prUrl: null,
+        };
+      })];
+    }
+    if (node.id === '03') {
+      return [station, ...summary.rounds.map((round, i): Step => {
+        const attempt = item.attempts[i];
+        return {
+          nodeId: isPostBuildGuard(attempt) ? '05' : STAGE_NODE.get(attempt.stage) ?? '04',
+          title: `Round ${round.round ?? '?'}${round.maxRounds === null ? '' : ` of up to ${round.maxRounds}`}`,
+          label: round.tone === 'ok' ? 'Passed' : round.tone === 'warn' ? 'Sent back' : round.tone === 'err' ? 'Stopped' : 'No clear result',
+          tone: round.tone,
+          body: `${round.summary}.${round.duration === '—' ? '' : ` Took ${round.duration}.`}`,
+          raw: [round.outcome, asText(attempt.reason_code), asText(attempt.issue)].filter(Boolean).join(' · '),
+          prUrl: null,
+        };
+      })];
+    }
+    return [station];
+  });
+}
+
+const runKey = (item: PlaybackItem): string => [item.run_id, item.timestamp, item.branch].join('|');
+
+function runLabel(item: PlaybackItem, now: number): string {
+  const pr = item.linked_pr;
+  const name = pr.pr_number === null ? item.branch ?? 'Branch not recorded' : `PR #${pr.pr_number}`;
+  const brick = pr.is_linked_mission && pr.queue_brick_index !== null ? `Brick ${pr.queue_brick_index}/${pr.queue_brick_total ?? '?'}` : null;
+  const result = item.verdict === 'PASS' ? 'Passed' : item.verdict === 'DRY_RUN' ? 'Practice run' : item.verdict ? 'Did not pass' : 'No result recorded';
+  return [name, brick, result, fmtRelative(item.timestamp, now)].filter(Boolean).join(' · ');
+}
+
+// ── Pieces ──
+
+function AnatomyDialog({ station, face, onClose }: { station: SpineStation; face: NodeFace; onClose: () => void }): JSX.Element {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+  const { label, tone } = NODE_FACE[face.state];
+  return (
+    <dialog
+      ref={dialog} class="anatomy" aria-labelledby="anatomy-title" onClose={onClose}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) e.currentTarget.close();
+      }}
+    >
+      <div class="anatomy-body">
+        <div class="phead">
+          <span class="badge num">{station.num}</span>
+          <h2 id="anatomy-title">{station.title}</h2>
+          <span class="spacer" />
+          <button type="button" class="icon-btn" aria-label="Close" onClick={() => dialog.current?.close()}><Icon name="close" /></button>
+        </div>
+        <p>{station.plainEnglish}</p>
+        <h3>What It Does NOT Do</h3>
+        <p>{station.boundary}</p>
+        <h3>Right now</h3>
+        <p><span class={`badge ${tone}`}>{label}</span></p>
+        <details>
+          <summary>Real code and receipts</summary>
+          <p class="mono anatomy-code">{station.realCode}</p>
+          <p class="mono anatomy-code">{face.detail}</p>
+        </details>
+      </div>
+    </dialog>
+  );
+}
+
+function SafeguardRail({ activeIds, recorded }: { activeIds: string[]; recorded: boolean }): JSX.Element {
+  return (
+    <section class="panel standby" aria-labelledby="standby-title">
+      <h3 id="standby-title" class="panel-title">Standby Safeguards</h3>
+      <p class="meta">
+        {recorded ? 'Highlighted safeguards really fired in the selected run.' : 'These wait quietly. Pick a recorded run to see which of them fired.'}
+      </p>
+      <ul class="standby-list">
+        {STANDBY_SAFEGUARDS.map((guard) => {
+          const fired = activeIds.includes(guard.id);
+          return (
+            <li key={guard.id} class={fired ? 'standby-item fired' : 'standby-item'}>
+              <details>
+                <summary>
+                  <span class="standby-name">{guard.name}</span>
+                  <span class={fired ? 'badge warn' : 'badge'}>{fired ? 'Fired in this run' : guard.onDemand ? 'Standby · On-Demand' : 'Standby'}</span>
+                </summary>
+                <dl class="standby-facts">
+                  <dt>Triggers when</dt><dd>{guard.triggersWhen}</dd>
+                  <dt>Rule</dt><dd>{guard.rule}</dd>
+                  <dt>Outcome</dt><dd>{guard.outcome}</dd>
+                </dl>
+              </details>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function BoundaryTable(): JSX.Element {
+  return (
+    <div class="wall-scroll" role="region" aria-label="Honest 3-Wall Boundary" tabIndex={0}>
+      <table class="walls">
+        <thead><tr><th scope="col">Wall</th><th scope="col">What runs inside</th><th scope="col">What it enforces</th><th scope="col">What it does NOT enforce</th></tr></thead>
+        <tbody>
+          {THREE_WALL_BOUNDARY.map((row) => (
+            <tr key={row.wall}><th scope="row">{row.wall}</th><td>{row.runsInside}</td><td>{row.enforces}</td><td>{row.doesNotEnforce}</td></tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+const BRICK_FACE: ReadonlyMap<string, { label: string; tone: Tone }> = new Map([
+  ['done', { label: 'done', tone: 'ok' }],
+  ['running', { label: 'running', tone: 'info' }],
+  ['failed', { label: 'stopped', tone: 'warn' }],
+  ['error', { label: 'stopped', tone: 'warn' }],
+  ['skipped', { label: 'not run', tone: 'muted' }],
+]);
+
+function LiveFacts({ live, now }: { live: LiveState | null; now: number }): JSX.Element {
+  if (!live || live.phase === 'idle') return <p class="muted">Nothing is running. The stations light up when a real run starts.</p>;
+  const started = Date.parse(live.started_at ?? '');
+  const { check, tests } = live.sandbox_checks;
+  const result = (value: boolean | null) => (value === null ? 'no result yet' : value ? 'passed' : 'failed');
+  const prUrl = githubPrUrl(live.pr_url);
+  return (
+    <div class="engine-facts">
+      <p>{live.brief ?? 'The brief title was not recorded.'}</p>
+      <div class="controls">
+        {live.round !== null && live.round > 0 && <span class="badge">Round {live.round}{live.max_rounds === null ? '' : ` of up to ${live.max_rounds}`}</span>}
+        {live.active && Number.isFinite(started) && <span class="badge">Running for {fmtDuration(now - started)}</span>}
+        {!live.active && <span class="badge">Last pulse {fmtRelative(live.updated_at, now)}</span>}
+        <span class="badge dev-only">Sandbox {live.sandbox ?? 'not recorded'} · check {result(check)} · tests {result(tests)}</span>
+        {live.branch && <span class="badge mono dev-only">{live.branch}</span>}
+        {prUrl && <a class="btn" href={prUrl} target="_blank" rel="noopener noreferrer">Open pull request</a>}
+      </div>
+      {live.queue && live.queue.items.length > 0 && (
+        <ol class="controls engine-bricks" aria-label="Queue progress">
+          {live.queue.items.map((brick, i) => {
+            const face = BRICK_FACE.get(brick.status) ?? { label: 'waiting', tone: 'muted' };
+            return <li key={i} class={`badge ${face.tone}`} title={brick.name}>Brick {i + 1} {face.label}</li>;
+          })}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function PlaybackPanel({ item, summary, steps, index, onMove }: {
+  item: PlaybackItem; summary: PlaybackSummary; steps: Step[]; index: number; onMove: (index: number) => void;
+}): JSX.Element {
+  const step = steps[index];
+  return (
+    <div class="playback">
+      {summary.roundHistoryNote && <p class="note playback-note"><strong>{summary.roundHistoryNote}</strong></p>}
+      <div class="playback-step" aria-live="polite">
+        <div class="controls">
+          <span class="meta num">Step {index + 1} of {steps.length}</span>
+          <span class={`badge ${step.tone}`}>{step.label}</span>
+        </div>
+        <p class="playback-title">{step.title}</p>
+        <p>{step.body}</p>
+        {step.raw && <p class="mono muted dev-only">{step.raw}</p>}
+        {step.prUrl && <a class="btn" href={step.prUrl} target="_blank" rel="noopener noreferrer">Open pull request</a>}
+      </div>
+      <div class="controls">
+        <button type="button" class="btn" disabled={index === 0} onClick={() => onMove(index - 1)}>Previous</button>
+        <button type="button" class="btn primary" disabled={index === steps.length - 1} onClick={() => onMove(index + 1)}>Next</button>
+        <span class="meta">Whole run took {fmtDuration(item.duration_ms)}</span>
+        {item.branch && <span class="badge mono dev-only">{item.branch}</span>}
+      </div>
+    </div>
+  );
+}
+
+function playbackProblem(playback: Playback): string | null {
+  if (playback.runsStatus === 'error') return 'The run history could not be read, so recorded runs may be missing here.';
+  if (playback.attemptsStatus === 'error') return 'The round-by-round journal could not be read, so some rounds may be missing here.';
+  if (playback.planReviewsStatus === 'error') return 'The plan review history could not be read, so some plan reviews may be missing here.';
+  return null;
+}
+
+// ── View ──
+
+export interface LiveEngineViewProps {
+  projectId: string;
+  // From GET /api/projects/:id/state. The view then follows the live stream by itself.
+  liveState: LiveState | null;
+  // Null until it has loaded.
+  playback: Playback | null;
+}
+
+// Keyed by project, so a selected run or an open drawer never carries over to another project.
+export function LiveEngineView(props: LiveEngineViewProps): JSX.Element {
+  return <Engine key={props.projectId} {...props} />;
+}
+
+function Engine({ projectId, liveState, playback }: LiveEngineViewProps): JSX.Element {
+  const { live, interrupted } = useLiveState(projectId, liveState);
+  const [selectedKey, setSelectedKey] = useState('');
+  const [stepIndex, setStepIndex] = useState(0);
+  const [openNode, setOpenNode] = useState<string | null>(null);
+  const [xrayOpen, setXrayOpen] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const running = live?.active === true;
+
+  // A real clock for "running for" and "ago" labels. It never moves a station or a step.
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), running ? 1000 : 60_000);
+    return () => clearInterval(timer);
+  }, [running]);
+
+  const items = playback?.items ?? [];
+  const item = items.find((candidate) => runKey(candidate) === selectedKey) ?? null;
+  const summary = item && summarizePlaybackItem(item);
+  // Only the triggers the server reported. The full summary also infers some from the verdict and the plan reviews.
+  const firedIds = item ? summarizePlaybackItem({ standby_triggered: item.standby_triggered }).activeStandbyIds : [];
+  const steps = item && summary ? playbackSteps(item, summary) : [];
+  const index = Math.min(stepIndex, Math.max(0, steps.length - 1));
+
+  const faces = summary
+    ? new Map(summary.nodes.map((node): [string, NodeFace] => [node.id, { state: RECORDED_STATE[node.status], detail: node.detail }]))
+    : liveFaces(live, items);
+  const faceOf = (id: string): NodeFace => faces.get(id) ?? { state: 'unrecorded', detail: 'Not recorded' };
+  const headline = item ? { label: 'Playback · recorded run', tone: 'info' as const } : liveHeadline(live);
+  const openStation = BLUEPRINT_SPINE_ANATOMY.find((station) => station.id === openNode);
+  const problem = playback && playbackProblem(playback);
+
+  return (
+    <>
+      <div class="phead">
+        <h2>Live Engine</h2>
+        <span class="spacer" />
+        <span id="engine-status" class={`badge ${headline.tone}`}>{headline.label}</span>
+      </div>
+      <p class="lede">Ten stations every change passes through. Click one to see what it does, and what it does not do.</p>
+
+      <section class="panel" aria-label="Engine">
+        <div class="engine-source">
+          <label for="engine-run">Showing</label>
+          <select
+            id="engine-run" value={item ? selectedKey : ''}
+            onChange={(e) => {
+              setSelectedKey(e.currentTarget.value);
+              setStepIndex(0);
+            }}
+          >
+            <option value="">{running ? 'Live now' : 'Live view (idle)'}</option>
+            {items.map((run) => <option key={runKey(run)} value={runKey(run)}>{runLabel(run, now)}</option>)}
+          </select>
+          {item && <button type="button" class="btn quiet" onClick={() => setSelectedKey('')}>{running ? 'A run is live · Watch it' : 'Back to live view'}</button>}
+          {!playback && <span class="meta">Recorded runs are still loading.</span>}
+          {playback && items.length === 0 && playback.runsStatus !== 'error' && <span class="meta">No runs recorded yet.</span>}
+        </div>
+        {problem && <p class="note warn">{problem}</p>}
+        {interrupted && !item && <p class="note warn" role="status">Live updates are interrupted. This shows the last pulse received.</p>}
+
+        <div class="engine-circuit" role="group" aria-label="10-node engine spine">
+          <ol class="spine">
+            {BLUEPRINT_SPINE_ANATOMY.map((station) => {
+              const { state } = faceOf(station.id);
+              const { label, tone } = NODE_FACE[state];
+              const current = item !== null && steps[index]?.nodeId === station.id;
+              return (
+                <li key={station.id}>
+                  <button
+                    type="button" class={`spine-node ${state}${current ? ' current' : ''}`} data-node={station.num}
+                    aria-haspopup="dialog" aria-current={current ? 'step' : undefined} onClick={() => setOpenNode(station.id)}
+                  >
+                    <span class="spine-num num">{station.num}</span>
+                    <span class="spine-title">{station.title}</span>
+                    <span class={`badge ${tone}`}>{label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+
+        {item && summary
+          ? <PlaybackPanel item={item} summary={summary} steps={steps} index={index} onMove={setStepIndex} />
+          : <LiveFacts live={live} now={now} />}
+      </section>
+
+      <SafeguardRail activeIds={firedIds} recorded={summary !== null} />
+
+      <section class="panel" aria-label="X-Ray">
+        <div class="controls">
+          <button type="button" id="xray-toggle" class="btn" aria-expanded={xrayOpen} aria-controls="xray-drawer" onClick={() => setXrayOpen(!xrayOpen)}>
+            {xrayOpen ? 'Hide X-Ray' : 'Peek Inside'}
+          </button>
+          <span class="meta">The live log with secrets masked, and the honest limits of each safety wall.</span>
+        </div>
+        <div id="xray-drawer" class="xray-drawer" hidden={!xrayOpen}>
+          <h3>Live log</h3>
+          <pre id="xray-term">{live?.stream.length ? live.stream.join('\n') : 'No live log yet. Start a run and it appears here.'}</pre>
+          <h3>Honest 3-Wall Boundary</h3>
+          <BoundaryTable />
+        </div>
+      </section>
+
+      {openStation && <AnatomyDialog key={openStation.id} station={openStation} face={faceOf(openStation.id)} onClose={() => setOpenNode(null)} />}
+    </>
+  );
+}
