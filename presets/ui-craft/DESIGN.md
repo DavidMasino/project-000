@@ -1,9 +1,9 @@
 # Project 000 — UI Craft Standard (`Bevel · Google AI Studio · Linear` Bar)
 
-**Preset Version:** v1.0
-**Last Updated:** 2026-12-22
+**Preset Version:** v1.1
+**Last Updated:** 2026-12-29
 **Layer:** Layer 2 (On-Demand Design Standard — read before any Mission Studio or Project 000 UI pass)
-**Applies To:** Mission Studio (`lib/studio-ui.mjs`, zero-dependency HTML/CSS/ESM) and any Project 000 web UI (framework-agnostic CSS design tokens — never requires a framework rewrite).
+**Applies To:** Mission Studio (`studio-ui/` compiled zero-runtime-dep static assets served by `lib/studio.mjs` per `P000-v2-018`, plus legacy `lib/studio-ui.mjs`) and any Project 000 web UI (framework-agnostic CSS design tokens).
 
 > **Core Principle:** Elite UI feel comes from **surface layering, hairline precision, typographic restraint, coherent line icons, calm color discipline, and fast tactile motion** — not from heavy JS frameworks or npm bloat.
 
@@ -116,6 +116,6 @@ When generating a flagship app icon, Marketplace tile, or hero brand mark for Pr
 ---
 
 ## Verification Gate (Before Any UI PR Merges)
-1. **Zero new dependencies** (`package.json` stays dependency-free for Project 000 / Mission Studio).
+1. **Zero new runtime dependencies** (root `package.json` stays free of runtime `dependencies` for `npx project000` users; any build-time tooling for Mission Studio `v3.0` lives isolated in `studio-ui/` per `P000-v2-018` and compiles to offline local static assets with zero external CDN or network fetches).
 2. **`project000 ui-check .`** passes in real headless Chrome across Day + Dark, Desktop (`1440×900`), Intermediate (`842×800`), Narrow (`680×900`), and Split-Screen (`600×900`) — zero console errors, zero contrast failures (`≥ 4.5:1`), zero clipped buttons or overlapping badges.
 3. **Full test suite green:** `node --test tests/*.test.mjs` (including live `srt`).
