@@ -40,7 +40,7 @@ const STEPS: readonly TourStep[] = [
   {
     icon: 'kaizen',
     title: 'Weekly Kaizen',
-    body: 'Pairings are ranked by the Wilson lower bound, a cautious score that small samples cannot inflate. The CUSUM advisory flags a slow drift early. It advises and never blocks.',
+    body: 'See which AI pairings are performing best over time, spot slow slides in first-try approvals early, and check project upkeep — advisory only, never blocks a run.',
     targets: ['.tab[data-tab="kaizen"]'],
   },
 ];

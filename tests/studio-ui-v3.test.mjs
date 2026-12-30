@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
   bucketBoardRuns, confidenceBadge, describeLaunchScope, describeModelSettings, endedUnclean, evaluatePlanApproval, evaluateWrapAck,
-  fmtDuration, fmtRelative, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds, passCounterLabel, summarizePlaybackItem, wrapAckForView,
+  fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds, passCounterLabel, plainCusumSummary,
+  plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
 import { LIVE_STANDBY_TRIGGERS } from '../lib/runner.mjs';
@@ -252,6 +253,99 @@ test('confidence: a tier and a run count that disagree fall back to the cautious
 
 test('confidence: missing or unusable counts are never "Supported"', () => {
   for (const n of [null, undefined, NaN, Infinity]) assert.equal(confidenceBadge(null, n).label, 'Early Sample (<10)', String(n));
+});
+
+// ── Kaizen in plain English ──
+
+for (const [slug, name] of [
+  ['claude-opus-5-6', 'Claude Opus 5.6'], ['claude-sonnet-5', 'Claude Sonnet 5'], ['claude-haiku-5.5', 'Claude Haiku 5.5'],
+  ['gpt-6.3-astra', 'GPT-6.3 Astra'], ['gpt-6-astra-mini', 'GPT-6 Astra Mini'], ['gpt-6.3-32k', 'GPT-6.3 32k'],
+  ['(not recorded)', 'Model not recorded'], ['', 'Model not recorded'], ['  ', 'Model not recorded'], ['custom-model-v1', 'Custom model'],
+]) {
+  test(`kaizen names: "${slug}" → ${name}`, () => assert.equal(formatKaizenModelName(slug), name));
+}
+
+test('kaizen drift: a lower rate after the baseline is a fall', () => {
+  assert.equal(plainCusumSummary({ baseline_pct: 80, recent_pct: 40, runs: 12 }), 'First-try approvals fell from a 80% baseline to 40% across the rest of the 12 runs.');
+  assert.ok(plainCusumSummary({ baseline_pct: 80, recent_pct: 40 }).endsWith('the rest of the recorded runs.'));
+});
+
+test('kaizen drift: a rate that did not fall claims neither recovery nor a current rate, whenever the alarm came', () => {
+  for (const alarm_index of [11, 23]) {
+    const said = plainCusumSummary({ baseline_pct: 63, recent_pct: 75, runs: 24, alarm_index });
+    assert.equal(said, 'A drop in first-try approvals was flagged during the 24 runs (aggregate 75% after the 63% baseline — open Developer View for when it triggered).');
+    assert.doesNotMatch(said, /recover|improv|\bnow\b|since|fell/i);
+  }
+  assert.match(plainCusumSummary({ baseline_pct: 63, recent_pct: 63, runs: 24 }), /^A drop in first-try approvals was flagged/);
+});
+
+test('kaizen drift: missing percentages are never filled in', () => {
+  for (const alert of [{}, { baseline_pct: 80 }, { baseline_pct: null, recent_pct: 40 }, { baseline_pct: '80', recent_pct: 40 }]) {
+    assert.equal(plainCusumSummary(alert), 'A shift in first-try approvals was flagged — open Developer View for details.');
+  }
+});
+
+test('kaizen drift: older-versus-newer alerts read as plain sentences', () => {
+  const SHIFTED = 'Recent performance shifted compared with earlier runs — open Developer View for details.';
+  for (const [raw, heading, body] of [
+    ['builder (claude-opus-5-6): whole-run Round-1 pass rate dropped 80% → 40% (5 older vs 5 recent runs)', 'Builder · Claude Opus 5.6', 'First-try approvals dropped from 80% to 40% compared with earlier runs.'],
+    ['reviewer (gpt-6-astra-mini): end-to-end median duration jumped 5m0s → 12m30s', 'Reviewer · GPT-6 Astra Mini', 'Typical run time jumped from 5m0s to 12m30s.'],
+    ['reviewer ((not recorded)): something new', 'Reviewer · Model not recorded', SHIFTED],
+    ['Round-1 went sideways', 'Crew pace shifted', SHIFTED],
+    ['', 'Crew pace shifted', SHIFTED],
+  ]) assert.deepEqual(plainDriftAlert(raw), { heading, body }, raw);
+});
+
+const RULES = { layer1_lines: 150, layer1_limit: 200, stale_custom_files: [], unverified_custom_files: [], warnings: [] };
+const rulesLine = (over) => plainUpkeepSummary({ ...RULES, ...over }, {}).rules;
+
+test('kaizen upkeep: without Git history, healthy rules are not called up to date and no cause is guessed', () => {
+  const { rules, audit } = plainUpkeepSummary(RULES, { commits: null, threshold: 15, due: false });
+  assert.deepEqual(rules, {
+    plain: 'Core project rules are within their compact size target (no stale-file or reading issues reported).',
+    dev: 'Core rules use 150 of 200 lines.', badge: 'Healthy', tone: 'ok',
+  });
+  assert.deepEqual(audit, {
+    plain: 'Commit history could not be checked for the next whole-project audit.',
+    dev: 'Commit history could not be checked toward the next whole-project audit.', badge: 'Not known', tone: '',
+  });
+  assert.doesNotMatch(JSON.stringify([rules, audit]), /up to date|No Git history/i);
+});
+
+test('kaizen upkeep: each rules problem has its own badge, sentence, and exact counts', () => {
+  const file = { file: 'AGENTS.md', custom_blocks: 1 };
+  for (const [over, badge, plain, dev] of [
+    [{ layer1_lines: 201 }, 'Over budget', /grown past their compact size target/, 'Core rules use 201 of 200 lines.'],
+    [{ stale_custom_files: [file] }, 'Worth a look', /not been refreshed in a while — worth/, 'Core rules use 150 of 200 lines, 1 stale custom file(s).'],
+    [{ unverified_custom_files: [file, file] }, 'Worth a look', /files are missing renewal info/, 'Core rules use 150 of 200 lines, 2 custom file(s) missing renewal info.'],
+    [{ stale_custom_files: [file], unverified_custom_files: [file] }, 'Worth a look', /in a while, and some are missing renewal info/,
+      'Core rules use 150 of 200 lines, 1 stale custom file(s), 1 custom file(s) missing renewal info.'],
+    [{ warnings: ['bad markers'] }, 'Needs a check', /could not be read cleanly/, 'Core rules use 150 of 200 lines, 1 warning(s).'],
+    [{ warnings: ['bad markers'], layer1_lines: 201, stale_custom_files: [file] }, 'Needs a check', /could not be read cleanly/,
+      'Core rules use 201 of 200 lines, 1 stale custom file(s), 1 warning(s).'],
+  ]) {
+    const line = rulesLine(over);
+    assert.deepEqual([line.badge, line.tone, line.dev], [badge, 'warn', dev]);
+    assert.match(line.plain, plain);
+  }
+  assert.equal(rulesLine({ layer1_lines: 200 }).badge, 'Healthy', 'exactly at the limit is within it');
+});
+
+test('kaizen upkeep: missing line counts are not known, never healthy', () => {
+  const { rules } = plainUpkeepSummary({}, {});
+  assert.deepEqual([rules.badge, rules.tone, rules.plain, rules.dev],
+    ['Not known', '', 'Core project rules could not be checked for this project.', 'Core rules use — of — lines.']);
+});
+
+test('kaizen upkeep: the whole-project audit is due or on track', () => {
+  const audit = (commits, due) => plainUpkeepSummary(RULES, { commits, threshold: 15, due }).audit;
+  assert.deepEqual(audit(16, true), {
+    plain: 'Enough changes have piled up for a full whole-project audit before shipping more features.',
+    dev: '16 of 15 commits toward the next whole-project audit.', badge: 'Audit due', tone: 'warn',
+  });
+  assert.deepEqual(audit(4, false), {
+    plain: 'On track — no whole-project audit is due yet.', dev: '4 of 15 commits toward the next whole-project audit.', badge: 'On track', tone: 'ok',
+  });
 });
 
 // ── PR Playback ──
@@ -793,6 +887,7 @@ class FakeNode {
     return null;
   }
   showModal() {}
+  focus() {}
   fire(type, value) { this.listeners[type].call(this, { type, currentTarget: { value } }); }
   click(id) { this.find((n) => n.attrs.id === id).fire('click'); }
 }
@@ -841,6 +936,7 @@ async function appAfterPlanCheck(t, tab) {
     if (/\/state(\?|$)/.test(url)) return ['state', () => app.state];
     if (url.endsWith('/job')) return ['job', () => ({ job: done })];
     if (url.endsWith('/settings')) return ['settings', () => settings];
+    if (/\/kaizen\?window=/.test(url)) return ['kaizen', () => app.state && { ok: true, kaizen: app.state.kaizen }];
     throw new Error(`unexpected request: ${url}`);
   };
   const globals = {
@@ -848,12 +944,14 @@ async function appAfterPlanCheck(t, tab) {
       hidden: false,
       documentElement: new FakeNode('html'),
       getElementById: () => app.root,
+      querySelector: () => null, // Nothing has a position here, so the tour card is simply centered.
       addEventListener() {},
       removeEventListener() {},
       createElementNS: (_ns, name) => new FakeNode(name),
       createTextNode: (data) => new FakeNode(null, data),
     },
     addEventListener() {},
+    removeEventListener() {},
     // The page's repeating clocks would outlive the test and keep the process open.
     setInterval: () => 0,
     window: { addEventListener() {}, removeEventListener() {} },
@@ -868,7 +966,7 @@ async function appAfterPlanCheck(t, tab) {
     fetch: async (url) => {
       const [kind, body] = route(url);
       if (kind === 'job') app.held = { state: [], projects: [], wraps: [], settings: [] };
-      else if (app.held) await new Promise((resolve) => { app.held[kind].push(resolve); });
+      else if (app.held?.[kind]) await new Promise((resolve) => { app.held[kind].push(resolve); });
       const value = body();
       return value === null ? new Response('{}', { status: 500 }) : new Response(JSON.stringify(value));
     },
@@ -1316,6 +1414,94 @@ test('Live Engine: flash memory holds 50 projects, and a new run in a known proj
   assert.deepEqual(await visit(extras[49]), ['radar_v2']);
   assert.deepEqual(await visit(first), ['radar_v2'], 'project 51 pushed out the oldest one');
   await pause(RENDER_MS); // Preact's delayed effects must finish before the fake page is taken away.
+});
+
+// ── Founder View and Developer View of Weekly Kaizen ──
+
+// The page as one view shows it: whole subtrees the built styles hide in that view are left out.
+const HIDDEN_IN = { founder: 'dev-only', developer: 'plain-only' };
+const seen = (node, view, match) => (hasClass(HIDDEN_IN[view])(node) ? []
+  : [...(match(node) ? [node] : []), ...node.childNodes.flatMap((child) => seen(child, view, match))]);
+// Tooltips count as shown text.
+const textIn = (node, view) => seen(node, view, () => true).flatMap((n) => (n.nodeType === 3 ? [String(n.data)] : n.attrs.title ? [n.attrs.title] : [])).join('');
+const JARGON = ['Wilson', 'CUSUM', '≥', 'Round-1', 'end-to-end median duration', 'claude-opus-5-6', 'gpt-6.3-astra', 'gpt-6-astra-mini', 'gpt-6.3-32k', 'custom-model-v1'];
+const noJargon = (shown) => assert.deepEqual(JARGON.filter((word) => shown.includes(word)), []);
+
+test('Kaizen views: the built styles hide the other view, which the tests below rely on', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.css'), 'utf8');
+  assert.match(css, /html\[data-dev="false"\] \.dev-only,\s*html\[data-dev="true"\] \.plain-only \{\s*display: none !important;\s*\}/);
+});
+
+test('Kaizen views: Founder View is plain English, and Developer View keeps every exact figure', async (t) => {
+  const pairing = (model, runs, tier) => ({
+    model, runs, pass: runs - 1, round1_pass: runs - 2, median_duration_ms: 61000, pass_lb_pct: 57, round1_lb_pct: 44, confidence: { tier },
+  });
+  const MODELS = ['claude-opus-5-6 → gpt-6-astra-mini', 'claude-opus-5-6 → gpt-6.3-astra', 'custom-model-v1 → gpt-6.3-32k'];
+  const cusum = {
+    seat: 'reviewer', model: 'gpt-6.3-32k', runs: 24, baseline_pct: 63, recent_pct: 75, alarm_index: 23,
+    message: 'reviewer (gpt-6.3-32k): CUSUM change-point drift in Round-1 pass rate (63% baseline → 75% recent, S=2.1 ≥ 2) — sustained drop first flagged at run 24 of 24',
+  };
+  const DRIFT = [
+    'builder (claude-opus-5-6): whole-run Round-1 pass rate dropped 80% → 40% (5 older vs 5 recent runs)',
+    'reviewer (gpt-6-astra-mini): end-to-end median duration jumped 5m0s → 12m30s',
+  ];
+  const { root } = await settledApp(t, 'kaizen', ({ kaizen }) => ({
+    kaizen: {
+      ...kaizen,
+      pairings: [pairing(MODELS[0], 12, 'supported'), pairing(MODELS[1], 4, 'early'), pairing(MODELS[2], 3, 'early')],
+      cusum_alerts: [cusum],
+      drift_alerts: DRIFT,
+      prune_check: { ...RULES, unverified_custom_files: [{ file: 'AGENTS.md', custom_blocks: 1 }], warnings: ['AGENTS.md: unbalanced markers', 'CLAUDE.md: unbalanced markers'] },
+      milestone_audit: { commits: 16, threshold: 15, due: true },
+    },
+  }));
+  assert.ok(root.find((n) => n.localName === 'h2' && n.text === 'Weekly Kaizen'));
+  assert.ok(all(root.find((n) => n.attrs['data-kaizen-window']), hasClass('metric')).length >= 1);
+
+  const founder = textIn(root, 'founder');
+  noJargon(founder);
+  for (const shown of [
+    'Claude Opus 5.6 → GPT-6 Astra Mini', 'Custom model → GPT-6.3 32k', 'small samples are discounted', 'Watches for a steady slide', plainCusumSummary(cusum),
+    'First-try approvals dropped from 80% to 40% compared with earlier runs.', 'Typical run time jumped from 5m0s to 12m30s.',
+    'could not be read cleanly', 'Needs a check', 'Enough changes have piled up', 'Audit due',
+  ]) assert.ok(founder.includes(shown), shown);
+
+  const developer = textIn(root, 'developer');
+  for (const shown of [
+    'Wilson 95% lower bounds', 'CUSUM watches for a slow slide', ...MODELS, cusum.message, ...DRIFT,
+    'Core rules use 150 of 200 lines, 1 custom file(s) missing renewal info, 2 warning(s).', '16 of 15 commits toward the next whole-project audit.',
+  ]) assert.ok(developer.includes(shown), shown);
+  for (const hidden of ['small samples are discounted', 'Watches for a steady slide', 'Enough changes have piled up']) assert.ok(!developer.includes(hidden), hidden);
+
+  const rows = all(root, (n) => n.attrs['data-krow'] === 'model');
+  const badges = (view) => rows.map((row) => seen(row.find(hasClass('kstats')), view, hasClass('badge')).map((n) => n.text));
+  assert.deepEqual(badges('founder'), [['Supported (10+)'], ['Early Sample (<10)'], ['Early Sample (<10)']]);
+  assert.deepEqual(badges('developer')[0], ['Approved ≥ 57%', 'First try ≥ 44%', 'Supported (10+)']);
+  assert.ok(seen(root, 'developer', hasClass('badge')).some((n) => n.text === 'CUSUM'));
+});
+
+test('Kaizen views: a period without drift says "No alerts", never that things are steady', async (t) => {
+  const { root } = await settledApp(t, 'kaizen', ({ kaizen }) => ({ kaizen: { ...kaizen, cusum_alerts: [], drift_alerts: [] } }));
+  const badges = (view) => seen(root, view, hasClass('badge')).map((n) => n.text);
+  assert.ok(textIn(root, 'founder').includes('No drift alerts in this period.'));
+  assert.ok(!textIn(root, 'founder').includes('Steady'));
+  noJargon(textIn(root, 'founder'));
+  assert.ok(badges('founder').includes('No alerts'));
+  assert.ok(badges('developer').includes('CUSUM · Advisory') && !badges('developer').includes('No alerts'));
+});
+
+test('tour: the Weekly Kaizen step is plain English', async (t) => {
+  const { root } = await settledApp(t, 'board');
+  const tour = () => root.find((n) => n.localName === 'dialog' && hasClass('tour')(n));
+  root.click('tourbtn');
+  await pause(RENDER_MS);
+  for (let step = 1; step < 5; step++) {
+    tour().find((n) => n.localName === 'button' && n.text === 'Next').fire('click');
+    await pause(RENDER_MS);
+  }
+  assert.ok(tour().text.includes('Step 5 of 5') && tour().text.includes('Weekly Kaizen'));
+  assert.ok(tour().text.includes('See which AI pairings are performing best over time'));
+  noJargon(tour().text);
 });
 
 test('fixture: the seeded journal is private and everything is removed on close', async () => {

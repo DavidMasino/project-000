@@ -1,8 +1,11 @@
-// Weekly Kaizen: what the recorded runs say about the crew, with cautious Wilson scores and advisory drift alerts.
+// Weekly Kaizen: what the recorded runs say about the crew, with cautious scores and advisory drift alerts.
+// Founder View reads in plain English (.plain-only); the exact statistics stay in Developer View (.dev-only).
 // The [data-kaizen-window] and .krow[data-krow] contracts are read by lib/ui-check.mjs.
 import type { JSX } from 'preact';
 import type { Json, JsonObject, KaizenReport, KaizenWindow, ProjectState } from '../api/types';
-import { confidenceBadge, fmtDuration, fmtRelative } from '../lib/models';
+import {
+  confidenceBadge, fmtDuration, fmtRelative, formatKaizenModelName, plainCusumSummary, plainDriftAlert, plainUpkeepSummary,
+} from '../lib/models';
 
 const WINDOWS: readonly { id: KaizenWindow; label: string }[] = [
   { id: '7d', label: 'Last 7 days' }, { id: '30d', label: 'Last 30 days' }, { id: 'all', label: 'All time' },
@@ -17,15 +20,7 @@ const str = (value: Json | undefined): string => (typeof value === 'string' ? va
 const count = (value: Json | undefined): string => String(num(value) ?? '—');
 const pct = (value: Json | undefined): string => (num(value) === null ? 'not known' : `${num(value)}%`);
 
-// "claude-opus-5-5" → "Claude Opus 5.5", "gpt-6.3-astra" → "GPT-6.3 Astra". Anything else is shown as it was recorded.
-function modelName(slug: string): string {
-  const claude = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(slug);
-  if (claude) return `Claude ${claude[1][0].toUpperCase()}${claude[1].slice(1)} ${claude[2]}${claude[3] ? `.${claude[3]}` : ''}`;
-  const gpt = /^gpt-([\d.]+)-([a-z]+)$/.exec(slug);
-  if (gpt) return `GPT-${gpt[1]} ${gpt[2][0].toUpperCase()}${gpt[2].slice(1)}`;
-  return slug === '(not recorded)' ? 'Model not recorded' : slug;
-}
-const pairName = (pair: string): string => pair.split(' → ').map(modelName).join(' → ');
+const pairName = (pair: string): string => pair.split(' → ').map(formatKaizenModelName).join(' → ');
 
 // The keys classifyRun in lib/kaizen.mjs emits. Its own labels can quote tool output, so they stay in Developer View.
 const PATTERN_TEXT: ReadonlyMap<string, string> = new Map([
@@ -68,8 +63,8 @@ function ModelRow({ pairing }: { pairing: JsonObject }): JSX.Element {
         <p class="mono muted dev-only">{model}</p>
       </div>
       <div class="kstats">
-        <span class="badge" title="Wilson 95% lower bound of the approval rate">Approved ≥ {pct(pairing.pass_lb_pct)}</span>
-        <span class="badge" title="Wilson 95% lower bound of the first-try rate">First try ≥ {pct(pairing.round1_lb_pct)}</span>
+        <span class="badge dev-only" title="Wilson 95% lower bound of the approval rate">Approved ≥ {pct(pairing.pass_lb_pct)}</span>
+        <span class="badge dev-only" title="Wilson 95% lower bound of the first-try rate">First try ≥ {pct(pairing.round1_lb_pct)}</span>
         <span class={`badge ${confidence.tone}`}>{confidence.label}</span>
       </div>
     </div>
@@ -115,23 +110,30 @@ function DriftList({ report, advisory }: { report: KaizenReport; advisory: Proje
       {report.cusum_alerts.map(rec).map((alert) => (
         <div key={str(alert.message)} class="row krow">
           <div class="grow">
-            <strong>{str(alert.seat) === 'reviewer' ? 'Reviewer' : 'Builder'} · {modelName(str(alert.model))}</strong>
-            <p class="meta num">First-try passes slid from {pct(alert.baseline_pct)} to {pct(alert.recent_pct)} over {count(alert.runs)} runs.</p>
+            <strong>{str(alert.seat) === 'reviewer' ? 'Reviewer' : 'Builder'} · {formatKaizenModelName(str(alert.model))}</strong>
+            <p class="meta num">{plainCusumSummary(alert)}</p>
             <p class="mono muted dev-only">{str(alert.message)}</p>
           </div>
-          <div class="kstats"><span class="badge">CUSUM</span><span class="badge warn">{label}</span></div>
+          <div class="kstats"><span class="badge dev-only">CUSUM</span><span class="badge warn">{label}</span></div>
         </div>
       ))}
-      {report.drift_alerts.map(str).map((alert) => (
-        <div key={alert} class="row krow">
-          <div class="grow">{alert.replace(/^(builder|reviewer) \((\(not recorded\)|[^)]*)\)/, (_, seat: string, model: string) => `${seat === 'builder' ? 'Builder' : 'Reviewer'} · ${modelName(model)}`)}</div>
-          <div class="kstats"><span class="badge warn">{label}</span></div>
-        </div>
-      ))}
+      {report.drift_alerts.map(str).map((alert) => {
+        const { heading, body } = plainDriftAlert(alert);
+        return (
+          <div key={alert} class="row krow">
+            <div class="grow">
+              <strong>{heading}</strong>
+              <p class="meta plain-only">{body}</p>
+              <p class="meta dev-only">{alert}</p>
+            </div>
+            <div class="kstats"><span class="badge warn">{label}</span></div>
+          </div>
+        );
+      })}
       {report.cusum_alerts.length + report.drift_alerts.length === 0 && (
         <div class="row krow">
-          <div class="grow muted">No slow drift detected in this period.</div>
-          <div class="kstats"><span class="badge">CUSUM · {label}</span></div>
+          <div class="grow muted">No drift alerts in this period.</div>
+          <div class="kstats"><span class="badge plain-only">No alerts</span><span class="badge dev-only">CUSUM · {label}</span></div>
         </div>
       )}
     </div>
@@ -139,24 +141,15 @@ function DriftList({ report, advisory }: { report: KaizenReport; advisory: Proje
 }
 
 function Upkeep({ report }: { report: KaizenReport }): JSX.Element {
-  const rules = rec(report.prune_check);
-  const audit = rec(report.milestone_audit);
-  const lines = num(rules.layer1_lines);
-  const limit = num(rules.layer1_limit);
-  const over = lines !== null && limit !== null && lines > limit;
-  const stale = list(rules.stale_custom_files).length;
-  const due = audit.due === true;
-  const known = num(audit.commits) !== null;
+  const { rules, audit } = plainUpkeepSummary(rec(report.prune_check), rec(report.milestone_audit));
   return (
     <div class="list block">
-      <div class="row krow">
-        <div class="grow">Core rules use {lines ?? '—'} of {limit ?? '—'} lines{stale > 0 ? `, and ${stale} custom rule file${stale === 1 ? ' has' : 's have'} not been touched in a while` : ''}.</div>
-        <div class="kstats"><span class={`badge ${over || stale > 0 ? 'warn' : lines === null ? '' : 'ok'}`}>{over ? 'Over budget' : stale > 0 ? 'Worth a look' : lines === null ? 'Not known' : 'Healthy'}</span></div>
-      </div>
-      <div class="row krow">
-        <div class="grow num">{known ? `${count(audit.commits)} of ${count(audit.threshold)} commits toward the next whole-project audit.` : 'No Git history to count toward the next whole-project audit.'}</div>
-        <div class="kstats"><span class={`badge ${due ? 'warn' : known ? 'ok' : ''}`}>{due ? 'Audit due' : known ? 'On track' : 'Not known'}</span></div>
-      </div>
+      {[rules, audit].map((line, i) => (
+        <div key={i} class="row krow">
+          <div class="grow num"><span class="plain-only">{line.plain}</span><span class="dev-only">{line.dev}</span></div>
+          <div class="kstats"><span class={`badge ${line.tone}`}>{line.badge}</span></div>
+        </div>
+      ))}
     </div>
   );
 }
@@ -173,7 +166,10 @@ function Report({ report, advisory }: { report: KaizenReport; advisory: ProjectS
       {report.malformed_lines > 0 && <p class="note warn block">{report.malformed_lines} logbook line{report.malformed_lines === 1 ? '' : 's'} could not be read, so these numbers may be low.</p>}
 
       <h3 class="sect">Model Track Record</h3>
-      <p class="meta sect-note">
+      <p class="meta sect-note plain-only">
+        Model pairs are ordered cautiously so small samples are discounted rather than taken at face value. Under {advisory.minSupportedRuns} runs is an early sample.
+      </p>
+      <p class="meta sect-note dev-only">
         The ≥ figures are Wilson 95% lower bounds: the rate each pair has proven so far, held down when there are few runs. Under {advisory.minSupportedRuns} runs is an early sample.
       </p>
       <div class="list block">
@@ -185,7 +181,8 @@ function Report({ report, advisory }: { report: KaizenReport; advisory: ProjectS
       <div class="list block"><PlanRow planner={report.planner} /></div>
 
       <h3 class="sect">Drift</h3>
-      <p class="meta sect-note">CUSUM watches for a slow slide in first-try passes. It is advice and never blocks a run.</p>
+      <p class="meta sect-note plain-only">Watches for a steady slide in first-try approvals or a sudden slowdown. It is advice only and never blocks a run.</p>
+      <p class="meta sect-note dev-only">CUSUM watches for a slow slide in first-try passes. It is advice and never blocks a run.</p>
       <DriftList report={report} advisory={advisory} />
 
       <h3 class="sect">Repeated Mistakes</h3>
