@@ -1,8 +1,8 @@
 // Pure view-models for Mission Studio. Erasable TypeScript only, with no DOM or Preact imports, so Node 22 can import this
 // file directly. Every helper tolerates null or partial input and never turns missing data into good news.
 import type {
-  BoardRun, Crew, GhostSpec, Job, LiveState, ModelSettings, PlanReviewSummary, PlaybackItem, ProjectState, QueueCrew, RunReceipt,
-  SpineStep, WrapsResponse,
+  BoardRun, Crew, GhostSpec, Job, JsonObject, LiveState, ModelSettings, PlanReviewSummary, PlaybackItem, ProjectState, QueueCrew,
+  RunReceipt, SpineStep, WrapsResponse,
 } from '../api/types';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
@@ -560,6 +560,96 @@ export function confidenceBadge(tier: string | null | undefined, runs: number | 
   const n = finite(runs);
   const supported = tier ? tier === 'supported' && (n === null || n >= CONFIDENCE_MIN_RUNS) : n !== null && n >= CONFIDENCE_MIN_RUNS;
   return supported ? { label: 'Supported (10+)', tone: 'ok' } : { label: 'Early Sample (<10)', tone: 'warn' };
+}
+
+// "claude-opus-5-6" → "Claude Opus 5.6", "gpt-6.3-astra" → "GPT-6.3 Astra". An unfamiliar identifier is never shown raw.
+export function formatKaizenModelName(slug: string): string {
+  const name = text(slug);
+  if (!name || name === '(not recorded)') return 'Model not recorded';
+  const claude = /^claude-(opus|sonnet|fable|haiku)-(\d+)(?:[-.](\d{1,2}))?$/i.exec(name);
+  if (claude) return `Claude ${claude[1][0].toUpperCase()}${claude[1].slice(1).toLowerCase()} ${claude[2]}${claude[3] ? `.${claude[3]}` : ''}`;
+  const gpt = /^gpt-(\d+(?:\.\d+)?)-([a-z0-9-]+)$/i.exec(name);
+  if (gpt) {
+    const suffix = gpt[2].split('-').map((p) => (/^[a-z]/i.test(p) ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p)).join(' ');
+    return `GPT-${gpt[1]} ${suffix}`;
+  }
+  return /\s/.test(name) ? name : 'Custom model';
+}
+
+// `recent_pct` covers every run after the baseline, not the newest ones. When it is not lower, the drop happened somewhere
+// inside the period, so the wording claims neither a recovery nor a current rate.
+export function plainCusumSummary(alert: JsonObject): string {
+  const baseline = finite(alert.baseline_pct);
+  const recent = finite(alert.recent_pct);
+  const runs = finite(alert.runs) ?? 'recorded';
+  if (baseline === null || recent === null) return 'A shift in first-try approvals was flagged — open Developer View for details.';
+  if (recent < baseline) return `First-try approvals fell from a ${baseline}% baseline to ${recent}% across the rest of the ${runs} runs.`;
+  return `A drop in first-try approvals was flagged during the ${runs} runs (aggregate ${recent}% after the ${baseline}% baseline — open Developer View for when it triggered).`;
+}
+
+// Reads the alert lines that seatDrift in lib/kaizen.mjs writes.
+export function plainDriftAlert(raw: string): { heading: string; body: string } {
+  const unknown = 'Recent performance shifted compared with earlier runs — open Developer View for details.';
+  const alert = /^(builder|reviewer) \((\(not recorded\)|[^)]*)\):\s*(.+)$/.exec(text(raw));
+  if (!alert) return { heading: 'Crew pace shifted', body: unknown };
+  const [, seat, model, detail] = alert;
+  const heading = `${seat === 'builder' ? 'Builder' : 'Reviewer'} · ${formatKaizenModelName(model)}`;
+  const rate = /^whole-run Round-1 pass rate dropped (\d+%) → (\d+%)/.exec(detail);
+  if (rate) return { heading, body: `First-try approvals dropped from ${rate[1]} to ${rate[2]} compared with earlier runs.` };
+  const time = /^end-to-end median duration jumped ([^→]+?) → (.+)$/.exec(detail);
+  if (time) return { heading, body: `Typical run time jumped from ${time[1].trim()} to ${time[2].trim()}.` };
+  return { heading, body: unknown };
+}
+
+export interface UpkeepLine {
+  plain: string;
+  dev: string;
+  badge: string;
+  tone: 'ok' | 'warn' | '';
+}
+
+// Stale files are found through Git, and an unavailable history reports none. So "Healthy" never says "up to date".
+export function plainUpkeepSummary(pruneCheck: JsonObject, milestoneAudit: JsonObject): { rules: UpkeepLine; audit: UpkeepLine } {
+  const size = (value: unknown): number => (Array.isArray(value) ? value.length : 0);
+  const lines = finite(pruneCheck.layer1_lines);
+  const limit = finite(pruneCheck.layer1_limit);
+  const stale = size(pruneCheck.stale_custom_files);
+  const unverified = size(pruneCheck.unverified_custom_files);
+  const warnings = size(pruneCheck.warnings);
+  const rulesFace = (): Omit<UpkeepLine, 'dev'> => {
+    if (warnings > 0) return { badge: 'Needs a check', tone: 'warn', plain: 'Some project rule files could not be read cleanly — open Developer View for details.' };
+    if (lines !== null && limit !== null && lines > limit) {
+      return { badge: 'Over budget', tone: 'warn', plain: 'Your core project rules have grown past their compact size target — trim older notes to keep AI context sharp.' };
+    }
+    if (stale > 0 || unverified > 0) {
+      const plain = stale > 0 && unverified > 0 ? 'Some custom rule files have not been refreshed in a while, and some are missing renewal info.'
+        : stale > 0 ? 'Some custom rule files have not been refreshed in a while — worth a quick check.'
+          : 'Some custom rule files are missing renewal info — worth a quick check.';
+      return { badge: 'Worth a look', tone: 'warn', plain };
+    }
+    if (lines === null) return { badge: 'Not known', tone: '', plain: 'Core project rules could not be checked for this project.' };
+    return { badge: 'Healthy', tone: 'ok', plain: 'Core project rules are within their compact size target (no stale-file or reading issues reported).' };
+  };
+  const extras = [
+    stale > 0 ? `, ${stale} stale custom file(s)` : '',
+    unverified > 0 ? `, ${unverified} custom file(s) missing renewal info` : '',
+    warnings > 0 ? `, ${warnings} warning(s)` : '',
+  ].join('');
+
+  const commits = finite(milestoneAudit.commits);
+  const auditFace = (): Omit<UpkeepLine, 'dev'> => {
+    if (milestoneAudit.due === true) return { badge: 'Audit due', tone: 'warn', plain: 'Enough changes have piled up for a full whole-project audit before shipping more features.' };
+    if (commits !== null) return { badge: 'On track', tone: 'ok', plain: 'On track — no whole-project audit is due yet.' };
+    return { badge: 'Not known', tone: '', plain: 'Commit history could not be checked for the next whole-project audit.' };
+  };
+  return {
+    rules: { ...rulesFace(), dev: `Core rules use ${lines ?? '—'} of ${limit ?? '—'} lines${extras}.` },
+    audit: {
+      ...auditFace(),
+      dev: commits !== null ? `${commits} of ${finite(milestoneAudit.threshold) ?? '—'} commits toward the next whole-project audit.`
+        : 'Commit history could not be checked toward the next whole-project audit.',
+    },
+  };
 }
 
 // ── PR playback ──
