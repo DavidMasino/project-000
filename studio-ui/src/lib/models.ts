@@ -686,6 +686,36 @@ export function liveStandbyIds(
   return STANDBY_SAFEGUARDS.map((s) => s.id).filter((id) => fired.has(id));
 }
 
+// ── Gear, risk lane, and pass badges ──
+
+const GEAR_BADGES: ReadonlyMap<unknown, { label: string; tone: Tone }> = new Map([
+  ['gear1', { label: 'Gear 1 · Single Run', tone: 'info' }],
+  ['gear2', { label: 'Gear 2 · Queue', tone: 'info' }],
+  ['gear3', { label: 'Gear 3 · Mission', tone: 'info' }],
+]);
+const LANE_BADGES: ReadonlyMap<unknown, { label: string; tone: Tone }> = new Map([
+  ['green', { label: 'Green Lane', tone: 'ok' }],
+  ['yellow', { label: 'Yellow Lane', tone: 'warn' }],
+  ['red', { label: 'Red Lane', tone: 'err' }],
+]);
+
+// Null means "not recorded", so no badge is shown.
+export const gearBadge = (gear: unknown): { label: string; tone: Tone } | null => GEAR_BADGES.get(gear) ?? null;
+export const laneBadge = (lane: unknown): { label: string; tone: Tone } | null => LANE_BADGES.get(lane) ?? null;
+
+// A finished queue's summary pulse still carries its last brick's round, which says nothing about the queue.
+export function passCounterLabel(
+  live: Pick<LiveState, 'active' | 'queue' | 'phase' | 'stage' | 'round' | 'max_rounds'> | null | undefined,
+): string | null {
+  if (!live || (!live.active && live.queue !== null)) return null;
+  const round = live.round;
+  if (typeof round !== 'number' || !Number.isInteger(round) || round <= 0) return null;
+  const max = live.max_rounds;
+  const hasMax = typeof max === 'number' && Number.isInteger(max) && max > 0;
+  const planning = live.phase === 'plan_audit' || (live.phase === 'needs_human' && live.stage === 'plan_audit');
+  return `${planning ? 'Plan Pass' : 'Round'} ${round}${hasMax ? `/${max}` : ''}`;
+}
+
 // ── Wraps ──
 
 // Same settle window as ACK_SETTLE_MS in lib/studio-settings.mjs: a run may be stamped moments before it is written.

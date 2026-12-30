@@ -13,6 +13,13 @@
   --warn-line: rgba(146, 64, 14, 0.28);
   --err-line: rgba(153, 27, 27, 0.28);
   --info-line: rgba(26, 86, 219, 0.28);
+  /* Seat colors from assets/banner.png. Used for lines only, never for text. */
+  --seat-architect: #2563EB;
+  --seat-audit: #64748B;
+  --seat-builder: #C2583A;
+  --seat-fence: #B45309;
+  --seat-owner: #059669;
+  --led-off: rgba(15, 23, 42, 0.2);
 }
 html[data-theme="dark"] {
   --ok-tint: rgba(52, 211, 153, 0.12);
@@ -24,6 +31,12 @@ html[data-theme="dark"] {
   --warn-line: rgba(251, 191, 36, 0.32);
   --err-line: rgba(248, 113, 113, 0.32);
   --info-line: rgba(147, 180, 248, 0.32);
+  --seat-architect: #3B82F6;
+  --seat-audit: #94A3B8;
+  --seat-builder: #E07F5F;
+  --seat-fence: #F59E0B;
+  --seat-owner: #10B981;
+  --led-off: rgba(255, 255, 255, 0.22);
 }
 html[data-rail="closed"] { --rail-w: 0px; }
 html[data-insp="closed"] { --insp-w: 0px; }
@@ -235,21 +248,38 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .engine-source { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
 .engine-source select { flex: 0 1 420px; }
 .engine-circuit { min-width: 0; margin: 16px 0; }
+/* The hardware trace: one segment per station, in the station's state color. */
+.spine-rail { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px; margin-bottom: 12px; }
+.spine-seg { height: 4px; border-radius: 999px; }
+.led { flex: none; width: 7px; height: 7px; border-radius: 50%; }
+.spine-seg, .led { background: var(--led-off); }
+:is(.spine-seg, .led):is(.active, .waiting, .info) { background: var(--info); }
+:is(.spine-seg, .led).passed { background: var(--ok); }
+:is(.spine-seg, .led).blocked { background: var(--err); }
+.led.warn { background: var(--warn); }
+.spine-seg.current { box-shadow: 0 0 0 1px var(--surface), 0 0 0 2px var(--info); }
 .spine { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 10px; margin: 0; padding: 0; list-style: none; }
 .spine > li { display: flex; min-width: 0; }
 .spine-node {
   display: flex; flex: 1; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; padding: 12px 14px;
   border: 1px solid var(--border); border-radius: 12px; background: var(--surface); text-align: left;
 }
+/* Before the state rules, so an active, blocked, or current station keeps its state color on all four sides. */
+.spine-node[data-seat="architect"] { border-top: 2px solid var(--seat-architect); }
+.spine-node[data-seat="audit"] { border-top: 2px solid var(--seat-audit); }
+.spine-node[data-seat="builder"] { border-top: 2px solid var(--seat-builder); }
+.spine-node[data-seat="fence"] { border-top: 2px solid var(--seat-fence); }
+.spine-node[data-seat="owner"] { border-top: 2px solid var(--seat-owner); }
 .spine-node:hover { background: var(--elevated); }
 .spine-node.active { border-color: var(--info); background: var(--info-tint); animation: spine-breathe 1.8s ease-in-out infinite; }
 .spine-node.blocked { border-color: var(--err-line); }
 .spine-node.current { border-color: var(--info); box-shadow: 0 0 0 1px var(--info); }
 .spine-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-width: 0; }
-.spine-lab { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; font-weight: 500; }
+.spine-lab, .spine-owner { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; font-weight: 500; }
 .lab-mark { display: block; flex: none; }
-.spine-num { color: var(--muted); font-size: 12px; font-weight: 600; }
+.spine-num { margin-right: auto; color: var(--muted); font-size: 12px; font-weight: 600; }
 .spine-title { flex: 1; max-width: 100%; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.spine-sub { max-width: 100%; color: var(--muted); font-size: 11.5px; line-height: 1.3; overflow-wrap: anywhere; }
 .engine-facts, .playback { display: grid; gap: 12px; min-width: 0; }
 .engine-bricks { margin: 0; padding: 0; list-style: none; }
 .playback-note { color: var(--text); font-size: 14px; }
