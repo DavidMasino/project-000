@@ -3663,6 +3663,22 @@ test('S2.3-B1 readLiveState: allowlisted standby_triggered passes through, unkno
   assert.deepEqual(readLiveState(repo).standby_triggered, [], 'a file written before this field existed reads as []');
 });
 
+test('S2.3-B3a readLiveState: allowlisted gear / lane pass through; unknown, prototype, non-string, or absent values read as null', () => {
+  const repo = path.join(tmp(), 'r');
+  fs.mkdirSync(path.join(repo, '.handoff'), { recursive: true });
+  const read = (over) => {
+    writePulse(repo, livePulse(over));
+    const { gear, lane } = readLiveState(repo);
+    return [gear, lane];
+  };
+  assert.deepEqual(read({ gear: 'gear3', lane: 'red' }), ['gear3', 'red']);
+  assert.deepEqual(read({ gear: 'gear1', lane: 'heavy' }), ['gear1', null], 'each field is checked on its own');
+  for (const bad of ['__proto__', 'constructor', 'sk-abcdefghijklmnop', 'GEAR1', 'RED', 1, ['gear1'], { red: true }, null]) {
+    assert.deepEqual(read({ gear: bad, lane: bad }), [null, null], JSON.stringify(bad));
+  }
+  assert.deepEqual(read({}), [null, null], 'a file written before these fields existed');
+});
+
 test('v2.7 GET /api/projects/:id/live: text/event-stream, initial + on-change events, state carries liveState, clean close on shutdown', async () => {
   const base = tmp();
   const env = studioEnv(base);
