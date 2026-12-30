@@ -5,8 +5,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { LinkedPr, LiveState, Playback, PlaybackItem } from '../api/types';
 import { Icon, LabMark, type LabId } from '../components/Icons';
 import {
-  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, summarizePlaybackItem,
-  type PlaybackSummary, type SpineStation, type Tone,
+  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, liveStandbyIds,
+  summarizePlaybackItem, type PlaybackSummary, type SpineStation, type Tone,
 } from '../lib/models';
 
 type NodeState = 'idle' | 'active' | 'passed' | 'blocked' | 'waiting' | 'skipped' | 'unrecorded';
@@ -147,6 +147,23 @@ function liveHeadline(live: LiveState | null): { label: string; tone: Tone } {
   return { label: 'Idle', tone: 'muted' };
 }
 
+// ── Live safeguard flashes ──
+
+// Which safeguards each project's current run has already shown. It outlives the view, so switching tabs or watching a
+// recorded run never repeats a flash. `muted` ones stay lit without flashing.
+interface LiveFlashEntry {
+  runId: string;
+  observed: Set<string>;
+  muted: Set<string>;
+}
+const MAX_FLASH_PROJECTS = 50;
+const LIVE_FLASH_MEMORY = new Map<string, LiveFlashEntry>();
+
+function muteObserved(projectId: string): void {
+  const entry = LIVE_FLASH_MEMORY.get(projectId);
+  if (entry) for (const id of entry.observed) entry.muted.add(id);
+}
+
 // ── Recorded run → stations and steps ──
 
 const RECORDED_STATE: Record<PlaybackSummary['nodes'][number]['status'], NodeState> = {
@@ -284,26 +301,32 @@ function AnatomyDialog({ station, face, isPlayback, onClose }: { station: SpineS
   );
 }
 
-function SafeguardRail({ activeIds, recorded, running }: { activeIds: string[]; recorded: boolean; running: boolean }): JSX.Element {
+// The key of a flashing item names its run, so a new run mounts a new element and its one-shot animation starts again.
+function SafeguardRail({ activeIds, flashIds, flashRunId, recorded, armed }: {
+  activeIds: string[]; flashIds: ReadonlySet<string>; flashRunId: string; recorded: boolean; armed: boolean;
+}): JSX.Element {
   return (
     <section class="panel standby" aria-labelledby="standby-title">
       <h3 id="standby-title" class="panel-title">Standby Safeguards</h3>
       <p class="meta">
         {recorded
           ? 'Highlighted safeguards fired in the selected run.'
-          : running
-            ? 'Safeguards are armed while this run is active. Live triggers await run completion; pick a recorded run to inspect past firings.'
-            : 'Armed automatically during runs. Pick a recorded run to see which safeguards fired.'}
+          : armed
+            ? activeIds.length > 0
+              ? 'Highlighted safeguards fired while this run is active and clear once the run ends.'
+              : 'Safeguards are armed while this run is active; mid-run triggers flash amber once (logged runs can be inspected in Playback).'
+            : 'Armed automatically during runs. Pick a logged run to see which safeguards fired (preflight and Git-tamper aborts skip the run log).'}
       </p>
       <ul class="standby-list">
         {STANDBY_SAFEGUARDS.map((guard) => {
           const fired = activeIds.includes(guard.id);
+          const flash = !recorded && flashIds.has(guard.id);
           return (
-            <li key={guard.id} class={fired ? 'standby-item fired' : 'standby-item'}>
+            <li key={`${guard.id}|${flash ? flashRunId : ''}`} class={fired ? (flash ? 'standby-item fired flash' : 'standby-item fired') : 'standby-item'}>
               <details>
                 <summary>
                   <span class="standby-name">{guard.name}</span>
-                  <span class={fired ? 'badge warn' : 'badge'}>{fired ? 'Triggered' : guard.onDemand ? 'On-Demand' : running ? 'Armed' : 'Ready'}</span>
+                  <span class={fired ? 'badge warn' : 'badge'}>{fired ? 'Triggered' : guard.onDemand ? 'On-Demand' : !recorded && armed ? 'Armed' : 'Ready'}</span>
                 </summary>
                 <dl class="standby-facts">
                   <dt>Triggers when</dt><dd>{guard.triggersWhen}</dd>
@@ -422,7 +445,7 @@ export function LiveEngineView(props: LiveEngineViewProps): JSX.Element {
   return <Engine key={props.projectId} {...props} />;
 }
 
-function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Element {
+function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps): JSX.Element {
   const [selectedKey, setSelectedKey] = useState('');
   const [stepIndex, setStepIndex] = useState(0);
   const [openNode, setOpenNode] = useState<string | null>(null);
@@ -440,8 +463,37 @@ function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Eleme
   const items = playback?.items ?? [];
   const item = items.find((candidate) => runKey(candidate) === selectedKey) ?? null;
   const summary = item && summarizePlaybackItem(item);
-  // Recorded evidence only: the server's triggers, plus the Git tamper verdict and the saved plan reviews. A live run reports none.
-  const firedIds = summary ? summary.activeStandbyIds : [];
+
+  // Stricter than `running`: a quiet or idle pulse arms and lights nothing, even when it still says active.
+  const liveArmed = Boolean(live && live.active === true && !live.stale && live.phase !== 'idle');
+  const liveRunId = live ? `${live.started_at ?? ''}|${live.branch ?? ''}` : '';
+  const liveIds = liveStandbyIds(live);
+  let mem = LIVE_FLASH_MEMORY.get(projectId);
+  if (liveArmed) {
+    if (!mem || mem.runId !== liveRunId) {
+      if (!LIVE_FLASH_MEMORY.has(projectId) && LIVE_FLASH_MEMORY.size >= MAX_FLASH_PROJECTS) {
+        const oldest = LIVE_FLASH_MEMORY.keys().next().value;
+        if (oldest !== undefined) LIVE_FLASH_MEMORY.delete(oldest);
+      }
+      LIVE_FLASH_MEMORY.delete(projectId);
+      mem = { runId: liveRunId, observed: new Set(), muted: new Set() };
+      LIVE_FLASH_MEMORY.set(projectId, mem);
+    }
+    if (item) muteObserved(projectId);
+    else for (const id of liveIds) mem.observed.add(id);
+  } else if (!live || live.stale) {
+    muteObserved(projectId); // The same run may come back, so it is not forgotten.
+  } else {
+    LIVE_FLASH_MEMORY.delete(projectId);
+  }
+  // A layout effect, because its cleanup also runs when the tab is left before delayed effects have started.
+  useLayoutEffect(() => () => muteObserved(projectId), [projectId]);
+
+  // A recorded run lights the server's triggers, plus the Git tamper verdict and the saved plan reviews. It never flashes.
+  const firedIds = summary ? summary.activeStandbyIds : liveIds;
+  const flashIds = !item && liveArmed
+    ? new Set(liveIds.filter((id) => !LIVE_FLASH_MEMORY.get(projectId)?.muted.has(id)))
+    : new Set<string>();
   const steps = item && summary ? playbackSteps(item, summary) : [];
   const index = Math.min(stepIndex, Math.max(0, steps.length - 1));
 
@@ -513,7 +565,10 @@ function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Eleme
           : <LiveFacts live={live} now={now} />}
       </section>
 
-      <SafeguardRail activeIds={firedIds} recorded={summary !== null} running={running} />
+      <SafeguardRail
+        activeIds={firedIds} flashIds={flashIds} flashRunId={!item && liveArmed ? liveRunId : ''}
+        recorded={summary !== null} armed={liveArmed}
+      />
 
       <section class="panel" aria-label="X-Ray">
         <div class="controls">
