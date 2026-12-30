@@ -649,6 +649,54 @@ function readLive(s) {
   return JSON.parse(fs.readFileSync(path.join(s.repo, '.handoff', 'live-state.json'), 'utf8'));
 }
 
+// Mock Builder prefix: keeps what the live file said while Builder call <n> was running.
+const SNAP_LIVE = `fs.copyFileSync('.handoff/live-state.json', path.join(STATE, 'live-' + n + '.json'));\n`;
+const triggersDuring = (s, n) => JSON.parse(fs.readFileSync(path.join(s.state, `live-${n}.json`), 'utf8')).standby_triggered;
+
+test('S2.3-B1: the final batch summary clears standby_triggered when brick 2 stops before its own first pulse', () => {
+  const s = setup({
+    remote: true,
+    claude: `${SNAP_LIVE}${BODIES.claudeNewFile}\nif (n === 2) fs.appendFileSync('.handoff/queue/b.md', 'edited mid-queue\\n');`,
+    codex: BODIES.codex(['VERDICT: FAIL\n1. [S1] fix it', 'VERDICT: PASS']),
+  });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--max-rounds', '2');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS', 'QUEUE_BRIEF_CHANGED']);
+  assert.deepEqual(triggersDuring(s, 2), ['round2_retry'], 'brick 1 really reported its retry while running');
+  const live = readLive(s);
+  assert.equal(live.verdict, 'QUEUE_BRIEF_CHANGED');
+  assert.equal(live.branch, 'feat/queue-a', 'brick 2 never pulsed: the summary was built on brick 1\'s last pulse');
+  assert.deepEqual(live.standby_triggered, []);
+});
+
+test('S2.3-B1: --on-fail stash — a parked brick 1 never leaks triggers into brick 2 or the final batch summary', () => {
+  const s = setup({
+    remote: true,
+    claude: SNAP_LIVE + BODIES.claudeNewFile,
+    codex: BODIES.codex(['VERDICT: FAIL\n1. [S1] no', 'VERDICT: FAIL\n1. [S1] no', 'VERDICT: FAIL\n1. [S1] no', 'VERDICT: PASS']),
+  });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--max-rounds', '2', '--on-fail', 'stash');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.deepEqual(s.runs().map((e) => e.verdict), ['NEEDS_HUMAN', 'PASS']);
+  assert.match(fs.readFileSync(s.digestFile, 'utf8'), /NEEDS_HUMAN \(parked\)/);
+  assert.deepEqual([1, 2, 3, 4].map((n) => triggersDuring(s, n)), [[], ['round2_retry'], [], ['round2_retry']], 'each brick reports only its own rounds');
+  const live = readLive(s);
+  assert.match(live.stream.at(-1), /^QUEUE {3}stopped at brick 1\/2/);
+  assert.deepEqual(live.standby_triggered, []);
+});
+
+test('S2.3-B1: BUILDER_GIT_TAMPER stops the queue before any batch summary, so git_tamper stays visible', () => {
+  const s = setup({ remote: true, claude: `${BODIES.claudeNewFile}\nfs.appendFileSync('.git/config', '\\n[alias]\\n\\tinjected = status\\n');` });
+  s.writeBriefs({ 'a.md': brief('A'), 'b.md': brief('B') });
+  const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', '--on-fail', 'stash');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 1);
+  const live = readLive(s);
+  assert.deepEqual([live.verdict, live.standby_triggered], ['BUILDER_GIT_TAMPER', ['git_tamper']]);
+});
+
 test('linked mission whose combined PR fails: the final live pulse is needs_human / PR_ERROR with no PR link (never a stale "passed")', () => {
   const s = setup({ remote: true, gh: `process.stderr.write('gh: boom\\n'); process.exit(1);` });
   s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });

@@ -3649,6 +3649,20 @@ test('v2.7 readLiveState: normalized + re-scrubbed, fail-closed on symlink / > 1
   assert.equal(readLiveState(repo2), null, 'symlinked .handoff/');
 });
 
+test('S2.3-B1 readLiveState: allowlisted standby_triggered passes through, unknown / prototype keys are stripped, and staleness is unaffected', () => {
+  const repo = path.join(tmp(), 'r');
+  fs.mkdirSync(path.join(repo, '.handoff'), { recursive: true });
+  const standby_triggered = ['round2_retry', '__proto__', 'constructor', 'sk-abcdefghijklmnop', 42, 'watchdog', 'watchdog'];
+  writePulse(repo, livePulse({ standby_triggered }));
+  const live = readLiveState(repo);
+  assert.deepEqual([live.active, live.stale, live.standby_triggered], [true, false, ['round2_retry', 'watchdog']]);
+  writePulse(repo, livePulse({ standby_triggered, updated_at: new Date(Date.now() - 66 * 60_000).toISOString() }));
+  const stale = readLiveState(repo);
+  assert.deepEqual([stale.active, stale.stale, stale.standby_triggered], [false, true, ['round2_retry', 'watchdog']]);
+  writePulse(repo, livePulse());
+  assert.deepEqual(readLiveState(repo).standby_triggered, [], 'a file written before this field existed reads as []');
+});
+
 test('v2.7 GET /api/projects/:id/live: text/event-stream, initial + on-change events, state carries liveState, clean close on shutdown', async () => {
   const base = tmp();
   const env = studioEnv(base);
