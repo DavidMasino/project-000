@@ -1,8 +1,8 @@
 import type {
-  AckWrapsResponse, AddProjectResponse, BrowseFolderResponse, GhostsResponse, JobActionResponse, JobResponse, KaizenResponse,
-  KaizenWindow, LaunchRequest, PlanReviewRequest, PlaybackResponse, ProjectState, ProjectsResponse, RemoveProjectResponse,
-  SaveCyclesRequest, SaveCyclesResponse, SaveSettingsRequest, SaveSettingsResponse, SettingsResponse, SyncResponse, Theme,
-  UpgradeResponse, WrapsResponse,
+  AckWrapsResponse, AddProjectResponse, BrowseFolderResponse, DismissRunsRequest, DismissRunsResponse, GhostsResponse,
+  JobActionResponse, JobResponse, KaizenResponse, KaizenWindow, LaunchRequest, PlanReviewRequest, PlaybackResponse, ProjectState,
+  ProjectsResponse, RemoveProjectResponse, RestoreRunRequest, RestoreRunResponse, SaveCyclesRequest, SaveCyclesResponse,
+  SaveSettingsRequest, SaveSettingsResponse, SettingsResponse, SyncResponse, Theme, UpgradeResponse, WrapsResponse,
 } from './types';
 
 type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -62,6 +62,12 @@ export const api = {
   getJob: (id: string) => request<JobResponse>('GET', projectUrl(id, 'job')),
   // Naming the job the user saw means a different, newer job is never stopped by mistake.
   cancelJob: (id: string, jobId: string) => request<JobActionResponse>('POST', projectUrl(id, 'job/cancel'), { jobId }),
+
+  // Keys are the server's own `board.runKey` values, unchanged. At most 100 per request: see chunkDismissKeys.
+  dismissRuns: (id: string, keys: string[]) =>
+    request<DismissRunsResponse>('POST', projectUrl(id, 'runs/dismiss'), { keys } satisfies DismissRunsRequest),
+  restoreRun: (id: string, key: string) =>
+    request<RestoreRunResponse>('POST', projectUrl(id, 'runs/restore'), { key } satisfies RestoreRunRequest),
 
   getKaizen: (id: string, window: KaizenWindow = '7d') =>
     request<KaizenResponse>('GET', `${projectUrl(id, 'kaizen')}?window=${window}`),

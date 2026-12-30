@@ -7,36 +7,12 @@ import type { Gear, Job, LiveState, ProjectState, WrapsResponse } from '../api/t
 import { Icon } from '../components/Icons';
 import type { TabId } from '../components/Shell';
 import {
-  bucketBoardRuns, cleanupUnconfirmed, currentPlanApproval, endedUnclean, fmtDuration, fmtRelative,
+  bucketBoardRuns, canDismissBoardItem, chunkDismissKeys, cleanupUnconfirmed, currentPlanApproval, dismissedBoardItems, endedUnclean,
+  fmtDuration, fmtRelative, orphanDismissedLabel,
   type BoardItem, type FutureItem, type PlanApproval, type Tone,
 } from '../lib/models';
 import { ActionNote, OUTSIDE_RUN_PROBLEM, gearConsequence, isOutsideRun, queueProblem, useAction } from './QueueView';
 import { WrapsPanel } from './WrapsPanel';
-
-// ── Cards hidden in this browser (same storage key and card keys as Studio v2.7) ──
-
-const hiddenKey = (projectId: string) => `p000-dismissed-${projectId}`;
-const MAX_HIDDEN = 300;
-
-export function hiddenCards(projectId: string): Set<string> {
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(hiddenKey(projectId)) ?? '[]');
-    return new Set(Array.isArray(saved) ? saved.filter((key): key is string => typeof key === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function setCardHidden(projectId: string, key: string, hide: boolean): void {
-  const keys = hiddenCards(projectId);
-  if (hide) keys.add(key);
-  else keys.delete(key);
-  try {
-    localStorage.setItem(hiddenKey(projectId), JSON.stringify([...keys].slice(-MAX_HIDDEN)));
-  } catch {
-    // Storage is blocked: the card stays where it is.
-  }
-}
 
 // ── Cards ──
 
@@ -74,13 +50,14 @@ function CopyFixPrompt({ prompt }: { prompt: string }): JSX.Element {
   );
 }
 
-function RunCard({ item, projectName, onHide, onRestore }: {
-  item: BoardItem; projectName: string; onHide?: () => void; onRestore?: () => void;
+function RunCard({ item, projectName, busy, onDismiss, onRestore }: {
+  item: BoardItem; projectName: string; busy: boolean; onDismiss?: () => void; onRestore?: () => void;
 }): JSX.Element {
   const { run } = item;
   const took = typeof run?.duration_ms === 'number' ? ` · took ${fmtDuration(run.duration_ms)}` : '';
   const learning = run?.learning;
   const needsEye = item.kind === 'needs-attention';
+  const fixable = needsEye || (item.kind === 'active' && run?.board?.stale === true);
   return (
     <article class="card" data-needs-eye={needsEye ? 'true' : undefined}>
       <div class="head">
@@ -104,12 +81,12 @@ function RunCard({ item, projectName, onHide, onRestore }: {
         <p class="mono muted">{item.branch ?? 'No branch recorded'}{run?.verdict ? ` · ${run.verdict}` : ''}{run?.rounds ? ` · round ${run.rounds} of ${run.max_rounds ?? '?'}` : ''}</p>
         {run?.issue && <p class="mono muted">{run.issue}</p>}
       </div>
-      {(item.prUrl || needsEye || onHide || onRestore) && (
+      {(item.prUrl || fixable || onDismiss || onRestore) && (
         <div class="foot">
           {item.prUrl && <a class="btn primary" href={item.prUrl} target="_blank" rel="noopener noreferrer">Open {item.prNumber === null ? 'pull request' : `PR #${item.prNumber}`}</a>}
-          {needsEye && <CopyFixPrompt prompt={fixPrompt(item, projectName)} />}
-          {onHide && <button type="button" class="btn quiet" title="Hides this card in this browser only" onClick={onHide}>Hide</button>}
-          {onRestore && <button type="button" class="btn quiet" onClick={onRestore}>Put back</button>}
+          {fixable && <CopyFixPrompt prompt={fixPrompt(item, projectName)} />}
+          {onDismiss && <button type="button" class="btn quiet" title="Moves this card to Past, where you can restore it" disabled={busy} onClick={onDismiss}>Dismiss</button>}
+          {onRestore && <button type="button" class="btn quiet" disabled={busy} onClick={onRestore}>Restore</button>}
         </div>
       )}
     </article>
@@ -319,11 +296,13 @@ export interface BoardViewProps {
   onRefresh: () => Promise<void>;
   onJob: (projectId: string, job: Job) => void;
   onOpenTab: (tab: TabId) => void;
-  // A card was hidden or put back, so counts elsewhere may have changed.
-  onHiddenChange: () => void;
+  // Reloads the project and the project list after a dismissal or restore, whether or not it worked.
+  onDismissChanged: () => Promise<void>;
 }
 
 const PAST_SHOWN = 5;
+
+type ActionSection = 'present' | 'past';
 
 export function BoardView(props: BoardViewProps): JSX.Element {
   const { projectId, state, live, job, jobRefreshing, onOpenTab } = props;
@@ -332,16 +311,13 @@ export function BoardView(props: BoardViewProps): JSX.Element {
   const [refreshing, setRefreshing] = useState(false);
 
   const board = bucketBoardRuns({ ...state, job });
-  const hidden = hiddenCards(projectId);
-  const isHidden = (item: BoardItem) => item.kind !== 'running' && hidden.has(item.key);
-  const present = board.present.filter((item) => !isHidden(item));
-  const hiddenItems = board.present.filter(isHidden);
-  const past = [...hiddenItems, ...board.past];
-  const pastTotal = hiddenItems.length + board.counts.past;
-  const setHidden = (item: BoardItem, hide: boolean) => {
-    setCardHidden(projectId, item.key, hide);
-    props.onHiddenChange();
-  };
+  const urgentPresent = board.present.filter((item) => !item.run?.board?.stale);
+  const staleItems = board.present.filter((item) => item.run?.board?.stale === true);
+  const dismissedItems = dismissedBoardItems(state.dismissedItems);
+  const orphans = state.orphanDismissedRuns ?? [];
+  const maxRetained = state.dismissedMaxRetained ?? 300;
+  const past = [...dismissedItems, ...board.past];
+  const pastTotal = dismissedItems.length + board.counts.past;
   const refresh = async () => {
     setRefreshing(true);
     await props.onRefresh();
@@ -350,13 +326,46 @@ export function BoardView(props: BoardViewProps): JSX.Element {
 
   const gitUnknown = !project.statusOk || !state.git.statusOk;
   const checkingGithub = github.status === 'loading' || github.refreshing;
+
+  // One change at a time. A failure is shown in the section whose button was pressed.
+  const { busy, message, run } = useAction();
+  const [actedIn, setActedIn] = useState<ActionSection>('present');
+  const change = (section: ActionSection, work: () => Promise<void>) => {
+    setActedIn(section);
+    void run(section, async () => {
+      try {
+        await work();
+      } finally {
+        await props.onDismissChanged();
+      }
+      return null;
+    });
+  };
+  // Stops at the first request that fails. Cards from earlier requests stay dismissed.
+  const dismiss = (keys: string[]) => change('present', async () => {
+    for (const chunk of chunkDismissKeys(keys)) await api.dismissRuns(projectId, chunk);
+  });
+  const restore = (key: string) => change('past', async () => {
+    await api.restoreRun(projectId, key);
+  });
+  const actionError = (section: ActionSection) => message && actedIn === section && <p class={`note ${message.tone} action-error`} role="alert">{message.text}</p>;
+
+  const dismissKey = (item: BoardItem): string | undefined => (canDismissBoardItem(item, checkingGithub) ? item.run?.board.runKey : undefined);
+  const dismissableStaleKeys = staleItems.flatMap((item) => dismissKey(item) ?? []);
+  const presentCard = (item: BoardItem) => {
+    const runKey = dismissKey(item);
+    return <RunCard key={item.key} item={item} projectName={project.name} busy={busy !== null} onDismiss={runKey ? () => dismiss([runKey]) : undefined} />;
+  };
+
   const outsideRun = isOutsideRun(live, job);
   const historyUnreadable = state.playback?.runsStatus === 'error';
-  // Said only when every source agrees. Anything unknown, or merely hidden in this browser, is never shown as clear.
+  const dismissalsUnreadable = state.dismissedSettingsStatus === 'error';
+  // Said only when every source agrees. Anything unknown, or merely older or dismissed, is never shown as clear. Leftover
+  // dismissals hide nothing, so they do not count.
   const otherwiseClear = board.present.length === 0 && !gitUnknown && project.dirtyCount === 0 && github.status === 'ok' && !checkingGithub
     && !project.osUpdate.updateAvailable && !live?.active && !cleanupUnconfirmed(job);
   const runUnsettled = jobRefreshing || endedUnclean(job);
-  const allClear = otherwiseClear && !runUnsettled && !historyUnreadable && !props.stateError;
+  const allClear = otherwiseClear && dismissedItems.length === 0 && !dismissalsUnreadable && !runUnsettled && !historyUnreadable && !props.stateError;
 
   return (
     <>
@@ -375,6 +384,7 @@ export function BoardView(props: BoardViewProps): JSX.Element {
           {otherwiseClear && runUnsettled && <div class="bnote warn" role="status"><span>{jobRefreshing ? 'Updating the board after the last run…' : 'The last run stopped and needs your eye.'}</span></div>}
           {outsideRun && <div class="bnote"><span>A run is in progress on {live?.branch ?? 'this project'}.</span><button type="button" class="btn" onClick={() => onOpenTab('engine')}>Watch it</button></div>}
           {historyUnreadable && <div class="bnote warn"><span>Run history could not be read cleanly, so Studio cannot confirm everything is clear.</span></div>}
+          {dismissalsUnreadable && <div class="bnote warn"><span>Your saved dismissals could not be read cleanly, so dismissed cards may show up here again and Studio cannot confirm everything is clear.</span></div>}
           {gitUnknown && <div class="bnote warn"><span>Git status could not be read, so Studio cannot confirm that everything is saved.</span></div>}
           {!gitUnknown && project.dirtyCount > 0 && <div class="bnote warn"><span>{project.dirtyCount} file{project.dirtyCount === 1 ? '' : 's'} on {project.branch ?? 'this branch'} not saved to Git yet.</span></div>}
           {project.osUpdate.updateAvailable && <div class="bnote"><span>Project 000 v{project.osUpdate.cliVersion} is ready for this project.</span><button type="button" class="btn" onClick={() => onOpenTab('setup')}>See update</button></div>}
@@ -383,11 +393,28 @@ export function BoardView(props: BoardViewProps): JSX.Element {
         </div>
         <div class="cards">
           {allClear && <div class="card allclear" role="status"><Icon name="check" /><span>All clear on {project.branch ?? 'this branch'}. Nothing is waiting on you.</span></div>}
-          {present.map((item) => <RunCard key={item.key} item={item} projectName={project.name} onHide={item.kind === 'running' ? undefined : () => setHidden(item, true)} />)}
-          {!allClear && present.length === 0 && (
-            <div class="card empty">{hiddenItems.length > 0 ? `No open cards here. ${hiddenItems.length} hidden in this browser, listed under Past.` : 'No open cards right now.'}</div>
+          {urgentPresent.map(presentCard)}
+          {!allClear && urgentPresent.length === 0 && (
+            <div class="card empty">
+              {staleItems.length > 0 ? 'Nothing urgent right now. Older unresolved work is listed below.' : 'No open cards right now.'}
+              {dismissedItems.length > 0 && ` ${dismissedItems.length} dismissed, listed under Past.`}
+            </div>
           )}
         </div>
+        {actionError('present')}
+        {staleItems.length > 0 && (
+          <details class="stale-drawer">
+            <summary>Older unresolved ({staleItems.length}) · over 14 days old</summary>
+            <div class="controls">
+              <span class="meta grow">Dismiss keeps your latest {maxRetained} entries per project (oldest roll off automatically).</span>
+              {checkingGithub && <span class="meta">Waiting for GitHub check before dismissing.</span>}
+              {!checkingGithub && dismissableStaleKeys.length > 0 && (
+                <button type="button" class="btn" disabled={busy !== null} onClick={() => dismiss(dismissableStaleKeys)}>Dismiss all ({dismissableStaleKeys.length})</button>
+              )}
+            </div>
+            <div class="cards">{staleItems.map(presentCard)}</div>
+          </details>
+        )}
       </Section>
 
       <LaunchEngine projectId={projectId} state={state} live={live} job={job} jobRefreshing={jobRefreshing} onJob={props.onJob} />
@@ -398,20 +425,30 @@ export function BoardView(props: BoardViewProps): JSX.Element {
         <div class="cards">
           {past.length === 0 && <div class="card empty">Nothing shipped yet. Finished work lands here.</div>}
           {(showAllPast ? past : past.slice(0, PAST_SHOWN)).map((item) => {
-            const wasHidden = hiddenItems.includes(item);
-            return (
-              <RunCard
-                key={item.key} projectName={project.name}
-                item={wasHidden ? { ...item, kind: 'past', label: `Hidden · ${item.label}`, tone: 'muted' } : item}
-                onRestore={wasHidden ? () => setHidden(item, false) : undefined}
-              />
-            );
+            const runKey = dismissedItems.includes(item) ? item.run?.board.runKey : undefined;
+            return <RunCard key={item.key} item={item} projectName={project.name} busy={busy !== null} onRestore={runKey ? () => restore(runKey) : undefined} />;
           })}
         </div>
         {past.length > PAST_SHOWN && (
           <button type="button" class="btn quiet" aria-expanded={showAllPast} onClick={() => setShowAllPast(!showAllPast)}>{showAllPast ? 'Show fewer' : `Show ${past.length - PAST_SHOWN} more`}</button>
         )}
         {pastTotal > past.length && (showAllPast || past.length <= PAST_SHOWN) && <p class="meta">Showing the newest {past.length} of {pastTotal}.</p>}
+        {dismissedItems.length > 0 && <p class="meta">Dismissed cards: Keeps latest {maxRetained} entries per project (oldest roll off automatically).</p>}
+        {actionError('past')}
+        {orphans.length > 0 && (
+          <details class="orphan-drawer">
+            <summary>Leftover dismissals ({orphans.length}) · no longer active</summary>
+            <p class="meta">These saved dismissals hide nothing right now. Keeps latest {maxRetained} entries per project.</p>
+            <ul class="list">
+              {orphans.map((orphan) => (
+                <li key={orphan.key} class="row">
+                  <div class="grow">{orphanDismissedLabel(orphan)}<div class="mono muted dev-only">{orphan.key}</div></div>
+                  <button type="button" class="btn quiet" disabled={busy !== null} onClick={() => restore(orphan.key)}>Remove</button>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </Section>
     </>
   );

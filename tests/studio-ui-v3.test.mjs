@@ -10,9 +10,9 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
-  bucketBoardRuns, confidenceBadge, describeLaunchScope, describeModelSettings, endedUnclean, evaluatePlanApproval, evaluateWrapAck,
-  fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds, passCounterLabel, plainCusumSummary,
-  plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
+  bucketBoardRuns, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
+  evaluatePlanApproval, evaluateWrapAck, fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds,
+  orphanDismissedLabel, passCounterLabel, plainCusumSummary, plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
 import { LIVE_STANDBY_TRIGGERS } from '../lib/runner.mjs';
@@ -222,7 +222,7 @@ const FAILED = { timestamp: TS, branch: 'feat/x', verdict: 'NEEDS_HUMAN', title:
 const PR_ONLY = { ...ghPr(99), headRefName: 'feat/pr-only', updatedAt: '2026-12-09T10:00:00.000Z' };
 const serverBoard = (runs, pr = PR_ONLY) => classifyBoardRuns(runs, {}, { status: 'ok', openPrs: [pr], closedPrs: [] });
 
-test('board: card keys equal activeCardsOf on the server, so hidden cards stay hidden', () => {
+test('board: card keys equal activeCardsOf on the server', () => {
   const board = serverBoard([FAILED]);
   const keys = activeCardsOf(board).map((c) => c.key).sort();
   assert.deepEqual(keys, [`feat/x|${TS}`, `pr|${PR_ONLY.url}`]);
@@ -235,6 +235,111 @@ test('server activeCardsOf: a PR edit keeps the key, a newer failure gets a new 
   assert.deepEqual(activeCardsOf(edited).map((c) => c.key).sort(), before);
   const newer = activeCardsOf(serverBoard([{ ...FAILED, timestamp: '2026-12-13T10:00:00.000Z' }, FAILED])).find((c) => c.key.startsWith('feat/x|'));
   assert.deepEqual([before.includes(newer.key), newer.needsEye], [false, true]);
+});
+
+// ── Stale and dismissed cards ──
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const NBSP_KEY = `\u00A0feat/nb|${TS}\u00A0`;
+
+test('board: a failure over 14 days old is calm and leaves the attention count, like the server count', () => {
+  const old = card({ stale: true, runKey: 'k' }, { verdict: 'NEEDS_HUMAN' });
+  const b = bucketBoardRuns({ activeRuns: [old] });
+  assert.deepEqual([b.present[0].kind, b.present[0].label, b.present[0].tone], ['active', 'Older unresolved', 'muted']);
+  assert.equal(b.present[0].summary, 'This run stopped and needs a look. Nothing was merged.');
+  assert.deepEqual([b.counts.needsAttention, b.counts.active], [0, 1]);
+  assert.equal(present({ stale: true, pr: ghPr(8), codeUpdatedSinceRun: true }, { verdict: 'NEEDS_HUMAN' }).label, 'PR #8 Open · Updated Since Last Run');
+
+  const board = classifyBoardRuns([{ ...FAILED, branch: 'feat/old' }, { ...FAILED, timestamp: new Date(Date.parse(TS) + 15 * DAY_MS).toISOString() }], {}, { status: 'ok', openPrs: [], closedPrs: [] }, { nowMs: Date.parse(TS) + 16 * DAY_MS });
+  assert.equal(board.staleNeedsEyeCount, 1);
+  const counts = [board.boardSummary.needsEyeCount, activeCardsOf(board).filter((c) => c.needsEye).length, bucketBoardRuns(board).counts.needsAttention];
+  assert.deepEqual(counts, [1, 1, 1], 'summary, rail cards, and board agree');
+});
+
+const dismissedFace = (board, run) => {
+  const [item] = dismissedBoardItems([card({ mode: 'dismissed', status: 'dismissed', dismissed: true, runKey: 'k', ...board }, run)]);
+  return [item.kind, item.label, item.tone, item.summary];
+};
+
+test('board: a dismissed card says "Dismissed" even when the run was resolved or merged', () => {
+  const [kind, label, tone] = dismissedFace({ resolved: true, verifiedMerge: true, resolvedLabel: 'Resolved by PR #3' }, { verdict: 'NEEDS_HUMAN' });
+  assert.deepEqual([kind, label, tone], ['past', 'Dismissed', 'muted']);
+  assert.equal(past({ mode: 'closed', dismissed: true }).label, 'Dismissed');
+  assert.deepEqual(dismissedBoardItems(null), []);
+});
+
+for (const [originalStatus, summary] of [
+  ['passed_local', 'Checks and review passed on this machine. No pull request is recorded yet.'],
+  ['pr_unverified', 'Review passed, but GitHub could not confirm the pull request right now.'],
+  ['pr_not_open', 'Review passed, but its pull request is not open on GitHub.'],
+  ['ready', 'Checks and review passed.'],
+  [undefined, 'Checks and review passed.'],
+]) {
+  test(`board: dismissed passed work (${originalStatus ?? 'status not recorded'}) is never described as a failure`, () => {
+    const shown = dismissedFace({ originalStatus }, { learning: null }).at(-1);
+    assert.equal(shown, summary);
+    assert.doesNotMatch(shown, /stopped|needs a look/);
+    assert.equal(dismissedFace({ originalStatus }, { learning: { what: 'Added **login**.' } }).at(-1), 'Added login.');
+  });
+}
+
+test('board: a dismissed failure keeps its plain-English reason, not its learning card', () => {
+  const run = { verdict: 'BUILDER_ERROR', issue: 'timed out', learning: { what: 'Added login.' } };
+  assert.equal(dismissedFace({ originalStatus: 'needs_eye' }, run).at(-1), 'The Builder ran out of time before finishing. Nothing was merged.');
+});
+
+test('dismiss: offered only for a card the server allows, with a key, once GitHub has answered', () => {
+  const failure = present({ runKey: 'k', dismissable: true }, { verdict: 'NEEDS_HUMAN' });
+  assert.equal(canDismissBoardItem(failure, false), true);
+  assert.equal(canDismissBoardItem(failure, true), false, 'GitHub is still being checked');
+  const running = bucketBoardRuns({ job: { jobId: 'j', status: 'running', mode: 'single' } }).present[0];
+  assert.equal(canDismissBoardItem(running), false);
+  assert.equal(canDismissBoardItem({ ...failure, kind: 'running' }), false);
+  for (const [name, board] of [
+    ['parked', { status: 'parked', runKey: 'k', dismissable: false }], ['open PR', { status: 'ready', pr: ghPr(1), runKey: 'k', dismissable: false }],
+    ['no key', { dismissable: true }], ['empty key', { runKey: '', dismissable: true }], ['not said to be dismissable', { runKey: 'k' }],
+  ]) assert.equal(canDismissBoardItem(present(board)), false, name);
+});
+
+test('dismiss: run keys keep their leading and trailing Unicode whitespace', () => {
+  const item = present({ runKey: NBSP_KEY, dismissable: true });
+  assert.deepEqual([item.key, item.run.board.runKey], [NBSP_KEY, NBSP_KEY]);
+  assert.equal(dismissedBoardItems([card({ dismissed: true, runKey: NBSP_KEY })])[0].key, NBSP_KEY);
+  assert.deepEqual(chunkDismissKeys([NBSP_KEY, NBSP_KEY.trim()]), [[NBSP_KEY, NBSP_KEY.trim()]]);
+});
+
+test('dismiss: keys are sent once each, in order, in requests of at most 100', () => {
+  assert.deepEqual(chunkDismissKeys([]), []);
+  assert.deepEqual(chunkDismissKeys(['', '']), []);
+  assert.deepEqual(chunkDismissKeys(['b', 'a', '', 'b']), [['b', 'a']]);
+  const keys = Array.from({ length: 105 }, (_, i) => `k${i}`);
+  const chunks = chunkDismissKeys(keys);
+  assert.deepEqual(chunks.map((c) => c.length), [100, 5]);
+  assert.deepEqual(chunks.flat(), keys);
+});
+
+test('dismiss: requests are measured in UTF-8 bytes, and one oversized key still gets its own request', () => {
+  const size = (chunk) => Buffer.byteLength(JSON.stringify({ keys: chunk }), 'utf8');
+  const keys = Array.from({ length: 100 }, (_, i) => `${'日'.repeat(230)}${i}`);
+  assert.ok(size(keys) > 48 * 1024);
+  const chunks = chunkDismissKeys(keys);
+  assert.equal(chunks.length, 2);
+  for (const chunk of chunks) assert.ok(size(chunk) <= 48 * 1024);
+  assert.deepEqual(chunks.flat(), keys);
+  assert.ok(size([...chunks[0], chunks[1][0]]) > 48 * 1024, 'the first request is filled right up to the limit');
+  const exact = size(['aa', '"\\']);
+  assert.equal(chunkDismissKeys(['aa', '"\\'], 100, exact).length, 1);
+  assert.equal(chunkDismissKeys(['aa', '"\\'], 100, exact - 1).length, 2);
+  assert.deepEqual(chunkDismissKeys(['a', 'x'.repeat(50), 'b'], 100, 20), [['a'], ['x'.repeat(50)], ['b']]);
+});
+
+test('leftover dismissals: plain-English labels that never show the raw key', () => {
+  const key = `sha256:${'ab'.repeat(32)}`;
+  const label = (over) => orphanDismissedLabel({ key, dismissedAt: TS, reason: 'unmatched', branch: null, title: null, timestamp: null, ...over });
+  assert.equal(label({}), 'Older dismissed item (no longer on the board)');
+  assert.equal(label({ reason: 'protected_active', title: 'Fix **login**', branch: 'feat/a' }), 'Fix login · Now has an open pull request or parked stash');
+  assert.equal(label({ reason: 'closed_or_superseded', branch: 'feat/a' }), 'feat/a · Branch already merged, closed, or superseded');
+  for (const reason of ['protected_active', 'closed_or_superseded', 'unmatched', 'something new']) assert.ok(!label({ reason }).includes('sha256:'), reason);
 });
 
 // ── Kaizen confidence ──
@@ -934,6 +1039,7 @@ async function appAfterPlanCheck(t, tab) {
     if (url === '/api/projects') return ['projects', () => list];
     if (url === '/api/wraps') return ['wraps', () => wraps];
     if (/\/state(\?|$)/.test(url)) return ['state', () => app.state];
+    if (/\/runs\/(dismiss|restore)$/.test(url)) return ['change', (init) => app.onChange(init.method, url.split('/').at(-1), JSON.parse(init.body))];
     if (url.endsWith('/job')) return ['job', () => ({ job: done })];
     if (url.endsWith('/settings')) return ['settings', () => settings];
     if (/\/kaizen\?window=/.test(url)) return ['kaizen', () => app.state && { ok: true, kaizen: app.state.kaizen }];
@@ -963,11 +1069,11 @@ async function appAfterPlanCheck(t, tab) {
       addEventListener(_type, fn) { this.send = (live) => fn({ data: JSON.stringify(live) }); }
       close() {}
     },
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       const [kind, body] = route(url);
       if (kind === 'job') app.held = { state: [], projects: [], wraps: [], settings: [] };
       else if (app.held?.[kind]) await new Promise((resolve) => { app.held[kind].push(resolve); });
-      const value = body();
+      const value = await body(init);
       return value === null ? new Response('{}', { status: 500 }) : new Response(JSON.stringify(value));
     },
   };
@@ -1414,6 +1520,197 @@ test('Live Engine: flash memory holds 50 projects, and a new run in a known proj
   assert.deepEqual(await visit(extras[49]), ['radar_v2']);
   assert.deepEqual(await visit(first), ['radar_v2'], 'project 51 pushed out the oldest one');
   await pause(RENDER_MS); // Preact's delayed effects must finish before the fake page is taken away.
+});
+
+// ── Dismiss and restore in the real built app ──
+
+const buttonIn = (node, label) => all(node, (n) => n.localName === 'button' && n.text === label);
+const sectionOf = (root, id) => root.find((n) => n.attrs['data-board-section'] === id);
+const cardIn = (node, title) => node.find((n) => n.localName === 'article' && n.find(hasClass('ctitle')).text === title);
+const railLabel = (root, name) => root.find((n) => n.localName === 'button' && hasClass('pitem')(n) && n.text.includes(name));
+const daysAgo = (days) => new Date(Date.now() - days * DAY_MS).toISOString();
+const failure = (branch, days, over = {}) => ({ branch, timestamp: daysAgo(days), verdict: 'NEEDS_HUMAN', title: `Task ${branch.trim()}`, ...over });
+const GH_OK = { status: 'ok', refreshing: false, openPrs: [], closedPrs: [], checkedAt: null, incompleteOpen: false, incompleteClosed: false, error: null };
+
+// The app on a board that the real server code classifies, with dismissals kept in memory. `reply` may refuse a change by
+// returning null, before anything is saved.
+async function boardApp(t, { runs = [], git = {}, github = GH_OK, dismissed = {}, over = {}, reply = () => true }) {
+  const saved = { ...dismissed };
+  const world = { github, posts: [], over };
+  const facts = () => ({
+    ...classifyBoardRuns(runs, git, world.github, { dismissedRuns: saved, nowMs: Date.now() }),
+    github: world.github, dismissedRuns: { ...saved }, dismissedMaxRetained: 300, dismissedSettingsStatus: 'ok', dismissedSettingsError: null, ...world.over,
+  });
+  const app = await settledApp(t, 'board', facts);
+  const base = app.state;
+  Object.defineProperty(app, 'state', { get: () => ({ ...base, ...facts() }) });
+  app.onChange = async (method, action, body) => {
+    world.posts.push([method, action, body]);
+    if (!(await reply(world.posts.length, action))) return null;
+    if (action === 'restore') delete saved[body.key];
+    else for (const key of body.keys) saved[key] = new Date().toISOString();
+    return { ok: true, dismissedRuns: { ...saved } };
+  };
+  const refresh = async () => {
+    app.root.click('refresh');
+    await pause(RENDER_MS);
+  };
+  const press = async (button) => {
+    button.fire('click');
+    await pause(RENDER_MS);
+  };
+  return Object.assign(world, { app, root: app.root, saved, refresh, press });
+}
+
+test('dismiss: nothing is offered while GitHub is checked, and never on open PRs or parked stashes', async (t) => {
+  const runs = [
+    failure('feat/fail', 1), failure('feat/old', 20), failure('feat/parked', 1), failure('feat/open', 1),
+    failure('feat/unverified', 1, { verdict: 'PASS', pr_url: ghPr(5).url }),
+  ];
+  const board = await boardApp(t, { runs, git: { stashedBranches: ['feat/parked'] }, github: { ...GH_OK, status: 'loading' } });
+  const { root } = board;
+  const offered = () => all(root, (n) => n.localName === 'button' && n.text.startsWith('Dismiss')).map((n) => n.text);
+  assert.ok(cardIn(sectionOf(root, 'present'), 'Task feat/unverified').text.includes('PR Unverified'));
+  assert.deepEqual(offered(), []);
+  assert.ok(root.find(hasClass('stale-drawer')).text.includes('Waiting for GitHub check before dismissing.'));
+
+  board.github = { ...GH_OK, refreshing: true, openPrs: [{ ...ghPr(4), headRefName: 'feat/open' }] };
+  await board.refresh();
+  assert.deepEqual(offered(), [], 'a check in the background counts too');
+
+  board.github = { ...board.github, refreshing: false };
+  await board.refresh();
+  const present = sectionOf(root, 'present');
+  const has = (branch) => buttonIn(cardIn(present, `Task ${branch}`), 'Dismiss').length;
+  assert.deepEqual(['feat/fail', 'feat/old', 'feat/parked', 'feat/open'].map(has), [1, 1, 0, 0]);
+  assert.equal(buttonIn(present, 'Dismiss all (1)').length, 1);
+  assert.ok(!root.text.includes('Waiting for GitHub check before dismissing.'));
+});
+
+test('dismiss and restore: the exact server key is sent, and the card moves to Past and back', async (t) => {
+  let finish;
+  const held = new Promise((resolve) => { finish = resolve; });
+  const board = await boardApp(t, { runs: [failure('\u00A0feat/nb', 1), failure('feat/other', 2)], reply: (n) => (n === 1 ? held.then(() => true) : true) });
+  const { root } = board;
+  const key = board.app.state.activeRuns.find((r) => r.branch === '\u00A0feat/nb').board.runKey;
+  assert.ok(key.startsWith('\u00A0'), 'the key really starts with a no-break space');
+  const { body: list } = await fixtureGet('/api/projects');
+  const rail = () => railLabel(root, list.projects[0].name);
+  const railSays = (text) => JSON.stringify([rail().attrs, rail().text, all(rail(), () => true).map((n) => n.attrs)]).includes(text);
+  const inside = (id) => cardIn(sectionOf(root, id), 'Task feat/nb');
+  assert.ok(railSays('2 need your eye'));
+
+  await board.press(buttonIn(inside('present'), 'Dismiss')[0]);
+  assert.deepEqual(board.posts, [['POST', 'dismiss', { keys: [key] }]]);
+  assert.ok(buttonIn(root, 'Dismiss').every((n) => n.attrs.disabled !== undefined), 'no second change while one is under way');
+  finish();
+  await until('the card in Past', () => inside('past'));
+  await pause(RENDER_MS);
+  assert.equal(inside('present'), null);
+  assert.ok(inside('past').text.includes('Dismissed'));
+  assert.ok(sectionOf(root, 'past').text.includes('Keeps latest 300 entries per project'));
+  assert.ok(railSays('1 needs your eye'));
+
+  await board.press(buttonIn(inside('past'), 'Restore')[0]);
+  await until('the card back in Present', () => inside('present'));
+  assert.deepEqual(board.posts[1], ['POST', 'restore', { key }]);
+  assert.equal(inside('past'), null);
+  assert.ok(railSays('2 need your eye'));
+});
+
+test('dismiss and restore: a refused change says so, reloads, and keeps the card where it is', async (t) => {
+  const run = failure('feat/fail', 1);
+  const gone = failure('feat/gone', 1);
+  const board = await boardApp(t, { runs: [run, gone], dismissed: { [`${gone.branch}|${gone.timestamp}`]: daysAgo(0) }, reply: () => false });
+  const { root } = board;
+  const alertIn = (id) => sectionOf(root, id).find((n) => n.attrs.role === 'alert');
+  assert.deepEqual([alertIn('present'), alertIn('past')], [null, null]);
+  await board.press(buttonIn(sectionOf(root, 'present'), 'Dismiss')[0]);
+  assert.ok(alertIn('present') && !alertIn('past'));
+  assert.ok(cardIn(sectionOf(root, 'present'), 'Task feat/fail'));
+  await board.press(buttonIn(sectionOf(root, 'past'), 'Restore')[0]);
+  assert.ok(!alertIn('present') && alertIn('past'));
+  assert.ok(cardIn(sectionOf(root, 'past'), 'Task feat/gone'));
+  assert.ok(buttonIn(root, 'Restore').every((n) => n.attrs.disabled === undefined), 'usable again');
+});
+
+test('older unresolved: old failures sit in their own drawer, and "Dismiss all" stops at the first failed request', async (t) => {
+  const old = Array.from({ length: 205 }, (_, i) => failure(`feat/old-${i}`, 20 + i / 1000));
+  const board = await boardApp(t, { runs: [failure('feat/new', 1), ...old], reply: (n) => n !== 2 });
+  const { root } = board;
+  const drawer = () => root.find(hasClass('stale-drawer'));
+  assert.equal(drawer().localName, 'details');
+  assert.equal(drawer().find((n) => n.localName === 'summary').text, 'Older unresolved (205) · over 14 days old');
+  assert.ok(drawer().text.includes('Dismiss keeps your latest 300 entries per project (oldest roll off automatically).'));
+  assert.ok(cardIn(drawer(), 'Task feat/old-0') && !cardIn(drawer(), 'Task feat/new'));
+  const urgent = () => all(sectionOf(root, 'present'), (n) => n.attrs['data-needs-eye'] === 'true');
+  assert.deepEqual(urgent().map((n) => n.find(hasClass('ctitle')).text), ['Task feat/new']);
+
+  await board.press(buttonIn(drawer(), 'Dismiss all (205)')[0]);
+  await until('the reloaded drawer', () => drawer().text.includes('Older unresolved (105)'));
+  await pause(RENDER_MS);
+  assert.deepEqual(board.posts.map(([, action, { keys }]) => [action, keys.length]), [['dismiss', 100], ['dismiss', 100]], 'the third request is never sent');
+  assert.ok(sectionOf(root, 'present').find((n) => n.attrs.role === 'alert'), 'the failure is shown');
+
+  await board.press(buttonIn(drawer(), 'Dismiss all (105)')[0]);
+  await until('the empty drawer', () => !drawer());
+  assert.deepEqual(board.posts.slice(2).map(([, , { keys }]) => keys.length), [100, 5]);
+  assert.equal(sectionOf(root, 'present').find((n) => n.attrs.role === 'alert'), null);
+  assert.equal(Object.keys(board.saved).length, 205);
+  assert.ok(cardIn(sectionOf(root, 'present'), 'Task feat/new'), 'the recent failure is untouched');
+  await pause(RENDER_MS);
+});
+
+test('all clear: old failures, dismissed cards, and unreadable dismissals block it; leftover dismissals do not', async (t) => {
+  const old = failure('feat/old', 20);
+  const board = await boardApp(t, { runs: [old], dismissed: { 'gone|x': daysAgo(1) } });
+  const { root } = board;
+  const clear = () => root.text.includes('All clear');
+  assert.equal(clear(), false, 'an old failure is still open');
+  await board.press(buttonIn(root, 'Dismiss all (1)')[0]);
+  await until('the dismissed card', () => cardIn(sectionOf(root, 'past'), 'Task feat/old'));
+  assert.equal(clear(), false, 'dismissed is not resolved');
+  assert.ok(root.text.includes('1 dismissed, listed under Past.'));
+
+  board.over = { activeRuns: [], dismissedItems: [] };
+  await board.refresh();
+  assert.ok(root.find(hasClass('orphan-drawer')));
+  assert.equal(clear(), true, 'only a leftover dismissal remains');
+  const WARNING = 'Your saved dismissals could not be read cleanly';
+  assert.ok(!root.text.includes(WARNING));
+
+  board.over = { activeRuns: [], dismissedItems: [], dismissedSettingsStatus: 'error', dismissedSettingsError: 'bad file' };
+  await board.refresh();
+  assert.equal(clear(), false);
+  assert.ok(root.text.includes(WARNING));
+});
+
+test('leftover dismissals: Founder View hides raw keys, and Remove sends the exact key', async (t) => {
+  const hash = `sha256:${'ab'.repeat(32)}`;
+  const spaced = '\u00A0gone|x';
+  const board = await boardApp(t, { dismissed: { [hash]: daysAgo(1), [spaced]: daysAgo(2) } });
+  const { root } = board;
+  const drawer = () => root.find(hasClass('orphan-drawer'));
+  assert.equal(drawer().localName, 'details');
+  assert.ok(sectionOf(root, 'past').find((n) => n === drawer()), 'it sits under Past');
+  assert.equal(drawer().find((n) => n.localName === 'summary').text, 'Leftover dismissals (2) · no longer active');
+  assert.ok(!textIn(root, 'founder').includes('sha256:') && !textIn(root, 'founder').includes('gone|x'));
+  assert.ok(textIn(root, 'founder').includes('Older dismissed item (no longer on the board)'));
+  assert.ok(textIn(drawer(), 'founder').includes('latest 300'));
+  assert.ok(textIn(root, 'developer').includes(hash));
+
+  const row = all(drawer(), hasClass('row')).find((n) => n.text.includes(spaced));
+  await board.press(buttonIn(row, 'Remove')[0]);
+  assert.deepEqual(board.posts, [['POST', 'restore', { key: spaced }]]);
+  await until('one row left', () => all(drawer(), hasClass('row')).length === 1);
+  await board.press(buttonIn(drawer(), 'Remove')[0]);
+  assert.deepEqual(board.posts[1][2], { key: hash });
+  await until('no drawer', () => !drawer());
+});
+
+test('dismiss: the built app no longer keeps hidden cards in the browser', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.js'), 'utf8');
+  for (const gone of ['p000-dismissed-', 'Put back', 'in this browser']) assert.ok(!app.includes(gone), gone);
 });
 
 // ── Founder View and Developer View of Weekly Kaizen ──

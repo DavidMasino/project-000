@@ -52,6 +52,9 @@ export interface ActiveCard {
   needsEye: boolean;
   ready: boolean;
   openPrKey: string;
+  runKey?: string;
+  stale?: boolean;
+  dismissable?: boolean;
 }
 
 export interface ProjectSummary extends ProjectBase {
@@ -61,6 +64,8 @@ export interface ProjectSummary extends ProjectBase {
   githubStatus: GithubStatus;
   runningJobId: string | null;
   runningMode: Job['mode'] | null;
+  staleNeedsEyeCount?: number;
+  dismissedCount?: number;
 }
 
 export interface ProjectDetail extends ProjectBase {
@@ -159,7 +164,7 @@ export interface BoardPr {
 }
 
 export interface BoardFacts {
-  mode: 'active' | 'archived' | 'closed' | 'superseded';
+  mode: 'active' | 'archived' | 'closed' | 'superseded' | 'dismissed';
   status: string;
   closedReason: string | null;
   verifiedMerge: boolean;
@@ -171,6 +176,15 @@ export interface BoardFacts {
   metadataUpdatedSinceRun?: boolean;
   resolved?: boolean;
   resolvedLabel?: string | null;
+  // The server's dismissal key. Sent back exactly as received: it may start or end with Unicode whitespace.
+  runKey?: string;
+  // An unresolved failure over 14 days old.
+  stale?: boolean;
+  dismissed?: boolean;
+  dismissedAt?: string | null;
+  // The status a dismissed card had before `status` became 'dismissed'.
+  originalStatus?: string;
+  dismissable?: boolean;
 }
 
 export type BoardRun = RunReceipt & { board: BoardFacts };
@@ -181,6 +195,39 @@ export interface BoardSummary {
   readyCount: number;
   openPrCount: number;
   historyCount: number;
+}
+
+// ── Dismissed cards ──
+
+// A saved dismissal that hides nothing right now.
+export interface OrphanDismissedRun {
+  key: string;
+  dismissedAt: string;
+  reason: 'protected_active' | 'closed_or_superseded' | 'unmatched';
+  branch: string | null;
+  title: string | null;
+  timestamp: string | null;
+}
+
+export interface DismissRunsRequest {
+  keys: string[];
+}
+
+export interface DismissRunsResponse {
+  ok: true;
+  dismissedRuns: Record<string, string>;
+  added: number;
+  maxRetained: number;
+}
+
+export interface RestoreRunRequest {
+  key: string;
+}
+
+export interface RestoreRunResponse {
+  ok: true;
+  dismissedRuns: Record<string, string>;
+  restored: boolean;
 }
 
 // ── Crew, queue, plan review ──
@@ -598,6 +645,15 @@ export interface ProjectState {
   activeRuns: BoardRun[];
   historyRuns: BoardRun[];
   boardSummary: BoardSummary;
+  staleNeedsEyeCount?: number;
+  dismissedCount?: number;
+  dismissedItems?: BoardRun[];
+  orphanDismissedRuns?: OrphanDismissedRun[];
+  // Run key → when it was dismissed.
+  dismissedRuns?: Record<string, string>;
+  dismissedMaxRetained?: number;
+  dismissedSettingsStatus?: ReadStatus;
+  dismissedSettingsError?: string | null;
   queue: QueueState;
   doctor: DoctorReport;
   cycles: CyclesDocument;

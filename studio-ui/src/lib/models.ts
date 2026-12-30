@@ -1,8 +1,8 @@
 // Pure view-models for Mission Studio. Erasable TypeScript only, with no DOM or Preact imports, so Node 22 can import this
 // file directly. Every helper tolerates null or partial input and never turns missing data into good news.
 import type {
-  BoardRun, Crew, GhostSpec, Job, JsonObject, LiveState, ModelSettings, PlanReviewSummary, PlaybackItem, ProjectState, QueueCrew,
-  RunReceipt, SpineStep, WrapsResponse,
+  BoardRun, Crew, GhostSpec, Job, JsonObject, LiveState, ModelSettings, OrphanDismissedRun, PlanReviewSummary, PlaybackItem,
+  ProjectState, QueueCrew, RunReceipt, SpineStep, WrapsResponse,
 } from '../api/types';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
@@ -400,12 +400,29 @@ function presentFace(run: BoardRun): Face {
       if (run.board?.pr && run.board.codeUpdatedSinceRun) {
         return active(`${pr} Open · Updated Since Last Run`, 'info', 'New code was pushed after this run stopped, so its result no longer describes the pull request.');
       }
+      // Over 14 days old: the server leaves it out of needsEyeCount too.
+      if (run.board?.stale === true) return active('Older unresolved', 'muted', plainIssue(run));
       return { kind: 'needs-attention', label: 'Needs Your Eye', tone: 'warn', summary: plainIssue(run) };
   }
 }
 
+const PASSED_STATUSES: ReadonlyMap<string, string> = new Map([
+  ['passed_local', 'Checks and review passed on this machine. No pull request is recorded yet.'],
+  ['pr_unverified', 'Review passed, but GitHub could not confirm the pull request right now.'],
+  ['pr_not_open', 'Review passed, but its pull request is not open on GitHub.'],
+  ['ready', 'Checks and review passed.'],
+]);
+
+// Dismissing a card does not change what its run achieved, so passed work is never described as a failure.
+function dismissedSummary(run: BoardRun): string {
+  const passed = PASSED_STATUSES.get(run.board.originalStatus ?? '');
+  if (run.verdict !== 'PASS' && passed === undefined) return plainIssue(run);
+  return plain(run.learning?.what) || (passed ?? 'Checks and review passed.');
+}
+
 function pastFace(run: BoardRun): Face {
   const board = run.board;
+  if (board?.mode === 'dismissed' || board?.dismissed === true) return { kind: 'past', label: 'Dismissed', tone: 'muted', summary: dismissedSummary(run) };
   const learned = plain(run.learning?.what);
   const summary = (fallback: string) => (run.verdict === 'PASS' && learned ? learned : fallback);
   const past = (label: string, tone: Tone, fallback: string): Face => ({ kind: 'past', label, tone, summary: summary(fallback) });
@@ -428,9 +445,10 @@ function boardItem(run: BoardRun, face: Face): BoardItem {
   const pr = run.board?.pr ?? null;
   const shown = cardPr(run);
   const branch = text(run.branch) || null;
+  // Never trimmed: the server compares run keys exactly.
+  const serverKey = typeof run.board?.runKey === 'string' && run.board.runKey.length > 0 ? run.board.runKey : '';
   return {
-    // Same identity as activeCardsOf in lib/studio.mjs, so cards hidden in this browser stay hidden.
-    key: run.board?.kind === 'pr' ? `pr|${pr?.url || run.pr_url || run.branch || ''}` : `${run.branch ?? ''}|${run.timestamp ?? ''}`,
+    key: serverKey || (run.board?.kind === 'pr' ? `pr|${pr?.url || run.pr_url || run.branch || ''}` : `${run.branch ?? ''}|${run.timestamp ?? ''}`),
     ...face,
     title: runTitle(run),
     branch,
@@ -508,6 +526,56 @@ export function bucketBoardRuns(state: BoardInput | null | undefined): BoardBuck
       past: Math.max(past.length, finite(state?.boardSummary?.historyCount) ?? 0),
     },
   };
+}
+
+// ── Dismissed cards ──
+
+// The server never dismisses parked stashes or open pull requests. Until GitHub has answered, an open pull request may
+// still be unknown, so nothing is offered.
+export function canDismissBoardItem(item: BoardItem, checkingGithub = false): boolean {
+  const board = item.run?.board;
+  return !checkingGithub && item.kind !== 'running' && typeof board?.runKey === 'string' && board.runKey.length > 0 && board.dismissable === true;
+}
+
+export function dismissedBoardItems(runs: readonly BoardRun[] | null | undefined): BoardItem[] {
+  return listOf(runs).map((run) => boardItem(run, pastFace(run)));
+}
+
+const utf8Bytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
+
+// Splits keys into dismiss requests within the server's limits (100 keys, 64 KiB body). Keys are kept exactly as they
+// are, without repeats. A single key over the byte limit still gets a request of its own.
+export function chunkDismissKeys(keys: readonly string[], maxCount = 100, maxUtf8Bytes = 48 * 1024): string[][] {
+  const emptyBytes = utf8Bytes({ keys: [] });
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let bytes = emptyBytes;
+  for (const key of new Set(keys)) {
+    if (typeof key !== 'string' || key.length === 0) continue;
+    const keyBytes = utf8Bytes(key);
+    // The 1 is the comma before every key but the first.
+    if (chunk.length > 0 && (chunk.length >= maxCount || bytes + 1 + keyBytes > maxUtf8Bytes)) {
+      chunks.push(chunk);
+      chunk = [];
+      bytes = emptyBytes;
+    }
+    bytes += keyBytes + (chunk.length > 0 ? 1 : 0);
+    chunk.push(key);
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  return chunks;
+}
+
+const ORPHAN_REASONS: ReadonlyMap<string, string> = new Map([
+  ['protected_active', 'Now has an open pull request or parked stash'],
+  ['closed_or_superseded', 'Branch already merged, closed, or superseded'],
+]);
+
+// Never falls back to the key, which can be a bare hash.
+export function orphanDismissedLabel(orphan: OrphanDismissedRun): string {
+  const name = plain(orphan.title) || text(orphan.branch);
+  const reason = ORPHAN_REASONS.get(orphan.reason) ?? 'Older dismissed item (no longer on the board)';
+  return name ? `${name} · ${reason}` : reason;
 }
 
 // ── Finished runs and plan approval ──

@@ -9,7 +9,7 @@ import type {
 } from './api/types';
 import { Shell, readSavedProjectId, readSavedTab } from './components/Shell';
 import { SpotlightTour } from './components/SpotlightTour';
-import { BoardView, hiddenCards } from './views/BoardView';
+import { BoardView } from './views/BoardView';
 import { CyclesView } from './views/CyclesView';
 import { GuideView } from './views/GuideView';
 import { KaizenView } from './views/KaizenView';
@@ -130,7 +130,6 @@ export function App(): JSX.Element {
   const [kaizen, setKaizen] = useState<{ id: string; report: KaizenReport } | null>(null);
   const [kaizenFailed, setKaizenFailed] = useState(false);
   const [kaizenTry, setKaizenTry] = useState(0);
-  const [, redraw] = useState(0);
 
   // Current values for replies that arrive later. Only the newest request of each kind may change the page.
   const activeRef = useRef<string | null>(null);
@@ -381,15 +380,12 @@ export function App(): JSX.Element {
     void loadState();
   };
 
-  // The rail shows this browser's view: hidden cards do not count, and the open project's run is as fresh as its poll.
-  const railProjects = (projects ?? []).map((project): ProjectSummary => {
-    const hidden = hiddenCards(project.id);
-    return {
-      ...project,
-      needsEyeCount: hidden.size > 0 ? project.activeCards.filter((card) => card.needsEye && !hidden.has(card.key)).length : project.needsEyeCount,
-      runningJobId: project.id === current?.id ? (running && job ? job.jobId : null) : project.runningJobId,
-    };
-  });
+  // The open project's count matches the board on screen, and its run is as fresh as its poll.
+  const railProjects = (projects ?? []).map((project): ProjectSummary => (current && project.id === current.id ? {
+    ...project,
+    needsEyeCount: current.state.boardSummary.needsEyeCount,
+    runningJobId: running && job ? job.jobId : null,
+  } : project));
 
   const startTour = () => setTourOpen(true);
   const picker = pickerSupported ? browseFolder : undefined;
@@ -427,7 +423,7 @@ export function App(): JSX.Element {
         <BoardView
           key={id} projectId={id} state={state} stateError={stateError} live={live} job={job} jobRefreshing={endedIn === id}
           wraps={wraps} wrapsError={wrapsError} onRefreshWraps={loadWraps} onRefresh={() => reload(true)}
-          onJob={onJob} onOpenTab={setTab} onHiddenChange={() => redraw((n) => n + 1)}
+          onJob={onJob} onOpenTab={setTab} onDismissChanged={() => reload(false)}
         />
       );
     }
