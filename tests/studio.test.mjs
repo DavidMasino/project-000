@@ -14,10 +14,12 @@ import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
+  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
+import { isValidRunKey } from '../lib/studio-settings.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -4348,4 +4350,302 @@ setTimeout(() => {}, 60000);`);
   assert.equal(await jobStatus(), 'running', 'the job ran through every check above');
   assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: started.json.job.jobId }, headers: MUT })).status, 200);
   assert.notEqual((await waitJob(call, id)).status, 'running');
+});
+
+// ───────── Studio v3 S2.1-D2: server-side dismiss / restore, >14d stale, orphaned dismissals ─────────
+
+const D2_NOW = Date.parse('2026-12-20T12:00:00.000Z');
+const D2_AT = '2026-12-19T10:00:00.000Z';
+const D2_PR = 'https://github.com/x/y/pull/';
+const daysAgo = (d) => new Date(D2_NOW - d * 86400000).toISOString();
+const d2Git = (branches = [], over = {}) => ({
+  localBranches: ['main', ...branches], baseBranch: 'main', branch: 'main', stashedBranches: [], mergedBranches: [], atBaseBranches: [], baseCommits: new Set(), ...over,
+});
+const d2Pr = (number, headRefName, over = {}) => ({ number, headRefName, title: `PR ${number}`, url: `${D2_PR}${number}`, state: 'OPEN', isDraft: false, updatedAt: daysAgo(1), ...over });
+const d2Fail = (branch, d, over = {}) => ({ branch, timestamp: daysAgo(d), verdict: 'NEEDS_HUMAN', title: `T ${branch}`, ...over });
+const SUMMARY_KEYS = ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount'];
+
+test('[S2.1-D2] boardRunKey: separate per open PR, stable when a closed PR is attached, always a valid run key', () => {
+  const t = daysAgo(1);
+  const r = { branch: 'feat/a', timestamp: t };
+  const withPr = (state, n) => ({ ...r, board: { pr: { state, url: `${D2_PR}${n}` } } });
+  assert.equal(boardRunKey(r), `feat/a|${t}`);
+  assert.equal(boardRunKey(withPr('OPEN', 1)), `feat/a|${t}|${D2_PR}1`);
+  assert.equal(boardRunKey(withPr('OPEN', 2)), `feat/a|${t}|${D2_PR}2`, 'a replacement PR is a new card');
+  assert.equal(boardRunKey({ ...r, pr_url: `${D2_PR}1` }), `feat/a|${t}|${D2_PR}1`);
+  assert.equal(boardRunKey({ ...withPr('OPEN', 2), pr_url: `${D2_PR}1` }), `feat/a|${t}|${D2_PR}2`);
+  for (const state of ['CLOSED', 'MERGED']) {
+    assert.equal(boardRunKey(withPr(state, 3)), boardRunKey(r), state);
+    assert.equal(boardRunKey({ ...withPr(state, 3), pr_url: `${D2_PR}1` }), `feat/a|${t}|${D2_PR}1`, state);
+  }
+  assert.equal(boardRunKey({ branch: 'feat/a', board: { kind: 'pr', pr: { url: `${D2_PR}4` } } }), `pr|${D2_PR}4`);
+
+  // The same receipt before and after GitHub finishes loading.
+  const fail = d2Fail('feat/a', 1, { commit_sha: 'abc1234' });
+  const cardWith = (gh) => classifyBoardRuns([fail], d2Git(['feat/a']), gh).activeRuns[0];
+  const loaded = cardWith({ status: 'ok', openPrs: [], closedPrs: [d2Pr(5, 'feat/a', { state: 'CLOSED', headRefOid: 'abc1234f' })] });
+  assert.equal(loaded.board.pr.state, 'CLOSED', 'the closed PR really is attached');
+  assert.equal(loaded.board.runKey, cardWith({ status: 'loading' }).board.runKey);
+
+  const hashed = ['x'.repeat(300), 'feat/\x07bell'].map((branch) => boardRunKey({ branch, timestamp: t }));
+  for (const k of hashed) assert.match(k, /^sha256:[0-9a-f]{64}$/);
+  assert.notEqual(hashed[0], hashed[1]);
+  const proto = boardRunKey({ branch: '__proto__', timestamp: t });
+  assert.equal(proto, `__proto__|${t}`);
+  for (const k of [...hashed, proto]) assert.equal(isValidRunKey(k), true, k);
+
+  const board = classifyBoardRuns([fail, d2Fail('feat/old', 20)], d2Git(['feat/a', 'feat/old']), { status: 'ok', openPrs: [d2Pr(6, 'feat/a')], closedPrs: [] }, { nowMs: D2_NOW });
+  assert.deepEqual(activeCardsOf(board).map((c) => [c.key, c.runKey, c.stale, c.dismissable, c.needsEye]), [
+    [`feat/a|${t}`, `feat/a|${t}|${D2_PR}6`, false, false, true],
+    [`feat/old|${daysAgo(20)}`, `feat/old|${daysAgo(20)}`, true, true, true],
+  ]);
+  assert.deepEqual(activeCardsOf({ activeRuns: [r] }).map((c) => [c.runKey, c.stale, c.dismissable]), [[`feat/a|${t}`, false, true]], 'works without board fields');
+});
+
+test('[S2.1-D2] classifyBoardRuns: only a dated failure over 14 days old with no stash or open PR is stale, and only when the time is known', () => {
+  const runs = [
+    d2Fail('feat/13d', 13), d2Fail('feat/14d', 14), d2Fail('feat/15d', 15), d2Fail('feat/parked', 20), d2Fail('feat/pr', 20),
+    d2Fail('feat/ready', 20, { verdict: 'PASS', pr_url: `${D2_PR}2` }), d2Fail('feat/local', 20, { verdict: 'PASS' }), { branch: 'feat/no-time', verdict: 'NEEDS_HUMAN' },
+  ];
+  const git = d2Git(runs.map((r) => r.branch), { stashedBranches: ['feat/parked'] });
+  const gh = { status: 'ok', openPrs: [d2Pr(1, 'feat/pr'), d2Pr(2, 'feat/ready'), d2Pr(3, 'feat/only-pr', { updatedAt: daysAgo(20) })], closedPrs: [] };
+  assert.equal(STALE_RUN_AGE_MS, 14 * 86400000);
+  const before = classifyBoardRuns(runs, git, gh);
+  for (const opts of [undefined, {}, { nowMs: null }, { nowMs: NaN }, { nowMs: Infinity }, { nowMs: String(D2_NOW) }]) {
+    const none = classifyBoardRuns(runs, git, gh, opts);
+    assert.equal(none.staleNeedsEyeCount, 0);
+    assert.ok(none.activeRuns.every((r) => r.board.stale === false));
+  }
+  const out = classifyBoardRuns(runs, git, gh, { nowMs: D2_NOW });
+  const by = Object.fromEntries(out.activeRuns.map((r) => [r.branch, r.board]));
+  assert.deepEqual([by['feat/ready'].status, by['feat/local'].status, by['feat/parked'].status], ['ready', 'passed_local', 'parked']);
+  assert.deepEqual(out.activeRuns.filter((r) => r.board.stale).map((r) => r.branch), ['feat/15d']);
+  assert.equal(out.staleNeedsEyeCount, 1);
+  assert.equal(out.activeRuns.length, 9);
+  assert.deepEqual(Object.keys(out.boardSummary), SUMMARY_KEYS);
+  assert.deepEqual(out.boardSummary, before.boardSummary, 'stale cards still count for the current browser');
+  assert.equal(out.boardSummary.needsEyeCount, activeCardsOf(out).filter((c) => c.needsEye).length);
+  assert.ok(out.activeRuns.every((r) => !('resolved' in r.board)));
+});
+
+test('[S2.1-D2] classifyBoardRuns: a dismissed card moves out of every active count; parked stashes and open PRs never do', () => {
+  const runs = [d2Fail('feat/a', 1), d2Fail('feat/b', 16), d2Fail('feat/c', 3, { pr_url: `${D2_PR}8` })];
+  const [a, b, c] = runs.map((r) => boardRunKey(r));
+  const git = d2Git(['feat/a', 'feat/b', 'feat/c']);
+  const later = '2026-12-19T09:00:00.000-05:00'; // 14:00Z: later than D2_AT although it sorts before it as text
+  const out = classifyBoardRuns(runs, git, {}, { dismissedRuns: { [a]: D2_AT, [b]: later, 'bad\x07key': D2_AT, 'feat/c|x': 'yesterday' }, nowMs: D2_NOW });
+  assert.deepEqual(out.activeRuns.map((r) => r.branch), ['feat/c']);
+  assert.deepEqual([out.boardSummary.activeCount, out.boardSummary.needsEyeCount, out.staleNeedsEyeCount, out.dismissedCount], [1, 1, 0, 2]);
+  assert.deepEqual(out.dismissedItems.map((r) => r.branch), ['feat/b', 'feat/a'], 'newest dismissal first');
+  const d = out.dismissedItems[0].board;
+  assert.deepEqual([d.mode, d.status, d.originalStatus, d.runKey, d.stale, d.dismissed, d.dismissedAt, d.dismissable], ['dismissed', 'dismissed', 'needs_eye', b, true, true, later, true]);
+  assert.deepEqual([out.activeRuns[0].board.dismissed, out.activeRuns[0].board.dismissedAt, out.activeRuns[0].board.dismissable], [false, null, true]);
+  assert.deepEqual(out.orphanDismissedRuns, [], 'invalid entries are ignored');
+
+  const { state: _omit, ...noState } = d2Pr(9, 'feat/a');
+  const dismissedRuns = { [a]: D2_AT, [c]: D2_AT };
+  for (const [label, g, openPrs] of [
+    ['stash', { ...git, stashedBranches: ['feat/a', 'feat/c'] }, []],
+    ['open PR', git, [d2Pr(9, 'feat/a'), d2Pr(10, 'feat/c')]],
+    ['open PR without state', git, [noState, { ...noState, number: 10, url: `${D2_PR}10`, headRefName: 'feat/c' }]],
+  ]) {
+    const kept = classifyBoardRuns(runs, g, { status: 'ok', openPrs, closedPrs: [] }, { dismissedRuns, nowMs: D2_NOW });
+    assert.equal(kept.dismissedCount, 0, label);
+    assert.equal(kept.activeRuns.length, 3, label);
+    assert.deepEqual(kept.activeRuns.filter((r) => !r.board.dismissable).map((r) => r.branch), ['feat/a', 'feat/c'], label);
+    assert.deepEqual(kept.orphanDismissedRuns, [[a, runs[0]], [c, runs[2]]].map(([key, r]) => (
+      { key, dismissedAt: D2_AT, reason: 'protected_active', branch: r.branch, title: r.title, timestamp: r.timestamp })), label);
+    if (openPrs.length) assert.equal(kept.activeRuns[0].board.runKey, `${a}|${D2_PR}9`, label);
+  }
+
+  // Cards with no receipt at all are protected under their own key too.
+  const bareGit = d2Git([], { stashedBranches: ['feat/stash'] });
+  const bareGh = { status: 'ok', openPrs: [noState], closedPrs: [] };
+  const keys = classifyBoardRuns([], bareGit, bareGh).activeRuns.map((r) => r.board.runKey);
+  assert.deepEqual(keys.slice().sort(), ['feat/stash|', `pr|${D2_PR}9`]);
+  const still = classifyBoardRuns([], bareGit, bareGh, { dismissedRuns: Object.fromEntries(keys.map((k) => [k, D2_AT])) });
+  assert.deepEqual([still.activeRuns.length, still.dismissedCount, still.orphanDismissedRuns.map((o) => o.reason)], [2, 0, ['protected_active', 'protected_active']]);
+});
+
+test('[S2.1-D2] classifyBoardRuns: every dismissed key that hides nothing is listed, and merged or superseded receipts keep their identity', () => {
+  const merged = d2Fail('feat/merged', 10, { commit_sha: 'abc1234' });
+  const old = d2Fail('feat/busy', 30);
+  const newer = Array.from({ length: 60 }, (_, i) => d2Fail('feat/busy', 2 + i / 10));
+  const git = d2Git(['feat/merged', 'feat/busy']);
+  const keyBefore = (r) => classifyBoardRuns([r], git, {}).activeRuns[0].board.runKey;
+  const mergedKey = keyBefore(merged);
+  const mergedPrKey = `${mergedKey}|${D2_PR}7`;
+  const oldKey = keyBefore(old);
+  const hashKey = `sha256:${'0'.repeat(64)}`;
+  const gh = { status: 'ok', openPrs: [], closedPrs: [d2Pr(7, 'feat/merged', { state: 'MERGED', mergedAt: daysAgo(5), headRefOid: 'abc1234f' })] };
+  const alone = classifyBoardRuns([merged], git, gh).historyRuns[0].board;
+  assert.deepEqual([alone.status, alone.pr.url], ['merged', `${D2_PR}7`], 'the merged receipt really gains PR metadata');
+
+  const out = classifyBoardRuns([...newer, merged, old], git, gh, {
+    dismissedRuns: { [hashKey]: D2_AT, 'gone|x': D2_AT, [oldKey]: D2_AT, [mergedPrKey]: D2_AT, [mergedKey]: daysAgo(0) }, nowMs: D2_NOW,
+  });
+  assert.equal(out.historyRuns.length, 50);
+  assert.equal(out.historyRuns.some((r) => r.timestamp === old.timestamp), false, 'the old receipt is past the slice');
+  const closed = (key, r, dismissedAt = D2_AT) => ({ key, dismissedAt, reason: 'closed_or_superseded', branch: r.branch, title: r.title, timestamp: r.timestamp });
+  const unmatched = (key) => ({ key, dismissedAt: D2_AT, reason: 'unmatched', branch: null, title: null, timestamp: null });
+  assert.deepEqual(out.orphanDismissedRuns, [
+    closed(mergedKey, merged, daysAgo(0)), closed(oldKey, old), closed(mergedPrKey, merged), unmatched('gone|x'), unmatched(hashKey),
+  ], 'newest dismissal first, then by key');
+  assert.deepEqual([out.dismissedCount, out.activeRuns.length], [0, 1]);
+});
+
+test('[S2.1-D2] gitInfoAsync: a branch name that starts with U+00A0 is reported exactly, checked out or not', async () => {
+  const { gitInfoAsync } = await import('../lib/studio.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const name = '\u00A0feat/nbsp';
+  g(['checkout', '-q', '-b', name]);
+  g(['commit', '-q', '--allow-empty', '-m', 'x']);
+  const info = await gitInfoAsync(repo, env);
+  assert.equal(info.branch, name);
+  assert.deepEqual(info.localBranches.slice().sort(), ['main', name]);
+  assert.ok(info.branchShas[name].sha);
+  g(['checkout', '-q', 'main']);
+  g(['merge', '-q', '--no-ff', '-m', 'merge', name]);
+  const merged = await gitInfoAsync(repo, env);
+  assert.equal(merged.branch, 'main');
+  assert.deepEqual(merged.mergedBranches, [name]);
+});
+
+test('[S2.1-D2] POST /runs/dismiss and /runs/restore: gated, validated, reflected in both reads, and saved only beside the registry', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  for (const b of ['feat/a', 'feat/old']) g(['branch', '-q', b]);
+  writeJsonl(repo, 'runs.jsonl', [s1bRun(24 * 20, { branch: 'feat/old', verdict: 'NEEDS_HUMAN' }), s1bRun(2, { verdict: 'NEEDS_HUMAN' })]);
+  const configPath = path.join(base, 'studio-projects.json');
+  const settingsFile = path.join(base, 'studio-settings.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const at = `/api/projects/${projectId(repo)}`;
+  const post = (what, body, headers = {}) => call('POST', `${at}/runs/${what}`, { body, headers: { ...MUT, ...headers } });
+  const read = async () => ({ st: (await call('GET', `${at}/state`)).json, sum: (await call('GET', '/api/projects')).json.projects[0] });
+  const handoff = treeOf(path.join(repo, '.handoff'));
+
+  const first = await read();
+  const key = first.st.activeRuns.find((r) => r.branch === 'feat/a').board.runKey;
+  assert.deepEqual(Object.keys(first.st.boardSummary), SUMMARY_KEYS);
+  assert.deepEqual(
+    [first.st.dismissedItems, first.st.orphanDismissedRuns, first.st.dismissedRuns, first.st.dismissedMaxRetained, first.st.dismissedSettingsStatus, first.st.dismissedSettingsError],
+    [[], [], {}, 300, 'missing', null],
+  );
+  for (const x of [first.st, first.sum]) assert.deepEqual([x.staleNeedsEyeCount, x.dismissedCount], [1, 0]);
+  assert.deepEqual([first.st.boardSummary.needsEyeCount, first.st.project.needsEyeCount, first.sum.needsEyeCount], [2, 2, 2]);
+
+  for (const [what, body] of [['dismiss', { keys: [key] }], ['restore', { key }]]) {
+    assert.equal((await call('POST', `${at}/runs/${what}`, { body })).status, 403, 'no studio header');
+    assert.equal((await post(what, body, { Origin: 'https://evil.example' })).status, 403);
+    assert.equal((await post(what, body, { Host: 'evil.example' })).status, 403);
+    assert.equal((await call('GET', `${at}/runs/${what}`)).status, 405);
+    assert.equal((await call('PUT', `${at}/runs/${what}`, { body, headers: MUT })).status, 405);
+    assert.equal((await call('POST', `/api/projects/deadbeef0000/runs/${what}`, { body, headers: MUT })).status, 404);
+  }
+  const sparse = [key];
+  sparse[2] = key; // JSON turns the hole into null
+  for (const keys of [undefined, null, key, [], [''], [1], ['__proto__'], ['a\x07'], ['x'.repeat(241)], sparse, Array.from({ length: 101 }, (_, i) => `k${i}`)]) {
+    assert.equal((await post('dismiss', { keys })).status, 400, JSON.stringify(keys)?.slice(0, 80));
+  }
+  for (const bad of [undefined, null, '', 1, [key], 'a\x07']) assert.equal((await post('restore', { key: bad })).status, 400, JSON.stringify(bad));
+  assert.equal((await post('dismiss', '{nope')).status, 400);
+  assert.equal(fs.existsSync(settingsFile), false, 'refused requests write nothing');
+
+  const done = await post('dismiss', { keys: [key, 'gone|x'] });
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.deepEqual([done.json.ok, Object.keys(done.json.dismissedRuns).sort(), done.json.added, done.json.maxRetained], [true, [key, 'gone|x'].sort(), 2, 300]);
+  const hidden = await read();
+  assert.deepEqual(hidden.st.activeRuns.map((r) => r.branch), ['feat/old']);
+  assert.deepEqual(hidden.st.dismissedItems.map((r) => [r.branch, r.board.runKey, r.board.originalStatus]), [['feat/a', key, 'needs_eye']]);
+  assert.deepEqual(hidden.st.orphanDismissedRuns.map((o) => [o.key, o.reason]), [['gone|x', 'unmatched']]);
+  assert.deepEqual([hidden.st.dismissedRuns, hidden.st.dismissedSettingsStatus], [done.json.dismissedRuns, 'ok']);
+  assert.deepEqual([hidden.st.boardSummary.needsEyeCount, hidden.st.project.needsEyeCount, hidden.st.dismissedCount], [1, 1, 1]);
+  assert.deepEqual([hidden.sum.needsEyeCount, hidden.sum.dismissedCount, hidden.sum.activeCards.length], [1, 1, 1]);
+
+  const back = await post('restore', { key });
+  assert.deepEqual([back.status, back.json.ok, back.json.restored, Object.keys(back.json.dismissedRuns)], [200, true, true, ['gone|x']]);
+  assert.equal((await post('restore', { key: 'gone|x' })).json.restored, true);
+  assert.equal((await post('restore', { key: 'gone|x' })).json.restored, false, 'already restored');
+  const restored = await read();
+  assert.deepEqual([restored.sum.needsEyeCount, restored.st.boardSummary.needsEyeCount, restored.st.dismissedCount, restored.st.orphanDismissedRuns], [2, 2, 0, []]);
+  assert.deepEqual(treeOf(path.join(repo, '.handoff')), handoff, 'zero writes inside the project');
+
+  fs.writeFileSync(settingsFile, '{broken');
+  assert.equal((await post('dismiss', { keys: [key] })).status, 500);
+  assert.equal((await post('restore', { key })).status, 500);
+  assert.equal(fs.readFileSync(settingsFile, 'utf8'), '{broken', 'a damaged file is never overwritten');
+  const damaged = await read();
+  assert.equal(damaged.st.dismissedSettingsStatus, 'error');
+  assert.ok(damaged.st.dismissedSettingsError);
+  assert.equal(damaged.sum.needsEyeCount, 2, 'nothing is hidden when the saved list cannot be read');
+});
+
+test('[S2.1-D2] dismiss and restore work while a job runs, and are refused once the project is removed', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const pidFile = path.join(base, 'builder.pid');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(143));
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/busy\n---\n# Busy\nWait.\n');
+  const configPath = path.join(base, 'cfg.json');
+  const { call } = await startStudio({ projects: [repo], configPath, env });
+  const id = projectId(repo);
+  const post = (what, body) => call('POST', `/api/projects/${id}/${what}`, { body, headers: MUT });
+  const started = await post('launch', { mode: 'single', branch: 'feat/busy' });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  await until(() => fs.existsSync(pidFile), 'the Builder is running');
+  assert.equal((await post('runs/dismiss', { keys: ['k|1'] })).status, 200);
+  assert.equal((await post('runs/restore', { key: 'k|1' })).json.restored, true);
+
+  // The running job keeps the id reachable, so only the on-disk membership check can refuse these.
+  mutateRegistry(configPath, () => []);
+  assert.equal((await post('runs/dismiss', { keys: ['k|1'] })).status, 404);
+  assert.equal((await post('runs/restore', { key: 'k|1' })).status, 404);
+  assert.equal((await call('GET', `/api/projects/${id}/job`)).json.job.status, 'running', 'the job ran through every check above');
+  assert.equal((await post('job/cancel', { jobId: started.json.job.jobId })).status, 200);
+  // Once the job ends, nothing keeps the removed project reachable.
+  for (const deadline = Date.now() + 15000; Date.now() < deadline && (await call('GET', `/api/projects/${id}/job`)).status !== 404; ) await sleep(50);
+  assert.equal((await call('GET', `/api/projects/${id}/job`)).status, 404, 'the stopped job is gone with its project');
+  assert.equal((await post('runs/dismiss', { keys: ['k|1'] })).status, 404, 'removed and idle');
+});
+
+test('[S2.1-D2] a project removed while a dismiss or restore body is still arriving gets 404 and the saved list is unchanged', async () => {
+  for (const what of ['dismiss', 'restore']) {
+    const base = tmp();
+    const env = studioEnv(base);
+    const { repo } = makeProject(base, env);
+    const configPath = path.join(base, 'studio-projects.json');
+    const settingsFile = path.join(base, 'studio-settings.json');
+    const { call, open } = await startStudio({ projects: [repo], configPath, env });
+    const at = `/api/projects/${projectId(repo)}/runs`;
+    assert.equal((await call('POST', `${at}/dismiss`, { body: { keys: ['saved|1'] }, headers: MUT })).status, 200);
+    const saved = fs.readFileSync(settingsFile, 'utf8');
+    const body = JSON.stringify(what === 'dismiss' ? { keys: ['late|1'] } : { key: 'saved|1' });
+
+    const pending = open('POST', `${at}/${what}`, MUT);
+    let answered = false;
+    const mark = () => { answered = true; };
+    pending.done.then(mark, mark);
+    pending.req.write(body.slice(0, 5));
+    await sleep(100);
+    mutateRegistry(configPath, () => []);
+    assert.deepEqual(registryOf(configPath), []);
+    await sleep(100);
+    assert.equal(answered, false, `${what}: accepted before the removal and still waiting for its body`);
+    pending.req.end(body.slice(5));
+    const late = await pending.done;
+    assert.equal(late.status, 404, `${what}: ${JSON.stringify(late.json)}`);
+    assert.equal(late.json.error, 'unknown project id');
+    assert.equal(fs.readFileSync(settingsFile, 'utf8'), saved, `${what}: the saved list is byte-for-byte unchanged`);
+
+    // The same body is accepted once the project is registered again, so only the removal refused it.
+    mutateRegistry(configPath, () => [repo]);
+    assert.equal((await call('POST', `${at}/${what}`, { body, headers: MUT })).status, 200, what);
+    assert.notEqual(fs.readFileSync(settingsFile, 'utf8'), saved, what);
+  }
 });
