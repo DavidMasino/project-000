@@ -1,17 +1,11 @@
-// Which Builder this project uses. The Reviewer cannot be changed here, though a brief or the environment can override it
-// at launch. Lane presets are saved advice that Launch does not read.
+// The three Crew seats: Architect, Builder and Reviewer. Only the Builder can be chosen here, and only for launches from
+// Studio. A brief or the environment can still override the Reviewer at launch.
 import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, api } from '../api/client';
-import type { Lane, ProjectState, SaveSettingsRequest, SettingsResponse } from '../api/types';
+import type { ProjectState, SaveSettingsRequest, SettingsResponse } from '../api/types';
 import { Icon } from '../components/Icons';
 import { describeLaunchScope, describeModelSettings, type ModelOption } from '../lib/models';
-
-const LANES: readonly { id: Lane; label: string }[] = [
-  { id: 'green', label: 'Green' },
-  { id: 'yellow', label: 'Yellow' },
-  { id: 'red', label: 'Red' },
-];
 
 // Sources named by resolveEffectiveBuilderModel in lib/studio-settings.mjs.
 const SOURCE_NOTE: ReadonlyMap<string, string> = new Map([
@@ -122,13 +116,7 @@ function Picker({ projectId, modelSettings, crew, crewByGear, onSaved }: ModelPi
   const scope = describeLaunchScope(effective?.builderLabel ?? null, { crew, crewByGear });
   const named = (option: ModelOption): ModelOption => ({ ...option, label: source?.presets.find((preset) => preset.slug === option.value)?.label ?? option.label });
   const options = view.options.map(named);
-  // A lane left empty is "no preset"; the Builder's own saved extra model is not a lane choice.
-  const laneOptions: ModelOption[] = [{ value: null, label: 'No preset' }, ...(source?.presets ?? []).map(({ slug, label }) => ({ value: slug, label }))];
   const builder = pending?.modelBuild !== undefined ? pending.modelBuild : view.selected;
-  const laneValue = (lane: Lane): string | null => {
-    const next = pending?.laneRouting?.[lane];
-    return next !== undefined ? next : source?.settings.laneRouting[lane] ?? null;
-  };
 
   return (
     <section class="panel models" data-tour="models" aria-labelledby="models-title" aria-busy={pending !== null}>
@@ -145,7 +133,12 @@ function Picker({ projectId, modelSettings, crew, crewByGear, onSaved }: ModelPi
       )}
 
       <div class="model-row">
-        <label for="model-builder">Builder</label>
+        <span>Architect</span>
+        <span class="controls"><span>{view.architectLabel}</span><span class="badge">Chat seat</span></span>
+        <p class="meta">{view.architectNote}</p>
+      </div>
+      <div class="model-row">
+        <label for="model-builder">{view.builderLabel}</label>
         <ModelSelect id="model-builder" value={builder} options={options} disabled={locked} onPick={(modelBuild) => void save({ modelBuild })} />
         {effective && !failed && (
           <p class="meta">Single-brief default launch uses <strong>{effective.builderLabel}</strong>. {SOURCE_NOTE.get(effective.source) ?? ''}</p>
@@ -155,21 +148,11 @@ function Picker({ projectId, modelSettings, crew, crewByGear, onSaved }: ModelPi
       </div>
       <div class="model-row">
         <span>Reviewer</span>
-        <span class="controls"><span class="mono">{view.reviewerLabel}</span><span class="badge">Fixed</span></span>
+        <span class="controls"><span class="mono">{view.reviewerLabel}</span><span class="badge">{view.reviewerBadge}</span></span>
         <p class="meta">{view.reviewerNote}</p>
         {scope.activeReviewer && <p class="meta">Right now a single-brief launch uses <strong>{scope.activeReviewer}</strong> as its Reviewer.</p>}
       </div>
 
-      <fieldset class="lanes">
-        <legend>Lane Routing</legend>
-        <p class="meta">{view.laneRoutingNote}</p>
-        {LANES.map(({ id, label }) => (
-          <div key={id} class="model-row">
-            <label for={`model-lane-${id}`}>{label}</label>
-            <ModelSelect id={`model-lane-${id}`} value={laneValue(id)} options={laneOptions} disabled={locked} onPick={(slug) => void save({ laneRouting: { [id]: slug } })} />
-          </div>
-        ))}
-      </fieldset>
       <div role="status">
         {pending ? <p class="note">Saving…</p> : message && <p class={`note ${message.tone}`}>{message.text}</p>}
       </div>

@@ -299,11 +299,9 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .ghost-facts dd { margin: 0; }
 
 /* ── Model Picker ── */
-.model-row { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: center; gap: 6px 14px; min-width: 0; }
+.model-row { display: grid; grid-template-columns: 120px minmax(0, 1fr); align-items: center; gap: 6px 14px; min-width: 0; }
 .model-row > select { justify-self: start; width: 280px; }
 .model-row > .meta { grid-column: 2; }
-.lanes { display: grid; gap: 10px; min-width: 0; margin: 4px 0 0; padding: 0; border: none; }
-.lanes legend { padding: 0 0 4px; font-weight: 600; }
 
 /* ── Shared by the cockpit views ── */
 .block { margin-bottom: 18px; }
