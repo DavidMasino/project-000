@@ -1,8 +1,8 @@
 // Pure view-models for Mission Studio. Erasable TypeScript only, with no DOM or Preact imports, so Node 22 can import this
 // file directly. Every helper tolerates null or partial input and never turns missing data into good news.
 import type {
-  BoardRun, Crew, GhostSpec, Job, ModelSettings, PlanReviewSummary, PlaybackItem, ProjectState, QueueCrew, RunReceipt, SpineStep,
-  WrapsResponse,
+  BoardRun, Crew, GhostSpec, Job, LiveState, ModelSettings, PlanReviewSummary, PlaybackItem, ProjectState, QueueCrew, RunReceipt,
+  SpineStep, WrapsResponse,
 } from '../api/types';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
@@ -595,11 +595,13 @@ export interface PlaybackSummary {
 
 const NODE_TONE: Record<SpineStep['status'], Tone> = { completed: 'ok', blocked: 'err', pending: 'info', skipped: 'muted', unrecorded: 'muted' };
 
-// Telemetry trigger names (standbyTriggers in lib/studio-telemetry.mjs) → STANDBY_SAFEGUARDS ids. `plan_review_revise` is
-// left out on purpose: it fires on a single REVISE, while the loop breaker is about repeated ones.
+// Trigger names, recorded (standbyTriggers in lib/studio-telemetry.mjs) or live (LIVE_STANDBY_TRIGGERS in lib/runner.mjs)
+// → STANDBY_SAFEGUARDS ids. `plan_review_revise` is left out on purpose: it fires on a single REVISE, while the loop
+// breaker is about repeated ones.
 const SAFEGUARD_BY_TRIGGER: ReadonlyMap<string, string> = new Map([
   ['round2_retry', 'round2_retry'],
   ['watchdog', 'watchdog'],
+  ['git_tamper', 'git_tamper'],
   ['reviewer_tamper', 'reviewer_guard'],
   ['policy_refusal', 'reviewer_guard'],
   ['hidden_file_guard', 'hidden_file_guard'],
@@ -672,6 +674,16 @@ export function summarizePlaybackItem(item: Partial<PlaybackItem> | null | undef
     roundHistoryNote: hasRoundHistory ? text(item?.round_history_note) || null : ROUND_HISTORY_MISSING_NOTE,
     rounds: hasRoundHistory ? listOf(item?.attempts).map(roundStep) : [],
   };
+}
+
+// Safeguards lit by the live pulse. Only a run that is really active lights any: a finished, quiet, or idle pulse lights none.
+export function liveStandbyIds(
+  live: Pick<LiveState, 'active' | 'standby_triggered' | 'verdict' | 'phase' | 'stale'> | null | undefined,
+): string[] {
+  if (!live || live.active !== true || live.stale || live.phase === 'idle') return [];
+  const fired = new Set(listOf(live.standby_triggered).map((trigger) => SAFEGUARD_BY_TRIGGER.get(trigger)));
+  if (live.verdict === 'BUILDER_GIT_TAMPER') fired.add('git_tamper');
+  return STANDBY_SAFEGUARDS.map((s) => s.id).filter((id) => fired.has(id));
 }
 
 // ── Wraps ──

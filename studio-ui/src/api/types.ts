@@ -288,6 +288,8 @@ export interface LiveState {
   updated_at: string | null;
   verdict: string | null;
   stage: string | null;
+  // Safeguards seen so far in this run. Absent on pulses written before this field existed.
+  standby_triggered?: string[];
   pr_url: string | null;
   queue: { index: number | null; total: number | null; items: { name: string; status: string }[] } | null;
   stream: string[];

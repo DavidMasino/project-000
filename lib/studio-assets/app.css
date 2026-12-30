@@ -333,14 +333,15 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .standby { background: transparent; box-shadow: none; }
 .standby-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 4px 18px; margin: 12px 0 0; padding: 0; list-style: none; }
 .standby-item { min-width: 0; padding: 7px 10px; border: 1px solid transparent; border-radius: 10px; color: var(--muted); font-size: 12.5px; }
-.standby-item.fired { border-color: var(--warn-line); background: var(--warn-tint); color: var(--text); animation: safeguard-flash 500ms ease-out 1; }
+.standby-item.fired { border-color: var(--warn-line); background: var(--warn-tint); color: var(--text); }
+.standby-item.fired.flash { animation: safeguard-flash 500ms ease-out 1; }
 .standby-item summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .standby-name { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .standby-facts { margin: 8px 0 4px; }
 .standby-facts dt { font-weight: 600; }
 .standby-facts dd { margin: 0 0 6px; overflow-wrap: anywhere; }
 
-/* Motion marks recorded or live evidence only. It moves a ring, never text or its background, so contrast stays constant. */
+/* Motion marks live evidence only. It moves a ring, never text or its background, so contrast stays constant. */
 @keyframes spine-breathe {
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--info) 32%, transparent); }
   50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--info) 0%, transparent); }
@@ -350,7 +351,7 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
   to { border-color: var(--warn-line); box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn) 0%, transparent); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .spine-node.active, .standby-item.fired { animation: none; }
+  .spine-node.active, .standby-item.fired.flash { animation: none; }
 }
 
 .xray-drawer { min-width: 0; margin-top: 16px; }

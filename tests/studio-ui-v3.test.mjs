@@ -11,9 +11,10 @@ import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
   bucketBoardRuns, confidenceBadge, describeLaunchScope, describeModelSettings, endedUnclean, evaluatePlanApproval, evaluateWrapAck,
-  fmtDuration, fmtRelative, ghostBadgeState, summarizePlaybackItem, wrapAckForView,
+  fmtDuration, fmtRelative, ghostBadgeState, liveStandbyIds, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
+import { LIVE_STANDBY_TRIGGERS } from '../lib/runner.mjs';
 import * as readers from '../lib/studio-telemetry-readers.mjs';
 import { ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL } from '../lib/studio-settings.mjs';
 import { createStudioFixture } from '../lib/ui-check.mjs';
@@ -318,6 +319,50 @@ for (const [trigger, id] of [
 test('playback: unknown triggers light nothing; a Git tamper verdict lights its own guard', () => {
   assert.deepEqual(summarizePlaybackItem({ standby_triggered: ['nope', 'plan_review_revise'] }).activeStandbyIds, []);
   assert.deepEqual(summarizePlaybackItem({ verdict: 'BUILDER_GIT_TAMPER' }).activeStandbyIds, ['git_tamper']);
+});
+
+const activeLive = (over = {}) => ({ active: true, stale: false, phase: 'build', verdict: null, standby_triggered: [], ...over });
+const LIVE_TRIGGERS = [
+  ['round2_retry', 'round2_retry'], ['watchdog', 'watchdog'], ['git_tamper', 'git_tamper'], ['reviewer_tamper', 'reviewer_guard'],
+  ['policy_refusal', 'reviewer_guard'], ['hidden_file_guard', 'hidden_file_guard'], ['radar_v2', 'radar_v2'], ['test_count_guard', 'radar_v2'],
+  ['push_guard', 'push_guard'], ['secret_guard', 'secret_guard'],
+];
+
+test('live safeguards: the mapping covers exactly the triggers the runner may send', () => {
+  assert.deepEqual(LIVE_TRIGGERS.map(([trigger]) => trigger).sort(), [...LIVE_STANDBY_TRIGGERS].sort());
+});
+
+for (const [trigger, id] of LIVE_TRIGGERS) {
+  test(`live safeguards: trigger ${trigger} lights exactly the ${id} safeguard`, () => {
+    assert.deepEqual(liveStandbyIds(activeLive({ standby_triggered: [trigger] })), [id]);
+  });
+}
+
+test('live safeguards: shared triggers light one safeguard once, in the order of the list', () => {
+  const ids = (...standby_triggered) => liveStandbyIds(activeLive({ standby_triggered }));
+  assert.deepEqual(ids('test_count_guard', 'radar_v2'), ['radar_v2']);
+  assert.deepEqual(ids('policy_refusal', 'reviewer_tamper'), ['reviewer_guard']);
+  assert.deepEqual(ids(...LIVE_TRIGGERS.map(([trigger]) => trigger).reverse()), [
+    'round2_retry', 'watchdog', 'git_tamper', 'reviewer_guard', 'hidden_file_guard', 'radar_v2', 'push_guard', 'secret_guard',
+  ]);
+});
+
+test('live safeguards: unknown, non-string, or missing triggers light nothing', () => {
+  assert.deepEqual(liveStandbyIds(activeLive({ standby_triggered: ['bogus', 'constructor', 'plan_review_revise', 7, null, {}, ['radar_v2']] })), []);
+  for (const standby_triggered of [undefined, null, 'radar_v2', {}]) assert.deepEqual(liveStandbyIds(activeLive({ standby_triggered })), []);
+});
+
+test('live safeguards: a Git tamper verdict lights its guard while the run is active', () => {
+  assert.deepEqual(liveStandbyIds(activeLive({ verdict: 'BUILDER_GIT_TAMPER' })), ['git_tamper']);
+  assert.deepEqual(liveStandbyIds(activeLive({ verdict: 'BUILDER_GIT_TAMPER', standby_triggered: ['git_tamper'] })), ['git_tamper']);
+});
+
+test('live safeguards: no pulse, or a finished, idle, or stale one, lights nothing', () => {
+  const lit = { standby_triggered: ['radar_v2'], verdict: 'BUILDER_GIT_TAMPER' };
+  assert.deepEqual(liveStandbyIds(activeLive(lit)), ['git_tamper', 'radar_v2']);
+  for (const live of [null, undefined, ...[{ active: false }, { phase: 'idle' }, { stale: true }].map((over) => activeLive({ ...lit, ...over }))]) {
+    assert.deepEqual(liveStandbyIds(live), []);
+  }
 });
 
 test('playback: the plan-review loop breaker needs 3 REVISE verdicts in a row on one branch', () => {
@@ -979,8 +1024,8 @@ test('Live Engine: the built styles pulse and flash real states only, and stop f
   const css = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.css'), 'utf8');
   for (const name of ['spine-breathe', 'safeguard-flash']) assert.ok(css.includes(`@keyframes ${name}`), name);
   const users = [...css.matchAll(/^([^{}\n]+)\{[^{}]*\banimation: (spine-breathe|safeguard-flash)\b/gm)].map((m) => [m[1].trim(), m[2]]);
-  assert.deepEqual(users, [['.spine-node.active', 'spine-breathe'], ['.standby-item.fired', 'safeguard-flash']]);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.spine-node\.active, \.standby-item\.fired \{ animation: none; \}\s*\}/);
+  assert.deepEqual(users, [['.spine-node.active', 'spine-breathe'], ['.standby-item.fired.flash', 'safeguard-flash']]);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.spine-node\.active, \.standby-item\.fired\.flash \{ animation: none; \}\s*\}/);
 });
 
 test('Live Engine: the built app uses the full playback summary for safeguards and has the new labels', () => {
@@ -991,29 +1036,55 @@ test('Live Engine: the built app uses the full playback summary for safeguards a
   assert.deepEqual(summarizePlaybackItem(item).activeStandbyIds, ['git_tamper', 'plan_review_loop']);
 });
 
+const all = (node, match) => [...(match(node) ? [node] : []), ...node.childNodes.flatMap((child) => all(child, match))];
+const hasClass = (name) => (n) => (n.attrs.class ?? '').split(' ').includes(name);
+// Reads the safeguard rail of a rendered app: the elements, their badges, and the ids that are lit or flashing.
+function safeguardRail(root) {
+  const guards = () => all(root, hasClass('standby-item'));
+  const withClass = (name) => () => STANDBY_SAFEGUARDS.filter((_, i) => hasClass(name)(guards()[i])).map((s) => s.id);
+  return {
+    guards,
+    badges: () => guards().map((guard) => guard.find(hasClass('badge')).text),
+    labels: (usual, lit = []) => STANDBY_SAFEGUARDS.map((s) => (lit.includes(s.id) ? 'Triggered' : s.onDemand ? 'On-Demand' : usual)),
+    fired: withClass('fired'),
+    flashing: withClass('flash'),
+  };
+}
+const openTab = (root, tab) => root.find((n) => n.attrs['data-tab'] === tab).fire('click');
+
 test('Live Engine: safeguards read Ready, Armed, then Triggered from the record, and lab marks sit on the AI stations', async (t) => {
   const { root, streams } = await settledApp(t, 'engine', ({ playback }) => {
     const [first, ...rest] = playback.items;
     const plan_reviews = Array.from({ length: 3 }, () => ({ branch: 'feat/a', verdict: 'REVISE' }));
     return { playback: { ...playback, items: [{ ...first, verdict: 'BUILDER_GIT_TAMPER', standby_triggered: ['round2_retry'], plan_reviews }, ...rest] } };
   });
-  const all = (node, match) => [...(match(node) ? [node] : []), ...node.childNodes.flatMap((child) => all(child, match))];
-  const hasClass = (name) => (n) => (n.attrs.class ?? '').split(' ').includes(name);
-  const guards = () => all(root, hasClass('standby-item'));
-  const badges = () => guards().map((guard) => guard.find(hasClass('badge')).text);
-  const labels = (usual) => STANDBY_SAFEGUARDS.map((s) => (s.onDemand ? 'On-Demand' : usual));
-  const fired = () => STANDBY_SAFEGUARDS.filter((_, i) => hasClass('fired')(guards()[i])).map((s) => s.id);
+  const { guards, badges, labels, fired, flashing } = safeguardRail(root);
+  const RUN_START = '2026-12-30T12:00:00.000Z';
+  const send = async (live, ms = RENDER_MS) => {
+    streams[0].send(live);
+    await pause(ms);
+  };
+  const run = (standby_triggered, over = {}) => livePulse({ started_at: RUN_START, standby_triggered, ...over });
+  // `flash` is the part of `lit` that flashes. Every other safeguard shows `usual`.
+  const shows = (usual, lit, flash, message) => assert.deepEqual([badges(), fired(), flashing()], [labels(usual, lit), lit, flash], message);
 
   const seats = all(root, hasClass('spine-node')).filter((n) => n.find(hasClass('lab-mark'))).map((n) => [n.attrs['data-node'], n.find(hasClass('spine-lab')).text]);
   assert.deepEqual(seats, [['01', 'Gemini'], ['02', 'Codex'], ['04', 'Claude'], ['06', 'Codex']]);
   assert.deepEqual([badges(), fired()], [labels('Ready'), []]);
 
-  streams[0].send(livePulse());
-  await pause(RENDER_MS);
-  assert.deepEqual([badges(), fired()], [labels('Armed'), []], 'a live run never claims a trigger');
-  assert.ok(root.text.includes('Live triggers await run completion'));
+  await send(livePulse({ started_at: RUN_START }));
+  shows('Armed', [], [], 'a live run never claims a trigger it did not report');
+  assert.ok(root.text.includes('Safeguards are armed while this run is active; mid-run triggers flash amber once (logged runs can be inspected in Playback).'));
   assert.deepEqual(all(root, hasClass('spine-node')).filter(hasClass('active')).map((n) => n.attrs['data-node']), ['04']);
 
+  await send(run(['radar_v2', 'round2_retry', 'bogus']));
+  shows('Armed', ['round2_retry', 'radar_v2'], ['round2_retry', 'radar_v2'], 'a reported trigger flashes');
+  assert.ok(root.text.includes('Highlighted safeguards fired while this run is active and clear once the run ends.'));
+  const flashingNode = guards()[0];
+  await send(run(['radar_v2', 'round2_retry'], { phase: 'sandbox_verify' }));
+  assert.equal(guards()[0], flashingNode, 'a later pulse keeps the element, so its one flash does not start again');
+
+  // Live → Playback → Live.
   const select = root.find((n) => n.attrs.id === 'engine-run');
   const option = all(select, (n) => n.localName === 'option')[1];
   select.fire('change', option.value ?? option.attrs.value);
@@ -1021,6 +1092,95 @@ test('Live Engine: safeguards read Ready, Armed, then Triggered from the record,
   assert.deepEqual(fired().sort(), ['git_tamper', 'plan_review_loop', 'round2_retry']);
   assert.equal(badges().filter((label) => label === 'Triggered').length, 3);
   assert.ok(root.text.includes('Highlighted safeguards fired in the selected run.'));
+  shows('Ready', ['round2_retry', 'git_tamper', 'plan_review_loop'], [], 'a recorded run never flashes');
+  root.find((n) => n.localName === 'button' && n.text === 'A run is live · Watch it').fire('click');
+  await pause(RENDER_MS);
+  shows('Armed', ['round2_retry', 'radar_v2'], [], 'coming back from Playback repeats no flash');
+  await send(run(['radar_v2', 'round2_retry', 'watchdog']));
+  shows('Armed', ['round2_retry', 'watchdog', 'radar_v2'], ['watchdog'], 'only the new trigger flashes');
+
+  // Engine → Board → Engine. The second visit is left before Preact's delayed effects (35 ms) have started.
+  const QUICK_MS = 5;
+  openTab(root, 'board');
+  await pause(QUICK_MS);
+  assert.equal(guards().length, 0, 'the engine is gone');
+  await send(run(['radar_v2', 'round2_retry', 'watchdog', 'secret_guard']), QUICK_MS);
+  openTab(root, 'engine');
+  await pause(QUICK_MS);
+  const SEEN = ['round2_retry', 'watchdog', 'radar_v2', 'secret_guard'];
+  shows('Armed', SEEN, ['secret_guard'], 'a trigger that fired while the tab was closed flashes on return');
+  openTab(root, 'board');
+  await pause(QUICK_MS);
+  openTab(root, 'engine');
+  await pause(RENDER_MS);
+  shows('Armed', SEEN, [], 'a quick tab switch repeats no flash');
+
+  // Quiet or missing pulses switch everything off, and the same run comes back without flashing.
+  await send(run(SEEN, { stale: true }));
+  shows('Ready', [], [], 'stale');
+  assert.ok(root.text.includes('Armed automatically during runs. Pick a logged run to see which safeguards fired (preflight and Git-tamper aborts skip the run log).'));
+  await send(run(SEEN));
+  shows('Armed', SEEN, [], 'recovered from stale');
+  await send(null);
+  shows('Ready', [], [], 'no pulse');
+  await send(run(SEEN));
+  shows('Armed', SEEN, [], 'recovered from a missing pulse');
+
+  // Two runs in a row with nothing in between: the second one flashes on a new element.
+  const radar = STANDBY_SAFEGUARDS.findIndex((s) => s.id === 'radar_v2');
+  await send(run(['radar_v2'], { started_at: '2026-12-30T12:02:00.000Z' }));
+  shows('Armed', ['radar_v2'], ['radar_v2'], 'a new run flashes again');
+  const prevNode = guards()[radar];
+  const LAST_START = '2026-12-30T12:03:00.000Z';
+  await send(run(['radar_v2'], { started_at: LAST_START }));
+  shows('Armed', ['radar_v2'], ['radar_v2'], 'the next run flashes too');
+  assert.notEqual(guards()[radar], prevNode, 'the flash restarts only on a new element');
+
+  // An idle or finished run lights nothing, whatever it still carries.
+  await send(run(['radar_v2'], { started_at: LAST_START, phase: 'idle' }));
+  shows('Ready', [], [], 'idle');
+  await send(run(['git_tamper'], { started_at: LAST_START, active: false, phase: 'needs_human', verdict: 'BUILDER_GIT_TAMPER' }));
+  shows('Ready', [], [], 'finished');
+  await send(run(['radar_v2'], { started_at: '2026-12-30T12:05:00.000Z' }));
+  shows('Armed', ['radar_v2'], ['radar_v2'], 'a fresh run flashes');
+});
+
+test('Live Engine: flash memory holds 50 projects, and a new run in a known project evicts nobody', async (t) => {
+  const { root, streams } = await settledApp(t, 'board'); // The refresh button is on the board.
+  const { fired, flashing } = safeguardRail(root);
+  const { body: list } = await fixtureGet('/api/projects');
+  const [first] = list.projects;
+  const extras = Array.from({ length: 50 }, (_, i) => ({ ...first, id: `extra-${i + 1}`, name: `Extra ${i + 1}`, path: `/tmp/extra-${i + 1}` }));
+  const appFetch = globalThis.fetch; // The app harness puts the real one back.
+  globalThis.fetch = async (url) => (url === '/api/projects' ? new Response(JSON.stringify({ ...list, projects: [first, ...extras] })) : appFetch(url));
+  const button = (path) => root.find((n) => n.localName === 'button' && n.attrs.title === path);
+  root.click('refresh');
+  await until('the longer project list', () => button(extras.at(-1).path));
+  openTab(root, 'engine');
+  await pause(RENDER_MS);
+
+  const pulse = async (minute) => {
+    streams.at(-1).send(livePulse({ started_at: `2026-12-30T12:0${minute}:00.000Z`, standby_triggered: ['radar_v2'] }));
+    await until('the lit safeguard', () => fired().length === 1);
+  };
+  const visit = async (project) => {
+    const opened = streams.length;
+    button(project.path).fire('click');
+    await until('its live stream', () => streams.length > opened && root.find((n) => n.attrs.id === 'engine-run'));
+    await pulse(0);
+    return flashing();
+  };
+  await pulse(0);
+  assert.deepEqual(flashing(), ['radar_v2']);
+  for (const project of extras.slice(0, 49)) assert.deepEqual(await visit(project), ['radar_v2'], project.id);
+  // The memory is full now. A new run in the newest project replaces that project's own entry.
+  await pulse(1);
+  await pause(RENDER_MS);
+  assert.deepEqual(flashing(), ['radar_v2']);
+  assert.deepEqual(await visit(first), [], 'the oldest project is still remembered');
+  assert.deepEqual(await visit(extras[49]), ['radar_v2']);
+  assert.deepEqual(await visit(first), ['radar_v2'], 'project 51 pushed out the oldest one');
+  await pause(RENDER_MS); // Preact's delayed effects must finish before the fake page is taken away.
 });
 
 test('fixture: the seeded journal is private and everything is removed on close', async () => {
