@@ -975,6 +975,54 @@ test('Live Engine: shares the one live stream, and a merged run never claims a l
   assert.ok(root.find((n) => n.attrs.class === 'playback-step').text.includes(HONEST));
 });
 
+test('Live Engine: the built styles pulse and flash real states only, and stop for reduced motion', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.css'), 'utf8');
+  for (const name of ['spine-breathe', 'safeguard-flash']) assert.ok(css.includes(`@keyframes ${name}`), name);
+  const users = [...css.matchAll(/^([^{}\n]+)\{[^{}]*\banimation: (spine-breathe|safeguard-flash)\b/gm)].map((m) => [m[1].trim(), m[2]]);
+  assert.deepEqual(users, [['.spine-node.active', 'spine-breathe'], ['.standby-item.fired', 'safeguard-flash']]);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.spine-node\.active, \.standby-item\.fired \{ animation: none; \}\s*\}/);
+});
+
+test('Live Engine: the built app uses the full playback summary for safeguards and has the new labels', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.js'), 'utf8');
+  for (const shown of ['Triggered', 'Armed', 'On-Demand', 'lab-mark', 'summary.activeStandbyIds']) assert.ok(app.includes(shown), shown);
+  for (const gone of ['{ standby_triggered: item.standby_triggered }', 'Standby · On-Demand', 'Fired in this run']) assert.ok(!app.includes(gone), gone);
+  const item = { verdict: 'BUILDER_GIT_TAMPER', standby_triggered: [], plan_reviews: Array.from({ length: 3 }, () => ({ branch: 'feat/a', verdict: 'REVISE' })) };
+  assert.deepEqual(summarizePlaybackItem(item).activeStandbyIds, ['git_tamper', 'plan_review_loop']);
+});
+
+test('Live Engine: safeguards read Ready, Armed, then Triggered from the record, and lab marks sit on the AI stations', async (t) => {
+  const { root, streams } = await settledApp(t, 'engine', ({ playback }) => {
+    const [first, ...rest] = playback.items;
+    const plan_reviews = Array.from({ length: 3 }, () => ({ branch: 'feat/a', verdict: 'REVISE' }));
+    return { playback: { ...playback, items: [{ ...first, verdict: 'BUILDER_GIT_TAMPER', standby_triggered: ['round2_retry'], plan_reviews }, ...rest] } };
+  });
+  const all = (node, match) => [...(match(node) ? [node] : []), ...node.childNodes.flatMap((child) => all(child, match))];
+  const hasClass = (name) => (n) => (n.attrs.class ?? '').split(' ').includes(name);
+  const guards = () => all(root, hasClass('standby-item'));
+  const badges = () => guards().map((guard) => guard.find(hasClass('badge')).text);
+  const labels = (usual) => STANDBY_SAFEGUARDS.map((s) => (s.onDemand ? 'On-Demand' : usual));
+  const fired = () => STANDBY_SAFEGUARDS.filter((_, i) => hasClass('fired')(guards()[i])).map((s) => s.id);
+
+  const seats = all(root, hasClass('spine-node')).filter((n) => n.find(hasClass('lab-mark'))).map((n) => [n.attrs['data-node'], n.find(hasClass('spine-lab')).text]);
+  assert.deepEqual(seats, [['01', 'Gemini'], ['02', 'Codex'], ['04', 'Claude'], ['06', 'Codex']]);
+  assert.deepEqual([badges(), fired()], [labels('Ready'), []]);
+
+  streams[0].send(livePulse());
+  await pause(RENDER_MS);
+  assert.deepEqual([badges(), fired()], [labels('Armed'), []], 'a live run never claims a trigger');
+  assert.ok(root.text.includes('Live triggers await run completion'));
+  assert.deepEqual(all(root, hasClass('spine-node')).filter(hasClass('active')).map((n) => n.attrs['data-node']), ['04']);
+
+  const select = root.find((n) => n.attrs.id === 'engine-run');
+  const option = all(select, (n) => n.localName === 'option')[1];
+  select.fire('change', option.value ?? option.attrs.value);
+  await pause(RENDER_MS);
+  assert.deepEqual(fired().sort(), ['git_tamper', 'plan_review_loop', 'round2_retry']);
+  assert.equal(badges().filter((label) => label === 'Triggered').length, 3);
+  assert.ok(root.text.includes('Highlighted safeguards fired in the selected run.'));
+});
+
 test('fixture: the seeded journal is private and everything is removed on close', async () => {
   const fx = await createStudioFixture(ROOT, process.env, { bind: false });
   const journal = path.join(fx.fixtureRepo, '.handoff', 'attempts.jsonl');

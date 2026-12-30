@@ -12,6 +12,26 @@ export function FlagshipIcon({ size = 32 }: { size?: 24 | 32 }): JSX.Element {
   );
 }
 
+export type LabId = 'gemini' | 'claude' | 'codex';
+
+// Plain geometric shapes on a 16-unit grid, not the labs' logos. The text beside a mark names the lab.
+const LAB_PATHS: Record<LabId, readonly string[]> = {
+  gemini: ['M8 1.75 9.8 6.2 14.25 8 9.8 9.8 8 14.25 6.2 9.8 1.75 8 6.2 6.2 Z'],
+  claude: ['M8 2v12', 'M2 8h12', 'M3.75 3.75l8.5 8.5', 'M12.25 3.75l-8.5 8.5'],
+  codex: ['M8 1.75 13.4 4.88v6.24L8 14.25l-5.4-3.13V4.88Z', 'M8 8h.01'],
+};
+
+export function LabMark({ lab, size = 16 }: { lab: LabId; size?: number }): JSX.Element {
+  return (
+    <svg
+      class="lab-mark" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
+      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"
+    >
+      {LAB_PATHS[lab].map((d) => <path key={d} d={d} />)}
+    </svg>
+  );
+}
+
 // 24×24 outlines, one or more path strings each.
 const PATHS = {
   board: ['M4 4h6v9H4z', 'M14 4h6v5h-6z', 'M14 13h6v7h-6z', 'M4 17h6v3H4z'],
