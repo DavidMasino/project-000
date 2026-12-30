@@ -4397,7 +4397,7 @@ test('[S2.1-D2] boardRunKey: separate per open PR, stable when a closed PR is at
   const board = classifyBoardRuns([fail, d2Fail('feat/old', 20)], d2Git(['feat/a', 'feat/old']), { status: 'ok', openPrs: [d2Pr(6, 'feat/a')], closedPrs: [] }, { nowMs: D2_NOW });
   assert.deepEqual(activeCardsOf(board).map((c) => [c.key, c.runKey, c.stale, c.dismissable, c.needsEye]), [
     [`feat/a|${t}`, `feat/a|${t}|${D2_PR}6`, false, false, true],
-    [`feat/old|${daysAgo(20)}`, `feat/old|${daysAgo(20)}`, true, true, true],
+    [`feat/old|${daysAgo(20)}`, `feat/old|${daysAgo(20)}`, true, true, false],
   ]);
   assert.deepEqual(activeCardsOf({ activeRuns: [r] }).map((c) => [c.runKey, c.stale, c.dismissable]), [[`feat/a|${t}`, false, true]], 'works without board fields');
 });
@@ -4423,7 +4423,7 @@ test('[S2.1-D2] classifyBoardRuns: only a dated failure over 14 days old with no
   assert.equal(out.staleNeedsEyeCount, 1);
   assert.equal(out.activeRuns.length, 9);
   assert.deepEqual(Object.keys(out.boardSummary), SUMMARY_KEYS);
-  assert.deepEqual(out.boardSummary, before.boardSummary, 'stale cards still count for the current browser');
+  assert.deepEqual(out.boardSummary, { ...before.boardSummary, needsEyeCount: before.boardSummary.needsEyeCount - 1 }, 'a stale card leaves only the urgent count');
   assert.equal(out.boardSummary.needsEyeCount, activeCardsOf(out).filter((c) => c.needsEye).length);
   assert.ok(out.activeRuns.every((r) => !('resolved' in r.board)));
 });
@@ -4535,7 +4535,7 @@ test('[S2.1-D2] POST /runs/dismiss and /runs/restore: gated, validated, reflecte
     [[], [], {}, 300, 'missing', null],
   );
   for (const x of [first.st, first.sum]) assert.deepEqual([x.staleNeedsEyeCount, x.dismissedCount], [1, 0]);
-  assert.deepEqual([first.st.boardSummary.needsEyeCount, first.st.project.needsEyeCount, first.sum.needsEyeCount], [2, 2, 2]);
+  assert.deepEqual([first.st.boardSummary.needsEyeCount, first.st.project.needsEyeCount, first.sum.needsEyeCount], [1, 1, 1]);
 
   for (const [what, body] of [['dismiss', { keys: [key] }], ['restore', { key }]]) {
     assert.equal((await call('POST', `${at}/runs/${what}`, { body })).status, 403, 'no studio header');
@@ -4562,15 +4562,15 @@ test('[S2.1-D2] POST /runs/dismiss and /runs/restore: gated, validated, reflecte
   assert.deepEqual(hidden.st.dismissedItems.map((r) => [r.branch, r.board.runKey, r.board.originalStatus]), [['feat/a', key, 'needs_eye']]);
   assert.deepEqual(hidden.st.orphanDismissedRuns.map((o) => [o.key, o.reason]), [['gone|x', 'unmatched']]);
   assert.deepEqual([hidden.st.dismissedRuns, hidden.st.dismissedSettingsStatus], [done.json.dismissedRuns, 'ok']);
-  assert.deepEqual([hidden.st.boardSummary.needsEyeCount, hidden.st.project.needsEyeCount, hidden.st.dismissedCount], [1, 1, 1]);
-  assert.deepEqual([hidden.sum.needsEyeCount, hidden.sum.dismissedCount, hidden.sum.activeCards.length], [1, 1, 1]);
+  assert.deepEqual([hidden.st.boardSummary.needsEyeCount, hidden.st.project.needsEyeCount, hidden.st.dismissedCount], [0, 0, 1]);
+  assert.deepEqual([hidden.sum.needsEyeCount, hidden.sum.dismissedCount, hidden.sum.activeCards.length], [0, 1, 1]);
 
   const back = await post('restore', { key });
   assert.deepEqual([back.status, back.json.ok, back.json.restored, Object.keys(back.json.dismissedRuns)], [200, true, true, ['gone|x']]);
   assert.equal((await post('restore', { key: 'gone|x' })).json.restored, true);
   assert.equal((await post('restore', { key: 'gone|x' })).json.restored, false, 'already restored');
   const restored = await read();
-  assert.deepEqual([restored.sum.needsEyeCount, restored.st.boardSummary.needsEyeCount, restored.st.dismissedCount, restored.st.orphanDismissedRuns], [2, 2, 0, []]);
+  assert.deepEqual([restored.sum.needsEyeCount, restored.st.boardSummary.needsEyeCount, restored.st.dismissedCount, restored.st.orphanDismissedRuns], [1, 1, 0, []]);
   assert.deepEqual(treeOf(path.join(repo, '.handoff')), handoff, 'zero writes inside the project');
 
   fs.writeFileSync(settingsFile, '{broken');
@@ -4580,7 +4580,7 @@ test('[S2.1-D2] POST /runs/dismiss and /runs/restore: gated, validated, reflecte
   const damaged = await read();
   assert.equal(damaged.st.dismissedSettingsStatus, 'error');
   assert.ok(damaged.st.dismissedSettingsError);
-  assert.equal(damaged.sum.needsEyeCount, 2, 'nothing is hidden when the saved list cannot be read');
+  assert.equal(damaged.sum.needsEyeCount, 1, 'nothing is hidden when the saved list cannot be read');
 });
 
 test('[S2.1-D2] dismiss and restore work while a job runs, and are refused once the project is removed', async () => {

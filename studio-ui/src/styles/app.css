@@ -223,6 +223,13 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .future p, .future li { color: var(--text); overflow-wrap: anywhere; }
 .future ul { display: grid; gap: 4px; margin: 0; padding-left: 18px; }
 
+.stale-drawer, .orphan-drawer { min-width: 0; margin-top: 14px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.stale-drawer > summary, .orphan-drawer > summary { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.stale-drawer > .controls { margin: 10px 0 12px; }
+.orphan-drawer > .meta { margin: 10px 0; }
+.orphan-drawer > .list { margin: 0; padding: 0; list-style: none; box-shadow: none; }
+.action-error { margin-top: 14px; }
+
 /* ── Cycles & Weeks ── */
 .weeks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
 .week { min-width: 0; padding: 16px 18px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }
