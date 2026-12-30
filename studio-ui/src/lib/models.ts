@@ -746,10 +746,13 @@ export interface ModelOption {
 export interface ModelSettingsView {
   options: ModelOption[];
   selected: string | null;
+  architectLabel: string;
+  architectNote: string;
+  builderLabel: string;
   reviewerLabel: string;
   reviewerLocked: true;
+  reviewerBadge: string;
   reviewerNote: string;
-  laneRoutingNote: string;
 }
 
 const FIXED_REVIEWER = 'gpt-6.3-astra';
@@ -770,10 +773,13 @@ export function describeModelSettings(modelSettings: { settings?: Partial<ModelS
   return {
     options,
     selected,
+    architectLabel: 'Antigravity (Gemini)',
+    architectNote: 'Plans and reviews briefs in chat before work starts.',
+    builderLabel: 'Builder (Studio launches only)',
     reviewerLabel: FIXED_REVIEWER,
     reviewerLocked: true,
+    reviewerBadge: 'Fixed in v3.0',
     reviewerNote: `Fixed to ${FIXED_REVIEWER} in Studio settings. A brief or environment override can still change the Reviewer at launch.`,
-    laneRoutingNote: 'Saved preset (advisory — Launch uses the selected Builder above)',
   };
 }
 

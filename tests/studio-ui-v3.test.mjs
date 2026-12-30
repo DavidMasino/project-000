@@ -460,10 +460,20 @@ test('model picker: a saved model outside the presets is still shown', () => {
   assert.deepEqual(describeModelSettings({ settings: { modelBuild: 'my-model' } }).options.at(-1), { value: 'my-model', label: 'my-model (saved)' });
 });
 
-test('model picker: the reviewer is locked and lane routing is labelled advisory', () => {
+test('model picker: all three seats are labelled, the reviewer is locked, and lane routing is gone', () => {
   const view = describeModelSettings({ settings: { reviewerModel: 'other' } });
   assert.deepEqual([view.reviewerLabel, view.reviewerLocked], ['gpt-6.3-astra', true]);
-  assert.equal(view.laneRoutingNote, 'Saved preset (advisory — Launch uses the selected Builder above)');
+  assert.equal(view.reviewerBadge, 'Fixed in v3.0');
+  assert.equal(view.architectLabel, 'Antigravity (Gemini)');
+  assert.equal(view.architectNote, 'Plans and reviews briefs in chat before work starts.');
+  assert.equal(view.builderLabel, 'Builder (Studio launches only)');
+  assert.equal('laneRoutingNote' in view, false);
+});
+
+test('model picker: the compiled app shows the honest seat labels and no lane routing controls', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.js'), 'utf8');
+  for (const shown of ['Builder (Studio launches only)', 'Fixed in v3.0']) assert.ok(app.includes(shown), shown);
+  for (const gone of ['Lane Routing', 'model-lane-']) assert.ok(!app.includes(gone), gone);
 });
 
 test('model picker: the reviewer note admits that a brief or the environment can override it', () => {
