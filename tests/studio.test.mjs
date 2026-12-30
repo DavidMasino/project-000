@@ -2388,8 +2388,10 @@ if (args[0] !== 'pr') {
   setTimeout(() => { console.log('gh version 9.9.9-fake'); process.exit(0); }, delay);
 } else {
   const state = args[args.indexOf('--state') + 1];
-  fs.appendFileSync(dir + '/calls.log', state + '\\n');
-  setTimeout(() => process.stdout.write(fs.readFileSync(dir + '/' + state + '.json', 'utf8')), delay);
+  const limit = Number(args[args.indexOf('--limit') + 1]);
+  fs.appendFileSync(dir + '/calls.log', state + ':' + limit + '\\n');
+  // Like the real gh: never return more than --limit PRs.
+  setTimeout(() => process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(dir + '/' + state + '.json', 'utf8')).slice(0, limit))), delay);
 }`);
   const titledSha = commitOn(repo, env, 'feat/titled', hoursAgo(5), 'titled.txt');
   const pushedSha = commitOn(repo, env, 'feat/pushed', hoursAgo(5), 'pushed.txt');
@@ -2407,11 +2409,16 @@ if (args[0] !== 'pr') {
     pr(62, 'feat/pushed', { state: 'OPEN', isDraft: false, headRefOid: 'f'.repeat(40), updatedAt: hoursAgo(1) }),
     pr(99, 'feat/no-receipt', { state: 'OPEN', isDraft: true, headRefOid: 'e'.repeat(40), updatedAt: hoursAgo(2) }),
   ];
+  const oldMerged = (from, count) => Array.from({ length: count }, (_, i) => pr(from + i, `feat/old-${from + i}`, { state: 'MERGED', headRefOid: 'a'.repeat(40), mergedAt: hoursAgo(50 + i), updatedAt: hoursAgo(50 + i) }));
+  // 199 closed PRs (one under the cap); the PR that proves a merge sits at index 75, unreachable with a 50-PR page.
   const closed = [
-    ...Array.from({ length: 40 }, (_, i) => pr(i + 1, `feat/old-${i}`, { state: 'MERGED', headRefOid: 'a'.repeat(40), mergedAt: hoursAgo(50 + i), updatedAt: hoursAgo(50 + i) })),
+    ...oldMerged(1000, 40),
     pr(50, 'feat/reused', { state: 'MERGED', headRefOid: 'b'.repeat(40), mergedAt: hoursAgo(10), updatedAt: hoursAgo(10) }),
+    ...oldMerged(1040, 34),
     pr(60, 'feat/merged-later', { state: 'MERGED', headRefOid: 'c'.repeat(40), mergedAt: hoursAgo(3), updatedAt: hoursAgo(3) }),
+    ...oldMerged(1074, 123),
   ];
+  assert.deepEqual([closed.length, closed.findIndex((p) => p.number === 60)], [199, 75]);
   fs.writeFileSync(path.join(ghDir, 'open.json'), JSON.stringify(open));
   fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify(closed));
   fs.writeFileSync(path.join(ghDir, 'delay'), '2500'); // a slow gh must never block startup
@@ -2435,7 +2442,9 @@ if (args[0] !== 'pr') {
   const st = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
   assert.equal(st.github.status, 'ok', JSON.stringify(st.github.error));
   assert.equal(st.github.openPrs.length, 3);
-  assert.equal(st.github.incompleteClosed, false, '42 closed PRs stay under the 50-PR cap');
+  assert.equal(st.github.closedPrs.length, 199);
+  assert.equal(st.github.incompleteClosed, false, '199 closed PRs stay under the 200-PR cap');
+  assert.ok(st.historyRuns.some((r) => r.branch === 'feat/merged-later' && r.board.verifiedMerge === true), 'a merged PR past position 50 verifies its run into history');
   const by = Object.fromEntries([...st.activeRuns, ...st.historyRuns].map((r) => [r.branch, r]));
   assert.equal(by['feat/no-receipt'].board.status, 'pr_draft', 'an open PR with no receipt is live work (found despite 40+ closed PRs)');
   assert.equal(by['feat/no-receipt'].board.kind, 'pr');
@@ -2445,7 +2454,7 @@ if (args[0] !== 'pr') {
   assert.deepEqual([by['feat/merged-later'].board.mode, by['feat/merged-later'].board.closedReason, by['feat/merged-later'].board.verifiedMerge], ['closed', 'merged', true]);
   assert.deepEqual({ ...st.boardSummary }, { activeCount: 4, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 1 });
   const calls = () => fs.readFileSync(path.join(ghDir, 'calls.log'), 'utf8').trim().split('\n');
-  assert.deepEqual([...new Set(calls())].sort(), ['closed', 'open'], 'open and closed PRs are separate queries');
+  assert.deepEqual([...new Set(calls())].sort(), ['closed:200', 'open:100'], 'open and closed PRs are separate queries, each with its own --limit');
 
   // Cached for 60 s: a new PR is not seen until a forced refresh (?refresh=1, which the Refresh button sends).
   const n = calls().length;
@@ -2453,13 +2462,39 @@ if (args[0] !== 'pr') {
   const cached = (await call('GET', `/api/projects/${id}/state?awaitGh=1`)).json;
   assert.equal(cached.github.openPrs.length, 3);
   assert.equal(calls().length, n, 'no gh call inside the cache window');
-  // [Brick C1] A full 50-PR closed page is flagged as possibly incomplete (older merges may be past the cap).
-  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify([...closed, ...Array.from({ length: 8 }, (_, i) => pr(200 + i, `feat/pad-${i}`, { state: 'MERGED', headRefOid: 'a'.repeat(40), mergedAt: hoursAgo(200 + i), updatedAt: hoursAgo(200 + i) }))]));
+  // [Brick C1] A full 200-PR closed page is flagged as possibly incomplete (older merges may be past the cap).
+  fs.writeFileSync(path.join(ghDir, 'closed.json'), JSON.stringify([...closed, ...oldMerged(1197, 6)])); // 205 exist; --limit returns 200
   const fresh = (await call('GET', `/api/projects/${id}/state?refresh=1&awaitGh=1`)).json;
   assert.equal(fresh.github.openPrs.length, 4);
-  assert.equal(fresh.github.closedPrs.length, 50);
+  assert.equal(fresh.github.closedPrs.length, 200);
   assert.equal(fresh.github.incompleteClosed, true, 'closed list hit GH_CLOSED_LIMIT');
   assert.ok(fresh.activeRuns.some((r) => r.branch === 'feat/brand-new' && r.board.status === 'pr_open'));
+});
+
+test('ambient GH_REPO / GH_HOST (any case) never reach the gh PR queries', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const bare = path.join(base, 'origin.git');
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { encoding: 'utf8' }).status, 0);
+  g(['remote', 'add', 'origin', bare]);
+  const log = path.join(base, 'gh-env.log');
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-env', `if (args[0] === 'pr') {
+  const leaked = Object.keys(process.env).filter((k) => /^gh_(repo|host)$/i.test(k));
+  const seen = { state: args[args.indexOf('--state') + 1], leaked, marker: process.env.GH_ENV_MARKER };
+  require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(seen) + '\\n');
+  process.stdout.write('[]');
+}`);
+  const studioProcessEnv = { ...env, GH_REPO: 'evil/other', gh_repo: 'evil/lower', GH_HOST: 'evil.example', gh_host: 'evil.lower', GH_ENV_MARKER: 'kept' };
+  const before = { ...studioProcessEnv };
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env: studioProcessEnv });
+  const st = (await call('GET', `/api/projects/${projectId(repo)}/state?awaitGh=1`)).json;
+  assert.equal(st.github.status, 'ok', JSON.stringify(st.github.error));
+  const seen = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual([...new Set(seen.map((s) => s.state))].sort(), ['closed', 'open']);
+  // The marker proves the ambient env is forwarded, so an empty `leaked` list means the overrides were stripped.
+  for (const s of seen) assert.deepEqual([s.leaked, s.marker], [[], 'kept'], `gh pr list --state ${s.state}`);
+  assert.deepEqual(studioProcessEnv, before, 'the caller env is never mutated');
 });
 
 test('[S1-06] crewByGear: Gear 1 reads builder.md; Gears 2/3 resolve ONLY the selected 5-brief batch with the queue rules; queue parity warnings', async () => {
