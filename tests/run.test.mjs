@@ -19,7 +19,7 @@ import {
   buildClaudeSettings, clipHead, handoffWriteBlocker, gitMetaHash, isSecurityRulePath, hardenedGitArgs, hardenedGitEnv,
   archiveClosedBriefWithOps, syncRunLog, queueStashBranches, receiptMatchesBrief,
   hardenedGhEnv, startSleepGuard, withSleepGuard,
-  scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES,
+  scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES, LIVE_STANDBY_TRIGGERS,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
   appendAttemptLog, validateAttemptLogPath, validateHandoffPaths, maskAttemptText, maskAttemptDiagnostics,
@@ -7911,4 +7911,185 @@ test('P2A e2e: an open PR without a trustworthy URL blocks at preflight and agai
     assertNothingPublished(s, label);
     assert.doesNotMatch(res.stdout + res.stderr, /EVIL|uncommitted/, label);
   }
+});
+
+// ── Studio v3.0 S2.3-B1: live safeguard trigger wire (standby_triggered in .handoff/live-state.json) ──
+const TRIGGER_IDS = ['round2_retry', 'watchdog', 'git_tamper', 'reviewer_tamper', 'policy_refusal',
+  'hidden_file_guard', 'radar_v2', 'test_count_guard', 'push_guard', 'secret_guard'];
+const liveOf = (s) => JSON.parse(fs.readFileSync(path.join(s.repo, '.handoff', 'live-state.json'), 'utf8'));
+// Mock Builder prefix: keeps what the live file said while Builder call <n> was running.
+const SNAP_LIVE = `fs.copyFileSync('.handoff/live-state.json', path.join(STATE, 'live-' + n + '.json'));\n`;
+const triggersDuring = (s, n) => JSON.parse(fs.readFileSync(path.join(s.state, `live-${n}.json`), 'utf8')).standby_triggered;
+// Mock Builder body: writes an existing radar sample (SKIP_LINES) into the throwaway repo's test file.
+const ADD_SKIP = `fs.appendFileSync('tests/app.test.js', ${JSON.stringify(`${SKIP_LINES[1]}\n`)});`;
+// SIGKILLing the watchdog supervisor makes the step end in ECLEANUP without waiting for a real deadline.
+const KILL_SUPERVISOR = `process.kill(process.ppid, 'SIGKILL');`;
+const HANG = 'setTimeout(() => {}, 60000);';
+const TAMPER_CONFIG = `fs.appendFileSync('.git/config', '\\n[alias]\\n\\tinjected = status\\n');`;
+
+test('S2.3-B1 normalizeLiveState: standby_triggered keeps only the 10 canonical IDs, deduplicated; anything malformed becomes []', () => {
+  assert.deepEqual([...LIVE_STANDBY_TRIGGERS], TRIGGER_IDS);
+  const norm = (v) => normalizeLiveState({ standby_triggered: v }).standby_triggered;
+  assert.deepEqual(norm(TRIGGER_IDS), TRIGGER_IDS);
+  assert.deepEqual(norm(['watchdog', 'radar_v2', 'watchdog']), ['watchdog', 'radar_v2']);
+  assert.deepEqual(norm(['__proto__', 'constructor', 'toString', 'WATCHDOG', ' watchdog', FAKE_SECRETS[0], '', 7, null, ['watchdog'], { id: 'watchdog' }, 'push_guard']), ['push_guard']);
+  for (const bad of [undefined, null, 'watchdog', 3, true, {}, { 0: 'watchdog', length: 1 }]) assert.deepEqual(norm(bad), [], JSON.stringify(bad));
+  assert.deepEqual(normalizeLiveState(null).standby_triggered, []);
+});
+
+test('S2.3-B1 e2e: triggers latch across the rounds of one run and a fresh run starts from []', () => {
+  const cases = {
+    reviewer: { claude: EDIT_SRC, codex: BODIES.codex(['VERDICT: FAIL\n1. [S1] fix it', 'VERDICT: PASS']), latched: ['round2_retry'] },
+    radar: { claude: `if (n === 1) { ${ADD_SKIP} } else { spawnSync('git', ['checkout', '--', 'tests/app.test.js']); ${EDIT_SRC} }`, latched: ['radar_v2', 'round2_retry'] },
+  };
+  for (const [label, { claude, codex, latched }] of Object.entries(cases)) {
+    const s = setup({ claude: SNAP_LIVE + claude, ...(codex ? { codex } : {}) });
+    seedApp(s);
+    const first = RUN_MODES.local(s, 'feat/latch', '--max-rounds', '2');
+    assert.equal(first.status, 0, `${label}: ${first.stdout}${first.stderr}`);
+    assert.deepEqual(triggersDuring(s, 1), [], `${label}: nothing fired before round 1`);
+    assert.deepEqual(triggersDuring(s, 2), latched, `${label}: visible while round 2 builds`);
+    const live = liveOf(s);
+    assert.deepEqual([live.phase, live.standby_triggered], ['passed', latched], `${label}: still latched on the final pulse`);
+
+    s.g(['checkout', '-q', '--', '.']);
+    const fresh = RUN_MODES.local(s, 'feat/latch', '--max-rounds', '2');
+    assert.equal(fresh.status, 0, `${label}: ${fresh.stdout}${fresh.stderr}`);
+    assert.deepEqual(triggersDuring(s, 3), [], `${label}: cleared from the new run's first pulses`);
+    assert.deepEqual(liveOf(s).standby_triggered, [], label);
+  }
+});
+
+test('S2.3-B1 e2e: an incomplete pre-run --allow-dirty radar scan reports radar_v2 before any Builder spend', () => {
+  const s = setup({ claude: EDIT_SRC });
+  seedApp(s);
+  seedTracked(s, 'tests/big.test.js', `// ${'x'.repeat(1024 * 1024 + 16)}\n`);
+  fs.appendFileSync(path.join(s.repo, 'tests', 'big.test.js'), `${SKIP_LINES[1]}\n`);
+  const res = RUN_MODES.local(s, 'feat/pre-radar', '--allow-dirty');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(s.count('claude'), 0);
+  const live = liveOf(s);
+  assert.deepEqual([live.phase, live.verdict, live.standby_triggered], ['needs_human', 'ERROR', ['radar_v2']]);
+});
+
+test('S2.3-B1 e2e: hidden-file drift found right before the commit, or right after staging, reports hidden_file_guard', () => {
+  const cases = {
+    // The 1st `rev-parse HEAD` of Step 4 opens the approval re-hash; the 2nd runs after it, just before the hidden-file guard.
+    'pre-commit': {
+      hook: (s, flip) => `${afterReview(s, 2, `fs.writeFileSync(counter + '.step4', '');`)}
+{
+  const fs = require('node:fs');
+  const heads = ${JSON.stringify(path.join(s.base, 'symref.count.step4'))};
+  if (fs.existsSync(heads) && process.argv.slice(-2).join(' ') === 'rev-parse HEAD') {
+    fs.appendFileSync(heads, 'x');
+    if (fs.statSync(heads).size === 2) { ${flip} }
+  }
+}`,
+      issue: /^hidden tracked-file guard blocked \(1\): /,
+    },
+    'post-stage': {
+      hook: (_s, flip) => `if (process.argv.includes('write-tree') && !process.env.GIT_INDEX_FILE) { ${flip} }`,
+      issue: /^hidden tracked-file guard blocked after staging \(1\): /,
+    },
+  };
+  for (const [label, { hook, issue }] of Object.entries(cases)) {
+    const s = setup({ claude: EDIT_SRC });
+    seedApp(s);
+    const remote = s.addRemote();
+    const flip = `require('node:child_process').spawnSync(${JSON.stringify(findRealGit(s.env.PATH))}, ['update-index', '--assume-unchanged', 'README.md']);`;
+    gitCallLog(s, hook(s, flip));
+    const res = RUN_MODES.pr(s, 'feat/late-hidden');
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    const [entry] = s.runs();
+    assert.equal(entry.verdict, 'APPROVED_STATE_CHANGED', label);
+    assert.match(entry.issue, issue, label);
+    assert.deepEqual(liveOf(s).standby_triggered, ['hidden_file_guard'], label);
+    assertNothingCommitted(s, remote, 'feat/late-hidden', label);
+  }
+});
+
+test('S2.3-B1 e2e: a radar block and a hidden-file block in the same round report both, and the hidden-file verdict still wins', () => {
+  const s = setup({ claude: ADD_SKIP });
+  seedApp(s);
+  const tc = markerTestCmd(s, `execFileSync('git', ['update-index', '--assume-unchanged', 'README.md']);`);
+  const res = RUN_MODES.local(s, 'feat/radar-hidden', '--max-rounds', '1', '--test-cmd', tc.cmd);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.deepEqual(reasons(s), ['HIDDEN_FILE_GUARD']);
+  assert.deepEqual(s.runs()[0].radar_blocked, [HIDDEN_FLAGS_CHANGED, skipAlert('tests/app.test.js')]);
+  assert.deepEqual([...liveOf(s).standby_triggered].sort(), ['hidden_file_guard', 'radar_v2']);
+});
+
+test('S2.3-B1 e2e: a Reviewer watchdog stop survives a failed post-review snapshot and a tampered tree', () => {
+  const BREAK_SNAPSHOT = `spawnSync('git', ['update-index', '--assume-unchanged', 'tests/id_rsa']);`;
+  const TAMPER_TREE = `fs.appendFileSync('README.md', 'sneaky\\n');`;
+  const cases = [
+    ['snapshot + cleanup', BREAK_SNAPSHOT, KILL_SUPERVISOR, 'SNAPSHOT_ERROR', ['watchdog']],
+    ['snapshot + timeout', BREAK_SNAPSHOT, HANG, 'SNAPSHOT_ERROR', ['watchdog']],
+    ['tamper + timeout', TAMPER_TREE, HANG, 'REVIEWER_TAMPER', ['reviewer_tamper', 'watchdog']],
+  ];
+  for (const [label, damage, stop, verdict, expected] of cases) {
+    const s = setup({ claude: EDIT_SRC, codex: `${damage}\n${stop}` });
+    seedApp(s);
+    seedTracked(s, 'tests/id_rsa', 'not a real key\n');
+    const res = RUN_MODES.local(s, 'feat/review-stop', '--step-timeout', '4');
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    assert.equal(s.count('codex'), 1, label);
+    assert.equal(s.runs()[0].verdict, verdict, `${label}: ${s.runs()[0].issue}`);
+    assert.deepEqual([...liveOf(s).standby_triggered].sort(), expected, label);
+  }
+});
+
+test('S2.3-B1 e2e: a Builder or test-command watchdog stop that also tampered with Git reports both, with zero extra git calls', () => {
+  const cases = [
+    ['builder cleanup', { claude: `${TAMPER_CONFIG}\n%MARK%\n${KILL_SUPERVISOR}` }, null],
+    ['builder timeout', { claude: `${TAMPER_CONFIG}\n%MARK%\n${HANG}` }, null],
+    ['test timeout', { claude: BODIES.claudeEdit }, `${TAMPER_CONFIG}\n%MARK%\n${HANG}`],
+  ];
+  for (const [label, { claude }, testJs] of cases) {
+    const s = setup();
+    const gl = gitCallLog(s);
+    const withMark = (js) => js.replace('%MARK%', () => gl.mark('TAMPERED'));
+    writeMock(s.binDir, 'claude', withMark(claude));
+    const extra = testJs ? ['--test-cmd', markerTestCmd(s, withMark(testJs)).cmd] : [];
+    const res = RUN_MODES.local(s, 'feat/stop-tamper', '--step-timeout', '4', ...extra);
+    assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
+    const live = liveOf(s);
+    assert.equal(live.verdict, 'BUILDER_GIT_TAMPER', label);
+    assert.deepEqual([...live.standby_triggered].sort(), ['git_tamper', 'watchdog'], label);
+    assert.deepEqual(gl.callsAfter('TAMPERED'), GIT_TAMPER_DETECTION_CALLS, label);
+    assert.equal(s.count('codex'), 0, label);
+  }
+});
+
+test('S2.3-B1 e2e: check watchdog, test-count, policy-refusal, secret and push guards each report their own ID', () => {
+  const check = setup({ srt: KILL_SUPERVISOR });
+  assert.equal(check.cli('run', check.repo, '--brief', check.brief, '--branch', 'feat/check-stop', '--sandbox', 'srt', '--step-timeout', '10').status, 1);
+  assert.equal(check.runs()[0].verdict, 'WATCHDOG_CLEANUP_FAILED');
+  assert.deepEqual(liveOf(check).standby_triggered, ['watchdog']);
+
+  const drop = countRun({ claude: summaryIs('3 passed in 1s') });
+  assert.equal(drop.run().status, 1);
+  assert.deepEqual(liveOf(drop).standby_triggered, ['test_count_guard']);
+
+  const refusal = setup({ codex: BODIES.codex(["I can't help with that request."]) });
+  assert.equal(RUN_MODES.local(refusal, 'feat/refusal').status, 1);
+  assert.deepEqual(reasons(refusal), ['REVIEWER_POLICY_REFUSAL']);
+  assert.deepEqual(liveOf(refusal).standby_triggered, ['policy_refusal']);
+
+  const secretBuilders = {
+    'env file': `fs.mkdirSync('sub'); fs.writeFileSync('sub/.gitignore', '!.env\\n'); fs.writeFileSync('sub/.env', 'DUMMY_TEST_ONLY=1\\n');`,
+    'hard link': `fs.writeFileSync('one.txt', 'x\\n'); fs.linkSync('one.txt', 'two.txt');`,
+  };
+  for (const [label, claude] of Object.entries(secretBuilders)) {
+    const s = setup({ claude });
+    s.addRemote();
+    assert.equal(RUN_MODES.pr(s, 'feat/secret-wire').status, 1, label);
+    assert.equal(s.runs()[0].verdict, 'SECRET_GUARD_BLOCKED', label);
+    assert.deepEqual(liveOf(s).standby_triggered, ['secret_guard'], label);
+  }
+
+  const push = githubRun({ late: { all: [mergedPr()] } });
+  assert.equal(push.run('--pr').status, 1);
+  assert.equal(push.runs()[0].verdict, 'PR_ERROR');
+  assert.deepEqual(liveOf(push).standby_triggered, ['push_guard']);
 });
