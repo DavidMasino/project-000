@@ -5,8 +5,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { LinkedPr, LiveState, Playback, PlaybackItem } from '../api/types';
 import { Icon, LabMark, type LabId } from '../components/Icons';
 import {
-  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, liveStandbyIds,
-  summarizePlaybackItem, type PlaybackSummary, type SpineStation, type Tone,
+  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, gearBadge, laneBadge, liveStandbyIds,
+  passCounterLabel, summarizePlaybackItem, type PlaybackSummary, type SpineStation, type Tone,
 } from '../lib/models';
 
 type NodeState = 'idle' | 'active' | 'passed' | 'blocked' | 'waiting' | 'skipped' | 'unrecorded';
@@ -35,6 +35,32 @@ const STATION_SEAT: ReadonlyMap<string, { lab: LabId; label: string }> = new Map
   ['builder', { lab: 'claude', label: 'Claude' }],
   ['diff_audit', { lab: 'codex', label: 'Codex' }],
 ]);
+
+// Whose color a flagship station carries, by station key.
+const STATION_ROLE: ReadonlyMap<string, string> = new Map([
+  ['architect_context', 'architect'], ['plan_audit', 'audit'], ['builder', 'builder'],
+  ['local_fence', 'fence'], ['diff_audit', 'audit'], ['boss_merge', 'owner'],
+]);
+
+// The last pulse of a finished queue. It still carries its last brick's models, sandbox, and round, which are not the queue's.
+const isQueueSummaryPulse = (live: LiveState): boolean => !live.active && live.queue !== null;
+
+// One line per flagship station. A model or sandbox is named only when `live` (null in Playback) proves it for that station.
+function stationSubtitle(key: string, live: LiveState | null): string | null {
+  const usable = live && !live.stale && live.phase !== 'idle' && !isQueueSummaryPulse(live) ? live : null;
+  const isPlanAudit = usable?.phase === 'plan_audit' || (usable?.phase === 'needs_human' && usable.stage === 'plan_audit');
+  const plan = isPlanAudit ? usable : null;
+  const run = isPlanAudit ? null : usable;
+  switch (key) {
+    case 'architect_context': return 'Architect · Antigravity';
+    case 'plan_audit': return plan?.model_review || 'Plan Gate · Read-Only';
+    case 'builder': return run?.model_build || 'Builder Seat';
+    case 'local_fence': return run?.sandbox === 'srt' ? 'SawStop (srt) · Gates' : 'Local Fence · Checks & Gates';
+    case 'diff_audit': return run?.model_review || 'Diff Gate · Read-Only';
+    case 'boss_merge': return 'Human Owner · Final GO';
+    default: return null;
+  }
+}
 
 // ── Live pulse → stations ──
 
@@ -126,7 +152,8 @@ function liveFaces(live: LiveState | null, items: PlaybackItem[]): Map<string, N
     faces.set(reached, { state: 'unrecorded', detail: 'The result of this station could not be saved.' });
     faces.set('07', { state: 'blocked', detail: 'The attempt journal could not be written.' });
   } else if (live.phase === 'needs_human') {
-    let at = VERDICT_NODE.get(live.verdict ?? '');
+    // The plan check and the diff review share verdicts such as REVIEWER_TAMPER, so the stage decides first.
+    let at = live.stage === 'plan_audit' ? '02' : VERDICT_NODE.get(live.verdict ?? '');
     if (!at) {
       const building = live.stage === 'build' || live.stage === 'retry_loop';
       at = building && stoppedByPostBuildGuard(live, items) ? '05' : PHASE_NODE.get(live.stage ?? '');
@@ -325,6 +352,7 @@ function SafeguardRail({ activeIds, flashIds, flashRunId, recorded, armed }: {
             <li key={`${guard.id}|${flash ? flashRunId : ''}`} class={fired ? (flash ? 'standby-item fired flash' : 'standby-item fired') : 'standby-item'}>
               <details>
                 <summary>
+                  <span class={`led ${fired ? 'warn' : !recorded && armed ? 'info' : 'idle'}`} aria-hidden="true" />
                   <span class="standby-name">{guard.name}</span>
                   <span class={fired ? 'badge warn' : 'badge'}>{fired ? 'Triggered' : guard.onDemand ? 'On-Demand' : !recorded && armed ? 'Armed' : 'Ready'}</span>
                 </summary>
@@ -365,20 +393,35 @@ const BRICK_FACE: ReadonlyMap<string, { label: string; tone: Tone }> = new Map([
   ['skipped', { label: 'not run', tone: 'muted' }],
 ]);
 
+const FactBadge = ({ badge }: { badge: { label: string; tone: Tone } | null }): JSX.Element | null => (
+  badge && <span class={`badge ${badge.tone}`}>{badge.label}</span>
+);
+
+// Why the last run stopped: a plan check that asked for changes, a plan check that broke off, or a run that needs a person.
+function stopBadge(live: LiveState): { label: string; tone: Tone } | null {
+  if (live.active || live.stale || live.phase !== 'needs_human') return null;
+  if (live.stage !== 'plan_audit') return { label: 'Needs Human', tone: 'warn' };
+  return live.verdict === 'REVISE' ? { label: 'Changes Requested', tone: 'warn' } : { label: 'Plan Check Stopped', tone: 'err' };
+}
+
 function LiveFacts({ live, now }: { live: LiveState | null; now: number }): JSX.Element {
   if (!live || live.phase === 'idle') return <p class="muted">Nothing is running. The stations light up when a real run starts.</p>;
   const started = Date.parse(live.started_at ?? '');
   const { check, tests } = live.sandbox_checks;
   const result = (value: boolean | null) => (value === null ? 'no result yet' : value ? 'passed' : 'failed');
   const prUrl = githubPrUrl(live.pr_url);
+  const pass = passCounterLabel(live);
   return (
     <div class="engine-facts">
       <p>{live.brief ?? 'The brief title was not recorded.'}</p>
       <div class="controls">
-        {live.round !== null && live.round > 0 && <span class="badge">Round {live.round}{live.max_rounds === null ? '' : ` of up to ${live.max_rounds}`}</span>}
+        <FactBadge badge={stopBadge(live)} />
+        <FactBadge badge={gearBadge(live.gear)} />
+        <FactBadge badge={laneBadge(live.lane)} />
+        {pass && <span class="badge">{pass}</span>}
         {live.active && Number.isFinite(started) && <span class="badge">Running for {fmtDuration(now - started)}</span>}
         {!live.active && <span class="badge">Last pulse {fmtRelative(live.updated_at, now)}</span>}
-        <span class="badge dev-only">Sandbox {live.sandbox ?? 'not recorded'} · check {result(check)} · tests {result(tests)}</span>
+        {!isQueueSummaryPulse(live) && <span class="badge dev-only">Sandbox {live.sandbox ?? 'not recorded'} · check {result(check)} · tests {result(tests)}</span>}
         {live.branch && <span class="badge mono dev-only">{live.branch}</span>}
         {prUrl && <a class="btn" href={prUrl} target="_blank" rel="noopener noreferrer">Open pull request</a>}
       </div>
@@ -415,6 +458,9 @@ function PlaybackPanel({ item, summary, steps, index, onMove }: {
         <button type="button" class="btn" disabled={index === 0} onClick={() => onMove(index - 1)}>Previous</button>
         <button type="button" class="btn primary" disabled={index === steps.length - 1} onClick={() => onMove(index + 1)}>Next</button>
         <span class="meta">Whole run took {fmtDuration(item.duration_ms)}</span>
+        {item.verdict === 'NEEDS_HUMAN' && <span class="badge warn">Needs Human</span>}
+        <FactBadge badge={gearBadge(item.gear)} />
+        <FactBadge badge={laneBadge(item.lane)} />
         {item.branch && <span class="badge mono dev-only">{item.branch}</span>}
       </div>
     </div>
@@ -502,6 +548,7 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
     : liveFaces(live, items);
   const faceOf = (id: string): NodeFace => faces.get(id) ?? { state: 'unrecorded', detail: 'Not recorded' };
   const headline = item ? { label: 'Playback · recorded run', tone: 'info' as const } : liveHeadline(live);
+  const isCurrent = (id: string): boolean => item !== null && steps[index]?.nodeId === id;
   const openStation = BLUEPRINT_SPINE_ANATOMY.find((station) => station.id === openNode);
   const problem = playback && playbackProblem(playback);
 
@@ -535,23 +582,30 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
         {interrupted && !item && <p class="note warn" role="status">Live updates are interrupted. This shows the last pulse received.</p>}
 
         <div class="engine-circuit" role="group" aria-label="10-node engine spine">
+          <div class="spine-rail" aria-hidden="true">
+            {BLUEPRINT_SPINE_ANATOMY.map(({ id }) => <span key={id} class={`spine-seg ${faceOf(id).state}${isCurrent(id) ? ' current' : ''}`} />)}
+          </div>
           <ol class="spine">
             {BLUEPRINT_SPINE_ANATOMY.map((station) => {
               const { state, label = NODE_FACE[state].label } = faceOf(station.id);
               const { tone } = NODE_FACE[state];
               const seat = STATION_SEAT.get(station.key);
-              const current = item !== null && steps[index]?.nodeId === station.id;
+              const subtitle = stationSubtitle(station.key, item ? null : live);
+              const current = isCurrent(station.id);
               return (
                 <li key={station.id}>
                   <button
-                    type="button" class={`spine-node ${state}${current ? ' current' : ''}`} data-node={station.num}
+                    type="button" class={`spine-node ${state}${current ? ' current' : ''}`} data-node={station.num} data-seat={STATION_ROLE.get(station.key)}
                     aria-haspopup="dialog" aria-current={current ? 'step' : undefined} onClick={() => setOpenNode(station.id)}
                   >
                     <span class="spine-head">
+                      <span class={`led ${state}`} aria-hidden="true" />
                       <span class="spine-num num">{station.num}</span>
                       {seat && <span class="spine-lab"><LabMark lab={seat.lab} size={14} /><span>{seat.label}</span></span>}
+                      {station.key === 'boss_merge' && <span class="spine-owner"><Icon name="shield" size={14} /><span>Owner</span></span>}
                     </span>
                     <span class="spine-title">{station.title}</span>
+                    {subtitle && <span class="spine-sub">{subtitle}</span>}
                     <span class={`badge ${tone}`}>{label}</span>
                   </button>
                 </li>

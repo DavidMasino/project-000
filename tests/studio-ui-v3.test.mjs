@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
   bucketBoardRuns, confidenceBadge, describeLaunchScope, describeModelSettings, endedUnclean, evaluatePlanApproval, evaluateWrapAck,
-  fmtDuration, fmtRelative, ghostBadgeState, liveStandbyIds, summarizePlaybackItem, wrapAckForView,
+  fmtDuration, fmtRelative, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds, passCounterLabel, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
 import { LIVE_STANDBY_TRIGGERS } from '../lib/runner.mjs';
@@ -363,6 +363,29 @@ test('live safeguards: no pulse, or a finished, idle, or stale one, lights nothi
   for (const live of [null, undefined, ...[{ active: false }, { phase: 'idle' }, { stale: true }].map((over) => activeLive({ ...lit, ...over }))]) {
     assert.deepEqual(liveStandbyIds(live), []);
   }
+});
+
+test('gear and lane badges: known values only', () => {
+  assert.deepEqual(['gear1', 'gear2', 'gear3'].map(gearBadge), ['Gear 1 · Single Run', 'Gear 2 · Queue', 'Gear 3 · Mission'].map((label) => ({ label, tone: 'info' })));
+  assert.deepEqual(['green', 'yellow', 'red'].map(laneBadge), [{ label: 'Green Lane', tone: 'ok' }, { label: 'Yellow Lane', tone: 'warn' }, { label: 'Red Lane', tone: 'err' }]);
+  for (const bad of [null, undefined, '', 'gear4', 'GEAR1', 'blue', 1, {}, ['red'], 'constructor']) {
+    assert.deepEqual([gearBadge(bad), laneBadge(bad)], [null, null], String(bad));
+  }
+});
+
+test('pass counter: plan passes and build rounds, never for a finished queue or an unknown round', () => {
+  const label = (over) => passCounterLabel({ active: true, queue: null, phase: 'build', stage: null, round: 1, max_rounds: 2, ...over });
+  const plan = { phase: 'plan_audit' };
+  assert.deepEqual([label(plan), label({ ...plan, round: 2 }), label({ ...plan, round: 3, max_rounds: null })], ['Plan Pass 1/2', 'Plan Pass 2/2', 'Plan Pass 3']);
+  assert.equal(label({ active: false, phase: 'needs_human', stage: 'plan_audit', round: 2 }), 'Plan Pass 2/2');
+  assert.deepEqual([label({}), label({ round: 2 }), label({ max_rounds: null })], ['Round 1/2', 'Round 2/2', 'Round 1']);
+  assert.equal(label({ active: false, phase: 'needs_human', stage: 'diff_audit', round: 2 }), 'Round 2/2');
+  const queue = { index: 2, total: 2, items: [{ name: 'A', status: 'done' }, { name: 'B', status: 'done' }] };
+  assert.equal(label({ active: false, queue, round: 2 }), null, 'a finished queue');
+  assert.equal(label({ queue, round: 2 }), 'Round 2/2', 'a queue that is still running');
+  for (const round of [0, -1, 1.5, NaN, null, undefined, '2']) assert.equal(label({ round }), null, String(round));
+  for (const max_rounds of [0, -1, 1.5, NaN, undefined, '2']) assert.equal(label({ max_rounds }), 'Round 1', String(max_rounds));
+  assert.deepEqual([passCounterLabel(null), passCounterLabel(undefined)], [null, null]);
 });
 
 test('playback: the plan-review loop breaker needs 3 REVISE verdicts in a row on one branch', () => {
@@ -1143,6 +1166,118 @@ test('Live Engine: safeguards read Ready, Armed, then Triggered from the record,
   shows('Ready', [], [], 'finished');
   await send(run(['radar_v2'], { started_at: '2026-12-30T12:05:00.000Z' }));
   shows('Armed', ['radar_v2'], ['radar_v2'], 'a fresh run flashes');
+});
+
+// Reads the stations and the fact badges of a rendered Live Engine, and sends it live pulses.
+function engineConsole({ root, streams }) {
+  const station = (num) => root.find((n) => n.attrs['data-node'] === num);
+  return {
+    station,
+    send: async (over) => {
+      streams.at(-1).send(livePulse(over));
+      await pause(RENDER_MS);
+    },
+    sub: (num) => station(num).find(hasClass('spine-sub'))?.text ?? null,
+    withState: (state) => all(root, hasClass('spine-node')).filter(hasClass(state)).map((n) => n.attrs['data-node']),
+    facts: () => all(root.find(hasClass('engine-facts')), hasClass('badge')).map((n) => n.text),
+  };
+}
+const FENCE = 'Local Fence · Checks & Gates';
+const SRT = 'SawStop (srt) · Gates';
+const BUILD_MODEL = 'claude-opus-5-6';
+const REVIEW_MODEL = 'gpt-6.3-astra';
+
+test('Live Engine: the console names a model, a sandbox, a gear, or a lane only on live proof', async (t) => {
+  const app = await settledApp(t, 'engine');
+  const { root } = app;
+  const { station, send, sub, withState, facts } = engineConsole(app);
+  const RESTING = { '01': 'Architect · Antigravity', '02': 'Plan Gate · Read-Only', '04': 'Builder Seat', '05': FENCE, '06': 'Diff Gate · Read-Only', '09': 'Human Owner · Final GO' };
+  const nodes = () => all(root, hasClass('spine-node'));
+  const subs = () => Object.fromEntries(nodes().map((n) => [n.attrs['data-node'], sub(n.attrs['data-node'])]).filter(([, text]) => text));
+
+  assert.deepEqual(subs(), RESTING);
+  assert.equal(all(root.find(hasClass('spine-rail')), hasClass('spine-seg')).length, 10);
+  assert.deepEqual(nodes().filter((n) => n.attrs['data-seat']).map((n) => [n.attrs['data-node'], n.attrs['data-seat']]),
+    [['01', 'architect'], ['02', 'audit'], ['04', 'builder'], ['05', 'fence'], ['06', 'audit'], ['09', 'owner']]);
+  const seats = nodes().filter((n) => n.find(hasClass('lab-mark'))).map((n) => [n.attrs['data-node'], n.find(hasClass('spine-lab')).text]);
+  assert.deepEqual(seats, [['01', 'Gemini'], ['02', 'Codex'], ['04', 'Claude'], ['06', 'Codex']]);
+  assert.equal(station('09').find(hasClass('spine-owner')).text, 'Owner');
+
+  await send({ gear: 'gear1', lane: 'red', round: 2, max_rounds: 2, sandbox: 'srt', model_build: BUILD_MODEL, model_review: REVIEW_MODEL });
+  for (const label of ['Gear 1 · Single Run', 'Red Lane', 'Round 2/2']) assert.ok(facts().includes(label), label);
+  assert.deepEqual(subs(), { ...RESTING, '04': BUILD_MODEL, '05': SRT, '06': REVIEW_MODEL });
+  const stateOf = (n) => n.attrs.class.split(' ')[1];
+  assert.deepEqual(all(root, hasClass('spine-seg')).map(stateOf), nodes().map(stateOf), 'the rail mirrors the stations');
+
+  await send({ sandbox: 'none', model_build: BUILD_MODEL });
+  assert.equal(sub('05'), FENCE, 'another sandbox is never called SawStop');
+  for (const over of [{ stale: true }, { phase: 'idle' }]) {
+    await send({ sandbox: 'srt', model_build: BUILD_MODEL, model_review: REVIEW_MODEL, ...over });
+    assert.deepEqual(subs(), RESTING, JSON.stringify(over));
+  }
+
+  await send({ phase: 'plan_audit', stage: null, round: 2, max_rounds: 2, lane: 'yellow', gear: null, model_review: REVIEW_MODEL });
+  for (const label of ['Yellow Lane', 'Plan Pass 2/2']) assert.ok(facts().includes(label), label);
+  assert.ok(!facts().some((label) => label.startsWith('Gear')));
+  assert.deepEqual(subs(), { ...RESTING, '02': REVIEW_MODEL });
+  assert.deepEqual(withState('active'), ['02']);
+
+  await send({ active: false, phase: 'passed', verdict: 'PASS', pr_url: ghPr(12).url });
+  assert.deepEqual(withState('waiting'), ['09']);
+  assert.ok(!root.text.includes('Verified PR'));
+});
+
+test('Live Engine: a finished queue never borrows the round, models, or sandbox of its last brick', async (t) => {
+  const app = await settledApp(t, 'engine');
+  const { send, facts } = engineConsole(app);
+  await send({
+    active: false, phase: 'needs_human', stage: null, gear: 'gear2', lane: null, round: 2, max_rounds: 2, sandbox: 'srt', sandbox_checks: { check: true, tests: true },
+    model_build: BUILD_MODEL, model_review: REVIEW_MODEL, queue: { index: 2, total: 2, items: [{ name: 'A', status: 'done' }, { name: 'B', status: 'error' }] },
+  });
+  for (const label of ['Gear 2 · Queue', 'Needs Human']) assert.ok(facts().includes(label), label);
+  // The fake page holds the Developer View text too, so its absence covers both views.
+  const engine = app.root.find((n) => n.attrs['aria-label'] === 'Engine').text;
+  for (const borrowed of ['Round 2', BUILD_MODEL, REVIEW_MODEL, SRT, 'Sandbox srt', 'check passed']) assert.ok(!engine.includes(borrowed), borrowed);
+});
+
+test('Live Engine: a stopped plan check blames station 02 only, and each stop has its own badge', async (t) => {
+  const { send, withState, facts, sub } = engineConsole(await settledApp(t, 'engine'));
+  const STOPS = ['Needs Human', 'Changes Requested', 'Plan Check Stopped'];
+  const stopped = async (over) => {
+    await send({ active: false, phase: 'needs_human', model_review: REVIEW_MODEL, ...over });
+    return [facts().filter((label) => STOPS.includes(label)), withState('blocked'), withState('passed')];
+  };
+  for (const verdict of ['REVIEWER_TAMPER', 'WATCHDOG_CLEANUP_FAILED', 'PLAN_REVIEW_ERROR']) {
+    assert.deepEqual(await stopped({ stage: 'plan_audit', verdict, lane: 'red' }), [['Plan Check Stopped'], ['02'], []], verdict);
+    assert.deepEqual([sub('02'), sub('06')], [REVIEW_MODEL, 'Diff Gate · Read-Only'], verdict);
+  }
+  assert.deepEqual(await stopped({ stage: 'plan_audit', verdict: 'REVISE' }), [['Changes Requested'], ['02'], []]);
+  assert.deepEqual(await stopped({ stage: 'diff_audit', verdict: 'REVIEWER_TAMPER' }), [['Needs Human'], ['06'], ['03', '04', '05']]);
+  assert.deepEqual(await stopped({ stage: 'build', verdict: 'BUILDER_ERROR' }), [['Needs Human'], ['04'], ['03']]);
+  assert.deepEqual((await stopped({ stage: 'build', verdict: 'BUILDER_ERROR', stale: true }))[0], [], 'a stale pulse claims no stop');
+});
+
+test('Live Engine: a recorded run shows its own gear, lane, and stop, and nothing from the live pulse', async (t) => {
+  const app = await settledApp(t, 'engine', ({ playback }) => {
+    const [first, second, ...rest] = playback.items;
+    const items = [{ ...first, gear: 'gear3', lane: 'red', verdict: 'NEEDS_HUMAN' }, { ...second, gear: null, lane: null, verdict: 'PASS' }, ...rest];
+    return { playback: { ...playback, items } };
+  });
+  const { root } = app;
+  const { send, sub } = engineConsole(app);
+  await send({ gear: 'gear1', lane: 'green', sandbox: 'srt', model_build: BUILD_MODEL, model_review: REVIEW_MODEL });
+  const select = root.find((n) => n.attrs.id === 'engine-run');
+  const badges = async (i) => {
+    const option = all(select, (n) => n.localName === 'option')[i];
+    select.fire('change', option.value ?? option.attrs.value);
+    await pause(RENDER_MS);
+    const bar = root.find(hasClass('playback')).childNodes.at(-1);
+    assert.ok(bar.text.includes('Whole run took'));
+    return all(bar, hasClass('badge')).filter((n) => !hasClass('dev-only')(n)).map((n) => n.text);
+  };
+  assert.deepEqual((await badges(1)).sort(), ['Gear 3 · Mission', 'Needs Human', 'Red Lane']);
+  assert.deepEqual(['02', '04', '05', '06'].map(sub), ['Plan Gate · Read-Only', 'Builder Seat', FENCE, 'Diff Gate · Read-Only']);
+  assert.deepEqual(await badges(2), [], 'nothing recorded, nothing shown');
 });
 
 test('Live Engine: flash memory holds 50 projects, and a new run in a known project evicts nobody', async (t) => {

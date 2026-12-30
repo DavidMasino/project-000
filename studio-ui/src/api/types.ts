@@ -270,6 +270,9 @@ export interface JobActionResponse {
   job: Job;
 }
 
+export type LiveGear = 'gear1' | 'gear2' | 'gear3';
+export type RiskLane = 'green' | 'yellow' | 'red';
+
 export interface LiveState {
   schema: 1;
   active: boolean;
@@ -280,6 +283,8 @@ export interface LiveState {
   brief_lines: number | null;
   round: number | null;
   max_rounds: number | null;
+  gear?: LiveGear | null;
+  lane?: RiskLane | null;
   model_build: string | null;
   model_review: string | null;
   sandbox: string | null;
@@ -481,6 +486,8 @@ export interface PlaybackItem {
   max_rounds: number | null;
   duration_ms: number | null;
   issue: string | null;
+  gear?: LiveGear | null;
+  lane?: RiskLane | null;
   spine_nodes: SpineStep[];
   standby_triggered: string[];
   has_round_history: boolean;

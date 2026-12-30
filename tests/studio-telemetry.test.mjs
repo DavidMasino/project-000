@@ -295,6 +295,30 @@ test('other safeguards and the spine follow the recorded stop point', () => {
   assert.ok(item.spine_nodes.every((n) => typeof n.detail === 'string' && n.detail));
 });
 
+test('playback forwards a recorded gear and lane, and never guesses an ambiguous one', () => {
+  const tags = (run, opts) => {
+    const { gear, lane } = playOne(run, opts);
+    return [gear, lane];
+  };
+  for (const gear of ['gear1', 'gear2', 'gear3']) assert.deepEqual(tags(mkRun({ gear, queue_id: 'q' })), [gear, null]);
+  for (const lane of ['green', 'yellow', 'red']) assert.deepEqual(tags(mkRun({ lane })), ['gear1', lane]);
+
+  // Older receipts without a gear: only a proven mission or an explicit "no queue" says which gear ran.
+  const [first, last] = mkMission();
+  assert.deepEqual(buildPrPlayback({ runs: [first, last] }).items.map((i) => i.gear), ['gear3', 'gear3']);
+  assert.deepEqual(tags(first, { digestMeta: DIGEST }), ['gear3', null]);
+  assert.deepEqual(tags(first), [null, null], 'a one-step mission whose digest was replaced');
+  assert.deepEqual(tags(mkRun({ verdict: 'QUEUE_BRIEF_CHANGED', rounds: 0, queue_id: 'q' })), [null, null]);
+  const bareRun = mkRun();
+  delete bareRun.queue_id;
+  assert.deepEqual(tags(bareRun), [null, null], 'neither gear nor queue_id');
+
+  for (const bad of ['gear4', 'GEAR1', '', 1, null, ['gear1'], '__proto__']) {
+    assert.deepEqual(tags(mkRun({ gear: bad, lane: bad, queue_id: 'q' })), [null, null], JSON.stringify(bad));
+  }
+  assert.deepEqual(tags(mkRun({ gear: 'gear9', lane: 'blue' })), ['gear1', null], 'an invalid gear falls back to the queue evidence');
+});
+
 test('maxItems is clamped and never changes how the returned runs are linked', () => {
   const runs = Array.from({ length: 120 }, (_, i) => mkRun({ timestamp: iso(T0 + i * MIN) }));
   for (const [maxItems, n] of [[undefined, 50], [NaN, 50], ['9', 50], [-3, 0], [0, 0], [2.9, 2], [999, 100], [Infinity, 100]]) {
