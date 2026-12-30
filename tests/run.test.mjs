@@ -19,7 +19,7 @@ import {
   buildClaudeSettings, clipHead, handoffWriteBlocker, gitMetaHash, isSecurityRulePath, hardenedGitArgs, hardenedGitEnv,
   archiveClosedBriefWithOps, syncRunLog, queueStashBranches, receiptMatchesBrief,
   hardenedGhEnv, startSleepGuard, withSleepGuard,
-  scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES, LIVE_STANDBY_TRIGGERS,
+  scrubLiveLine, writeLiveState, normalizeLiveState, CONCURRENT_HANDOFF_OUTPUTS, LIVE_STREAM_MAX_LINES, LIVE_STANDBY_TRIGGERS, LIVE_GEARS, LIVE_LANES,
   inspectHiddenTrackedFiles, hiddenFlagSetSignature, MAX_HIDDEN_FILE_BYTES,
   classifyTestCommand, parseTestCountSummary, loadTestCountBaseline, appendLog,
   appendAttemptLog, validateAttemptLogPath, validateHandoffPaths, maskAttemptText, maskAttemptDiagnostics,
@@ -8092,4 +8092,63 @@ test('S2.3-B1 e2e: check watchdog, test-count, policy-refusal, secret and push g
   assert.equal(push.run('--pr').status, 1);
   assert.equal(push.runs()[0].verdict, 'PR_ERROR');
   assert.deepEqual(liveOf(push).standby_triggered, ['push_guard']);
+});
+
+// ── Studio v3.0 S2.3-B3a: Gear + Risk Lane wire (gear / lane in .handoff/live-state.json and runs.jsonl) ──
+const gearLane = ({ gear, lane }) => [gear, lane];
+
+test('S2.3-B3a parseBriefFrontmatter: lane is green / yellow / red in any case, null when absent or empty, and an invalid value is never echoed', () => {
+  const lane = (fm) => parseBriefFrontmatter(`---\n${fm}\n---\n# T\n`, 'b.md').meta.lane;
+  assert.deepEqual(['lane: green', 'lane: YELLOW', 'Lane: "Red"'].map(lane), ['green', 'yellow', 'red']);
+  assert.deepEqual(['title: x', 'lane:', 'lane: ""'].map(lane), [null, null, null]);
+  assert.equal(parseBriefFrontmatter('# none\n').meta.lane, null);
+  for (const bad of ['sk-secret123', 'heavy', 'green, red', 'reddish', '__proto__']) {
+    assert.throws(() => lane(`lane: ${bad}`), (err) => {
+      assert.equal(err.message, 'b.md: invalid lane value (expected green, yellow, or red)');
+      return true;
+    }, bad);
+  }
+});
+
+test('S2.3-B3a normalizeLiveState: gear and lane keep only exact allowlisted strings; anything else becomes null', () => {
+  assert.deepEqual([[...LIVE_GEARS], [...LIVE_LANES]], [['gear1', 'gear2', 'gear3'], ['green', 'yellow', 'red']]);
+  for (const gear of LIVE_GEARS) assert.equal(normalizeLiveState({ gear }).gear, gear);
+  for (const lane of LIVE_LANES) assert.equal(normalizeLiveState({ lane }).lane, lane);
+  for (const bad of [undefined, null, '', '__proto__', 'constructor', 'GEAR1', 'Red', ' red', 'gear4', FAKE_SECRETS[0], 1, true, ['gear1'], ['red'], {}]) {
+    assert.deepEqual(gearLane(normalizeLiveState({ gear: bad, lane: bad })), [null, null], JSON.stringify(bad));
+  }
+  assert.deepEqual(gearLane(normalizeLiveState(null)), [null, null]);
+});
+
+test('S2.3-B3a e2e: a direct run reports gear1 and the brief\'s own lane, and a brief without a lane never gets one', () => {
+  for (const [fm, lane] of [['---\nlane: Yellow\n---\n', 'yellow'], ['', null]]) {
+    const s = setup({ claude: SNAP_LIVE + BODIES.claudeEdit });
+    fs.writeFileSync(s.brief, fm + fs.readFileSync(s.brief, 'utf8'));
+    const res = RUN_MODES.local(s, 'feat/lane');
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.deepEqual(gearLane(JSON.parse(fs.readFileSync(path.join(s.state, 'live-1.json'), 'utf8'))), ['gear1', lane], 'while the Builder runs');
+    assert.deepEqual(gearLane(liveOf(s)), ['gear1', lane], 'on the final pulse');
+    const [entry] = s.runs();
+    assert.equal(entry.gear, 'gear1');
+    assert.deepEqual([Object.hasOwn(entry, 'lane'), entry.lane ?? null], [lane !== null, lane]);
+  }
+});
+
+test('S2.3-B3a e2e: an unknown liveGear is ignored (a queue id alone means gear2), and the zero-git tamper pulse still carries gear and lane', () => {
+  const runWith = (s, extra) => spawnSync(NODE, ['--input-type=module', '-e',
+    `import { executeRun } from ${JSON.stringify(new URL('../lib/runner.mjs', import.meta.url).href)};
+process.exitCode = executeRun(${JSON.stringify(runArgv(s, 'feat/gear'))}, ${JSON.stringify(extra)}).exitCode;`],
+  { cwd: ROOT, encoding: 'utf8', env: s.env });
+  for (const [extra, gear] of [[{ liveGear: '__proto__' }, 'gear1'], [{ queueId: 'q1', liveGear: 'gear9' }, 'gear2'], [{ queueId: 'q1', liveGear: 'gear3' }, 'gear3']]) {
+    const s = setup();
+    const res = runWith(s, extra);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.deepEqual([liveOf(s).gear, s.runs()[0].gear], [gear, gear], JSON.stringify(extra));
+  }
+
+  const s = setup({ claude: TAMPER_CONFIG });
+  fs.writeFileSync(s.brief, `---\nlane: red\n---\n${fs.readFileSync(s.brief, 'utf8')}`);
+  assert.equal(RUN_MODES.local(s, 'feat/lane-tamper').status, 1);
+  const live = liveOf(s);
+  assert.deepEqual([live.verdict, ...gearLane(live)], ['BUILDER_GIT_TAMPER', 'gear1', 'red']);
 });

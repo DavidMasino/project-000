@@ -697,6 +697,41 @@ test('S2.3-B1: BUILDER_GIT_TAMPER stops the queue before any batch summary, so g
   assert.deepEqual([live.verdict, live.standby_triggered], ['BUILDER_GIT_TAMPER', ['git_tamper']]);
 });
 
+const laneBrief = (title, lane) => `---\nlane: ${lane}\n---\n${brief(title)}`;
+const gearLane = ({ gear, lane }) => [gear, lane];
+const gearLaneDuring = (s, n) => gearLane(JSON.parse(fs.readFileSync(path.join(s.state, `live-${n}.json`), 'utf8')));
+
+test('S2.3-B3a: Gear 2 and Gear 3 report their gear and each brick\'s own lane while it runs; the batch summary keeps the gear with lane null', () => {
+  for (const [gear, extra] of [['gear2', []], ['gear3', ['--mission-branch', 'feat/mission-lanes']]]) {
+    const s = setup({ remote: true, claude: SNAP_LIVE + BODIES.claudeNewFile });
+    s.writeBriefs({ 'a.md': laneBrief('A', 'red'), 'b.md': brief('B'), 'c.md': laneBrief('C', 'Green') });
+    const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', ...extra);
+    assert.equal(res.status, 0, `${gear}: ${res.stdout}${res.stderr}`);
+    assert.deepEqual([1, 2, 3].map((n) => gearLaneDuring(s, n)), [[gear, 'red'], [gear, null], [gear, 'green']], gear);
+    assert.deepEqual(s.runs().map((e) => [e.gear, e.lane]), [[gear, 'red'], [gear, undefined], [gear, 'green']], `${gear}: runs.jsonl`);
+    const live = readLive(s);
+    assert.equal(live.phase, 'passed', gear);
+    assert.deepEqual(gearLane(live), [gear, null], `${gear}: the last brick's lane never sticks to the summary`);
+  }
+});
+
+test('S2.3-B3a: when brick 2 stops before its own first pulse, the batch summary never shows brick 1\'s lane', () => {
+  for (const [gear, extra] of [['gear2', []], ['gear3', ['--mission-branch', 'feat/mission-early']]]) {
+    const s = setup({
+      remote: true,
+      claude: `${SNAP_LIVE}${BODIES.claudeNewFile}\nfs.appendFileSync('.handoff/queue/b.md', 'edited mid-queue\\n');`,
+    });
+    s.writeBriefs({ 'a.md': laneBrief('A', 'red'), 'b.md': laneBrief('B', 'green') });
+    const res = s.cli('queue', s.repo, '--sandbox', 'none', '--pr', ...extra);
+    assert.equal(res.status, 1, `${gear}: ${res.stdout}${res.stderr}`);
+    assert.deepEqual(s.runs().map((e) => e.verdict), ['PASS', 'QUEUE_BRIEF_CHANGED'], gear);
+    assert.deepEqual(gearLaneDuring(s, 1), [gear, 'red'], gear);
+    const live = readLive(s);
+    assert.equal(live.verdict, 'QUEUE_BRIEF_CHANGED', gear);
+    assert.deepEqual(gearLane(live), [gear, null], gear);
+  }
+});
+
 test('linked mission whose combined PR fails: the final live pulse is needs_human / PR_ERROR with no PR link (never a stale "passed")', () => {
   const s = setup({ remote: true, gh: `process.stderr.write('gh: boom\\n'); process.exit(1);` });
   s.writeBriefs({ '01-a.md': brief('A'), '02-b.md': brief('B') });

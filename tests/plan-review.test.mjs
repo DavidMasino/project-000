@@ -1053,6 +1053,35 @@ test('REVISE breaker: after 3 consecutive REVISE on a branch, attempt #4 exits 1
   assert.equal(s.count(), 6, 'APPROVE reset the streak');
 });
 
+test('S2.3-B3a live pulse: plan-review reports its real pass, limit and lane — never "3 of 2", never a guessed number', () => {
+  const s = setup();
+  s.env.FAKE_REVIEW = reviseWith(2);
+  const briefFile = path.join(s.repo, '.handoff', 'builder.md');
+  fs.writeFileSync(briefFile, '---\nlane: red\n---\n# Planned Brief\n\nAdd a thing to README.md.\n');
+  const liveFile = path.join(s.repo, '.handoff', 'live-state.json');
+  // Fresh live file per pass, so every assertion reads this pass's own pulse.
+  const pass = (...args) => {
+    fs.rmSync(liveFile, { force: true });
+    const before = s.count();
+    const res = s.cli(s.repo, '--json', '--max-revise', '2', ...args);
+    assert.equal(s.count(), before + 1, `codex really ran: ${res.stdout}${res.stderr}`);
+    const { round, max_rounds, gear, lane } = JSON.parse(fs.readFileSync(liveFile, 'utf8'));
+    return { round, max_rounds, gear, lane };
+  };
+  const onBranch = ['--branch', 'feat/x'];
+  assert.deepEqual(pass(...onBranch), { round: 1, max_rounds: 2, gear: null, lane: 'red' });
+  assert.deepEqual(pass(...onBranch), { round: 2, max_rounds: 2, gear: null, lane: 'red' });
+
+  const blocked = s.cli(s.repo, '--json', '--max-revise', '2', ...onBranch);
+  assert.equal(JSON.parse(blocked.stdout).verdict, 'PLAN_REVIEW_LOOP_BLOCKED', 'the breaker still trips at the same limit');
+  assert.deepEqual(pass(...onBranch, '--force'), { round: 3, max_rounds: null, gear: null, lane: 'red' });
+
+  assert.deepEqual(pass(), { round: null, max_rounds: null, gear: null, lane: 'red' }, 'no branch: no streak to count');
+
+  fs.writeFileSync(s.log, 'x'.repeat(2 * 1024 * 1024 + 1)); // over the log size cap: history cannot be verified
+  assert.deepEqual(pass(...onBranch, '--force'), { round: null, max_rounds: 2, gear: null, lane: 'red' });
+});
+
 test('REVISE breaker: --max-revise bounds, APPROVE reset in seeded history, other branch unaffected, --dry-run shows the limit', () => {
   const s = setup();
   s.env.FAKE_REVIEW = reviseWith(2);
