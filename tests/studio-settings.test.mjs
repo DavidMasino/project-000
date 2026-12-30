@@ -8,8 +8,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_MODEL_REVIEW, resolveBuildModel } from '../lib/runner.mjs';
 import {
-  ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL, MAX_SETTINGS_BYTES, buildOsWraps, defaultProjectModelSettings, defaultStudioSettings,
-  isStrictIsoTimestamp, projectSettingsFor, readStudioSettings, resolveEffectiveBuilderModel, settingsPathFor, updateProjectSettings,
+  ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL, MAX_DISMISSED_RUNS_PER_PROJECT, MAX_DISMISS_BATCH,
+  MAX_RUN_KEY_LENGTH, MAX_SETTINGS_BYTES, buildOsWraps, defaultProjectModelSettings, defaultStudioSettings, dismissProjectRuns, isStrictIsoTimestamp,
+  isValidRunKey, projectDismissedRunsFor, projectSettingsFor, readStudioSettings, resolveEffectiveBuilderModel, restoreProjectRun, settingsPathFor, updateProjectSettings,
   updateWrapWatermark, validateProjectModelSettings,
 } from '../lib/studio-settings.mjs';
 
@@ -292,6 +293,159 @@ test('store: prototype keys in the file never reach Object.prototype', () => {
     assert.deepEqual(projectSettingsFor({ projects: {} }, key), defaultProjectModelSettings());
   }
   assert.deepEqual(projectSettingsFor(null, REPO), defaultProjectModelSettings());
+});
+
+// ── Dismissed runs ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+const RUN_A = 'feat/a|2026-12-01T00:00:00.000Z';
+const RUN_B = 'pr|https://github.com/o/r/pull/1';
+const T1 = '2026-12-01T00:00:00.000Z';
+const T2 = '2026-12-02T00:00:00.000Z';
+
+test('isValidRunKey accepts normal run keys and rejects unsafe ones', () => {
+  for (const k of [RUN_A, RUN_B, 'x', 'toString', 'k'.repeat(MAX_RUN_KEY_LENGTH)]) assert.equal(isValidRunKey(k), true, k);
+  for (const k of [
+    '', 'k'.repeat(MAX_RUN_KEY_LENGTH + 1), 'a\nb', 'a\n', 'a\0', 'a\x1f', 'a\x7f', null, undefined, 5, {}, [RUN_A], '__proto__', 'constructor', 'prototype',
+  ]) assert.equal(isValidRunKey(k), false, JSON.stringify(k));
+});
+
+test('dismissed runs: single and batch dismiss, reload, and restore round trip', () => {
+  const { dir, config } = store();
+  const saved = () => readStudioSettings(config).settings;
+  assert.deepEqual(dismissProjectRuns(config, REPO, [RUN_A], { now: T1 }), { dismissedRuns: { [RUN_A]: T1 }, added: 1 });
+  // A repeated key counts once, and an already dismissed key is refreshed without counting.
+  const batch = dismissProjectRuns(config, REPO, [RUN_A, RUN_B, RUN_B, 'toString'], { now: new Date(T2) });
+  assert.deepEqual(batch, { dismissedRuns: { [RUN_A]: T2, [RUN_B]: T2, toString: T2 }, added: 2 });
+  assert.equal(readStudioSettings(config).status, 'ok');
+  assert.equal(Object.getPrototypeOf(saved().projects[REPO].dismissedRuns), null);
+  const copy = projectDismissedRunsFor(saved(), REPO);
+  assert.deepEqual(copy, batch.dismissedRuns);
+  assert.equal(Object.getPrototypeOf(copy), Object.prototype);
+
+  assert.deepEqual(restoreProjectRun(config, REPO, RUN_A), { dismissedRuns: { [RUN_B]: T2, toString: T2 }, restored: true });
+  assert.deepEqual(restoreProjectRun(config, REPO, RUN_A), { dismissedRuns: { [RUN_B]: T2, toString: T2 }, restored: false });
+  assert.deepEqual(restoreProjectRun(config, '/repos/none', RUN_A), { dismissedRuns: {}, restored: false });
+  assert.deepEqual(Object.keys(saved().projects), [REPO]);
+  restoreProjectRun(config, REPO, 'toString');
+  assert.deepEqual(restoreProjectRun(config, REPO, RUN_B), { dismissedRuns: {}, restored: true });
+  assert.deepEqual(Object.keys(saved().projects), [], 'an entry that only held dismissals is removed');
+  assert.deepEqual(fs.readdirSync(dir), ['studio-settings.json']);
+
+  for (const now of [Date.parse(T1), '2026-12-01T02:00:00+02:00']) {
+    assert.deepEqual(dismissProjectRuns(config, REPO, [RUN_A], { now }).dismissedRuns, { [RUN_A]: T1 });
+  }
+  assert.ok(isStrictIsoTimestamp(dismissProjectRuns(config, REPO, [RUN_B]).dismissedRuns[RUN_B]), 'now defaults to the current time');
+});
+
+test('projectDismissedRunsFor returns a fresh empty object when there is nothing usable', () => {
+  const at = (entry) => ({ projects: { [REPO]: entry } });
+  for (const settings of [null, {}, { projects: [] }, { projects: {} }, at(null), at({}), at({ dismissedRuns: [] })]) {
+    assert.deepEqual(projectDismissedRunsFor(settings, REPO), {});
+  }
+  for (const key of ['', null, 5, '__proto__', 'constructor', 'toString']) assert.deepEqual(projectDismissedRunsFor({ projects: {} }, key), {});
+  assert.deepEqual(projectDismissedRunsFor(at({ dismissedRuns: { [RUN_A]: T1, [RUN_B]: 5 } }), REPO), { [RUN_A]: T1 });
+});
+
+test('dismissed runs, model settings, and the watermark never clobber each other', () => {
+  const { config } = store();
+  const { settings: model } = updateProjectSettings(config, REPO, { modelBuild: 'opus', laneRouting: { green: 'sonnet' } });
+  updateWrapWatermark(config, T1);
+  const saved = () => readStudioSettings(config).settings;
+  const assertKept = () => {
+    assert.deepEqual(projectSettingsFor(saved(), REPO), model);
+    assert.deepEqual(saved().wrapWatermark, { lastSeenAt: T1 });
+  };
+  const before = saved();
+  dismissProjectRuns(config, REPO, [RUN_A, RUN_B], { now: T2 });
+  assertKept();
+  restoreProjectRun(config, REPO, RUN_B);
+  assertKept();
+  restoreProjectRun(config, REPO, RUN_A);
+  assert.deepEqual(saved(), before, 'restoring the last run leaves the other fields exactly as they were');
+
+  dismissProjectRuns(config, REPO, [RUN_A], { now: T2 });
+  const updated = updateProjectSettings(config, REPO, { modelBuild: 'auto', laneRouting: { red: null } });
+  updateWrapWatermark(config, T2);
+  assert.deepEqual(projectDismissedRunsFor(saved(), REPO), { [RUN_A]: T2 });
+  assert.deepEqual(Object.keys(updated.settings).sort(), ['laneRouting', 'modelBuild', 'reviewerFixed', 'reviewerModel', 'updatedAt']);
+  assert.match(validateProjectModelSettings({ dismissedRuns: {} }).error, /unknown setting/);
+  assert.throws(() => updateProjectSettings(config, REPO, { dismissedRuns: {} }), /unknown setting/);
+});
+
+test('dismissed runs: the cap evicts the oldest entries first', () => {
+  const { config } = store();
+  const keys = Array.from({ length: 305 }, (_, i) => `run-${String(i).padStart(3, '0')}`);
+  // The oldest batch has the highest keys, so ordering by key alone would evict the wrong ones.
+  dismissProjectRuns(config, REPO, keys.slice(300), { now: T1 });
+  for (let i = 0; i < 300; i += MAX_DISMISS_BATCH) {
+    assert.equal(dismissProjectRuns(config, REPO, keys.slice(i, i + MAX_DISMISS_BATCH), { now: Date.parse(T2) + i }).added, MAX_DISMISS_BATCH);
+  }
+  const stored = () => Object.keys(projectDismissedRunsFor(readStudioSettings(config).settings, REPO)).sort();
+  assert.equal(stored().length, MAX_DISMISSED_RUNS_PER_PROJECT);
+  assert.deepEqual(stored(), keys.slice(0, 300));
+  // Among equally old entries, the lowest key goes first.
+  dismissProjectRuns(config, REPO, ['newest'], { now: Date.parse(T2) + 1000 });
+  assert.deepEqual(stored(), ['newest', ...keys.slice(1, 300)]);
+});
+
+test('dismissed runs: invalid input is refused before anything is written', () => {
+  const { dir, config } = store();
+  for (const keys of [[], null, RUN_A, Array.from({ length: MAX_DISMISS_BATCH + 1 }, (_, i) => `k${i}`), Array(MAX_DISMISS_BATCH + 1).fill(RUN_A)]) {
+    assert.throws(() => dismissProjectRuns(config, REPO, keys), /1 to 100 run keys/);
+  }
+  for (const key of ['', 'a\nb', '__proto__', 5, null]) {
+    assert.throws(() => dismissProjectRuns(config, REPO, [RUN_A, key]), /invalid run key/);
+    assert.throws(() => restoreProjectRun(config, REPO, key), /valid run key/);
+  }
+  assert.throws(() => dismissProjectRuns(config, REPO, new Array(1)), /invalid run key/, 'an array hole is not a key');
+  for (const now of [null, 'soon', '2026-02-30T00:00:00Z', NaN, Infinity, 9e15, new Date(NaN), {}, '0000-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00']) {
+    assert.throws(() => dismissProjectRuns(config, REPO, [RUN_A], { now }), /timestamp must be a valid Date/, String(now));
+  }
+  for (const root of ['', 'relative', '__proto__', null]) {
+    assert.throws(() => dismissProjectRuns(config, root, [RUN_A]), /absolute path/);
+    assert.throws(() => restoreProjectRun(config, root, RUN_A), /absolute path/);
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+
+  const handoff = path.join(tmp(), '.handoff');
+  fs.mkdirSync(handoff);
+  const guarded = path.join(handoff, 'studio-projects.json');
+  assert.throws(() => dismissProjectRuns(guarded, REPO, [RUN_A]), /refusing/);
+  assert.throws(() => restoreProjectRun(guarded, REPO, RUN_A), /refusing/);
+  assert.deepEqual(fs.readdirSync(handoff), []);
+});
+
+test('dismissed runs: damaged or linked settings fail closed and are never overwritten', () => {
+  const withRuns = (runs) => `{"version":1,"projects":{"${REPO}":{"modelBuild":"opus","dismissedRuns":${runs}}},"wrapWatermark":{"lastSeenAt":null}}`;
+  const many = (n) => JSON.stringify(Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, T1])));
+  const assertRefused = (config, file, content) => {
+    const label = content.slice(0, 160);
+    assert.equal(readStudioSettings(config).status, 'error', label);
+    for (const write of [
+      () => dismissProjectRuns(config, REPO, [RUN_A]), () => restoreProjectRun(config, REPO, RUN_A), () => updateProjectSettings(config, REPO, { modelBuild: 'opus' }),
+    ]) assert.throws(write, /left untouched/, label);
+    assert.equal(fs.readFileSync(file, 'utf8'), content, label);
+  };
+  for (const content of [
+    '{ nope', `${json()}${' '.repeat(MAX_SETTINGS_BYTES)}`, withRuns('null'), withRuns('[]'), withRuns(`{"":"${T1}"}`), withRuns(`{"a\\nb":"${T1}"}`),
+    withRuns(`{"__proto__":"${T1}"}`), withRuns(`{"constructor":"${T1}"}`), withRuns(`{"${RUN_A}":"soon"}`), withRuns(`{"${RUN_A}":null}`),
+    withRuns(many(MAX_DISMISSED_RUNS_PER_PROJECT + 1)),
+  ]) {
+    const { config, file } = store();
+    fs.writeFileSync(file, content);
+    assertRefused(config, file, content);
+  }
+  const target = path.join(tmp(), 'target.json');
+  fs.writeFileSync(target, json());
+  for (const link of [fs.symlinkSync, fs.linkSync]) {
+    const { config, file } = store();
+    link(target, file);
+    assertRefused(config, file, json());
+    fs.rmSync(file);
+  }
+  const { config, file } = store();
+  fs.writeFileSync(file, withRuns(many(MAX_DISMISSED_RUNS_PER_PROJECT)));
+  assert.equal(readStudioSettings(config).status, 'ok', 'exactly the cap is valid');
 });
 
 // ── Wraps ───────────────────────────────────────────────────────────────────────────────────────────────────────────
