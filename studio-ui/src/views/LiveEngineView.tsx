@@ -3,7 +3,7 @@
 import type { JSX } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { LinkedPr, LiveState, Playback, PlaybackItem } from '../api/types';
-import { Icon } from '../components/Icons';
+import { Icon, LabMark, type LabId } from '../components/Icons';
 import {
   BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, summarizePlaybackItem,
   type PlaybackSummary, type SpineStation, type Tone,
@@ -27,6 +27,14 @@ const NODE_FACE: Record<NodeState, { label: string; tone: Tone }> = {
   skipped: { label: 'Skipped', tone: 'muted' },
   unrecorded: { label: 'Not recorded', tone: 'muted' },
 };
+
+// The lab that holds the AI seat at a station, by station key. The other stations run no AI.
+const STATION_SEAT: ReadonlyMap<string, { lab: LabId; label: string }> = new Map([
+  ['architect_context', { lab: 'gemini', label: 'Gemini' }],
+  ['plan_audit', { lab: 'codex', label: 'Codex' }],
+  ['builder', { lab: 'claude', label: 'Claude' }],
+  ['diff_audit', { lab: 'codex', label: 'Codex' }],
+]);
 
 // ── Live pulse → stations ──
 
@@ -276,12 +284,16 @@ function AnatomyDialog({ station, face, isPlayback, onClose }: { station: SpineS
   );
 }
 
-function SafeguardRail({ activeIds, recorded }: { activeIds: string[]; recorded: boolean }): JSX.Element {
+function SafeguardRail({ activeIds, recorded, running }: { activeIds: string[]; recorded: boolean; running: boolean }): JSX.Element {
   return (
     <section class="panel standby" aria-labelledby="standby-title">
       <h3 id="standby-title" class="panel-title">Standby Safeguards</h3>
       <p class="meta">
-        {recorded ? 'Highlighted safeguards really fired in the selected run.' : 'These wait quietly. Pick a recorded run to see which of them fired.'}
+        {recorded
+          ? 'Highlighted safeguards fired in the selected run.'
+          : running
+            ? 'Safeguards are armed while this run is active. Live triggers await run completion; pick a recorded run to inspect past firings.'
+            : 'Armed automatically during runs. Pick a recorded run to see which safeguards fired.'}
       </p>
       <ul class="standby-list">
         {STANDBY_SAFEGUARDS.map((guard) => {
@@ -291,7 +303,7 @@ function SafeguardRail({ activeIds, recorded }: { activeIds: string[]; recorded:
               <details>
                 <summary>
                   <span class="standby-name">{guard.name}</span>
-                  <span class={fired ? 'badge warn' : 'badge'}>{fired ? 'Fired in this run' : guard.onDemand ? 'Standby · On-Demand' : 'Standby'}</span>
+                  <span class={fired ? 'badge warn' : 'badge'}>{fired ? 'Triggered' : guard.onDemand ? 'On-Demand' : running ? 'Armed' : 'Ready'}</span>
                 </summary>
                 <dl class="standby-facts">
                   <dt>Triggers when</dt><dd>{guard.triggersWhen}</dd>
@@ -428,8 +440,8 @@ function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Eleme
   const items = playback?.items ?? [];
   const item = items.find((candidate) => runKey(candidate) === selectedKey) ?? null;
   const summary = item && summarizePlaybackItem(item);
-  // Only the triggers the server reported. The full summary also infers some from the verdict and the plan reviews.
-  const firedIds = item ? summarizePlaybackItem({ standby_triggered: item.standby_triggered }).activeStandbyIds : [];
+  // Recorded evidence only: the server's triggers, plus the Git tamper verdict and the saved plan reviews. A live run reports none.
+  const firedIds = summary ? summary.activeStandbyIds : [];
   const steps = item && summary ? playbackSteps(item, summary) : [];
   const index = Math.min(stepIndex, Math.max(0, steps.length - 1));
 
@@ -475,6 +487,7 @@ function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Eleme
             {BLUEPRINT_SPINE_ANATOMY.map((station) => {
               const { state, label = NODE_FACE[state].label } = faceOf(station.id);
               const { tone } = NODE_FACE[state];
+              const seat = STATION_SEAT.get(station.key);
               const current = item !== null && steps[index]?.nodeId === station.id;
               return (
                 <li key={station.id}>
@@ -482,7 +495,10 @@ function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Eleme
                     type="button" class={`spine-node ${state}${current ? ' current' : ''}`} data-node={station.num}
                     aria-haspopup="dialog" aria-current={current ? 'step' : undefined} onClick={() => setOpenNode(station.id)}
                   >
-                    <span class="spine-num num">{station.num}</span>
+                    <span class="spine-head">
+                      <span class="spine-num num">{station.num}</span>
+                      {seat && <span class="spine-lab"><LabMark lab={seat.lab} size={14} /><span>{seat.label}</span></span>}
+                    </span>
                     <span class="spine-title">{station.title}</span>
                     <span class={`badge ${tone}`}>{label}</span>
                   </button>
@@ -497,7 +513,7 @@ function Engine({ live, interrupted, playback }: LiveEngineViewProps): JSX.Eleme
           : <LiveFacts live={live} now={now} />}
       </section>
 
-      <SafeguardRail activeIds={firedIds} recorded={summary !== null} />
+      <SafeguardRail activeIds={firedIds} recorded={summary !== null} running={running} />
 
       <section class="panel" aria-label="X-Ray">
         <div class="controls">
