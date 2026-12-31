@@ -552,6 +552,14 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
   const item = items.find((candidate) => runKey(candidate) === selectedKey) ?? null;
   const summary = item && summarizePlaybackItem(item);
 
+  // The panel's ambient tint. A recorded run uses its own lane only, never the live pulse's.
+  const rawLane = item
+    ? item.lane
+    : live && !live.stale && live.phase !== 'idle' && !isQueueSummaryPulse(live)
+      ? live.lane
+      : null;
+  const activeLane = laneBadge(rawLane) ? (rawLane as 'green' | 'yellow' | 'red') : null;
+
   // Stricter than `running`: a quiet or idle pulse arms and lights nothing, even when it still says active.
   const liveArmed = Boolean(live && live.active === true && !live.stale && live.phase !== 'idle');
   const liveRunId = live ? `${live.started_at ?? ''}|${live.branch ?? ''}` : '';
@@ -680,7 +688,7 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
       </div>
       <p class="lede">Ten stations every change passes through. Click one to see what it does, and what it does not do.</p>
 
-      <section class="panel" aria-label="Engine">
+      <section class="panel" aria-label="Engine" data-lane={activeLane ?? undefined}>
         <div class="engine-source">
           <label for="engine-run">Showing</label>
           <select

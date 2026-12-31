@@ -1727,6 +1727,95 @@ test('Live Engine: a recorded run shows its own gear, lane, and stop, and nothin
   assert.deepEqual(await badges(2), [], 'nothing recorded, nothing shown');
 });
 
+// The Engine panel's risk-lane tint, or undefined when the panel is neutral.
+const laneTint = (root) => root.find((n) => n.attrs['aria-label'] === 'Engine').attrs['data-lane'];
+
+test('lane tint: the live view tints only for a valid lane on a current single run', async (t) => {
+  const app = await settledApp(t, 'engine');
+  const { send } = engineConsole(app);
+  const tint = async (over) => {
+    await send(over);
+    return laneTint(app.root);
+  };
+  assert.equal(laneTint(app.root), undefined, 'no pulse');
+  for (const lane of ['green', 'yellow', 'red']) {
+    assert.equal(await tint({ lane }), lane, `${lane}, active`);
+    assert.equal(await tint({ lane, active: false, phase: 'needs_human', stage: 'build', verdict: 'BUILDER_ERROR' }), lane, `${lane}, stopped`);
+  }
+  const queue = { index: 2, total: 2, items: [{ name: 'A', status: 'done' }, { name: 'B', status: 'done' }] };
+  for (const over of [
+    { lane: null }, { lane: 'purple' }, { lane: 'RED' }, { lane: 'red', stale: true }, { lane: 'red', phase: 'idle' },
+    { lane: 'red', active: false, phase: 'passed', queue },
+  ]) {
+    assert.equal(await tint({ lane: 'red' }), 'red', 'tinted before each neutral case');
+    assert.equal(await tint(over), undefined, JSON.stringify(over));
+  }
+});
+
+test('lane tint: a recorded run uses its own lane, never the live one', async (t) => {
+  const app = await settledApp(t, 'engine', ({ playback }) => {
+    const [first, second, third, ...rest] = playback.items;
+    const items = [{ ...first, lane: 'green' }, { ...second, lane: null }, { ...third, lane: 'yellow' }, ...rest];
+    return { playback: { ...playback, items } };
+  });
+  const { root } = app;
+  await engineConsole(app).send({ lane: 'red' });
+  assert.equal(laneTint(root), 'red');
+  const select = root.find((n) => n.attrs.id === 'engine-run');
+  const pick = async (i) => {
+    const option = all(select, (n) => n.localName === 'option')[i];
+    select.fire('change', option.value ?? option.attrs.value ?? '');
+    await pause(RENDER_MS);
+    return laneTint(root);
+  };
+  assert.equal(await pick(1), 'green');
+  assert.equal(await pick(2), undefined, 'no recorded lane stays neutral while the live lane is red');
+  assert.equal(await pick(3), 'yellow');
+  assert.equal(await pick(0), 'red', 'back to the live view');
+});
+
+test('lane tint: the built washes stay faint, and text on them keeps 4.5:1 in both themes', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.css'), 'utf8');
+  const LINES = { green: 'ok', yellow: 'warn', red: 'err' };
+  for (const [lane, line] of Object.entries(LINES)) {
+    const rule = css.split('\n').find((l) => l.startsWith(`.panel[data-lane="${lane}"] {`));
+    assert.ok(rule, lane);
+    assert.ok(rule.includes(`border-color: var(--${line}-line);`), rule);
+    assert.ok(rule.includes(`background-image: linear-gradient(180deg, var(--lane-${lane}-wash) 0%, transparent 180px);`), rule);
+    assert.doesNotMatch(rule, /animation|background-color|background:/);
+  }
+
+  // A color token as [r, g, b, alpha].
+  const color = (value) => (value.startsWith('#')
+    ? [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16)).concat(1)
+    : value.match(/^rgba\(([^)]+)\)$/)[1].split(',').map(Number));
+  const over = ([r, g, b, a], base) => [r, g, b].map((c, i) => c * a + base[i] * (1 - a));
+  const luminance = (rgb) => rgb.slice(0, 3).map((c) => c / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+  const contrast = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const themes = { light: /^:root \{([^}]*)\}/gm, dark: /^html\[data-theme="dark"\] \{([^}]*)\}/gm };
+  for (const [theme, blocks] of Object.entries(themes)) {
+    const tokens = new Map([...css.matchAll(blocks)].flatMap(([, body]) => [...body.matchAll(/--([\w-]+): ([^;]+);/g)].map((m) => [m[1], m[2]])));
+    const token = (name) => color(tokens.get(name));
+    for (const lane of Object.keys(LINES)) {
+      const wash = token(`lane-${lane}-wash`);
+      assert.ok(wash[3] > 0 && wash[3] <= 0.08, `${theme} ${lane} alpha ${wash[3]}`);
+      const washed = over(wash, token('surface'));
+      // A tinted badge starts below the panel's padding (16px at its smallest), where the 180px wash has begun to fade.
+      const [r, g, b, alpha] = wash;
+      const inside = over([r, g, b, alpha * (1 - 16 / 180)], token('surface'));
+      const pairs = [['text', washed], ['muted', washed], ...['ok', 'warn', 'err', 'info'].map((tone) => [tone, over(token(`${tone}-tint`), inside)])];
+      for (const [ink, base] of pairs) {
+        const ratio = contrast(token(ink), base);
+        assert.ok(ratio >= 4.5, `${theme} --${ink} on ${lane}: ${ratio.toFixed(2)}`);
+      }
+    }
+  }
+});
+
 // ── Auto-replay in the real built app ──
 
 const RECORD_CAPTION = 'Highlighted safeguards fired in the selected run.';
