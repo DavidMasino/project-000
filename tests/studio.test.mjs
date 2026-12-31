@@ -14,10 +14,10 @@ import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
-  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS,
+  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
-import { loadMatchingAcceptanceRubric } from '../lib/runner.mjs';
+import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
 
@@ -3772,6 +3772,264 @@ test('v2.7 live SSE re-authorizes every poll: project removal or a root swapped 
     assert.equal(studio.liveStreamCount(), 0);
     await studio.close();
   }
+});
+
+// A minimal repo layout for localChangeFingerprint (no real git needed: only metadata is probed).
+function probeRepo(base, name = 'r', { handoff = true } = {}) {
+  const repo = path.join(base, name);
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'STATUS.md'), 'status\n');
+  fs.writeFileSync(path.join(repo, 'TASKS.md'), 'tasks\n');
+  fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  if (handoff) fs.mkdirSync(path.join(repo, '.handoff'));
+  return repo;
+}
+
+// Runs fn with fs.lstatSync observed (hook(path) runs before each call) and content / listing / watch APIs forbidden.
+function withProbeSpy(fn, hook = () => {}) {
+  const real = { lstatSync: fs.lstatSync };
+  const forbidden = [];
+  const seen = [];
+  for (const k of ['openSync', 'readFileSync', 'readSync', 'readdirSync', 'opendirSync', 'watch', 'watchFile']) {
+    real[k] = fs[k];
+    fs[k] = () => {
+      forbidden.push(k);
+      throw new Error(`forbidden fs.${k}`);
+    };
+  }
+  fs.lstatSync = (p, ...rest) => {
+    seen.push(String(p));
+    hook(String(p));
+    return real.lstatSync(p, ...rest);
+  };
+  try {
+    return { value: fn(), seen, forbidden };
+  } finally {
+    Object.assign(fs, real);
+  }
+}
+
+test('[S2.2-A1] localChangeFingerprint: every watched file changes the digest; metadata-only, 9 fixed child paths', () => {
+  const repo = probeRepo(tmp());
+  let prev = localChangeFingerprint(repo);
+  assert.match(prev, /^[0-9a-f]{64}$/);
+  assert.equal(localChangeFingerprint(repo), prev, 'stable while nothing changes');
+  const watched = [
+    'STATUS.md', 'TASKS.md', '.handoff/runs.jsonl', '.handoff/builder.md', '.handoff/plan-review.md', '.handoff/cycles.json',
+    '.handoff/queue-last.md', '.git/HEAD', '.git/packed-refs',
+  ];
+  for (const rel of watched) {
+    const file = path.join(repo, rel);
+    const steps = { write: () => fs.appendFileSync(file, 'first\n'), edit: () => fs.appendFileSync(file, 'x\n'), delete: () => fs.rmSync(file) };
+    for (const [what, act] of Object.entries(steps)) {
+      act();
+      const next = localChangeFingerprint(repo);
+      assert.notEqual(next, prev, `${what} ${rel}`);
+      assert.equal(localChangeFingerprint(repo), next, `${what} ${rel} is reported once`);
+      prev = next;
+    }
+  }
+  const spy = withProbeSpy(() => localChangeFingerprint(repo));
+  assert.equal(spy.value, prev);
+  assert.deepEqual(spy.forbidden, []);
+  const dirs = [repo, path.join(repo, '.handoff'), path.join(repo, '.git')];
+  const children = [...new Set(spy.seen)].filter((p) => p.startsWith(repo + path.sep) && !dirs.includes(p)).sort();
+  assert.deepEqual(children, watched.map((rel) => path.join(repo, rel)).sort());
+});
+
+test('[S2.2-A1] localChangeFingerprint: first .handoff/ creation, atomic live-state.json replacement, and unwatched edits keep the same digest', () => {
+  const repo = probeRepo(tmp(), 'r', { handoff: false });
+  const before = localChangeFingerprint(repo);
+  const same = (label) => assert.equal(localChangeFingerprint(repo), before, label);
+  const dir = path.join(repo, '.handoff');
+  fs.mkdirSync(dir);
+  same('empty .handoff/');
+  fs.writeFileSync(path.join(dir, 'live-state.json'), JSON.stringify(livePulse()));
+  same('first live-state.json');
+  const tmpFile = path.join(dir, '.live-state.1.abc.tmp');
+  fs.writeFileSync(tmpFile, JSON.stringify(livePulse({ phase: 'passed' })));
+  same('tmp file present');
+  fs.renameSync(tmpFile, path.join(dir, 'live-state.json'));
+  same('atomic replacement');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'unwatched\n');
+  fs.writeFileSync(path.join(dir, 'other.md'), 'unwatched\n');
+  fs.writeFileSync(path.join(repo, '.git', 'index'), 'unwatched');
+  same('unwatched files');
+});
+
+test('[S2.2-A1] localChangeFingerprint: bad roots and symlinks never throw and never reach outside files', () => {
+  const base = tmp();
+  const pinErr = localChangeFingerprint('');
+  const repo = probeRepo(base);
+  const good = localChangeFingerprint(repo);
+  assert.notEqual(good, pinErr);
+  assert.equal(localChangeFingerprint(`${repo}/`), good, 'a trailing slash on a real directory is fine');
+  const link = path.join(base, 'link');
+  fs.symlinkSync(repo, link);
+  const badRoots = [undefined, null, 42, {}, 'a\0b', path.join(base, 'missing'), path.join(repo, 'TASKS.md'), link, `${link}/`, `${link}//`, `${link}/.`, `${link}/./`];
+  for (const bad of badRoots) assert.equal(localChangeFingerprint(bad), pinErr, String(JSON.stringify(bad)));
+
+  // Each symlinked path: later edits of the outside target are invisible, and nothing outside is even stat'ed.
+  for (const [i, rel] of ['STATUS.md', '.handoff', '.git', '.git/HEAD'].entries()) {
+    const r = probeRepo(base, `s${i}`);
+    const plain = localChangeFingerprint(r);
+    const outside = path.join(base, `outside${i}`);
+    const isDir = rel === '.handoff' || rel === '.git';
+    if (isDir) fs.mkdirSync(outside);
+    const target = isDir ? path.join(outside, rel === '.git' ? 'HEAD' : 'runs.jsonl') : outside;
+    fs.writeFileSync(target, 'outside secret\n');
+    fs.rmSync(path.join(r, rel), { recursive: true });
+    fs.symlinkSync(outside, path.join(r, rel));
+    const spy = withProbeSpy(() => localChangeFingerprint(r));
+    assert.deepEqual(spy.forbidden, [], rel);
+    assert.ok(!spy.seen.some((p) => p.startsWith(outside)), `${rel}: outside path probed`);
+    if (isDir) assert.ok(!spy.seen.some((p) => p.startsWith(path.join(r, rel) + path.sep)), `${rel}: traversed through the link`);
+    assert.notEqual(spy.value, plain, rel);
+    assert.notEqual(spy.value, pinErr, rel);
+    fs.appendFileSync(target, 'more\n');
+    assert.equal(localChangeFingerprint(r), spy.value, `${rel}: outside edits are invisible`);
+  }
+
+  // A linked worktree: .git is a regular pointer file, stamped itself and never followed.
+  const wt = probeRepo(base, 'wt');
+  const gitdir = path.join(base, 'main-gitdir');
+  fs.mkdirSync(gitdir);
+  fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/a\n');
+  fs.rmSync(path.join(wt, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${gitdir}\n`);
+  const spy = withProbeSpy(() => localChangeFingerprint(wt));
+  assert.deepEqual(spy.forbidden, []);
+  assert.ok(!spy.seen.some((p) => p.startsWith(gitdir)));
+  fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/other\n');
+  assert.equal(localChangeFingerprint(wt), spy.value, 'the external HEAD is not followed');
+  fs.appendFileSync(path.join(wt, '.git'), '\n');
+  assert.notEqual(localChangeFingerprint(wt), spy.value, 'the pointer file itself is watched');
+});
+
+test('[S2.2-A1] localChangeFingerprint: a root, .handoff, or .git swapped mid-probe invalidates the probe', () => {
+  const base = tmp();
+  const pinErr = localChangeFingerprint('');
+  // [directory swapped, the path whose lstat it is swapped just before]
+  const cases = [['', 'TASKS.md'], ['', '.handoff'], ['', '.git'], ['', '.git/HEAD'], ['.handoff', '.handoff/builder.md'], ['.git', '.git/HEAD']];
+  for (const kind of ['symlink', 'directory']) {
+    for (const [i, [swapRel, atRel]] of cases.entries()) {
+      const repo = probeRepo(base, `${kind}${i}`);
+      const foreign = probeRepo(base, `${kind}${i}-foreign`);
+      const victim = path.join(repo, swapRel);
+      let swapped = false;
+      const { value, forbidden } = withProbeSpy(() => localChangeFingerprint(repo), (p) => {
+        if (swapped || p !== path.join(repo, atRel)) return;
+        swapped = true;
+        fs.renameSync(victim, path.join(base, `${kind}${i}-moved`));
+        if (kind === 'symlink') fs.symlinkSync(path.join(foreign, swapRel), victim);
+        else fs.renameSync(path.join(foreign, swapRel), victim);
+      });
+      assert.ok(swapped);
+      assert.equal(value, pinErr, `${kind}: ${swapRel || 'root'} swapped at ${atRel}`);
+      assert.deepEqual(forbidden, []);
+    }
+  }
+});
+
+// Opens GET /live and collects the raw SSE text; events(name) returns the data payloads received so far.
+async function openLive({ studio, port, listening }, id) {
+  const connect = () => {
+    const [client, srv] = memSocketPair();
+    studio.server.emit('connection', srv);
+    return client;
+  };
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET', path: `/api/projects/${id}/live`, ...(listening ? {} : { createConnection: connect }) }, resolve);
+    req.on('error', reject);
+    req.end();
+  });
+  const live = { body: '', ended: false };
+  res.setEncoding('utf8');
+  res.on('data', (c) => { live.body += c; });
+  res.on('end', () => { live.ended = true; });
+  res.on('close', () => { live.ended = true; });
+  live.events = (name) => [...live.body.matchAll(/event: (\w+)\ndata: (.*)\n\n/g)].filter((m) => m[1] === name).map((m) => m[2]);
+  await until(() => live.events('live').length === 1, 'initial live event');
+  return live;
+}
+
+test('[S2.2-A1] live SSE: no changed event on connect, exactly one per local edit while the pulse is idle, timestamp-only payload', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  writePulse(repo, livePulse({ active: false, phase: 'passed' }));
+  const ctx = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg', 'studio-projects.json'), env });
+  const live = await openLive(ctx, projectId(repo));
+  await sleep(1300);
+  assert.deepEqual(live.events('changed'), [], 'the baseline is set silently');
+
+  for (const n of [1, 2]) {
+    fs.appendFileSync(path.join(repo, 'TASKS.md'), '- another\n');
+    await until(() => live.events('changed').length >= n, `changed event ${n}`, 5000);
+    await sleep(1300);
+    assert.equal(live.events('changed').length, n, 'an unchanged tree is never re-announced');
+  }
+  for (const data of live.events('changed')) {
+    const parsed = JSON.parse(data);
+    assert.deepEqual(Object.keys(parsed), ['at']);
+    assert.equal(new Date(parsed.at).toISOString(), parsed.at);
+  }
+  assert.equal(live.events('live').length, 1, 'the idle pulse was not re-sent');
+  await ctx.studio.close();
+});
+
+test('[S2.2-A1] live SSE: a pulse that creates .handoff/ and later atomic replacements emit live, never changed', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  fs.rmSync(path.join(repo, '.handoff'), { recursive: true });
+  const ctx = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg', 'studio-projects.json'), env });
+  const live = await openLive(ctx, projectId(repo));
+  assert.deepEqual(live.events('live'), ['null']);
+  for (const [n, phase] of [[2, 'sandbox_verify'], [3, 'passed']]) {
+    assert.equal(writeLiveState(repo, livePulse({ phase })), true, 'the real runner writer');
+    await until(() => live.events('live').length >= n, `live event ${n}`, 5000);
+    assert.equal(JSON.parse(live.events('live').at(-1)).phase, phase);
+  }
+  await sleep(1300);
+  assert.deepEqual(live.events('changed'), []);
+  await ctx.studio.close();
+});
+
+test('[S2.2-A1] live SSE: removing a busy project ends its stream before another event, while its job stays reachable', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const pidFile = path.join(base, 'builder.pid');
+  env.PROJECT000_CLAUDE_BIN = fake(path.join(base, 'bins'), 'claude-wait', `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(143));
+setTimeout(() => {}, 60000);`);
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), '---\nbranch: feat/busy\n---\n# Busy\nWait.\n');
+  const configPath = path.join(base, 'studio-projects.json');
+  const ctx = await startStudio({ projects: [repo], configPath, env });
+  const { studio, call } = ctx;
+  const id = projectId(repo);
+  const started = await call('POST', `/api/projects/${id}/launch`, { body: { mode: 'single', branch: 'feat/busy' }, headers: MUT });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  await until(() => fs.existsSync(pidFile), 'the Builder is running');
+  const live = await openLive(ctx, id);
+  await sleep(1300);
+  assert.equal(live.ended, false, 'a registered busy project keeps streaming');
+
+  // No poll can run between these synchronous steps, so the next one must see the removal first.
+  mutateRegistry(configPath, () => []);
+  writePulse(repo, livePulse({ brief: 'WRITTEN AFTER REMOVAL' }));
+  fs.appendFileSync(path.join(repo, 'TASKS.md'), '- after removal\n');
+  await until(() => live.ended, 'stream ended on the next poll', 5000);
+  assert.doesNotMatch(live.body, /WRITTEN AFTER REMOVAL/);
+  assert.deepEqual(live.events('changed'), []);
+  assert.equal(studio.liveStreamCount(), 0);
+  const job = await call('GET', `/api/projects/${id}/job`);
+  assert.deepEqual([job.status, job.json.job?.status], [200, 'running'], 'the running job is still reachable');
+
+  assert.equal((await call('POST', `/api/projects/${id}/job/cancel`, { body: { jobId: started.json.job.jobId }, headers: MUT })).status, 200);
+  await until(async () => (await call('GET', `/api/projects/${id}/job`)).status === 404, 'the stopped job is gone with its project');
+  await studio.close();
 });
 
 test('studio plan-review job: Reviewer blocker prose mentioning WATCHDOG_CLEANUP_FAILED never raises a cleanup warning; real cleanup lines still do', () => {
