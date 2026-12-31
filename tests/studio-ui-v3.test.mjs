@@ -1273,14 +1273,26 @@ class FakeNode {
   click(id) { this.find((n) => n.attrs.id === id).fire('click'); }
 }
 
-const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+// The tests wait on the real timers and a clock that no test replaces; the app harness records the page's own timers.
+const { setTimeout: realSetTimeout, clearTimeout: realClearTimeout } = globalThis;
+const pause = (ms) => new Promise((resolve) => { realSetTimeout(resolve, ms); });
 const until = async (what, check) => {
-  for (const end = Date.now() + 5000; !check();) {
-    assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+  for (const end = performance.now() + 5000; !check();) {
+    assert.ok(performance.now() < end, `timed out waiting for ${what}`);
     await pause(10);
   }
 };
 const RENDER_MS = 120;
+
+// The listeners of one event target, called in the order they were added.
+function listenerRegistry() {
+  const byType = new Map();
+  return {
+    addEventListener: (type, fn) => { byType.set(type, (byType.get(type) ?? new Set()).add(fn)); },
+    removeEventListener: (type, fn) => { byType.get(type)?.delete(fn); },
+    dispatch: (type) => { for (const fn of [...(byType.get(type) ?? [])]) fn({ type }); },
+  };
+}
 
 let appCopies = 0;
 // Opens the built app on a quiet project whose plan check is running, then ends that check with every reload reply held.
@@ -1310,11 +1322,25 @@ async function appAfterPlanCheck(t, tab) {
     ...over,
   });
   // A null state makes that request fail.
-  const app = { state: stateWith({ job }), done, stateWith, held: null, root: new FakeNode('div'), streams: [], intervals: [] };
+  // `states` holds the state of single projects by id; every other project gets `state`.
+  const app = {
+    state: stateWith({ job }), states: {}, list, done, stateWith, held: null, root: new FakeNode('div'), streams: [], intervals: [],
+    requests: [], timeoutEntries: [],
+  };
+  const documentEvents = listenerRegistry();
+  const windowEvents = listenerRegistry();
+  const forgetTimeout = (id) => {
+    const at = app.timeoutEntries.findIndex((entry) => entry.id === id);
+    if (at >= 0) app.timeoutEntries.splice(at, 1);
+  };
+  const dropTimeout = (id) => {
+    realClearTimeout(id);
+    forgetTimeout(id);
+  };
   const route = (url) => {
-    if (url === '/api/projects') return ['projects', () => list];
+    if (url === '/api/projects') return ['projects', () => app.list];
     if (url === '/api/wraps') return ['wraps', () => wraps];
-    if (/\/state(\?|$)/.test(url)) return ['state', () => app.state];
+    if (/\/state(\?|$)/.test(url)) return ['state', () => app.states[url.split('/')[3]] ?? app.state];
     if (/\/runs\/(dismiss|restore)$/.test(url)) return ['change', (init) => app.onChange(init.method, url.split('/').at(-1), JSON.parse(init.body))];
     if (url.endsWith('/job')) return ['job', () => ({ job: done })];
     if (url.endsWith('/settings')) return ['settings', () => settings];
@@ -1327,8 +1353,8 @@ async function appAfterPlanCheck(t, tab) {
       documentElement: new FakeNode('html'),
       getElementById: () => app.root,
       querySelector: () => null, // Nothing has a position here, so the tour card is simply centered.
-      addEventListener() {},
-      removeEventListener() {},
+      addEventListener: documentEvents.addEventListener,
+      removeEventListener: documentEvents.removeEventListener,
       createElementNS: (_ns, name) => new FakeNode(name),
       createTextNode: (data) => new FakeNode(null, data),
     },
@@ -1341,16 +1367,40 @@ async function appAfterPlanCheck(t, tab) {
       const timer = app.intervals.find((entry) => entry.id === id);
       if (timer) timer.cleared = true;
     },
-    window: { addEventListener() {}, removeEventListener() {} },
+    // One-shot timers really run, and are listed while they wait.
+    setTimeout: (fn, ms, ...args) => {
+      const id = realSetTimeout(() => {
+        forgetTimeout(id);
+        fn(...args);
+      }, ms);
+      app.timeoutEntries.push({ id, fn, ms });
+      return id;
+    },
+    clearTimeout: dropTimeout,
+    window: { addEventListener: windowEvents.addEventListener, removeEventListener: windowEvents.removeEventListener },
     localStorage: { getItem: (key) => (key === 'p000-tab' ? tab : null), setItem() {} },
     EventSource: class {
       static CLOSED = 2;
       readyState = 0; // CONNECTING: after an error the browser retries by itself, so the page starts no timer of its own.
-      constructor() { app.streams.push(this); }
-      addEventListener(_type, fn) { this.send = (live) => fn({ data: JSON.stringify(live) }); }
-      close() {}
+      closed = false;
+      listeners = new Map();
+      constructor(url) {
+        this.url = url;
+        app.streams.push(this);
+      }
+      addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
+      removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter((entry) => entry !== fn)); }
+      // Works on a closed stream too, so a test can prove that late news is ignored.
+      emit(type, payload) { for (const fn of this.listeners.get(type) ?? []) fn({ type, data: JSON.stringify(payload) }); }
+      send(live) { this.emit('live', live); }
+      sendChanged(payload = { at: new Date().toISOString() }) { this.emit('changed', payload); }
+      close() {
+        this.closed = true;
+        this.readyState = 2;
+      }
     },
     fetch: async (url, init) => {
+      app.requests.push(url);
       const [kind, body] = route(url);
       if (kind === 'job') app.held = { state: [], projects: [], wraps: [], settings: [] };
       else if (app.held?.[kind]) await new Promise((resolve) => { app.held[kind].push(resolve); });
@@ -1358,14 +1408,30 @@ async function appAfterPlanCheck(t, tab) {
       return value === null ? new Response('{}', { status: 500 }) : new Response(JSON.stringify(value));
     },
   };
-  for (const [key, value] of Object.entries(globals)) {
-    const was = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
-    t.after(() => {
+  const originals = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  t.after(() => {
+    // Every copy of the app shares one Preact, whose queue of effects would stay stuck if its timers (35 ms, then none)
+    // were only cancelled. They run now. After that, nothing of this page may run once the real globals are back.
+    for (let i = 0, due; i < 20 && (due = app.timeoutEntries.find(({ ms }) => ms === 35 || ms === undefined)); i++) app.runTimeout(due);
+    for (const stream of app.streams) stream.close();
+    for (const { id } of [...app.timeoutEntries]) dropTimeout(id);
+    for (const [key, was] of originals) {
       if (was) Object.defineProperty(globalThis, key, was);
       else delete globalThis[key];
-    });
-  }
+    }
+  });
+  app.dispatchDocument = (type) => documentEvents.dispatch(type);
+  app.dispatchWindow = (type) => windowEvents.dispatch(type);
+  app.setHidden = (hidden) => {
+    globals.document.hidden = hidden;
+    app.dispatchDocument('visibilitychange');
+  };
+  // Runs a waiting timer now, instead of when it is due.
+  app.runTimeout = (entry) => {
+    dropTimeout(entry.id);
+    entry.fn();
+  };
   app.release = async (kind) => {
     for (const resolve of app.held[kind].splice(0)) resolve();
     await pause(RENDER_MS);
@@ -1526,6 +1592,323 @@ test('Live Engine: shares the one live stream, and a merged run never claims a l
   }
   await pause(RENDER_MS); // Preact's delayed effects must finish before the fake page is taken away.
   assert.ok(root.find((n) => n.attrs.class === 'playback-step').text.includes(HONEST));
+});
+
+// ── Local changes, reconnects, and tab returns in the real built app (S2.2-A2) ──
+
+const DEBOUNCE_MS = 400;
+const OUTSIDE_NOTE = 'A run is already in progress outside Studio. Wait for it to finish before launching here.';
+const OTHER_BRANCH = 'Approved for another branch';
+// Longer than the debounce and the return fallback, plus the time to render what they loaded.
+const settleReload = () => pause(DEBOUNCE_MS + 50 + RENDER_MS);
+const isStateUrl = (url) => /\/state(\?|$)/.test(url);
+
+// The settled board. `take` returns the requests made since the last look; `local` and `forced` are the open project's
+// two "/state" addresses.
+async function syncApp(t) {
+  const app = await settledApp(t, 'board');
+  const local = app.requests.find(isStateUrl).split('?')[0];
+  const take = () => app.requests.splice(0);
+  take();
+  return Object.assign(app, {
+    take,
+    local,
+    forced: `${local}?refresh=1`,
+    takeStates: () => take().filter(isStateUrl),
+    stream: () => app.streams.at(-1),
+    waiting: (ms) => app.timeoutEntries.filter((entry) => entry.ms === ms),
+    blocked: () => [app.disabled('runbtn'), app.root.text.includes(OUTSIDE_NOTE)],
+    // A change on disk that the board shows once it is read again, and its reverse.
+    edit: (on = true) => {
+      app.state = app.stateWith({ job: app.done, ...(on && { planReview: { ...PLAN, branch: 'feat/b', timestamp: new Date().toISOString() } }) });
+    },
+    edited: () => app.root.text.includes(OTHER_BRANCH),
+    // Delivers a pulse and waits until the catch-up reload it may cause is over.
+    baseline: async (live = null) => {
+      app.streams.at(-1).send(live);
+      await settleReload();
+      take();
+    },
+  });
+}
+
+// The same app with proj-a open and proj-b beside it. `open` only clicks, so effects have not run yet when it returns.
+async function twoProjectApp(t) {
+  const app = await syncApp(t);
+  const [first] = app.list.projects;
+  app.list = { ...app.list, projects: ['proj-a', 'proj-b'].map((id) => ({ ...first, id, name: id, path: `/tmp/${id}` })) };
+  app.root.click('refresh');
+  await until('the stream of proj-a', () => app.stream().url === '/api/projects/proj-a/live');
+  await app.baseline();
+  const open = (id) => app.root.find((n) => n.localName === 'button' && n.attrs.title === `/tmp/${id}`).fire('click');
+  return Object.assign(app, { open });
+}
+
+// Stops the clock the page reads. Timers still run in real time.
+function stopClock(t) {
+  const real = Date.now;
+  let now = real();
+  Date.now = () => now;
+  t.after(() => { Date.now = real; });
+  return { advance: (ms) => { now += ms; } };
+}
+
+test('local change: a burst becomes one local reload after 400 ms, and the board shows the edit', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  app.edit();
+  for (let i = 0; i < 3; i++) app.stream().sendChanged();
+  assert.equal(app.waiting(DEBOUNCE_MS).length, 1);
+  assert.deepEqual(app.take(), [], 'nothing before the pause is over');
+  assert.ok(!app.edited());
+  await settleReload();
+  assert.deepEqual(app.take().sort(), ['/api/projects', app.local, '/api/wraps'].sort());
+  assert.ok(app.edited());
+});
+
+test('catch-up: an edit before the first pulse is read once', async (t) => {
+  const app = await syncApp(t);
+  app.edit();
+  app.streams[0].send(null);
+  assert.deepEqual(app.take(), []);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.local]);
+  assert.ok(app.edited());
+  app.streams[0].send(null);
+  await settleReload();
+  assert.deepEqual(app.take(), [], 'the same pulse again reloads nothing');
+});
+
+test('catch-up: edits missed while the stream was down are read after either kind of reconnect', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+
+  app.edit();
+  app.streams[0].onerror();
+  assert.equal(app.waiting(5000).length, 0, 'the browser reconnects by itself');
+  app.streams[0].send(null);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.local]);
+  assert.ok(app.edited());
+
+  app.edit(false);
+  app.streams[0].readyState = globalThis.EventSource.CLOSED;
+  app.streams[0].onerror();
+  const retries = app.waiting(5000);
+  assert.equal(retries.length, 1);
+  app.runTimeout(retries[0]);
+  assert.equal(app.streams.length, 2);
+  app.streams[1].send(null);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.local]);
+  assert.ok(!app.edited());
+});
+
+test('catch-up: a run that ended while the stream was down reloads only once', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline(livePulse());
+  app.streams[0].onerror();
+  app.streams[0].send(null);
+  assert.deepEqual(app.takeStates(), [app.local], 'at once, without the pause');
+  await settleReload();
+  assert.deepEqual(app.take(), []);
+});
+
+test('tab hidden: a waiting reload is dropped, and the closed stream is ignored', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  const [old] = app.streams;
+  old.sendChanged();
+  app.setHidden(true);
+  assert.ok(old.closed);
+  assert.equal(app.waiting(DEBOUNCE_MS).length, 0);
+  old.sendChanged();
+  old.send(livePulse());
+  old.onerror();
+  await settleReload();
+  assert.deepEqual(app.take(), []);
+  assert.equal(app.waiting(5000).length, 0);
+  assert.equal(app.streams.length, 1);
+  assert.deepEqual(app.blocked(), [false, false]);
+});
+
+test('focus: GitHub is asked again at most every 30 s, and the button always works', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  const clock = stopClock(t);
+  const focus = async () => {
+    app.dispatchWindow('focus');
+    await pause(RENDER_MS);
+    return app.takeStates();
+  };
+  assert.deepEqual(await focus(), [app.forced]);
+  assert.deepEqual(await focus(), []);
+  clock.advance(10_000);
+  app.root.click('refresh');
+  await pause(RENDER_MS);
+  assert.deepEqual(app.takeStates(), [app.forced]);
+  clock.advance(29_999);
+  assert.deepEqual(await focus(), [], 'the button started the 30 s again');
+  clock.advance(1);
+  assert.deepEqual(await focus(), [app.forced]);
+});
+
+test('tab return: one reload for the visibility change, the focus, and the new stream together', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  const clock = stopClock(t);
+  app.dispatchWindow('focus');
+  await pause(RENDER_MS);
+  assert.deepEqual(app.takeStates(), [app.forced]);
+
+  // The focus arrives just as the 30 s end.
+  clock.advance(29_999);
+  app.setHidden(true);
+  app.setHidden(false);
+  app.stream().send(null);
+  clock.advance(1);
+  app.dispatchWindow('focus');
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.local]);
+
+  // The focus comes first. The 30 s are over, so this one asks GitHub.
+  app.setHidden(true);
+  globalThis.document.hidden = false;
+  app.dispatchWindow('focus');
+  app.dispatchDocument('visibilitychange');
+  app.stream().send(null);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.forced]);
+});
+
+test('tab return: a slow stream does not hold up the reload, and its first pulse still catches up', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  const clock = stopClock(t);
+  app.root.click('refresh');
+  await pause(RENDER_MS);
+  app.take();
+  clock.advance(1000);
+  app.setHidden(true);
+  app.setHidden(false);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.local]);
+  app.edit();
+  app.stream().send(null);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.local]);
+  assert.ok(app.edited());
+});
+
+test('tab return: one cancelled by hiding again does not use up the GitHub refresh', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  const clock = stopClock(t);
+  app.root.click('refresh');
+  await pause(RENDER_MS);
+  app.take();
+  clock.advance(30_000);
+  app.setHidden(true);
+  app.setHidden(false);
+  app.setHidden(true);
+  await settleReload();
+  assert.deepEqual(app.take(), []);
+  app.setHidden(false);
+  app.stream().send(null);
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.forced]);
+});
+
+test('tab return: a run started while hidden blocks Launch before the new stream answers', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  assert.deepEqual(app.blocked(), [false, false]);
+  app.setHidden(true);
+  app.state = app.stateWith({ job: app.done, liveState: livePulse() });
+  app.setHidden(false);
+  await settleReload();
+  assert.equal(app.streams.length, 2);
+  assert.deepEqual(app.blocked(), [true, true]);
+});
+
+test('project switch: an idle pulse from an earlier visit never hides a run that started since', async (t) => {
+  const app = await twoProjectApp(t);
+  assert.deepEqual(app.blocked(), [false, false]);
+  app.open('proj-b');
+  await until('the stream of proj-b', () => app.stream().url === '/api/projects/proj-b/live');
+  await pause(RENDER_MS);
+  assert.deepEqual(app.blocked(), [false, false]);
+  app.states['proj-a'] = app.stateWith({ job: app.done, liveState: livePulse() });
+  app.open('proj-a');
+  await until('the stream of proj-a', () => app.stream().url === '/api/projects/proj-a/live');
+  await pause(RENDER_MS);
+  assert.deepEqual(app.blocked(), [true, true]);
+});
+
+test('GitHub refresh: a local reload that overtakes it carries it on', async (t) => {
+  const app = await syncApp(t);
+  await app.baseline();
+  app.held = { state: [] };
+  app.root.click('refresh');
+  await pause(RENDER_MS);
+  assert.deepEqual(app.takeStates(), [app.forced]);
+  app.stream().sendChanged();
+  await settleReload();
+  assert.deepEqual(app.takeStates(), [app.forced]);
+  assert.equal(app.held.state.length, 2);
+
+  const idle = app.state;
+  app.state = { ...idle, github: { ...idle.github, refreshing: true } };
+  await app.release('state');
+  app.held = null;
+  const followUps = app.waiting(2500);
+  assert.equal(followUps.length, 1, 'GitHub is still answering, so the state is read again');
+  app.state = idle;
+  app.runTimeout(followUps[0]);
+  await pause(RENDER_MS);
+  assert.deepEqual(app.takeStates(), [app.local], 'the refresh was answered, so it is not asked for again');
+});
+
+test('project switch: late news from the old project never reloads the new one', async (t) => {
+  const app = await twoProjectApp(t);
+  const stateOf = (id) => `/api/projects/${id}/state`;
+
+  // The run of proj-a ends after the click, before the page has closed its stream.
+  await app.baseline(livePulse());
+  const a = app.stream();
+  app.open('proj-b');
+  a.send(null);
+  assert.ok(!a.closed, 'the old stream was still open');
+  await settleReload();
+  assert.ok(a.closed);
+  assert.deepEqual(app.take(), [stateOf('proj-b')]);
+
+  // The same for a change in proj-b whose pause ends right after the click.
+  const b = app.stream();
+  assert.equal(b.url, '/api/projects/proj-b/live');
+  await app.baseline();
+  b.sendChanged();
+  const [due] = app.waiting(DEBOUNCE_MS);
+  app.open('proj-a');
+  app.runTimeout(due);
+  assert.ok(!b.closed, 'the old stream was still open');
+  await settleReload();
+  assert.ok(b.closed);
+  assert.deepEqual(app.take(), [stateOf('proj-a')]);
+
+  // An ordinary switch cancels the waiting reload, and the new project's own changes still count.
+  await app.baseline();
+  app.stream().sendChanged();
+  const [cancelled] = app.waiting(DEBOUNCE_MS);
+  app.open('proj-b');
+  await pause(RENDER_MS);
+  assert.ok(cancelled && !app.timeoutEntries.includes(cancelled));
+  await settleReload();
+  assert.deepEqual(app.take(), [stateOf('proj-b')]);
+  await app.baseline();
+  app.stream().sendChanged();
+  await settleReload();
+  assert.deepEqual(app.take().sort(), ['/api/projects', stateOf('proj-b'), '/api/wraps'].sort());
 });
 
 test('Live Engine: the built styles pulse and flash real states only, and stop for reduced motion', () => {
