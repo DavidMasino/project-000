@@ -5,8 +5,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { LinkedPr, LiveState, Playback, PlaybackItem } from '../api/types';
 import { Icon, LabMark, type LabId } from '../components/Icons';
 import {
-  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, fmtDuration, fmtRelative, gearBadge, laneBadge, liveStandbyIds,
-  passCounterLabel, summarizePlaybackItem, type PlaybackSummary, type SpineStation, type Tone,
+  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, buildPlaybackReplay, fmtDuration, fmtRelative, gearBadge, laneBadge,
+  liveStandbyIds, passCounterLabel, summarizePlaybackItem, type PlaybackSummary, type ReplayDisclosures, type SpineStation, type Tone,
 } from '../lib/models';
 
 type NodeState = 'idle' | 'active' | 'passed' | 'blocked' | 'waiting' | 'skipped' | 'unrecorded';
@@ -193,6 +193,14 @@ function muteObserved(projectId: string): void {
 
 // ── Recorded run → stations and steps ──
 
+// Auto-replay: the time each step stays on screen, and how long a safeguard flashes (the length of the CSS animation).
+const REPLAY_STEP_MS = 1200;
+const REPLAY_FLASH_MS = 500;
+// `idle` shows the full record. `playing` and `paused` show only what the steps played so far prove.
+type ReplayMode = 'idle' | 'playing' | 'paused';
+const NO_FLASH: ReadonlySet<string> = new Set();
+const ALL_DISCLOSED: ReplayDisclosures = { showNeedsHumanBadge: true, showRoundHistoryNote: true };
+
 const RECORDED_STATE: Record<PlaybackSummary['nodes'][number]['status'], NodeState> = {
   completed: 'passed', blocked: 'blocked', pending: 'waiting', skipped: 'skipped', unrecorded: 'unrecorded',
 };
@@ -213,7 +221,8 @@ interface Step {
   title: string;
   label: string;
   tone: Tone;
-  body: string;
+  // Written only when the step is shown, so a replay never puts a later outcome into words early.
+  body: () => string;
   // Raw receipt text, for Developer View only.
   raw: string | null;
   prUrl: string | null;
@@ -226,28 +235,46 @@ const STAGE_NODE: ReadonlyMap<unknown, string> = new Map([
 
 const asText = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
 
+const missionBrick = (pr: LinkedPr): string => (
+  pr.is_linked_mission && pr.queue_brick_index !== null ? ` This run was brick ${pr.queue_brick_index} of ${pr.queue_brick_total ?? '?'} in a linked mission.` : ''
+);
+
 function prSentence(pr: LinkedPr): string {
   const name = pr.pr_number === null ? 'The pull request' : `Pull request #${pr.pr_number}`;
   const state = pr.pr_state === 'MERGED' ? 'is confirmed merged' : pr.pr_state === 'OPEN' ? 'is open' : pr.pr_state === 'CLOSED' ? 'was closed without merging' : 'is linked, but its state is not confirmed';
-  const brick = pr.is_linked_mission && pr.queue_brick_index !== null ? ` This run was brick ${pr.queue_brick_index} of ${pr.queue_brick_total ?? '?'} in a linked mission.` : '';
-  return `${name} ${state}.${brick}`;
+  return `${name} ${state}.${missionBrick(pr)}`;
+}
+
+// What station 08 alone proves. How the pull request ended belongs to station 09.
+function prOpenedSentence(pr: LinkedPr): string {
+  return `${pr.pr_number === null ? 'A pull request was linked.' : `Pull request #${pr.pr_number} was opened.`}${missionBrick(pr)}`;
 }
 
 // The stations in order. Plan reviews follow station 02 and recorded rounds follow station 03, where they really happened.
-function playbackSteps(item: PlaybackItem, summary: PlaybackSummary): Step[] {
+// While `replaying`, stations 02 and 08 do not tell what a later step shows.
+function playbackSteps(item: PlaybackItem, summary: PlaybackSummary, replaying: boolean): Step[] {
   return summary.nodes.flatMap((node): Step[] => {
     const face = recordedFace(item, node);
     const showsPr = (node.id === '08' || node.id === '09') && item.linked_pr.pr_url !== null;
+    const opensPr = replaying && node.id === '08' && showsPr;
     const station: Step = {
       nodeId: node.id,
       title: `${node.num} · ${node.title}`,
       label: face.label ?? NODE_FACE[face.state].label,
       tone: NODE_FACE[face.state].tone,
       // A blocked station's detail is often raw tool output.
-      body: face.label ? face.detail : showsPr ? prSentence(item.linked_pr) : node.status === 'blocked' ? 'This run stopped here.' : node.detail,
-      raw: showsPr || node.status === 'blocked' ? node.detail : null,
+      body: () => {
+        if (opensPr) return prOpenedSentence(item.linked_pr);
+        if (face.label) return face.detail;
+        if (showsPr) return prSentence(item.linked_pr);
+        return node.status === 'blocked' ? 'This run stopped here.' : node.detail;
+      },
+      raw: !opensPr && (showsPr || node.status === 'blocked') ? node.detail : null,
       prUrl: showsPr ? githubPrUrl(item.linked_pr.pr_url) : null,
     };
+    if (replaying && node.id === '02' && item.plan_reviews.length > 0) {
+      Object.assign(station, { label: 'Checking', tone: 'info', body: () => 'Checking recorded plan reviews.', raw: null, prUrl: null } satisfies Partial<Step>);
+    }
     if (node.id === '02') {
       return [station, ...item.plan_reviews.map((review, i): Step => {
         const verdict = asText(review.verdict);
@@ -257,7 +284,7 @@ function playbackSteps(item: PlaybackItem, summary: PlaybackSummary): Step[] {
           title: `Plan review ${i + 1} of ${item.plan_reviews.length}`,
           label: verdict === 'APPROVE' ? 'Approved' : verdict === 'REVISE' ? 'Changes requested' : 'No clear result',
           tone: verdict === 'APPROVE' ? 'ok' : verdict === 'REVISE' ? 'warn' : 'muted',
-          body: blockers > 0 ? `The Reviewer listed ${blockers} problem${blockers === 1 ? '' : 's'} to fix before building.` : 'No blocking problems are recorded for this review.',
+          body: () => (blockers > 0 ? `The Reviewer listed ${blockers} problem${blockers === 1 ? '' : 's'} to fix before building.` : 'No blocking problems are recorded for this review.'),
           raw: [verdict, asText(review.timestamp)].filter(Boolean).join(' · ') || null,
           prUrl: null,
         };
@@ -271,7 +298,7 @@ function playbackSteps(item: PlaybackItem, summary: PlaybackSummary): Step[] {
           title: `Round ${round.round ?? '?'}${round.maxRounds === null ? '' : ` of up to ${round.maxRounds}`}`,
           label: round.tone === 'ok' ? 'Passed' : round.tone === 'warn' ? 'Sent back' : round.tone === 'err' ? 'Stopped' : 'No clear result',
           tone: round.tone,
-          body: `${round.summary}.${round.duration === '—' ? '' : ` Took ${round.duration}.`}`,
+          body: () => `${round.summary}.${round.duration === '—' ? '' : ` Took ${round.duration}.`}`,
           raw: [round.outcome, asText(attempt.reason_code), asText(attempt.issue)].filter(Boolean).join(' · '),
           prUrl: null,
         };
@@ -329,15 +356,16 @@ function AnatomyDialog({ station, face, isPlayback, onClose }: { station: SpineS
 }
 
 // The key of a flashing item names its run, so a new run mounts a new element and its one-shot animation starts again.
-function SafeguardRail({ activeIds, flashIds, flashRunId, recorded, armed }: {
-  activeIds: string[]; flashIds: ReadonlySet<string>; flashRunId: string; recorded: boolean; armed: boolean;
+// `replayCaption` is null unless a recorded run is being replayed.
+function SafeguardRail({ activeIds, flashIds, flashRunId, recorded, replayCaption, armed }: {
+  activeIds: string[]; flashIds: ReadonlySet<string>; flashRunId: string; recorded: boolean; replayCaption: string | null; armed: boolean;
 }): JSX.Element {
   return (
     <section class="panel standby" aria-labelledby="standby-title">
       <h3 id="standby-title" class="panel-title">Standby Safeguards</h3>
       <p class="meta">
         {recorded
-          ? 'Highlighted safeguards fired in the selected run.'
+          ? replayCaption ?? 'Highlighted safeguards fired in the selected run.'
           : armed
             ? activeIds.length > 0
               ? 'Highlighted safeguards fired while this run is active and clear once the run ends.'
@@ -347,7 +375,7 @@ function SafeguardRail({ activeIds, flashIds, flashRunId, recorded, armed }: {
       <ul class="standby-list">
         {STANDBY_SAFEGUARDS.map((guard) => {
           const fired = activeIds.includes(guard.id);
-          const flash = !recorded && flashIds.has(guard.id);
+          const flash = fired && flashIds.has(guard.id);
           return (
             <li key={`${guard.id}|${flash ? flashRunId : ''}`} class={fired ? (flash ? 'standby-item fired flash' : 'standby-item fired') : 'standby-item'}>
               <details>
@@ -437,28 +465,36 @@ function LiveFacts({ live, now }: { live: LiveState | null; now: number }): JSX.
   );
 }
 
-function PlaybackPanel({ item, summary, steps, index, onMove }: {
-  item: PlaybackItem; summary: PlaybackSummary; steps: Step[]; index: number; onMove: (index: number) => void;
+function captionOfReplay(summary: PlaybackSummary, disclosures: ReplayDisclosures): string {
+  if (!summary.hasRoundHistory) return 'Round-by-round history was not recorded for this run; safeguards flash at their best matching station from run receipts.';
+  if (summary.roundHistoryNote && disclosures.showRoundHistoryNote) return 'Only part of the round history was recorded; remaining safeguards flash at their best matching station from run receipts.';
+  return 'Safeguards flash once at the step where the run recorded them.';
+}
+
+function PlaybackPanel({ item, summary, steps, index, disclosures, playing, onMove, onTogglePlay }: {
+  item: PlaybackItem; summary: PlaybackSummary; steps: Step[]; index: number; disclosures: ReplayDisclosures; playing: boolean;
+  onMove: (index: number) => void; onTogglePlay: () => void;
 }): JSX.Element {
   const step = steps[index];
   return (
     <div class="playback">
-      {summary.roundHistoryNote && <p class="note playback-note"><strong>{summary.roundHistoryNote}</strong></p>}
+      {summary.roundHistoryNote && disclosures.showRoundHistoryNote && <p class="note playback-note"><strong>{summary.roundHistoryNote}</strong></p>}
       <div class="playback-step" aria-live="polite">
         <div class="controls">
           <span class="meta num">Step {index + 1} of {steps.length}</span>
           <span class={`badge ${step.tone}`}>{step.label}</span>
         </div>
         <p class="playback-title">{step.title}</p>
-        <p>{step.body}</p>
+        <p>{step.body()}</p>
         {step.raw && <p class="mono muted dev-only">{step.raw}</p>}
         {step.prUrl && <a class="btn" href={step.prUrl} target="_blank" rel="noopener noreferrer">Open pull request</a>}
       </div>
       <div class="controls">
         <button type="button" class="btn" disabled={index === 0} onClick={() => onMove(index - 1)}>Previous</button>
         <button type="button" class="btn primary" disabled={index === steps.length - 1} onClick={() => onMove(index + 1)}>Next</button>
+        <button type="button" class="btn" disabled={steps.length === 0} aria-pressed={playing} onClick={onTogglePlay}>{playing ? 'Pause' : 'Play'}</button>
         <span class="meta">Whole run took {fmtDuration(item.duration_ms)}</span>
-        {item.verdict === 'NEEDS_HUMAN' && <span class="badge warn">Needs Human</span>}
+        {item.verdict === 'NEEDS_HUMAN' && disclosures.showNeedsHumanBadge && <span class="badge warn">Needs Human</span>}
         <FactBadge badge={gearBadge(item.gear)} />
         <FactBadge badge={laneBadge(item.lane)} />
         {item.branch && <span class="badge mono dev-only">{item.branch}</span>}
@@ -497,6 +533,12 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
   const [openNode, setOpenNode] = useState<string | null>(null);
   const [xrayOpen, setXrayOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const [replayMode, setReplayMode] = useState<ReplayMode>('idle');
+  const [replayPass, setReplayPass] = useState(0);
+  const [replayFlash, setReplayFlash] = useState<{ ids: ReadonlySet<string>; token: string } | null>(null);
+  const stepIndexRef = useRef(0);
+  const flashedInPassRef = useRef<Set<string>>(new Set());
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const running = live?.active === true;
 
   // A real clock for "running for" and "ago" labels. It never moves a station or a step.
@@ -535,17 +577,94 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
   // A layout effect, because its cleanup also runs when the tab is left before delayed effects have started.
   useLayoutEffect(() => () => muteObserved(projectId), [projectId]);
 
-  // A recorded run lights the server's triggers, plus the Git tamper verdict and the saved plan reviews. It never flashes.
-  const firedIds = summary ? summary.activeStandbyIds : liveIds;
-  const flashIds = !item && liveArmed
-    ? new Set(liveIds.filter((id) => !LIVE_FLASH_MEMORY.get(projectId)?.muted.has(id)))
-    : new Set<string>();
-  const steps = item && summary ? playbackSteps(item, summary) : [];
+  const replay = item && summary ? buildPlaybackReplay(item, summary) : null;
+  const shownReplay = replayMode === 'idle' ? null : replay;
+  const steps = item && summary ? playbackSteps(item, summary, shownReplay !== null) : [];
   const index = Math.min(stepIndex, Math.max(0, steps.length - 1));
+  stepIndexRef.current = index;
+  const disclosures = shownReplay ? shownReplay.disclosuresAt(index) : ALL_DISCLOSED;
 
-  const faces = item && summary
-    ? new Map(summary.nodes.map((node): [string, NodeFace] => [node.id, recordedFace(item, node)]))
-    : liveFaces(live, items);
+  // A recorded run lights the server's triggers, plus the Git tamper verdict and the saved plan reviews. Only a replay
+  // flashes them, each at the step that proves it.
+  const firedIds = shownReplay ? shownReplay.firedIdsAt(index) : summary ? summary.activeStandbyIds : liveIds;
+  const flashIds = item
+    ? (shownReplay && replayFlash?.ids) || NO_FLASH
+    : liveArmed ? new Set(liveIds.filter((id) => !LIVE_FLASH_MEMORY.get(projectId)?.muted.has(id))) : NO_FLASH;
+
+  const clearFlash = (): void => {
+    if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = null;
+    setReplayFlash(null);
+  };
+  const stopReplay = (): void => {
+    setReplayMode('idle');
+    clearFlash();
+  };
+  const goToStep = (next: number): void => {
+    stepIndexRef.current = next;
+    setStepIndex(next);
+  };
+  // Flashes what this step proves, unless this pass has already shown it.
+  const flashStep = (step: number, pass: number): void => {
+    clearFlash();
+    const ids = (replay?.newlyFiredIdsAt(step) ?? []).filter((id) => !flashedInPassRef.current.has(id));
+    if (ids.length === 0) return;
+    for (const id of ids) flashedInPassRef.current.add(id);
+    setReplayFlash({ ids: new Set(ids), token: `replay:${selectedKey}:${pass}:${step}` });
+    flashTimerRef.current = setTimeout(clearFlash, REPLAY_FLASH_MS);
+  };
+  const togglePlay = (): void => {
+    if (replayMode === 'playing') {
+      setReplayMode('paused');
+      clearFlash();
+      return;
+    }
+    if (!replay || steps.length === 0) return;
+    if (replayMode === 'paused' && index < steps.length - 1) {
+      setReplayMode('playing');
+      return;
+    }
+    const pass = replayPass + 1;
+    setReplayPass(pass);
+    flashedInPassRef.current = new Set();
+    goToStep(0);
+    flashStep(0, pass);
+    setReplayMode(steps.length <= 1 ? 'paused' : 'playing');
+  };
+
+  // Live pulses and the clock render this view more often than a step lasts, so the interval reads the newest render
+  // from a ref instead of restarting with each one. A tick that lands before its cleanup sees the new mode and does nothing.
+  const tick = (): void => {
+    if (replayMode !== 'playing') return;
+    const next = stepIndexRef.current + 1;
+    if (next < steps.length) {
+      goToStep(next);
+      flashStep(next, replayPass);
+    }
+    if (next >= steps.length - 1) setReplayMode('paused'); // The last flash still runs its full time.
+  };
+  const tickRef = useRef(tick);
+  tickRef.current = tick;
+  const ticking = replayMode === 'playing' && replay !== null && steps.length > 1;
+  useEffect(() => {
+    if (!ticking) return;
+    const timer = setInterval(() => tickRef.current(), REPLAY_STEP_MS);
+    return () => clearInterval(timer);
+  }, [ticking]);
+  // The selected run can also drop out of the history by itself.
+  const hasItem = item !== null;
+  useEffect(() => {
+    if (!hasItem) stopReplay();
+  }, [hasItem]);
+  useLayoutEffect(() => () => {
+    if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
+  }, []);
+
+  const faces: Map<string, NodeFace> = shownReplay
+    ? shownReplay.facesAt(index)
+    : item && summary
+      ? new Map(summary.nodes.map((node): [string, NodeFace] => [node.id, recordedFace(item, node)]))
+      : liveFaces(live, items);
   const faceOf = (id: string): NodeFace => faces.get(id) ?? { state: 'unrecorded', detail: 'Not recorded' };
   const headline = item ? { label: 'Playback · recorded run', tone: 'info' as const } : liveHeadline(live);
   const isCurrent = (id: string): boolean => item !== null && steps[index]?.nodeId === id;
@@ -567,14 +686,25 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
           <select
             id="engine-run" value={item ? selectedKey : ''}
             onChange={(e) => {
+              stopReplay();
               setSelectedKey(e.currentTarget.value);
-              setStepIndex(0);
+              goToStep(0);
             }}
           >
             <option value="">{running ? 'Live now' : 'Live view (idle)'}</option>
             {items.map((run) => <option key={runKey(run)} value={runKey(run)}>{runLabel(run, now)}</option>)}
           </select>
-          {item && <button type="button" class="btn quiet" onClick={() => setSelectedKey('')}>{running ? 'A run is live · Watch it' : 'Back to live view'}</button>}
+          {item && (
+            <button
+              type="button" class="btn quiet"
+              onClick={() => {
+                stopReplay();
+                setSelectedKey('');
+              }}
+            >
+              {running ? 'A run is live · Watch it' : 'Back to live view'}
+            </button>
+          )}
           {!playback && <span class="meta">Recorded runs are still loading.</span>}
           {playback && items.length === 0 && playback.runsStatus !== 'error' && <span class="meta">No runs recorded yet.</span>}
         </div>
@@ -615,13 +745,22 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
         </div>
 
         {item && summary
-          ? <PlaybackPanel item={item} summary={summary} steps={steps} index={index} onMove={setStepIndex} />
+          ? (
+            <PlaybackPanel
+              item={item} summary={summary} steps={steps} index={index} disclosures={disclosures} playing={replayMode === 'playing'}
+              onMove={(next) => {
+                stopReplay();
+                goToStep(next);
+              }}
+              onTogglePlay={togglePlay}
+            />
+          )
           : <LiveFacts live={live} now={now} />}
       </section>
 
       <SafeguardRail
-        activeIds={firedIds} flashIds={flashIds} flashRunId={!item && liveArmed ? liveRunId : ''}
-        recorded={summary !== null} armed={liveArmed}
+        activeIds={firedIds} flashIds={flashIds} flashRunId={item ? replayFlash?.token ?? '' : liveArmed ? liveRunId : ''}
+        recorded={summary !== null} replayCaption={summary && shownReplay && captionOfReplay(summary, disclosures)} armed={liveArmed}
       />
 
       <section class="panel" aria-label="X-Ray">

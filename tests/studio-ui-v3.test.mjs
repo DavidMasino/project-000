@@ -1272,7 +1272,7 @@ async function appAfterPlanCheck(t, tab) {
     ...over,
   });
   // A null state makes that request fail.
-  const app = { state: stateWith({ job }), done, stateWith, held: null, root: new FakeNode('div'), streams: [] };
+  const app = { state: stateWith({ job }), done, stateWith, held: null, root: new FakeNode('div'), streams: [], intervals: [] };
   const route = (url) => {
     if (url === '/api/projects') return ['projects', () => list];
     if (url === '/api/wraps') return ['wraps', () => wraps];
@@ -1296,8 +1296,13 @@ async function appAfterPlanCheck(t, tab) {
     },
     addEventListener() {},
     removeEventListener() {},
-    // The page's repeating clocks would outlive the test and keep the process open.
-    setInterval: () => 0,
+    // The page's repeating clocks would outlive the test and keep the process open, so they are only recorded. A test
+    // that needs a tick calls `fn` itself.
+    setInterval: (fn, ms) => app.intervals.push({ id: app.intervals.length + 1, fn, ms, cleared: false }),
+    clearInterval: (id) => {
+      const timer = app.intervals.find((entry) => entry.id === id);
+      if (timer) timer.cleared = true;
+    },
     window: { addEventListener() {}, removeEventListener() {} },
     localStorage: { getItem: (key) => (key === 'p000-tab' ? tab : null), setItem() {} },
     EventSource: class {
@@ -1720,6 +1725,249 @@ test('Live Engine: a recorded run shows its own gear, lane, and stop, and nothin
   assert.deepEqual((await badges(1)).sort(), ['Gear 3 · Mission', 'Needs Human', 'Red Lane']);
   assert.deepEqual(['02', '04', '05', '06'].map(sub), ['Plan Gate · Read-Only', 'Builder Seat', FENCE, 'Diff Gate · Read-Only']);
   assert.deepEqual(await badges(2), [], 'nothing recorded, nothing shown');
+});
+
+// ── Auto-replay in the real built app ──
+
+const RECORD_CAPTION = 'Highlighted safeguards fired in the selected run.';
+const REPLAY_CAPTION = 'Safeguards flash once at the step where the run recorded them.';
+const PARTIAL_CAPTION = 'Only part of the round history was recorded; remaining safeguards flash at their best matching station from run receipts.';
+const NO_ROUNDS_CAPTION = 'Round-by-round history was not recorded for this run; safeguards flash at their best matching station from run receipts.';
+const PARTIAL_NOTE = 'Only 1 of 2 rounds recorded';
+const FLASH_OVER_MS = 550;
+// A failed, plan-reviewed, partly recorded run whose pull request was merged. Its steps are:
+// 01, 02, plan 1, plan 2, 03, round 2 (radar and retry fire), 04, 05 (the stop), 06, 07 (the note), 08 (push guard), 09, 10.
+const REPLAY_STEPS = 13;
+const FULL_FIRED = ['round2_retry', 'radar_v2', 'push_guard'];
+const failedRun = (over = {}) => replayItem({
+  verdict: 'NEEDS_HUMAN', rounds: 2, status: { '05': 'blocked', '06': 'skipped' }, gear: 'gear3', lane: 'red',
+  plan_reviews: planReviews(['REVISE'], ['APPROVE']), round_history_note: PARTIAL_NOTE,
+  attempts: [attempt(2, 'FAIL', { stage: 'radar', reason_code: 'TEST_SKIP_RADAR' })], standby_triggered: ['radar_v2', 'round2_retry', 'push_guard'],
+  linked_pr: { pr_url: ghPr(12).url, pr_state: 'MERGED', pr_number: 12, is_linked_mission: true, queue_brick_index: 1, queue_brick_total: 3 }, ...over,
+});
+
+// Opens the Live Engine on the first of `items` and reads its playback. `tick` runs the replay interval by hand.
+async function replayApp(t, ...items) {
+  const app = await settledApp(t, 'engine', ({ playback }) => ({ playback: { ...playback, items } }));
+  const { root } = app;
+  const settle = () => pause(RENDER_MS);
+  const timers = () => app.intervals.filter((timer) => timer.ms === 1200);
+  const active = () => timers().filter((timer) => !timer.cleared);
+  const step = () => root.find(hasClass('playback-step'));
+  const press = async (label) => {
+    root.find((n) => n.localName === 'button' && n.text === label).fire('click');
+    await settle();
+  };
+  const select = async (i) => {
+    const box = root.find((n) => n.attrs.id === 'engine-run');
+    const option = all(box, (n) => n.localName === 'option')[i];
+    box.fire('change', option.value ?? option.attrs.value);
+    await settle();
+  };
+  const tick = async (times = 1) => {
+    for (let i = 0; i < times; i++) {
+      assert.equal(active().length, 1, 'exactly one replay interval runs');
+      active()[0].fn();
+      await settle();
+    }
+  };
+  await settle();
+  await select(1);
+  return {
+    ...app, ...safeguardRail(root), settle, timers, active, press, select, tick, step,
+    at: () => Number(/Step (\d+) of/.exec(step().text)[1]),
+    face: (num) => root.find((n) => n.attrs['data-node'] === num).find(hasClass('badge')).text,
+    faces: () => all(root, hasClass('spine-node')).map((n) => [n.attrs.class.split(' ')[1], n.find(hasClass('badge')).text]),
+    caption: () => root.find(hasClass('standby')).find(hasClass('meta')).text,
+    bar: () => all(root.find(hasClass('playback')).childNodes.at(-1), hasClass('badge')).filter((n) => !hasClass('dev-only')(n)).map((n) => n.text),
+    note: () => root.find(hasClass('playback-note'))?.text ?? null,
+  };
+}
+const FULL_BAR = ['Needs Human', 'Gear 3 · Mission', 'Red Lane'];
+
+test('auto-replay: selecting a run still shows the whole record, with no flash and no replay timer', async (t) => {
+  const app = await replayApp(t, failedRun());
+  assert.equal(app.face('09'), 'Merged');
+  assert.deepEqual([app.fired(), app.flashing(), app.caption()], [FULL_FIRED, [], RECORD_CAPTION]);
+  assert.deepEqual([app.bar(), app.note(), app.timers().length], [FULL_BAR, PARTIAL_NOTE, 0]);
+  await app.press('Next');
+  assert.ok(app.step().text.includes('Passed') && app.step().text.includes('d02'), 'stepping by hand keeps the recorded text');
+});
+
+test('auto-replay: Play tells nothing early, and each safeguard flashes once at its own step', async (t) => {
+  const app = await replayApp(t, failedRun());
+  await app.press('Play');
+  assert.equal(app.timers().length, 1);
+  assert.deepEqual([app.at(), app.fired(), app.flashing(), app.caption()], [1, [], [], REPLAY_CAPTION]);
+  assert.deepEqual([app.bar(), app.note()], [FULL_BAR.slice(1), null]);
+  assert.deepEqual(app.faces().slice(1).map(([state]) => state), Array(9).fill('waiting'));
+
+  await app.tick();
+  assert.equal(app.face('02'), 'Checking');
+  assert.ok(app.step().text.includes('Checking recorded plan reviews.'));
+  assert.doesNotMatch(app.step().text, /Passed|Approved|d02/);
+  await app.tick();
+  assert.equal(app.face('02'), 'Changes requested');
+  await app.tick();
+  assert.equal(app.face('02'), 'Passed');
+
+  await app.tick(2);
+  assert.deepEqual([app.at(), app.fired(), app.flashing()], [6, ['round2_retry', 'radar_v2'], ['round2_retry', 'radar_v2']]);
+  // The clock and live pulses render the page between two steps. They must neither restart the interval nor the flash.
+  const lit = app.guards()[0];
+  app.streams.at(-1).send(livePulse({ standby_triggered: ['watchdog'] }));
+  await app.settle();
+  assert.equal(app.guards()[0], lit);
+  await pause(FLASH_OVER_MS);
+  assert.deepEqual([app.fired(), app.flashing()], [['round2_retry', 'radar_v2'], []], 'the flash ends and the safeguard stays lit');
+  assert.equal(app.timers().length, 1, 'still the first interval');
+
+  await app.tick();
+  assert.ok(!app.bar().includes('Needs Human'), 'before the stop');
+  await app.tick();
+  assert.deepEqual([app.at(), app.bar(), app.note()], [8, FULL_BAR, null], 'the stop at station 05');
+  await app.tick();
+  assert.deepEqual([app.note(), app.caption()], [null, REPLAY_CAPTION]);
+  await app.tick();
+  assert.deepEqual([app.at(), app.note(), app.caption()], [10, PARTIAL_NOTE, PARTIAL_CAPTION], 'the note waits for station 07');
+
+  await app.tick();
+  assert.ok(app.step().text.includes('Pull request #12 was opened. This run was brick 1 of 3 in a linked mission.'));
+  assert.doesNotMatch(app.step().text, /merged|closed/i);
+  assert.deepEqual([app.face('09'), app.flashing()], ['Waiting', ['push_guard']]);
+  await app.tick();
+  assert.equal(app.face('09'), 'Merged');
+  assert.ok(app.step().text.includes('Merged on GitHub'));
+});
+
+test('auto-replay: how the pull request ended is not even put into words before station 09', async (t) => {
+  for (const pr_state of ['MERGED', 'CLOSED']) {
+    await t.test(pr_state, async (t) => {
+      // The outcome sentence is the only code that reads the state and then, right after it, the mission.
+      const reads = [];
+      const get = (pr, key) => {
+        reads.push(key);
+        return pr[key];
+      };
+      // The recorder goes on the data the page has parsed, because the fake server sends plain JSON.
+      const readJson = Response.prototype.json;
+      t.mock.method(Response.prototype, 'json', async function json() {
+        const data = await readJson.call(this);
+        for (const item of data?.playback?.items ?? []) item.linked_pr = new Proxy(item.linked_pr, { get });
+        return data;
+      });
+      const run = failedRun();
+      run.linked_pr.pr_state = pr_state;
+      const outcomeWritten = () => reads.some((key, i) => key === 'pr_state' && reads[i + 1] === 'is_linked_mission');
+      const app = await replayApp(t, run);
+      reads.length = 0;
+      await app.press('Play');
+      while (app.at() < 11) {
+        assert.ok(!outcomeWritten(), `step ${app.at()}`);
+        await app.tick();
+      }
+      assert.ok(app.step().text.includes('Pull request #12 was opened.'));
+      assert.ok(!outcomeWritten(), 'station 08');
+      await app.tick();
+      assert.match(app.step().text, pr_state === 'MERGED' ? /Merged on GitHub/ : /was closed without merging/);
+      if (pr_state === 'CLOSED') assert.ok(outcomeWritten(), 'the probe sees the sentence once it is due');
+      await app.press('Pause');
+    });
+  }
+});
+
+test('auto-replay: Pause freezes the step, and Resume repeats no flash', async (t) => {
+  const app = await replayApp(t, failedRun());
+  await app.press('Play');
+  await app.tick(5);
+  const [first] = app.active();
+  const before = app.faces();
+  assert.deepEqual(app.flashing(), ['round2_retry', 'radar_v2']);
+  app.root.find((n) => n.localName === 'button' && n.text === 'Pause').fire('click');
+  await pause(0);
+  assert.ok(!first.cleared, 'Preact clears the interval a moment after the click');
+  first.fn(); // A tick in that moment changes nothing.
+  await app.settle();
+  assert.ok(first.cleared);
+  assert.deepEqual([app.at(), app.faces(), app.fired(), app.flashing()], [6, before, ['round2_retry', 'radar_v2'], []]);
+  assert.ok(!app.bar().includes('Needs Human'), 'a paused replay still tells nothing early');
+
+  await app.press('Play');
+  assert.deepEqual([app.at(), app.timers().length, app.active().length, app.flashing()], [6, 2, 1, []]);
+  await app.tick();
+  assert.deepEqual([app.at(), app.fired(), app.flashing()], [7, ['round2_retry', 'radar_v2'], []]);
+  await app.press('Pause');
+  assert.deepEqual(app.active(), []);
+});
+
+test('auto-replay: it stops by itself on station 10 with the full record, and a second Play flashes again', async (t) => {
+  const app = await replayApp(t, failedRun());
+  const recorded = app.faces();
+  await app.press('Play');
+  await app.tick(5);
+  const firstLit = app.guards()[0];
+  await app.tick(REPLAY_STEPS - 6);
+  assert.deepEqual([app.at(), app.active().length, app.timers().length], [REPLAY_STEPS, 0, 1]);
+  assert.deepEqual([app.faces(), app.fired(), app.bar(), app.note()], [recorded, FULL_FIRED, FULL_BAR, PARTIAL_NOTE]);
+
+  await app.press('Play');
+  assert.deepEqual([app.at(), app.fired(), app.timers().length], [1, [], 2], 'a new pass starts at the first step');
+  await app.tick(5);
+  assert.deepEqual(app.flashing(), ['round2_retry', 'radar_v2']);
+  assert.notEqual(app.guards()[0], firstLit, 'a new element restarts the one-shot animation');
+  await app.press('Pause');
+});
+
+test('auto-replay: stepping by hand, switching runs, and leaving all stop the timer and the flash', async (t) => {
+  const app = await replayApp(t, failedRun(), failedRun({ run_id: 'r2' }));
+  const playToFlash = async () => {
+    await app.press('Play');
+    await app.tick(5);
+    assert.deepEqual(app.flashing(), ['round2_retry', 'radar_v2']);
+  };
+  const stopped = (how) => {
+    assert.ok(app.timers().length > 0 && app.active().length === 0, how);
+    assert.deepEqual(app.flashing(), [], how);
+  };
+  for (const [label, at] of [['Previous', 5], ['Next', 7]]) {
+    await playToFlash();
+    await app.press(label);
+    stopped(label);
+    assert.deepEqual([app.at(), app.fired(), app.caption(), app.face('09')], [at, FULL_FIRED, RECORD_CAPTION, 'Merged'], label);
+  }
+  await playToFlash();
+  await app.select(2);
+  stopped('run switch');
+  assert.deepEqual([app.at(), app.fired(), app.caption()], [1, FULL_FIRED, RECORD_CAPTION]);
+
+  await playToFlash();
+  await app.press('Back to live view');
+  stopped('back to live');
+  assert.equal(app.step(), null);
+  await app.select(1);
+  assert.deepEqual([app.at(), app.caption()], [1, RECORD_CAPTION], 'the run opens unplayed');
+
+  await playToFlash();
+  openTab(app.root, 'board');
+  await app.settle();
+  assert.deepEqual([app.guards(), app.active()], [[], []], 'tab switch');
+});
+
+test('auto-replay: without round history the caption says so, and nothing flashes at a skipped station 08', async (t) => {
+  const app = await replayApp(t, failedRun({
+    attempts: [], round_history_note: null, plan_reviews: [], status: { '05': 'blocked', '06': 'skipped', '08': 'skipped', '09': 'skipped' },
+    linked_pr: { pr_url: null, pr_state: null, pr_number: null },
+  }));
+  await app.press('Play');
+  const flashed = {};
+  for (let at = app.at(); ; at = app.at()) {
+    assert.equal(app.caption(), NO_ROUNDS_CAPTION);
+    if (app.flashing().length) flashed[at] = app.flashing();
+    if (at === 10) break;
+    await app.tick();
+  }
+  assert.deepEqual(flashed, { 4: ['round2_retry'], 5: ['radar_v2', 'push_guard'] });
+  assert.deepEqual([app.fired(), app.active()], [FULL_FIRED, []]);
 });
 
 test('Live Engine: flash memory holds 50 projects, and a new run in a known project evicts nobody', async (t) => {
