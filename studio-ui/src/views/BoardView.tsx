@@ -3,7 +3,7 @@
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api } from '../api/client';
-import type { Gear, Job, LiveState, ProjectState, WrapsResponse } from '../api/types';
+import type { Gear, Job, LiveState, ProjectState } from '../api/types';
 import { Icon } from '../components/Icons';
 import type { TabId } from '../components/Shell';
 import {
@@ -12,7 +12,6 @@ import {
   type BoardItem, type FutureItem, type PlanApproval, type Tone,
 } from '../lib/models';
 import { ActionNote, OUTSIDE_RUN_PROBLEM, gearConsequence, isOutsideRun, queueProblem, useAction } from './QueueView';
-import { WrapsPanel } from './WrapsPanel';
 
 // ── Cards ──
 
@@ -289,9 +288,6 @@ export interface BoardViewProps {
   job: Job | null;
   // A run just ended and the reload that followed has not finished, or could not read the project.
   jobRefreshing: boolean;
-  wraps: WrapsResponse | null;
-  wrapsError: string | null;
-  onRefreshWraps: () => Promise<void>;
   // Reloads the project and asks the server to check GitHub again.
   onRefresh: () => Promise<void>;
   onJob: (projectId: string, job: Job) => void;
@@ -375,8 +371,6 @@ export function BoardView(props: BoardViewProps): JSX.Element {
         <button type="button" id="refresh" class="btn" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? 'Refreshing' : 'Refresh'}</button>
       </div>
       <p class="lede">What is waiting on you now, what is planned next, and what already shipped.</p>
-
-      <div class="board-wraps"><WrapsPanel wraps={props.wraps} loadError={props.wrapsError} onRefresh={props.onRefreshWraps} /></div>
 
       <Section id="present" title="Present" note="Waiting on you">
         <div class="bnotes">

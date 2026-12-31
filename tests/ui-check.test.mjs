@@ -439,6 +439,11 @@ test('createStudioFixture: real candidate Studio over in-memory sockets; stubs i
   assert.equal(kz.planner.total_reviews, 2, 'in-window plan reviews');
   assert.equal(state.json.queue.pending.length, 1);
   assert.ok(Array.isArray(state.json.doctor.checks));
+  // The Mother Hub gate needs a complete wrap: an incomplete one shows a warning, which ui-check rejects.
+  const wraps = await memGet(fx.server, '/api/wraps');
+  assert.equal(wraps.status, 200);
+  assert.equal(wraps.json.incomplete, false);
+  assert.equal(wraps.json.read_errors_count, 0);
 
   const log = fs.readFileSync(fx.stubLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.bin === 'git'), 'literal git calls hit the stub');
@@ -492,7 +497,8 @@ function makeMock(opts = {}) {
   const calls = [];
   const handlers = new Map();
   // dev: data-dev on <html> — a fresh Chrome profile opens in Founder View ('false').
-  const page = { theme: 'light', rail: 'open', insp: 'open', tab: 'board', menuOpen: false, dev: 'false' };
+  // view: Studio always lands on Mother Hub ('hub', no active tab); clicking the project in the rail opens it ('project').
+  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false' };
   let vp = { width: 1440, height: 900 };
   const closed = { cdp: false, chrome: false, target: false };
   const launched = { chrome: 0 };
@@ -510,11 +516,18 @@ function makeMock(opts = {}) {
   const TABS = { board: { h2: 'Mission Board', cards: 2 }, engine: { h2: 'Live Engine', engineCircuits: opts.noEngineCircuit ? 0 : 1, xrayToggle: opts.noXray ? 0 : 1 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Whitepaper', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
   const stateVal = () => ({
     href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, dev: page.dev, activeTab: page.tab, menuOpen: page.menuOpen,
-    title: opts.loadingStuck ? 'Loading…' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
-    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, engineCircuits: 0, xrayToggle: 0, ...TABS[page.tab],
+    title: opts.loadingStuck ? 'Loading…' : page.view === 'hub' ? 'Mission Hub' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
+    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, engineCircuits: 0, xrayToggle: 0,
+    hubCards: 0, addBtn: 0, wraps: 0, wrapsReady: 0, wrapsWarn: 0,
+    ...(page.view === 'hub'
+      ? { h2: 'Mission Hub', hubCards: opts.hubCards ?? 1, addBtn: opts.addBtn ?? 1, wraps: opts.wraps ?? 1, wrapsReady: opts.wrapsReady ?? 1, wrapsWarn: opts.wrapsWarn ?? 0 }
+      : TABS[page.tab]),
   });
   // Contrast probe result for the Cycles tab: opts.badContrast = { theme, width? } injects one unreadable <select>.
   const contrastVal = () => {
+    if (page.view === 'hub') {
+      return { checked: 5, bad: opts.badHubContrast ? ['button "Open" 2.1:1'] : [], kinds: { badge: 2, button: opts.noHubButtons ? 0 : 3, input: 0, disabled: 0, select: 0, textarea: 0, text: 0 }, scheme: page.theme };
+    }
     // The unreadable <select> lives on Cycles & Weeks; opts.badBoardContrast injects an unreadable Founder board badge.
     const hit = opts.badContrast && page.tab === 'cycles' && page.theme === opts.badContrast.theme && (opts.badContrast.width === undefined || opts.badContrast.width === vp.width);
     if (opts.badBoardContrast && page.tab === 'board' && page.theme === opts.badBoardContrast.theme && opts.badBoardContrast.width === vp.width) {
@@ -552,6 +565,7 @@ function makeMock(opts = {}) {
     if (sel === '#toggle-rail' && !opts.deadRail) page.rail = page.rail === 'open' ? 'closed' : 'open';
     else if (sel === '#toggle-insp') page.insp = page.insp === 'open' ? 'closed' : 'open';
     else if (sel === '#themebtn' && !opts.deadTheme) page.theme = page.theme === 'light' ? 'dark' : 'light';
+    else if (sel === '#plist .pitem') { if (!opts.deadOpenProject) { page.view = 'project'; page.tab = 'board'; } }
     else if (sel === '#menu' && !opts.deadMenu) page.menuOpen = !page.menuOpen;
     else if (sel === '#launcher-toggle') { if (!opts.collapsedLauncher) return false; page.launcherOpen = !page.launcherOpen; }
     else if (sel === '#devbtn' && !opts.deadDev) {
@@ -748,6 +762,61 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   assert.equal(m.page.dev, 'false', 'the run ends in Founder View');
 });
 
+test('verifyUi (mock CDP): Mother Hub is verified in Day and Dark on cold load, then the fixture project is opened from it', async () => {
+  const m = makeMock();
+  // Records each settle sleep beside the page evaluations, to prove colors are never sampled mid-transition.
+  m.deps.sleep = async (ms) => { if (ms === 200) m.calls.push({ method: 'settle', params: {} }); };
+  const dir = tmp();
+  const result = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'out'), waitScale: 0.001 }, m.deps);
+  assert.deepEqual(result.failures, []);
+  const names = result.checks.map((c) => c.name);
+  const hub = (theme) => ['.canvas visible with width >= 320', 'no horizontal overflow', 'no clipped buttons', 'no text/badge collisions',
+    'Mother Hub badges & controls contrast >= 4.5:1'].map((n) => `hub/${theme}: ${n}`);
+  const expected = ['studio loaded Mother Hub', ...hub('light'), 'hub: theme light → dark', ...hub('dark'), 'hub: theme dark → light', 'studio loaded fixture data'];
+  const from = names.indexOf('studio loaded Mother Hub');
+  assert.deepEqual(names.slice(from, from + expected.length), expected);
+  assert.ok(result.checks.slice(from, from + expected.length).every((c) => c.ok));
+  assert.equal(names[from + expected.length], 'desktop/light: .canvas visible with width >= 320', 'the project checks start in Day');
+  const steps = m.calls.map((c) => (c.method === 'settle' ? 'settle' : c.params.expression?.match(/p000:(contrast|click:[^*]*)/)?.[1])).filter(Boolean).map(decodeURIComponent);
+  assert.deepEqual(steps.slice(0, 7), ['contrast', 'click:#themebtn', 'settle', 'contrast', 'click:#themebtn', 'settle', 'click:#plist .pitem']);
+});
+
+test('verifyUi (mock CDP): Mother Hub defects each fail cleanly — unresolved or incomplete wraps, a duplicate Add Project, no project cards, unreadable or missing buttons, a project that never opens', async () => {
+  for (const [opts, detail] of [
+    [{ wrapsReady: 0 }, 'wrapsReady=0'], [{ wrapsWarn: 1 }, 'wrapsWarn=1'], [{ wraps: 0 }, 'wraps=0'],
+    [{ addBtn: 2 }, 'addBtn=2'], [{ addBtn: 0 }, 'addBtn=0'], [{ hubCards: 0 }, 'hubCards=0'],
+  ]) {
+    const { m, result } = await runMock(opts);
+    assert.equal(result.ok, false, detail);
+    assert.equal(result.failures.length, 1, JSON.stringify(result.failures));
+    assert.ok(result.failures[0].startsWith('studio loaded Mother Hub: #ptitle="Mission Hub"') && result.failures[0].includes(` ${detail} `), result.failures[0]);
+    assert.equal(m.page.view, 'hub', 'no project is opened from a broken Hub');
+    assert.equal(result.cleanup_ok, true);
+  }
+  const both = (detail) => ['light', 'dark'].map((t) => `hub/${t}: Mother Hub badges & controls contrast >= 4.5:1: ${detail}`);
+  assert.deepEqual((await runMock({ noHubButtons: true })).result.failures, both('no visible button measured'));
+  assert.deepEqual((await runMock({ badHubContrast: true })).result.failures, both('button "Open" 2.1:1'));
+  const dead = await runMock({ deadOpenProject: true });
+  assert.equal(dead.result.ok, false);
+  assert.deepEqual(dead.result.failures, ['studio loaded fixture data: #ptitle="Mission Hub" h2="Mission Hub" #plist .pitem=1 loading=false']);
+  assert.equal(dead.result.screenshots.length, 0, 'no project check runs on the Hub');
+});
+
+test('verifyUi (mock CDP): a Mother Hub failure reports the newest polled state, not the first paint', async () => {
+  const m = makeMock();
+  const send = m.cdp.send.bind(m.cdp);
+  let polls = 0;
+  m.cdp.send = async (method, params, sid) => {
+    const r = await send(method, params, sid);
+    // The first two reads are the readyState wait and the first-paint snapshot.
+    if (params?.expression?.includes('p000:state')) Object.assign(r.result.value, ++polls <= 2 ? { title: 'Loading…', wrapsReady: 0 } : { wrapsWarn: 1 });
+    return r;
+  };
+  const dir = tmp();
+  const result = await verifyUi({ targetDir: dir, outDir: path.join(dir, 'out'), waitScale: 0.001 }, m.deps);
+  assert.deepEqual(result.failures, ['studio loaded Mother Hub: #ptitle="Mission Hub" h2="Mission Hub" #plist .pitem=1 hubCards=1 addBtn=1 wraps=1 wrapsReady=1 wrapsWarn=1 loading=false']);
+});
+
 test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clear diagnostic — a missing section, a leaked Developer control, a missing ? button, unreadable board text, a dead Developer View toggle', async () => {
   const missing = await runMock({ boardMissing: 'future' });
   assert.equal(missing.result.ok, false);
@@ -898,8 +967,9 @@ test('PAGE_GEARS_JS (real expression, simulated geometry): clean layout passes; 
 });
 
 // Runs the REAL PAGE_CONTRAST_JS expression against simulated computed styles (no browser).
-// spec: [{ tag, disabled?, badge?, color, bg, text }] painted on a canvas whose own background is `canvasBg` over `pageBg`.
+// spec: [{ tag, disabled?, badge?, hubButton?, color, bg, text }] painted on a canvas whose own background is `canvasBg` over `pageBg`.
 // opacity (per element) and canvasOpacity (an ancestor) are REAL CSS opacity values, not transparent colors.
+const HUB_BUTTONS = '.hub-card button:not(:disabled), #addbtn:not(:disabled)';
 function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(255, 255, 255)', scheme = 'light', canvasOpacity } = {}) {
   const styles = new Map();
   const html = { parentElement: null };
@@ -911,12 +981,15 @@ function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(2
       tagName: s.tag.toUpperCase(), parentElement: canvas, textContent: s.text ?? '', value: s.value ?? '',
       getAttribute: () => null, getBoundingClientRect: () => ({ width: 50, height: 20 }),
       // boardText: a Founder View Mission Board text node (e.g. the .allclear strip) matched by the probe's board selector.
-      matches: (sel) => (sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled)) || (Boolean(s.boardText) && sel.includes('.allclear')),
+      matches: (sel) => (sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled)) || (Boolean(s.boardText) && sel.includes('.allclear'))
+        || (Boolean(s.hubButton) && !s.disabled && sel === HUB_BUTTONS),
+      hubOnly: Boolean(s.hubButton) && !s.disabled,
     };
     styles.set(el, { color: s.color, backgroundColor: s.bg ?? 'rgba(0, 0, 0, 0)', visibility: 'visible', display: 'inline-flex', opacity: s.opacity ?? '1' });
     return el;
   });
-  canvas.querySelectorAll = () => els;
+  // An enabled Hub button is found only when the probe's own query asks for Hub buttons.
+  canvas.querySelectorAll = (sel) => els.filter((el) => !el.hubOnly || sel.includes(HUB_BUTTONS));
   const document = { querySelector: (sel) => (sel === '#canvas' ? canvas : null), body: canvas, documentElement: html };
   const getComputedStyle = (n) => styles.get(n) ?? { backgroundColor: 'rgba(0, 0, 0, 0)' };
   return new Function('document', 'getComputedStyle', `return (${PAGE_CONTRAST_JS});`)(document, getComputedStyle);
@@ -931,16 +1004,25 @@ test('PAGE_CONTRAST_JS (real expression): readable Day/Dark controls pass; black
     { tag: 'button', disabled: true, color: 'rgb(75, 85, 99)', bg: 'rgb(243, 244, 246)', text: '< Prev' },
   ]);
   assert.deepEqual(day.bad, []);
-  assert.deepEqual(day.kinds, { select: 1, textarea: 1, badge: 1, disabled: 1, input: 0, text: 0 });
+  assert.deepEqual(day.kinds, { select: 1, textarea: 1, badge: 1, disabled: 1, button: 0, input: 0, text: 0 });
   assert.equal(day.scheme, 'light');
   // Founder View board text: the calm green all-clear strip (#065F46 on an 8% tint) passes; a pale green one fails.
   const board = runContrastProbe([
     { tag: 'div', boardText: true, color: 'rgb(6, 95, 70)', bg: 'color(srgb 0.023529 0.372549 0.27451 / 0.08)', text: 'All clear on main' },
     { tag: 'div', boardText: true, color: 'rgb(110, 231, 183)', bg: 'rgb(255, 255, 255)', text: 'All clear pale' },
   ]);
-  assert.deepEqual(board.kinds, { select: 0, textarea: 0, badge: 0, disabled: 0, input: 0, text: 2 });
+  assert.deepEqual(board.kinds, { select: 0, textarea: 0, badge: 0, disabled: 0, button: 0, input: 0, text: 2 });
   assert.equal(board.bad.length, 1);
   assert.match(board.bad[0], /^text "All clear pale" 1\.\d\d:1$/);
+  // Mother Hub: enabled action buttons are measured as their own kind; a disabled one still counts as disabled.
+  const hubBtn = { tag: 'button', hubButton: true, color: 'rgb(17, 24, 39)', bg: 'rgb(255, 255, 255)', text: 'Open' };
+  const hub = runContrastProbe([hubBtn, { ...hubBtn, disabled: true, text: 'Remove' }]);
+  assert.deepEqual(hub.bad, []);
+  assert.deepEqual(hub.kinds, { select: 0, textarea: 0, badge: 0, disabled: 1, button: 1, input: 0, text: 0 });
+  const paleHub = runContrastProbe([hubBtn, { ...hubBtn, color: 'rgb(190, 195, 200)', text: '+ Add Project' }]);
+  assert.equal(paleHub.kinds.button, 2);
+  assert.equal(paleHub.bad.length, 1);
+  assert.match(paleHub.bad[0], /^button "\+ Add Project" 1\.\d\d:1$/);
   // Dark: a native <select> left with the UA's black text on the dark surface is caught.
   const dark = runContrastProbe([
     { tag: 'select', color: 'rgb(0, 0, 0)', bg: 'rgb(30, 31, 32)', text: 'Cycle 1' },
@@ -1025,7 +1107,7 @@ test('verifyUi (mock CDP): auto-attached targets are contained (iframe gets Fetc
 
 test('verifyUi (mock CDP): fails cleanly on each defect class', async () => {
   const cases = [
-    ['loading placeholder stuck', { loadingStuck: true }, /studio loaded fixture data/],
+    ['loading placeholder stuck', { loadingStuck: true }, /studio loaded Mother Hub/],
     ['disconnected click handler', { deadRail: true }, /left rail open → closed/],
     ['disconnected theme toggle', { deadTheme: true }, /theme light → dark/],
     ['collapsed canvas', { canvasWidth: 0 }, /width >= 320/],
@@ -1688,7 +1770,9 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
   assert.equal(r.mode, 'studio');
   assert.equal(r.candidate_studio, true);
   assert.equal(r.cleanup_ok, true);
-  assert.ok(r.checks.some((c) => c.name === 'studio loaded fixture data' && c.ok));
+  for (const name of ['studio loaded Mother Hub', 'hub/light: Mother Hub badges & controls contrast >= 4.5:1', 'hub/dark: Mother Hub badges & controls contrast >= 4.5:1', 'studio loaded fixture data']) {
+    assert.ok(r.checks.some((c) => c.name === name && c.ok), name);
+  }
   const passed = (re) => r.checks.some((c) => re.test(c.name) && c.ok);
   assert.ok(passed(/left rail (open → closed|closed → open)/), 'rail control transition verified');
   assert.ok(passed(/inspector (open → closed|closed → open)/), 'inspector control transition verified');

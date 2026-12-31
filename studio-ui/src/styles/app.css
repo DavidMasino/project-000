@@ -165,10 +165,7 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .dot.ok { background: var(--ok); }
 .dot.warn { background: var(--warn); }
 .dot.run { background: var(--info); }
-.addproject { margin-top: 4px; }
-.addproject > .btn { padding: 7px 10px; }
-.addform { display: grid; gap: 8px; padding: 6px 4px; }
-.addactions { display: flex; justify-content: flex-end; gap: 6px; }
+#hubbtn { margin-top: 16px; }
 #tourbtn { margin-top: 18px; padding: 7px 10px; }
 
 .insp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
@@ -211,6 +208,19 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .krow { flex-wrap: wrap; }
 .krow > .grow { flex: 1 1 200px; }
 .kstats { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 6px; min-width: 0; }
+
+/* ── Mission Hub ── */
+.hub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 14px; }
+.hub-card { display: flex; flex-direction: column; gap: 10px; }
+.hub-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
+.hub-card-head h4 { flex: 1 1 120px; min-width: 0; margin: 0; color: var(--text); font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.hub-counts { display: grid; gap: 2px; margin: 0; padding: 0; color: var(--muted); list-style: none; }
+.hub-counts strong { color: var(--text); font-weight: 600; }
+/* Buttons line up along the bottom of a row of cards. */
+.hub-card .foot { margin-top: auto; padding-top: 4px; }
+.hub-add { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.hub-add > .btn { justify-self: start; }
+.hub-add .additem { margin-top: 0; }
 
 /* ── Mission Board ── */
 .bsect { min-width: 0; margin-bottom: 26px; }
@@ -390,9 +400,6 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .note .btn { flex: none; }
 
 /* ── Board, Guide and Setup details ── */
-.board-wraps .wraps { gap: 10px; padding: 16px 20px; }
-.board-wraps .wrap-chip { padding: 8px 12px; }
-.board-wraps .wrap-chip dd { font-size: 17px; }
 .bnotes:empty { display: none; }
 .bsect > .btn { margin-top: 10px; }
 .learn { margin-top: 10px; }
