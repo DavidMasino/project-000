@@ -21,6 +21,12 @@ import { WhitepaperView } from './views/WhitepaperView';
 const JOB_POLL_MS = 1200;
 const OTHER_JOBS_POLL_MS = 10_000;
 const STREAM_RETRY_MS = 5000;
+// One save often touches several files, so a burst of local changes becomes a single reload.
+const LOCAL_CHANGE_DEBOUNCE_MS = 400;
+// Coming back to the page asks GitHub again at most this often.
+const FOCUS_REFRESH_MS = 30_000;
+// Browsers report a tab return as both a visibility change and a focus, in either order.
+const RETURN_FOCUS_DEDUPE_MS = 500;
 // GitHub and the slower readiness checks answer in the background, so the state is read again a few times until they have.
 const FOLLOW_UP_MS = 2500;
 const MAX_FOLLOW_UPS = 8;
@@ -52,32 +58,66 @@ const pulseMs = (live: LiveState | null): number => Date.parse(live?.updated_at 
 
 // Follows the project's live pulse, starting from the last loaded state. This is the page's only live stream. The browser
 // reconnects by itself after a dropped line; a stream the server refused is opened again after a pause. Until a pulse
-// arrives again, `interrupted` is true and whichever pulse is newer is shown. A hidden tab holds no stream, because
-// browsers allow only a few open ones per site.
-function useLivePulse(projectId: string | null, loaded: LiveState | null, onRunEnded: () => void): { live: LiveState | null; interrupted: boolean } {
+// arrives again, `interrupted` is true. A hidden tab holds no stream, because browsers allow only a few open ones per
+// site; `detached` lasts from hiding until the replacement stream's first pulse. In both cases the newer pulse is shown.
+//
+// The server never reports changes made before a stream's first pulse, so that pulse triggers one catch-up reload.
+// `onReturnReady` says whether it just ran the reload for a tab return, which then needs no catch-up.
+function useLivePulse(
+  projectId: string | null,
+  loaded: LiveState | null,
+  onRunEnded: (id: string) => void,
+  onLocalChanged: (id: string) => void,
+  onReturnReady: (id: string) => boolean,
+): { live: LiveState | null; interrupted: boolean } {
   const [pulse, setPulse] = useState<{ id: string; live: LiveState | null } | null>(null);
   const [interrupted, setInterrupted] = useState(false);
-  const ended = useRef(onRunEnded);
-  ended.current = onRunEnded;
+  const [detached, setDetached] = useState(false);
+  const endedRef = useRef(onRunEnded);
+  endedRef.current = onRunEnded;
+  const changedRef = useRef(onLocalChanged);
+  changedRef.current = onLocalChanged;
+  const returnReadyRef = useRef(onReturnReady);
+  returnReadyRef.current = onReturnReady;
 
   useEffect(() => {
+    // An old pulse must not outlive a visit to another project: it could hide a run that started meanwhile.
+    setPulse(null);
     setInterrupted(false);
+    setDetached(false);
     if (projectId === null) return undefined;
+    let disposed = false;
     let source: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let changeTimer: ReturnType<typeof setTimeout> | undefined;
     let last: string | null = null;
+    let needCatchUp = true;
 
+    const clearChangeTimer = () => {
+      clearTimeout(changeTimer);
+      changeTimer = undefined;
+    };
     const close = () => {
       clearTimeout(retry);
+      clearChangeTimer();
       source?.close();
       source = null;
     };
+    const scheduleLocalChange = () => {
+      if (disposed) return;
+      clearChangeTimer();
+      changeTimer = setTimeout(() => {
+        changeTimer = undefined;
+        if (!disposed) changedRef.current(projectId);
+      }, LOCAL_CHANGE_DEBOUNCE_MS);
+    };
     const open = () => {
       close();
-      if (document.hidden) return;
+      if (disposed || document.hidden) return;
       const stream = new EventSource(`/api/projects/${encodeURIComponent(projectId)}/live`);
       source = stream;
       stream.addEventListener('live', (event: MessageEvent<string>) => {
+        if (disposed || stream !== source) return;
         let live: LiveState | null;
         try {
           live = JSON.parse(event.data) as LiveState | null;
@@ -86,30 +126,61 @@ function useLivePulse(projectId: string | null, loaded: LiveState | null, onRunE
         }
         setPulse({ id: projectId, live });
         setInterrupted(false);
+        setDetached(false);
         // Also notices a run that started and ended while this tab was hidden.
         const mark = `${live?.active}|${live?.started_at}|${live?.verdict}`;
-        if (last !== null && last !== mark && !live?.active) ended.current();
+        const runJustEnded = last !== null && last !== mark && !live?.active;
         last = mark;
+        // At most one reload per pulse: each of these reads everything the others would.
+        const handledReturn = returnReadyRef.current(projectId);
+        if (handledReturn || runJustEnded) {
+          needCatchUp = false;
+          clearChangeTimer();
+          if (!handledReturn) endedRef.current(projectId);
+        } else if (needCatchUp) {
+          needCatchUp = false;
+          scheduleLocalChange();
+        }
+      });
+      stream.addEventListener('changed', () => {
+        if (disposed || stream !== source) return;
+        scheduleLocalChange();
       });
       stream.onerror = () => {
+        if (disposed || stream !== source) return;
+        needCatchUp = true;
         setInterrupted(true);
         if (stream.readyState !== EventSource.CLOSED) return;
         close();
         retry = setTimeout(open, STREAM_RETRY_MS);
       };
     };
-    const onVisibility = () => (document.hidden ? close() : open());
+    const onVisibility = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        needCatchUp = true;
+        setDetached(true);
+        close();
+      } else if (source === null) {
+        needCatchUp = true;
+        open();
+      }
+    };
 
     open();
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', onVisibility);
       close();
     };
   }, [projectId]);
 
   if (pulse === null || pulse.id !== projectId) return { live: loaded, interrupted };
-  return { live: interrupted && pulseMs(loaded) > pulseMs(pulse.live) ? loaded : pulse.live, interrupted };
+  if (interrupted || detached) {
+    return { live: loaded !== null && pulseMs(loaded) >= pulseMs(pulse.live) ? loaded : pulse.live, interrupted };
+  }
+  return { live: pulse.live, interrupted };
 }
 
 export function App(): JSX.Element {
@@ -140,6 +211,19 @@ export function App(): JSX.Element {
   const refreshRef = useRef<RunRefresh | null>(null);
   const loadedRef = useRef(loaded);
   loadedRef.current = loaded;
+  // When GitHub was last asked again, and when the tab was last returned to.
+  const lastFocusRefreshAt = useRef(0);
+  const lastReturnAt = useRef(0);
+  // The project whose GitHub refresh has not been answered yet. A newer request must carry it on, or it would be lost.
+  const pendingForcedRefresh = useRef<string | null>(null);
+  // A tab return waiting for its reload: on the new stream's first pulse, or on the timer if that is slow.
+  const pendingReturn = useRef<{ id: string; refresh: boolean } | null>(null);
+  const returnFallback = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const clearPendingReturn = () => {
+    pendingReturn.current = null;
+    clearTimeout(returnFallback.current);
+    returnFallback.current = undefined;
+  };
 
   // ── Loading ──
 
@@ -159,11 +243,14 @@ export function App(): JSX.Element {
   const loadState = async (refresh = false): Promise<void> => {
     const id = activeRef.current;
     if (id === null) return;
+    const effectiveRefresh = refresh || pendingForcedRefresh.current === id;
+    if (effectiveRefresh) pendingForcedRefresh.current = id;
     const seq = ++stateSeq.current;
     const refreshing = pendingRefresh();
     try {
-      const state = await api.getState(id, { refresh });
+      const state = await api.getState(id, { refresh: effectiveRefresh });
       if (seq !== stateSeq.current) return;
+      if (pendingForcedRefresh.current === id) pendingForcedRefresh.current = null;
       // This reply may be the first to say that the run ended, but its run list was gathered before its job was read.
       const before = loadedRef.current;
       const justEnded = before?.id === id && before.job?.status === 'running' && state.job?.status !== 'running';
@@ -178,6 +265,7 @@ export function App(): JSX.Element {
       }
     } catch (err) {
       if (seq !== stateSeq.current) return;
+      if (pendingForcedRefresh.current === id) pendingForcedRefresh.current = null;
       setStateError(problemText(err));
       if (err instanceof ApiError && err.status === 404) void loadProjects();
     }
@@ -199,6 +287,8 @@ export function App(): JSX.Element {
     activeRef.current = id;
     stateSeq.current++;
     followUps.current = 0;
+    pendingForcedRefresh.current = null;
+    clearPendingReturn();
     setActiveId(id);
     setLoaded(null);
     setStateError(null);
@@ -250,6 +340,7 @@ export function App(): JSX.Element {
   };
 
   const reload = async (refresh = false): Promise<void> => {
+    if (refresh) lastFocusRefreshAt.current = Date.now();
     followUps.current = 0;
     const refreshing = pendingRefresh();
     if (refreshing) refreshing.reloads++;
@@ -258,10 +349,73 @@ export function App(): JSX.Element {
     refreshing.reloads--;
     settleRefresh(refreshing);
   };
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+
+  // Runs the reload a tab return is waiting for. False when there is none for this project.
+  const flushReturn = (id: string): boolean => {
+    if (!pendingReturn.current || pendingReturn.current.id !== id) return false;
+    const { refresh } = pendingReturn.current;
+    clearPendingReturn();
+    if (id === activeRef.current) void reloadRef.current(refresh);
+    return true;
+  };
+  const flushReturnRef = useRef(flushReturn);
+  flushReturnRef.current = flushReturn;
 
   useEffect(() => {
     void loadProjects();
     loadWraps().catch(() => {});
+  }, []);
+
+  // Coming back to a hidden tab always reloads. That, or a plain focus, asks GitHub again once the last time is long ago.
+  useEffect(() => {
+    let wasHidden = document.hidden;
+    const scheduleReturn = () => {
+      const id = activeRef.current;
+      if (id === null) return;
+      const now = Date.now();
+      lastReturnAt.current = now;
+      // Only the reload itself starts the cooldown, so a return cancelled by hiding again does not use it up.
+      const refresh = now - lastFocusRefreshAt.current >= FOCUS_REFRESH_MS;
+      clearPendingReturn();
+      pendingReturn.current = { id, refresh };
+      returnFallback.current = setTimeout(() => {
+        flushReturnRef.current(id);
+      }, LOCAL_CHANGE_DEBOUNCE_MS);
+    };
+    const onFocus = () => {
+      if (document.hidden) return;
+      if (wasHidden) {
+        wasHidden = false;
+        scheduleReturn();
+        return;
+      }
+      if (activeRef.current === null) return;
+      const now = Date.now();
+      if (now - lastReturnAt.current < RETURN_FOCUS_DEDUPE_MS) return;
+      if (now - lastFocusRefreshAt.current >= FOCUS_REFRESH_MS) {
+        lastFocusRefreshAt.current = now;
+        void reloadRef.current(true);
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        wasHidden = true;
+        clearPendingReturn();
+        return;
+      }
+      if (!wasHidden) return;
+      wasHidden = false;
+      scheduleReturn();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearPendingReturn();
+    };
   }, []);
 
   const current = loaded !== null && loaded.id === activeId ? loaded : null;
@@ -326,7 +480,17 @@ export function App(): JSX.Element {
     return () => clearInterval(timer);
   }, [othersRunning]);
 
-  const { live, interrupted } = useLivePulse(activeId, state?.liveState ?? null, () => void reload());
+  // Right after a switch, the old project's stream is still open until effects run. Its news must not reload the new one.
+  const onRunEnded = (id: string) => {
+    if (id !== activeRef.current) return;
+    void reload(false);
+  };
+  const onLocalChanged = (id: string) => {
+    if (id !== activeRef.current) return;
+    void reload(false);
+  };
+  const onReturnReady = (id: string) => flushReturn(id);
+  const { live, interrupted } = useLivePulse(activeId, state?.liveState ?? null, onRunEnded, onLocalChanged, onReturnReady);
 
   // ── Kaizen ──
 
