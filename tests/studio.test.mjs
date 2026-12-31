@@ -14,7 +14,7 @@ import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
-  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint,
+  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint, parseScopeFence,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
@@ -5060,4 +5060,92 @@ test('[S2.2-B0] POST and DELETE /api/projects return the same four truth fields 
   const removed = await call('DELETE', `/api/projects/${otherId}`, { headers: MUT });
   assert.equal(removed.status, 200, JSON.stringify(removed.json));
   assert.deepEqual(byId(removed.json.projects), { [id]: wantRepo });
+});
+
+test('[S2.2-D0] parseScopeFence: bold-labelled bullets parse exactly and stop at the next heading', () => {
+  const md = '# P\n\n## Scope Fence\n- **In scope now:** Build the inspector\n- **Next (post-launch v3.1):** Alarm pilot\n- **Not now:** Hardware\n\n## Ecosystem Map\n- **Other:** nope\n';
+  const want = [
+    { label: 'In scope now', text: 'Build the inspector' },
+    { label: 'Next (post-launch v3.1)', text: 'Alarm pilot' },
+    { label: 'Not now', text: 'Hardware' },
+  ];
+  assert.deepEqual(parseScopeFence(md), want);
+  assert.deepEqual(parseScopeFence(md.replace(/\n/g, '\r\n')), want, 'CRLF files parse the same');
+  assert.deepEqual(parseScopeFence(`**Scope Fence:** old one-liner\n\n${md}`), want, 'the section wins over the one-line form');
+});
+
+test('[S2.2-D0] parseScopeFence: other label shapes, plain lines and long URLs', () => {
+  const url = 'https://example.invalid/'.padEnd(510, 'a');
+  const items = parseScopeFence([
+    '## Scope Fence', '**Now**: ship it', '* Later: polish', `Long: ${'word '.repeat(150)}`, '---', '',
+    '• just a line', '- https://example.invalid/a: b', `- ${url}`, '- **Empty:**', '- ',
+  ].join('\n'));
+  assert.equal(items.length, 6, JSON.stringify(items));
+  assert.deepEqual(items.slice(0, 2), [{ label: 'Now', text: 'ship it' }, { label: 'Later', text: 'polish' }]);
+  assert.equal(items[2].label, 'Long');
+  assert.match(items[2].text, /^word .*word…$/);
+  assert.deepEqual(items.slice(3), [
+    { label: null, text: 'just a line' },
+    { label: null, text: 'https://example.invalid/a: b' },
+    { label: null, text: `${url.slice(0, 499)}…` },
+  ]);
+  assert.ok(items.every((i) => i.text && i.text.length <= 500));
+});
+
+test('[S2.2-D0] parseScopeFence: one-line fallback stays on its own line', () => {
+  for (const head of ['**Scope Fence:**', '**Scope Fence**:', '- **Scope Fence:**']) {
+    assert.deepEqual(parseScopeFence(`# P\n\n${head} Studio only\nnext line\n`), [{ label: null, text: 'Studio only' }], head);
+    for (const tail of ['', '  ']) {
+      assert.equal(parseScopeFence(`# P\n\n${head}${tail}\n## Ecosystem Map\n- x\n`), null, `${head} with nothing after it`);
+    }
+  }
+  assert.equal(parseScopeFence(`**Scope Fence:** ${'x'.repeat(600)}`)[0].text.length, 500);
+  assert.equal(parseScopeFence('**Scope Fence:** old\n\n## Scope Fence\n\n## Next\n- x\n'), null, 'an empty section never falls back');
+  assert.equal(parseScopeFence('**Scope Fence:** old\n\n## Scope Fence'), null, 'nor does an empty heading at end of file');
+});
+
+test('[S2.2-D0] parseScopeFence: null when there is nothing to show', () => {
+  for (const md of [null, undefined, '', '# P\n\nHello\n', '## Scope Fence\n', '## Scope Fence\n\n---\n', '## Scope\n- x\n']) {
+    assert.equal(parseScopeFence(md), null, JSON.stringify(md));
+  }
+});
+
+test('[S2.2-D0] parseScopeFence: item, label and text caps', () => {
+  const lines = Array.from({ length: 15 }, (_, i) => `- **${'Label '.repeat(20)}${i}:** ${'text '.repeat(150)}${i}`);
+  const items = parseScopeFence(`## Scope Fence\n${lines.join('\n')}`);
+  assert.equal(items.length, 12);
+  for (const { label, text } of items) {
+    assert.ok(label && label.length <= 80, `label ${label?.length}`);
+    assert.ok(text && text.length <= 500, `text ${text.length}`);
+  }
+});
+
+test('[S2.2-D0] GET /state returns scopeFence beside an unchanged coffeeBrief', async () => {
+  const base = tmp();
+  const env = { ...studioEnv(base), PROJECT000_STUDIO_NO_GH: '1' };
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const state = async () => {
+    const r = await call('GET', `/api/projects/${projectId(repo)}/state`);
+    assert.equal(r.status, 200);
+    return r.json;
+  };
+  const status = path.join(repo, 'STATUS.md');
+  const brief = 'Alpha is humming. Next we ship beta.';
+
+  const absent = await state();
+  assert.equal(absent.coffeeBrief, brief);
+  assert.equal(absent.scopeFence, null);
+
+  fs.appendFileSync(status, '\n## Scope Fence\n- **Not now:** Hardware\n');
+  const before = fs.readFileSync(status, 'utf8');
+  const present = await state();
+  assert.equal(present.coffeeBrief, brief);
+  assert.deepEqual(present.scopeFence, [{ label: 'Not now', text: 'Hardware' }]);
+  assert.equal(fs.readFileSync(status, 'utf8'), before, 'STATUS.md is only read');
+
+  fs.rmSync(status);
+  const missing = await state();
+  assert.equal(missing.coffeeBrief, null);
+  assert.equal(missing.scopeFence, null);
 });
