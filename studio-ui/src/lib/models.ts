@@ -798,18 +798,24 @@ function roundStep(attempt: PlaybackItem['attempts'][number]): RoundStep {
 // Same default as DEFAULT_MAX_REVISE in lib/plan-review.mjs. Saved reviews do not record a custom limit.
 const PLAN_REVISE_LIMIT = 3;
 
-// Mirrors readPriorReviseStreak in lib/plan-review.mjs: consecutive REVISE verdicts per branch, reset by an APPROVE;
-// error verdicts neither count nor reset, and a review without a branch is never limited.
-function planReviseLimitReached(reviews: PlaybackItem['plan_reviews'] | null | undefined): boolean {
-  const streaks = new Map<string, number>();
-  for (const review of listOf(reviews)) {
+// Index of the first plan review that reached the limit, or -1. Once reached it stays reached, whatever a later forced
+// review says. The server counts every brief on the branch (`branch_revise_streak`), so a run's own reviews are counted
+// here only when that field is absent: consecutive REVISE verdicts per branch, reset by an APPROVE. Other verdicts
+// neither count nor reset. A null streak means the server could not tell, so it never fires.
+function firstPlanReviseLimitIndex(reviews: readonly JsonObject[] | null | undefined): number {
+  const localStreaks = new Map<string, number>();
+  return listOf(reviews).findIndex((review) => {
+    const revise = review.verdict === 'REVISE';
+    if (review.branch_revise_streak !== undefined) return revise && (finite(review.branch_revise_streak) ?? 0) >= PLAN_REVISE_LIMIT;
     const branch = text(review.branch);
-    if (!branch) continue;
-    if (review.verdict === 'REVISE') streaks.set(branch, (streaks.get(branch) ?? 0) + 1);
-    else if (review.verdict === 'APPROVE') streaks.set(branch, 0);
-  }
-  return [...streaks.values()].some((count) => count >= PLAN_REVISE_LIMIT);
+    if (!branch) return false;
+    if (revise) localStreaks.set(branch, (localStreaks.get(branch) ?? 0) + 1);
+    else if (review.verdict === 'APPROVE') localStreaks.set(branch, 0);
+    return revise && (localStreaks.get(branch) ?? 0) >= PLAN_REVISE_LIMIT;
+  });
 }
+
+const planReviseLimitReached = (reviews: PlaybackItem['plan_reviews'] | null | undefined): boolean => firstPlanReviseLimitIndex(reviews) !== -1;
 
 export function summarizePlaybackItem(item: Partial<PlaybackItem> | null | undefined): PlaybackSummary {
   const steps = new Map(listOf(item?.spine_nodes).map((step) => [step.id, step]));
@@ -831,6 +837,186 @@ export function summarizePlaybackItem(item: Partial<PlaybackItem> | null | undef
     // Partial history keeps the server's own note, such as "Only 1 of 2 rounds recorded".
     roundHistoryNote: hasRoundHistory ? text(item?.round_history_note) || null : ROUND_HISTORY_MISSING_NOTE,
     rounds: hasRoundHistory ? listOf(item?.attempts).map(roundStep) : [],
+  };
+}
+
+// ── Playback replay ──
+
+// One entry per step of playbackSteps in views/LiveEngineView.tsx, in the same order. `index` counts within its own kind.
+export type ReplayStepDescriptor =
+  | { kind: 'station'; nodeId: string }
+  | { kind: 'plan_review' | 'round'; nodeId: string; index: number };
+
+export interface ReplayNodeFace {
+  state: 'passed' | 'blocked' | 'waiting' | 'skipped' | 'unrecorded' | 'active';
+  // Shown instead of the state's usual label.
+  label?: string;
+  detail: string;
+}
+
+export interface ReplayDisclosures {
+  showNeedsHumanBadge: boolean;
+  showRoundHistoryNote: boolean;
+}
+
+// Every function accepts any step number and clamps it to the recorded steps.
+export interface PlaybackReplay {
+  steps: ReplayStepDescriptor[];
+  firedIdsAt: (i: number) => string[];
+  newlyFiredIdsAt: (i: number) => string[];
+  facesAt: (i: number) => Map<string, ReplayNodeFace>;
+  disclosuresAt: (i: number) => ReplayDisclosures;
+}
+
+type Attempt = PlaybackItem['attempts'][number];
+
+// Same evidence rules as standbyTriggers and STAGE_NODE in lib/studio-telemetry.mjs.
+const WATCHDOG_ISSUE_RE = /^(?:builder|reviewer|local verification) (?:timed out|watchdog cleanup failed)|^(?:working tree changed during|incomplete tamper snapshot).* AND watchdog could not confirm/i;
+const HIDDEN_FILE_ISSUE_RE = /^hidden tracked-file guard blocked/i;
+const RADAR_ISSUE_RE = /^(?:test-skip radar|test-count guard) blocked/i;
+// Guards that run after the Builder finished, although the journal files them under the builder stage.
+const POST_BUILD_GUARDS: ReadonlySet<unknown> = new Set(['HIDDEN_FILE_GUARD', 'LOCK_TESTS_ERROR', 'LOCKED_TESTS_MODIFIED']);
+const STAGE_NODE: ReadonlyMap<unknown, string> = new Map([
+  ['pre_build', '04'], ['builder', '04'], ['local_verification', '05'], ['radar', '05'], ['pre_review', '06'], ['reviewer', '06'],
+]);
+const roundNodeId = (attempt: Attempt): string => (
+  attempt.stage === 'builder' && POST_BUILD_GUARDS.has(attempt.reason_code) ? '05' : STAGE_NODE.get(attempt.stage) ?? '04'
+);
+
+// Safeguards one round's own record proves. The checks are independent: one round can prove several.
+function attemptSafeguards(attempt: Attempt, index: number): string[] {
+  // Matched untrimmed, as the server does: a round must not prove a safeguard that the server did not see in it.
+  const code = String(attempt.reason_code ?? '');
+  const issue = String(attempt.issue ?? '');
+  const round = attempt.attempt === null ? NaN : Number(attempt.attempt);
+  const proof: [string, boolean][] = [
+    ['round2_retry', Number.isFinite(round) ? round >= 2 : index >= 1],
+    ['watchdog', /^WATCHDOG_CLEANUP_FAILED$|_TIMEOUT$/.test(code) || WATCHDOG_ISSUE_RE.test(issue)],
+    ['reviewer_guard', /^REVIEWER_TAMPER$|^REVIEWER_POLICY_REFUSAL$/.test(code)],
+    ['hidden_file_guard', code === 'HIDDEN_FILE_GUARD' || HIDDEN_FILE_ISSUE_RE.test(issue)],
+    ['radar_v2', /^TEST_SKIP_RADAR$|^TEST_COUNT_GUARD$/.test(code) || RADAR_ISSUE_RE.test(issue)],
+    ['git_tamper', code === 'BUILDER_GIT_TAMPER'],
+    ['secret_guard', code === 'SECRET_GUARD_BLOCKED'],
+  ];
+  return proof.filter(([, proven]) => proven).map(([id]) => id);
+}
+
+// The station that shows a safeguard which fired although no single plan review or round proves when.
+function fallbackStation(id: string, nodes: readonly PlaybackNode[]): string {
+  const statusOf = (nodeId: string) => nodes.find((node) => node.id === nodeId)?.status;
+  const usual = (): string => {
+    switch (id) {
+      case 'plan_review_loop': return '02';
+      case 'radar_v2': return '05';
+      case 'reviewer_guard': return '06';
+      case 'watchdog': return ['06', '05', '04'].find((nodeId) => statusOf(nodeId) === 'blocked') ?? '04';
+      // Local checks passed and the commit step stopped: the guard fired after the review.
+      case 'hidden_file_guard': return statusOf('05') === 'completed' && statusOf('08') === 'blocked' ? '08' : '05';
+      case 'push_guard': return '08';
+      case 'secret_guard': return statusOf('08') === 'skipped' ? '05' : '08';
+      default: return '04';
+    }
+  };
+  const station = usual();
+  if (statusOf(station) !== 'skipped') return station;
+  // Nothing can fire at a station that never ran.
+  return nodes.find((node) => node.status === 'blocked')?.id
+    ?? nodes.filter((node) => node.id <= '07' && node.status !== 'skipped').at(-1)?.id
+    ?? '07';
+}
+
+const REPLAY_STATE: Record<SpineStep['status'], ReplayNodeFace['state']> = {
+  completed: 'passed', blocked: 'blocked', pending: 'waiting', skipped: 'skipped', unrecorded: 'unrecorded',
+};
+const NOT_REACHED: ReplayNodeFace = { state: 'waiting', detail: 'Not reached yet in this replay.' };
+
+// Station 09 covers both the merge and the local sync. GitHub proves only the merge, and no receipt records a sync.
+function recordedReplayFace(item: PlaybackItem, node: PlaybackNode): ReplayNodeFace {
+  const state = REPLAY_STATE[node.status];
+  return node.id === '09' && item.linked_pr?.pr_state === 'MERGED'
+    ? { state, label: 'Merged', detail: 'Merged on GitHub (local Sync not verified from logs).' }
+    : { state, detail: node.detail };
+}
+
+function planReviewFace(verdict: unknown): ReplayNodeFace {
+  if (verdict === 'APPROVE') return { state: 'passed', detail: 'This plan review approved the plan.' };
+  if (verdict === 'REVISE') return { state: 'blocked', label: 'Changes requested', detail: 'This plan review asked for changes.' };
+  return { state: 'unrecorded', detail: 'This plan review has no clear result.' };
+}
+
+// Replays a recorded run step by step. Each step shows only what the record proves up to that point, and the last step
+// equals the full `summary`, which must come from summarizePlaybackItem(item).
+export function buildPlaybackReplay(item: PlaybackItem, summary: PlaybackSummary): PlaybackReplay {
+  const reviews = listOf(item.plan_reviews);
+  const attempts = listOf(item.attempts).slice(0, summary.rounds.length);
+  const steps = summary.nodes.flatMap(({ id }): ReplayStepDescriptor[] => {
+    const station: ReplayStepDescriptor = { kind: 'station', nodeId: id };
+    if (id === '02') return [station, ...reviews.map((_, index): ReplayStepDescriptor => ({ kind: 'plan_review', nodeId: '02', index }))];
+    if (id === '03') return [station, ...attempts.map((attempt, index): ReplayStepDescriptor => ({ kind: 'round', nodeId: roundNodeId(attempt), index }))];
+    return [station];
+  });
+  const lastStep = steps.length - 1;
+  const clamp = (i: number): number => (Number.isNaN(i) ? 0 : Math.min(lastStep, Math.max(0, Math.trunc(i))));
+  const stationStep = (nodeId: string): number => steps.findIndex((step) => step.kind === 'station' && step.nodeId === nodeId);
+  const entryStep = (kind: 'plan_review' | 'round', index: number): number => steps.findIndex((step) => step.kind === kind && step.index === index);
+
+  // Safeguard id → the one step where it fires.
+  const firstStep = new Map<string, number>();
+  const place = (id: string, step: number): void => {
+    if (summary.activeStandbyIds.includes(id) && !firstStep.has(id)) firstStep.set(id, step);
+  };
+  const limitIndex = firstPlanReviseLimitIndex(reviews);
+  if (limitIndex !== -1) place('plan_review_loop', entryStep('plan_review', limitIndex));
+  attempts.forEach((attempt, index) => {
+    for (const id of attemptSafeguards(attempt, index)) place(id, entryStep('round', index));
+  });
+  for (const id of summary.activeStandbyIds) place(id, stationStep(fallbackStation(id, summary.nodes)));
+  const idsWhere = (match: (step: number) => boolean): string[] => STANDBY_SAFEGUARDS.map((s) => s.id).filter((id) => {
+    const step = firstStep.get(id);
+    return step !== undefined && match(step);
+  });
+
+  const recorded = new Map(summary.nodes.map((node) => [node.id, recordedReplayFace(item, node)]));
+  const facesAt = (i: number): Map<string, ReplayNodeFace> => {
+    const faces = new Map(summary.nodes.map(({ id }): [string, ReplayNodeFace] => [id, { ...NOT_REACHED }]));
+    for (const step of steps.slice(0, clamp(i) + 1)) {
+      if (step.kind === 'round') {
+        const { outcome, summary: result } = summary.rounds[step.index];
+        const state = outcome === 'PASS' ? 'passed' : outcome === 'FAIL' || outcome === 'ERROR' ? 'blocked' : 'unrecorded';
+        for (const id of ['04', '05', '06']) {
+          faces.set(id, id < step.nodeId ? { state: 'passed', detail: 'Finished earlier in this round.' }
+            : id === step.nodeId ? { state, detail: `${result}.` } : { ...NOT_REACHED });
+        }
+      } else if (step.kind === 'plan_review' && step.index < reviews.length - 1) {
+        faces.set('02', planReviewFace(reviews[step.index].verdict));
+      } else if (step.kind === 'station' && step.nodeId === '02' && reviews.length > 0) {
+        faces.set('02', { state: 'active', label: 'Checking', detail: 'Checking recorded plan reviews.' });
+      } else {
+        faces.set(step.nodeId, { ...(recorded.get(step.nodeId) ?? NOT_REACHED) });
+      }
+    }
+    return faces;
+  };
+
+  // The first step that proves the run stopped. Station 02 never does: a build may be forced past a rejected plan. A failed
+  // round does only when its number equals the run's round count, because partial history may lack the rounds after it.
+  const logbookStep = stationStep('07');
+  const stopStep = (): number => {
+    const blocked = summary.nodes.find((node) => node.id >= '03' && node.id <= '09' && node.status === 'blocked');
+    if (blocked) return stationStep(blocked.id);
+    const finalRound = attempts.map((attempt) => Number.isInteger(attempt.attempt) && Number(item.rounds) > 0
+      && attempt.attempt === item.rounds && (attempt.outcome === 'FAIL' || attempt.outcome === 'ERROR')).lastIndexOf(true);
+    return finalRound === -1 ? logbookStep : entryStep('round', finalRound);
+  };
+  const needsHumanStep = item.verdict === 'NEEDS_HUMAN' ? stopStep() : Infinity;
+  const noteStep = summary.roundHistoryNote ? logbookStep : Infinity;
+
+  return {
+    steps,
+    firedIdsAt: (i) => idsWhere((step) => step <= clamp(i)),
+    newlyFiredIdsAt: (i) => idsWhere((step) => step === clamp(i)),
+    facesAt,
+    disclosuresAt: (i) => ({ showNeedsHumanBadge: clamp(i) >= needsHumanStep, showRoundHistoryNote: clamp(i) >= noteStep }),
   };
 }
 

@@ -10,12 +10,13 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
-  bucketBoardRuns, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
+  bucketBoardRuns, buildPlaybackReplay, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
   evaluatePlanApproval, evaluateWrapAck, fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds,
   orphanDismissedLabel, passCounterLabel, plainCusumSummary, plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
 import { LIVE_STANDBY_TRIGGERS } from '../lib/runner.mjs';
+import { buildPrPlayback } from '../lib/studio-telemetry.mjs';
 import * as readers from '../lib/studio-telemetry-readers.mjs';
 import { ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL } from '../lib/studio-settings.mjs';
 import { createStudioFixture } from '../lib/ui-check.mjs';
@@ -594,6 +595,243 @@ test('playback: the plan-review loop breaker needs 3 REVISE verdicts in a row on
   assert.deepEqual(ids(['REVISE', 'REVISE', 'APPROVE', 'REVISE']), []);
   assert.deepEqual(ids(['REVISE', 'ERROR', 'REVISE', 'REVISE']), ['plan_review_loop']);
   assert.deepEqual(ids(['REVISE', 'REVISE', 'REVISE'], null), []);
+});
+
+// ── Playback replay ──
+
+const IDS = BLUEPRINT_SPINE_ANATOMY.map((s) => s.id);
+const FACE_STATE = { completed: 'passed', blocked: 'blocked', pending: 'waiting', skipped: 'skipped', unrecorded: 'unrecorded' };
+// `status` overrides stations by id; the rest are completed.
+const replayItem = ({ status = {}, ...over } = {}) => ({
+  run_id: 'r1', timestamp: TS, branch: 'feat/a', brief: 'Brief', verdict: 'PASS', rounds: 1, max_rounds: 2, duration_ms: 1000, issue: null,
+  spine_nodes: IDS.map((id) => ({ id, status: status[id] ?? 'completed', detail: `d${id}` })),
+  standby_triggered: [], has_round_history: (over.attempts ?? []).length > 0, round_history_note: null, attempts: [], plan_reviews: [],
+  linked_pr: { pr_url: null, pr_state: null, pr_number: null }, ...over,
+});
+const stepName = (step) => (step.kind === 'station' ? step.nodeId : `${step.kind === 'round' ? 'round' : 'plan'} ${step.index + 1}`);
+
+// Builds the replay, checks the rules every replay must obey, and reads it by step name.
+function replayOf(item) {
+  const summary = summarizePlaybackItem(item);
+  const replay = buildPlaybackReplay(item, summary);
+  const names = replay.steps.map(stepName);
+  const last = names.length - 1;
+  const seen = [];
+  names.forEach((name, i) => {
+    seen.push(...replay.newlyFiredIdsAt(i));
+    assert.deepEqual(replay.firedIdsAt(i), summary.activeStandbyIds.filter((id) => seen.includes(id)), `fired at ${name}`);
+    const node = summary.nodes.find((n) => n.id === replay.steps[i].nodeId);
+    if (node.id === '08' && node.status === 'skipped') assert.deepEqual(replay.newlyFiredIdsAt(i), [], 'nothing fires at a skipped station 08');
+    // A station after the newest station step is still waiting; rounds may only touch 04–06.
+    const played = replay.steps.slice(0, i + 1);
+    const reached = played.filter((s) => s.kind === 'station').at(-1).nodeId;
+    const inRounds = played.some((s) => s.kind === 'round');
+    for (const id of IDS.filter((x) => x > reached && !(inRounds && x <= '06'))) {
+      assert.deepEqual(replay.facesAt(i).get(id), { state: 'waiting', detail: 'Not reached yet in this replay.' }, `${id} at ${name}`);
+    }
+  });
+  assert.equal(seen.length, new Set(seen).size, 'each safeguard fires once');
+  assert.deepEqual([...seen].sort(), [...summary.activeStandbyIds].sort());
+  assert.deepEqual(replay.firedIdsAt(last), summary.activeStandbyIds);
+  const merged = item.linked_pr.pr_state === 'MERGED';
+  assert.deepEqual([...replay.facesAt(last)], summary.nodes.map((n) => [n.id, n.id === '09' && merged
+    ? { state: FACE_STATE[n.status], label: 'Merged', detail: 'Merged on GitHub (local Sync not verified from logs).' }
+    : { state: FACE_STATE[n.status], detail: n.detail }]));
+  assert.deepEqual(replay.disclosuresAt(last), { showNeedsHumanBadge: item.verdict === 'NEEDS_HUMAN', showRoundHistoryNote: Boolean(summary.roundHistoryNote) });
+  const facesAt = (name) => {
+    assert.ok(names.includes(name), name);
+    return replay.facesAt(names.indexOf(name));
+  };
+  return {
+    replay, summary, names, facesAt,
+    firesAt: Object.fromEntries(seen.map((id) => [id, names.find((_, i) => replay.newlyFiredIdsAt(i).includes(id))])),
+    // Name of the first step that shows a disclosure; it must then stay shown.
+    first: (key) => {
+      const flags = names.map((_, i) => replay.disclosuresAt(i)[key]);
+      const from = flags.indexOf(true);
+      assert.ok(from === -1 || flags.slice(from).every(Boolean), `${key} never goes away again`);
+      return from === -1 ? null : names[from];
+    },
+  };
+}
+const planReviews = (...rows) => rows.map(([verdict, streak]) => ({ branch: 'feat/a', verdict, ...(streak === undefined ? {} : { branch_revise_streak: streak }) }));
+
+test('replay: an approval of another brief on the branch resets the streak, on real server data', () => {
+  const review = (n, verdict, brief) => ({ timestamp: `2026-12-13T10:0${n}:00.000Z`, branch: 'feat/a', brief_sha256: brief.repeat(64), verdict });
+  const run = { run_id: 'r1', timestamp: '2026-12-13T11:00:00.000Z', branch: 'feat/a', brief_sha256: 'a'.repeat(64), verdict: 'PASS', rounds: 1, max_rounds: 2, duration_ms: 60_000 };
+  const [item] = buildPrPlayback({
+    runs: [run],
+    planReviews: [review(1, 'REVISE', 'a'), review(2, 'REVISE', 'a'), review(3, 'APPROVE', 'b'), review(4, 'REVISE', 'a'), review(5, 'APPROVE', 'a')],
+  }).items;
+  assert.deepEqual(item.plan_reviews.map((p) => [p.verdict, p.branch_revise_streak]), [['REVISE', 1], ['REVISE', 2], ['REVISE', 1], ['APPROVE', 0]]);
+  assert.deepEqual(replayOf(item).summary.activeStandbyIds, []);
+});
+
+for (const [name, rows, step] of [
+  ['strikes from another brief count, and a forced approval never clears it', [['REVISE', 2], ['REVISE', 3], ['APPROVE', 0]], 'plan 2'],
+  ['an errored review never fires it', [['PLAN_REVIEW_ERROR', 3], ['APPROVE', 0]], undefined],
+  ['null or malformed streaks never fire it', [['REVISE', null], ['REVISE', '3'], ['REVISE', NaN], ['REVISE', Infinity]], undefined],
+  ['without server streaks, three in a row fire it and it stays lit', [['REVISE'], ['REVISE'], ['REVISE'], ['APPROVE']], 'plan 3'],
+  ['without server streaks, an approval resets the count', [['REVISE'], ['REVISE'], ['APPROVE'], ['REVISE']], undefined],
+]) {
+  test(`replay: plan-review loop — ${name}`, () => {
+    const { firesAt, summary } = replayOf(replayItem({ plan_reviews: planReviews(...rows) }));
+    assert.equal(firesAt.plan_review_loop, step);
+    assert.deepEqual(summary.activeStandbyIds, step ? ['plan_review_loop'] : []);
+  });
+}
+
+test('replay: plan reviews follow station 02 and rounds follow 03, each on the station it stopped at', () => {
+  const attempts = [
+    attempt(1, 'FAIL', { stage: 'builder', reason_code: 'LOCKED_TESTS_MODIFIED' }), attempt(2, 'ERROR', { stage: 'builder' }),
+    attempt(3, 'FAIL', { stage: 'radar' }), attempt(4, 'PASS'), attempt(5, null, { stage: 'mystery' }),
+  ];
+  const { replay, names } = replayOf(replayItem({ rounds: 5, attempts, plan_reviews: planReviews(['REVISE'], ['APPROVE']) }));
+  assert.deepEqual(names, ['01', '02', 'plan 1', 'plan 2', '03', 'round 1', 'round 2', 'round 3', 'round 4', 'round 5', '04', '05', '06', '07', '08', '09', '10']);
+  assert.deepEqual(replay.steps.filter((s) => s.kind === 'round').map((s) => s.nodeId), ['05', '04', '05', '06', '04']);
+  assert.ok(replay.steps.filter((s) => s.kind === 'plan_review').every((s) => s.nodeId === '02'));
+});
+
+test('replay: one round proves the reviewer guard and the watchdog independently', () => {
+  const tail = 'AND watchdog could not confirm reviewer process group termination';
+  const at = (reason_code, issue, standby_triggered) => replayOf(replayItem({
+    verdict: 'NEEDS_HUMAN', status: { '06': 'blocked', '08': 'skipped', '09': 'skipped' }, standby_triggered,
+    attempts: [attempt(1, 'ERROR', { reason_code, issue })],
+  })).firesAt;
+  const both = at('REVIEWER_TAMPER', `working tree changed during the read-only review ${tail}`, ['watchdog', 'reviewer_tamper']);
+  assert.deepEqual(both, { watchdog: 'round 1', reviewer_guard: 'round 1' });
+  assert.deepEqual(at('SNAPSHOT_ERROR', `incomplete tamper snapshot after review ${tail}`, ['watchdog']), { watchdog: 'round 1' });
+});
+
+for (const [id, trigger, record] of [
+  ['watchdog', 'watchdog', { reason_code: 'BUILDER_TIMEOUT' }],
+  ['watchdog', 'watchdog', { issue: 'local verification timed out after 60s' }],
+  ['reviewer_guard', 'policy_refusal', { reason_code: 'REVIEWER_POLICY_REFUSAL' }],
+  ['hidden_file_guard', 'hidden_file_guard', { reason_code: 'HIDDEN_FILE_GUARD' }],
+  ['hidden_file_guard', 'hidden_file_guard', { issue: 'hidden tracked-file guard blocked: x' }],
+  ['radar_v2', 'radar_v2', { reason_code: 'TEST_SKIP_RADAR' }],
+  ['radar_v2', 'test_count_guard', { issue: 'test-count guard blocked: x' }],
+  ['secret_guard', 'secret_guard', { reason_code: 'SECRET_GUARD_BLOCKED' }],
+]) {
+  test(`replay: ${JSON.stringify(record)} places ${id} on its first round, and only when the summary lists it`, () => {
+    const attempts = [attempt(1, 'FAIL', record), attempt(2, 'PASS', record)];
+    const listed = replayItem({ rounds: 2, attempts, standby_triggered: [trigger, 'round2_retry'] });
+    assert.deepEqual(replayOf(listed).firesAt, { [id]: 'round 1', round2_retry: 'round 2' });
+    assert.deepEqual(replayOf(replayItem({ rounds: 2, attempts })).firesAt, {});
+  });
+}
+
+test('replay: a hidden-file stop after the review belongs to station 08, unless a round recorded it', () => {
+  const over = {
+    verdict: 'APPROVED_STATE_CHANGED', issue: 'hidden tracked-file guard blocked: x', status: { '08': 'blocked', '09': 'skipped' },
+    standby_triggered: ['hidden_file_guard'],
+  };
+  const at = (attempts) => replayOf(replayItem({ ...over, attempts })).firesAt;
+  assert.deepEqual(at([attempt(1, 'PASS', { reason_code: 'REVIEWER_PASS' })]), { hidden_file_guard: '08' });
+  assert.deepEqual(at([]), { hidden_file_guard: '08' });
+  assert.deepEqual(at([attempt(1, 'ERROR', { stage: 'builder', reason_code: 'HIDDEN_FILE_GUARD' })]), { hidden_file_guard: 'round 1' });
+});
+
+test('replay: round evidence the server does not recognize never takes a safeguard from its real step, on real server data', () => {
+  const run = {
+    run_id: 'r1', timestamp: '2026-12-13T11:00:00.000Z', branch: 'feat/a', brief_sha256: 'a'.repeat(64), rounds: 2, max_rounds: 2, duration_ms: 60_000,
+    verdict: 'APPROVED_STATE_CHANGED', issue: 'hidden tracked-file guard blocked: x',
+  };
+  const round = (n, over) => ({
+    ...attempt(n, 'FAIL'), attempt_run_id: '2026-12-13T10:59:00.000Z-1', timestamp: `2026-12-13T10:59:${n * 25}.000Z`, duration_ms: 20_000,
+    branch: 'feat/a', brief_sha256: run.brief_sha256, ...over,
+  });
+  const itemWith = (first) => buildPrPlayback({
+    runs: [run], attempts: [round(1, first), round(2, { outcome: 'PASS', reason_code: 'REVIEWER_PASS', issue: null })],
+  }).items[0];
+  for (const first of [{ issue: ' hidden tracked-file guard blocked: x' }, { reason_code: ' HIDDEN_FILE_GUARD' }, { reason_code: 'HIDDEN_FILE_GUARD\n' }]) {
+    const item = itemWith(first);
+    assert.equal(item.attempts.length, 2);
+    assert.deepEqual(replayOf(item).firesAt, { round2_retry: 'round 2', hidden_file_guard: '08' }, JSON.stringify(first));
+  }
+  assert.equal(replayOf(itemWith({ issue: 'hidden tracked-file guard blocked: x' })).firesAt.hidden_file_guard, 'round 1');
+});
+
+test('replay: without round history each safeguard fires at its own station, never at a skipped one', () => {
+  const triggers = ['round2_retry', 'watchdog', 'reviewer_tamper', 'hidden_file_guard', 'radar_v2', 'push_guard', 'secret_guard'];
+  const fixed = { round2_retry: '04', git_tamper: '04', radar_v2: '05', hidden_file_guard: '05', reviewer_guard: '06' };
+  const at = (status) => replayOf(replayItem({ verdict: 'BUILDER_GIT_TAMPER', standby_triggered: triggers, status })).firesAt;
+  assert.deepEqual(at({}), { ...fixed, watchdog: '04', push_guard: '08', secret_guard: '08' });
+  assert.deepEqual(at({ '06': 'blocked', '08': 'skipped' }), { ...fixed, watchdog: '06', push_guard: '06', secret_guard: '05' });
+  assert.deepEqual(at({ '08': 'skipped' }), { ...fixed, watchdog: '04', push_guard: '07', secret_guard: '05' });
+  const everywhere = Object.fromEntries([...Object.keys(fixed), 'watchdog', 'push_guard', 'secret_guard'].map((id) => [id, '07']));
+  assert.deepEqual(at(Object.fromEntries(IDS.map((id) => [id, 'skipped']))), everywhere);
+});
+
+const UNKNOWN_STOP = { '04': 'unrecorded', '05': 'unrecorded', '06': 'unrecorded', '08': 'skipped', '09': 'skipped' };
+
+test('replay: a Git tamper stop that never reached the journal, and a retry whose round is missing, use station 04', () => {
+  assert.deepEqual(replayOf(replayItem({ verdict: 'BUILDER_GIT_TAMPER', status: UNKNOWN_STOP })).firesAt, { git_tamper: '04' });
+  const retry = (...attempts) => replayOf(replayItem({
+    rounds: 2, status: UNKNOWN_STOP, standby_triggered: ['round2_retry'], round_history_note: 'Only 1 of 2 rounds recorded', attempts,
+  })).firesAt;
+  assert.deepEqual(retry(attempt(1, 'FAIL')), { round2_retry: '04' });
+  assert.deepEqual(retry(attempt(2, 'FAIL')), { round2_retry: 'round 1' }, 'the only recorded round is the second one');
+  for (const n of [null, undefined]) assert.deepEqual(retry(attempt(n, 'FAIL'), attempt(n, 'FAIL')), { round2_retry: 'round 2' }, 'no round numbers');
+});
+
+for (const [name, over, step] of [
+  ['round 1 of 2 alone never proves the stop', { attempts: [attempt(1, 'FAIL')] }, '07'],
+  ['the failed final round proves it', { attempts: [attempt(2, 'FAIL')] }, 'round 1'],
+  ['both rounds recorded: the final one proves it', { attempts: [attempt(1, 'FAIL'), attempt(2, 'ERROR')] }, 'round 2'],
+  ['a final round that passed proves nothing', { attempts: [attempt(2, 'PASS')] }, '07'],
+  ['no round count proves nothing', { rounds: null, attempts: [attempt(null, 'FAIL')] }, '07'],
+  ['zero rounds prove nothing', { rounds: 0, attempts: [attempt(0, 'FAIL')] }, '07'],
+  ['text round numbers prove nothing', { rounds: '2', attempts: [attempt('2', 'FAIL')] }, '07'],
+  ['a blocked station wins over a round, and station 02 never counts', {
+    status: { '02': 'blocked', '06': 'blocked' }, attempts: [attempt(1, 'FAIL'), attempt(2, 'FAIL')],
+  }, '06'],
+  ['other verdicts never show it', { verdict: 'REVIEWER_ERROR', attempts: [attempt(2, 'FAIL')] }, null],
+]) {
+  test(`replay: Needs Human — ${name}`, () => {
+    assert.equal(replayOf(replayItem({ verdict: 'NEEDS_HUMAN', rounds: 2, status: UNKNOWN_STOP, ...over })).first('showNeedsHumanBadge'), step);
+  });
+}
+
+test('replay: the round-history note waits for station 07', () => {
+  assert.equal(replayOf(replayItem()).first('showRoundHistoryNote'), '07', 'no history');
+  const partial = { rounds: 2, attempts: [attempt(1, 'FAIL')], round_history_note: 'Only 1 of 2 rounds recorded' };
+  assert.equal(replayOf(replayItem(partial)).first('showRoundHistoryNote'), '07', 'partial history');
+  assert.equal(replayOf(replayItem({ ...partial, round_history_note: null })).first('showRoundHistoryNote'), null);
+});
+
+test('replay: station 02 is Checking until its reviews play, then shows each verdict and ends on the record', () => {
+  const rows = [['REVISE'], ['APPROVE'], ['PLAN_REVIEW_ERROR'], ['REVISE']];
+  const { facesAt } = replayOf(replayItem({ status: { '02': 'blocked' }, plan_reviews: planReviews(...rows) }));
+  assert.deepEqual(facesAt('02').get('02'), { state: 'active', label: 'Checking', detail: 'Checking recorded plan reviews.' });
+  assert.deepEqual(['plan 1', 'plan 2', 'plan 3', 'plan 4'].map((name) => [facesAt(name).get('02').state, facesAt(name).get('02').label]), [
+    ['blocked', 'Changes requested'], ['passed', undefined], ['unrecorded', undefined], ['blocked', undefined],
+  ]);
+  assert.deepEqual(replayOf(replayItem()).facesAt('02').get('02'), { state: 'passed', detail: 'd02' }, 'no reviews: the record at once');
+});
+
+test('replay: every round starts stations 04–06 afresh, and later stations keep waiting', () => {
+  const { facesAt } = replayOf(replayItem({
+    rounds: 3, attempts: [attempt(1, 'FAIL'), attempt(2, 'ERROR', { stage: 'builder' }), attempt(3, null, { stage: 'radar' })],
+    linked_pr: { pr_url: null, pr_state: 'MERGED', pr_number: 3 },
+  }));
+  const from04 = (name) => IDS.slice(3).map((id) => facesAt(name).get(id).state);
+  const rest = ['waiting', 'waiting', 'waiting', 'waiting'];
+  assert.deepEqual(from04('03'), ['waiting', 'waiting', 'waiting', ...rest]);
+  assert.deepEqual(from04('round 1'), ['passed', 'passed', 'blocked', ...rest]);
+  assert.deepEqual(from04('round 2'), ['blocked', 'waiting', 'waiting', ...rest]);
+  assert.deepEqual(from04('round 3'), ['passed', 'unrecorded', 'waiting', ...rest]);
+});
+
+test('replay: step numbers are clamped, and changing a returned face changes nothing else', () => {
+  const { replay } = replayOf(replayItem({ verdict: 'NEEDS_HUMAN', status: { '06': 'blocked' }, standby_triggered: ['reviewer_tamper'] }));
+  const last = replay.steps.length - 1;
+  const read = (i) => [replay.firedIdsAt(i), replay.newlyFiredIdsAt(i), [...replay.facesAt(i)], replay.disclosuresAt(i)];
+  for (const i of [-1, -Infinity, NaN, 0.9]) assert.deepEqual(read(i), read(0), String(i));
+  for (const i of [last + 1, Infinity]) assert.deepEqual(read(i), read(last), String(i));
+  const before = read(last);
+  for (const face of replay.facesAt(last).values()) face.state = 'active';
+  assert.deepEqual(read(last), before);
 });
 
 // ── Wraps ──
