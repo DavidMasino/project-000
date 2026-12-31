@@ -10,10 +10,9 @@ import type {
 import { Shell, readSavedTab, type TabId } from './components/Shell';
 import { SpotlightTour } from './components/SpotlightTour';
 import { BoardView } from './views/BoardView';
-import { CyclesView } from './views/CyclesView';
 import { GuideView } from './views/GuideView';
+import { HealthView } from './views/HealthView';
 import { HubView } from './views/HubView';
-import { KaizenView } from './views/KaizenView';
 import { LiveEngineView } from './views/LiveEngineView';
 import { QueueView } from './views/QueueView';
 import { SetupView } from './views/SetupView';
@@ -223,6 +222,8 @@ export function App(): JSX.Element {
   const stateSeq = useRef(0);
   const listSeq = useRef(0);
   const wrapsSeq = useRef(0);
+  // The newest project list request, until it has been answered.
+  const latestProjectsLoad = useRef<Promise<void> | null>(null);
   const followUps = useRef(0);
   const refreshRef = useRef<RunRefresh | null>(null);
   const loadedRef = useRef(loaded);
@@ -328,7 +329,8 @@ export function App(): JSX.Element {
     if (leftRunning) void loadProjects();
   };
 
-  const showProjects = (next: ProjectSummary[]) => {
+  // A caller that loads the wrap itself right after passes `reloadWraps: false`. An outdated wrap is dropped either way.
+  const showProjects = (next: ProjectSummary[], { reloadWraps = true } = {}) => {
     listSeq.current++;
     const known = knownProjectIds.current;
     const prev = projectsRef.current;
@@ -345,22 +347,29 @@ export function App(): JSX.Element {
     // Marking a wrap that leaves out a project as seen would hide that project's unseen runs.
     if (shouldReloadWraps) {
       dropWraps();
-      loadWraps().catch(() => {});
+      if (reloadWraps) loadWraps().catch(() => {});
     }
     if (activeRef.current !== null && !next.some((project) => project.id === activeRef.current)) select(null);
   };
 
-  const loadProjects = async (): Promise<void> => {
+  const fetchProjects = async (reloadWraps: boolean): Promise<void> => {
     const seq = ++listSeq.current;
     try {
       const reply = await api.listProjects();
       if (seq !== listSeq.current) return;
       setPickerSupported(reply.pickerSupported);
       setListError(reply.registryError ? 'The saved project list could not be read, so this is the last known one.' : null);
-      showProjects(reply.projects);
+      showProjects(reply.projects, { reloadWraps });
     } catch (err) {
       if (seq === listSeq.current) setListError(problemText(err));
     }
+  };
+  const loadProjects = (reloadWraps = true): Promise<void> => {
+    const task = fetchProjects(reloadWraps).finally(() => {
+      if (latestProjectsLoad.current === task) latestProjectsLoad.current = null;
+    });
+    latestProjectsLoad.current = task;
+    return task;
   };
 
   // Rejects on failure, so the wrap panel can say that a refresh did not work. A wrap gathered before a listed project was
@@ -387,6 +396,14 @@ export function App(): JSX.Element {
       if (seq === wrapsSeq.current) setWrapsError(problemText(err));
       throw err;
     }
+  };
+
+  // The Refresh button on Mission Hub. A wrap is checked against the project list, so the newest list comes first, even
+  // when a background request replaced the one started here.
+  const refreshWraps = async (): Promise<void> => {
+    await loadProjects(false);
+    while (latestProjectsLoad.current !== null) await latestProjectsLoad.current;
+    return loadWraps();
   };
 
   // The wrap on screen can no longer be marked as seen, and a reply already under way is ignored.
@@ -578,7 +595,7 @@ export function App(): JSX.Element {
   // ── Kaizen ──
 
   useEffect(() => {
-    if (tab !== 'kaizen' || activeId === null || state === null) return undefined;
+    if (tab !== 'health' || activeId === null || state === null) return undefined;
     let stopped = false;
     setKaizenFailed(false);
     api.getKaizen(activeId, kaizenWindow).then(
@@ -694,7 +711,7 @@ export function App(): JSX.Element {
     if (projects !== null && activeId === null) {
       return (
         <HubView
-          projects={projects} wraps={wraps} wrapsError={wrapsError} onRefreshWraps={() => loadWraps()} onOpenProject={openProject}
+          projects={projects} wraps={wraps} wrapsError={wrapsError} onRefreshWraps={refreshWraps} onOpenProject={openProject}
           onAddProject={addProject} onRemoveProject={removeProject} onBrowseFolder={pickerSupported ? browseFolder : undefined}
         />
       );
@@ -707,13 +724,12 @@ export function App(): JSX.Element {
     const { id } = current;
     switch (tab) {
       case 'engine': return <LiveEngineView projectId={id} live={live} interrupted={interrupted} playback={state.playback} />;
-      case 'cycles': return <CyclesView key={id} projectId={id} state={state} onSaved={onCyclesSaved} />;
       case 'queue': return <QueueView key={id} projectId={id} state={state} live={live} job={job} onJob={onJob} />;
       case 'workbooks': return <WhitepaperView projectId={id} project={state.project} />;
-      case 'kaizen': return (
-        <KaizenView
+      case 'health': return (
+        <HealthView
           window={kaizenWindow} onWindow={setKaizenWindow} report={kaizenReport} failed={kaizenFailed}
-          onRetry={() => setKaizenTry((n) => n + 1)} advisory={state.kaizenAdvisory}
+          onRetry={() => setKaizenTry((n) => n + 1)} advisory={state.kaizenAdvisory} ghosts={state.ghosts} doctor={state.doctor}
         />
       );
       case 'setup': return <SetupView key={id} current={current} live={live} jobRefreshing={endedIn === id} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
@@ -721,6 +737,7 @@ export function App(): JSX.Element {
         <BoardView
           key={id} projectId={id} state={state} stateError={stateError} live={live} job={job} jobRefreshing={endedIn === id}
           onRefresh={() => reload(true)} onJob={onJob} onOpenTab={setTab} onDismissChanged={() => reload(false)}
+          onCyclesSaved={onCyclesSaved}
         />
       );
     }

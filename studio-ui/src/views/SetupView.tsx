@@ -1,10 +1,9 @@
-// Setup & Updates: is this computer ready, is the project up to date, and should Studio keep listing it.
+// Setup & Updates: is the project up to date, which models does it use, and should Studio keep listing it.
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api } from '../api/client';
-import type { DoctorCheck, Job, LiveState, OsUpdate, PlanReviewSummary, ProjectState, UpgradeResponse } from '../api/types';
+import type { Job, LiveState, OsUpdate, PlanReviewSummary, ProjectState, UpgradeResponse } from '../api/types';
 import { currentPlanApproval,type PlanApproval, type Tone } from '../lib/models';
-import { GhostsPanel } from './GhostsPanel';
 import { ModelPickerPanel } from './ModelPickerPanel';
 import { ActionNote, isOutsideRun, useAction, type ActionMessage } from './QueueView';
 
@@ -19,33 +18,6 @@ function Row({ title, badge, tone = 'muted', children, actions }: {
       </div>
       {actions && <div class="controls">{actions}</div>}
     </div>
-  );
-}
-
-// ── Doctor ──
-
-const CHECK_NAMES: ReadonlyMap<string, string> = new Map([
-  ['node', 'Node.js'], ['git', 'Git'], ['gh', 'GitHub'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['srt', 'Sandbox'], ['project', 'Project hygiene'],
-]);
-
-function checkFace(check: DoctorCheck): { label: string; tone: Tone } {
-  if (check.pending) return { label: 'Checking', tone: 'info' };
-  if (check.status === 'PASS') return { label: 'Ready', tone: 'ok' };
-  return check.required && check.status === 'FAIL' ? { label: 'Needs fixing', tone: 'err' } : { label: 'Optional', tone: 'warn' };
-}
-
-function DoctorRow({ check }: { check: DoctorCheck }): JSX.Element {
-  const { label, tone } = checkFace(check);
-  return (
-    <Row title={CHECK_NAMES.get(check.id) ?? check.id} badge={label} tone={tone}>
-      <p class="mono muted dev-only">{check.detail}</p>
-      {check.fix && check.status !== 'PASS' && (
-        <>
-          <p class="meta dev-only">Fix: {check.fix}</p>
-          <p class="meta plain-only">Turn on Developer View for the exact fix.</p>
-        </>
-      )}
-    </Row>
   );
 }
 
@@ -242,9 +214,10 @@ export function SetupView({ current, live, jobRefreshing, onRemoveProject, onCha
   return (
     <>
       <div class="phead"><h2>Setup &amp; Updates</h2></div>
-      <p class="lede">Keep this computer ready and this project up to date.</p>
+      <p class="lede">Keep this project up to date and choose the models it uses.</p>
 
       <h3 class="sect">This project</h3>
+      <p class="meta sect-note">Check Readiness, Weekly Kaizen, Upkeep, and 000 / GHOSTS under Health.</p>
       <div class="list block">
         {/* Keyed, so an open confirmation never carries over to another project. */}
         <UpgradeRow key={current.id} projectId={current.id} update={current.state.project.osUpdate} running={running} busyOutside={busyOutside} onChanged={onChanged} />
@@ -253,9 +226,6 @@ export function SetupView({ current, live, jobRefreshing, onRemoveProject, onCha
       </div>
       {running && <p class="meta block">Upgrade, sync, plan check and remove unlock when the current run ends.</p>}
       {busyOutside && <p class="meta block">A run is in progress outside Studio. Upgrade, sync and plan check unlock when it ends.</p>}
-
-      <h3 class="sect">Readiness <span class={`badge ${current.state.doctor.ok ? 'ok' : 'err'}`}>{current.state.doctor.ok ? 'Ready to run' : 'Needs attention'}</span></h3>
-      <div class="list block">{current.state.doctor.checks.map((check) => <DoctorRow key={check.id} check={check} />)}</div>
 
       <h3 class="sect">Projects</h3>
       <p class="meta sect-note">To add another project, open Mission Hub.</p>
@@ -267,7 +237,6 @@ export function SetupView({ current, live, jobRefreshing, onRemoveProject, onCha
         projectId={current.id} modelSettings={current.state.modelSettings} crew={current.state.crew} crewByGear={current.state.crewByGear}
         onSaved={() => void onChanged()}
       />
-      <GhostsPanel ghosts={current.state.ghosts} />
     </>
   );
 }

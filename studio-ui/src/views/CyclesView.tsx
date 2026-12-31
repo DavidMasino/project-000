@@ -253,8 +253,8 @@ async function save(projectId: string, draft: Draft, onSaved: CyclesViewProps['o
 
 // ── View ──
 
-function WeekCard({ cycleId, week, previous, next, now, locked, onEdit }: {
-  cycleId: string; week: CycleWeek; previous?: CycleWeek; next?: CycleWeek; now: boolean; locked: boolean; onEdit: (edit: Edit) => void;
+function WeekCard({ cycleId, week, previous, next, now, locked, embedded, onEdit }: {
+  cycleId: string; week: CycleWeek; previous?: CycleWeek; next?: CycleWeek; now: boolean; locked: boolean; embedded: boolean; onEdit: (edit: Edit) => void;
 }): JSX.Element {
   const [title, setTitle] = useState('');
   const full = week.items.length >= MAX_ITEMS;
@@ -267,7 +267,7 @@ function WeekCard({ cycleId, week, previous, next, now, locked, onEdit }: {
   return (
     <section class="week" aria-label={week.label}>
       <div class="phead">
-        <h3 class="panel-title">{week.label}</h3>
+        {embedded ? <h5 class="panel-title">{week.label}</h5> : <h3 class="panel-title">{week.label}</h3>}
         {now && <span class="badge info">This week</span>}
         <span class="spacer" />
         <span class="meta num">{week.items.filter((item) => item.done).length} of {week.items.length} done</span>
@@ -340,9 +340,11 @@ export interface CyclesViewProps {
   state: ProjectState;
   // The server reported this as the copy on disk: after a save, or in the reply that refused one.
   onSaved: (projectId: string, cycles: CyclesDocument, version: string | null) => void;
+  // Inside the Mission Board, which already has the page heading.
+  embedded?: boolean;
 }
 
-export function CyclesView({ projectId, state, onSaved }: CyclesViewProps): JSX.Element {
+export function CyclesView({ projectId, state, onSaved, embedded = false }: CyclesViewProps): JSX.Element {
   const [, redraw] = useState(0);
   const [viewId, setViewId] = useState<string | null>(null);
   useEffect(() => {
@@ -382,7 +384,7 @@ export function CyclesView({ projectId, state, onSaved }: CyclesViewProps): JSX.
   return (
     <>
       <div class="phead">
-        <h2>Cycles &amp; Weeks</h2>
+        {embedded ? <h4 class="panel-title">Cycles &amp; Weeks</h4> : <h2>Cycles &amp; Weeks</h2>}
         <span class="spacer" />
         {dirty && !draft.saving && <button type="button" class="btn quiet" disabled={frozen} onClick={() => putDraft(projectId, null)}>Discard edits</button>}
         <button
@@ -431,7 +433,7 @@ export function CyclesView({ projectId, state, onSaved }: CyclesViewProps): JSX.
 
       <div class="weeks">
         {cycle.weeks.map((week, i) => (
-          <WeekCard key={`${cycle.id}|${week.id}`} cycleId={cycle.id} week={week} previous={cycle.weeks[i - 1]} next={cycle.weeks[i + 1]} now={i === nowIndex} locked={locked} onEdit={edit} />
+          <WeekCard key={`${cycle.id}|${week.id}`} cycleId={cycle.id} week={week} previous={cycle.weeks[i - 1]} next={cycle.weeks[i + 1]} now={i === nowIndex} locked={locked} embedded={embedded} onEdit={edit} />
         ))}
       </div>
       {!locked && cycle.weeks.length < MAX_WEEKS && <button type="button" class="btn block" onClick={() => edit(addWeek(cycle.id))}>Add week</button>}

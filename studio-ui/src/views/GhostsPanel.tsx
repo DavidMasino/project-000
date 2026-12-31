@@ -10,10 +10,10 @@ function GhostCard({ spec }: { spec: GhostSpec }): JSX.Element {
     <li class="ghost-card">
       <div class="controls">
         <span class={`badge ${badge.tone}`} data-verdict={badge.code}>{badge.label}</span>
-        <span class="mono muted">{spec.id}</span>
+        <span class="mono muted dev-only">{spec.id}</span>
       </div>
       <p class="ghost-title">{spec.title}</p>
-      <dl class="ghost-facts">
+      <dl class="ghost-facts dev-only">
         <dt>Protects</dt><dd class="mono">{spec.file}{spec.symbol ? ` · ${spec.symbol}` : ''}</dd>
         <dt>Test</dt><dd class="mono">{spec.test_file ?? 'No test file recorded'}</dd>
         <dt>Selector</dt><dd class="mono">{spec.test_pattern ?? 'No selector recorded'}</dd>
@@ -40,7 +40,8 @@ export function GhostsPanel({ ghosts }: GhostsPanelProps): JSX.Element {
       <p class="meta">
         Fixed bugs kept on file, so a replay can check that a test still reacts. A caught replay means only that “{GHOST_REPLAY_DISCLAIMER}”.
       </p>
-      <p class="meta">Run a replay when you want one: <code>project000 ghost haunt</code></p>
+      <p class="meta plain-only">Replays run on demand from the terminal, never automatically during normal builds.</p>
+      <p class="meta dev-only">Run a replay when you want one: <code>project000 ghost haunt</code></p>
 
       {!ghosts && <p class="muted">Loading captured ghosts.</p>}
       {failed && (
