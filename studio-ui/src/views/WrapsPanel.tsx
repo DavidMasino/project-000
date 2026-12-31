@@ -62,6 +62,11 @@ export function WrapsPanel({ wraps, loadError = null, onRefresh }: WrapsPanelPro
   const [message, setMessage] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
   const [now, setNow] = useState(Date.now);
 
+  // A wrap that did load makes an earlier warning untrue. A confirmation stays.
+  useEffect(() => {
+    if (wraps !== null) setMessage((prev) => (prev?.tone === 'warn' ? null : prev));
+  }, [wraps]);
+
   // Keeps the settle window and the "ago" labels true while the panel stays open.
   useEffect(() => {
     setNow(Date.now());

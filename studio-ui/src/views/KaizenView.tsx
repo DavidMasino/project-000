@@ -143,7 +143,7 @@ function DriftList({ report, advisory }: { report: KaizenReport; advisory: Proje
 function Upkeep({ report }: { report: KaizenReport }): JSX.Element {
   const { rules, audit } = plainUpkeepSummary(rec(report.prune_check), rec(report.milestone_audit));
   return (
-    <div class="list block">
+    <div class="list block" data-health-section="upkeep">
       {[rules, audit].map((line, i) => (
         <div key={i} class="row krow">
           <div class="grow num"><span class="plain-only">{line.plain}</span><span class="dev-only">{line.dev}</span></div>
@@ -207,13 +207,15 @@ export interface KaizenViewProps {
   failed: boolean;
   onRetry: () => void;
   advisory: ProjectState['kaizenAdvisory'];
+  // Inside Health, which already has the page heading.
+  embedded?: boolean;
 }
 
-export function KaizenView({ window, onWindow, report, failed, onRetry, advisory }: KaizenViewProps): JSX.Element {
+export function KaizenView({ window, onWindow, report, failed, onRetry, advisory, embedded = false }: KaizenViewProps): JSX.Element {
   return (
     <>
       <div class="phead">
-        <h2>Weekly Kaizen</h2>
+        {embedded ? <h3 class="sect">Weekly Kaizen</h3> : <h2>Weekly Kaizen</h2>}
         <span class="spacer" />
         <div class="controls" role="group" aria-label="Period">
           {WINDOWS.map(({ id, label }) => <button key={id} type="button" class="pill" aria-pressed={id === window} onClick={() => onWindow(id)}>{label}</button>)}

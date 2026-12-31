@@ -15,7 +15,7 @@ const CARDS: readonly GuideCard[] = [
     points: [
       'Your cockpit for every Project 000 project on this computer. It runs locally and is not reachable from the internet.',
       'The Mission Board has three parts: Present is waiting on you, Future is planned, and Past is finished.',
-      'Hide only clears a card from this browser. It never touches Git or GitHub.',
+      'Dismiss moves a card to Past, and Restore brings it back. Studio saves that choice on this computer. It never touches Git or GitHub.',
     ],
   },
   {
@@ -45,7 +45,7 @@ const CARDS: readonly GuideCard[] = [
     id: 'ghosts', icon: 'ghost', title: '000 / GHOSTS',
     points: [
       'Ghosts are fixed bugs kept on file. Replaying one brings the bug back in a throwaway copy to see whether a test reacts.',
-      'Replays run from the terminal, only when you ask. Studio lists the ghosts under Setup & Updates.',
+      'Replays run from the terminal, only when you ask. Studio lists the ghosts under Health.',
     ],
   },
   {
@@ -57,11 +57,11 @@ const CARDS: readonly GuideCard[] = [
     ],
   },
   {
-    id: 'cycles', icon: 'cycles', title: 'Cycles and Kaizen',
+    id: 'cycles', icon: 'cycles', title: 'Cycles and Health',
     points: [
-      'A cycle is four weeks under one North Star. Nothing is stored until you press Save.',
+      'Cycles & Weeks opens under Future on the Mission Board. A cycle is four weeks under one North Star, and nothing is stored until you press Save.',
       'If the same cycle was saved in another tab first, Studio keeps your edits and asks what to do.',
-      'Kaizen shows which model pairs have proven themselves and which mistakes keep coming back.',
+      'Health combines Weekly Kaizen, Upkeep, 000 / GHOSTS and Readiness: which model pairs have proven themselves, which mistakes keep coming back, and whether this computer is ready.',
     ],
   },
 ];

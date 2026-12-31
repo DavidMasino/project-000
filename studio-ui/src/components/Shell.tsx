@@ -4,7 +4,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { ProjectSummary } from '../api/types';
 import { FlagshipIcon, Icon, type IconName } from './Icons';
 
-export type TabId = 'board' | 'engine' | 'cycles' | 'queue' | 'workbooks' | 'kaizen' | 'setup' | 'guide';
+export type TabId = 'board' | 'engine' | 'queue' | 'workbooks' | 'health' | 'setup' | 'guide';
 
 interface TabDef {
   id: TabId;
@@ -13,23 +13,22 @@ interface TabDef {
   devOnly?: boolean;
 }
 
+// Founder View shows exactly 5 of these. The Guide is not listed: it opens from #guidebtn.
 const TAB_GROUPS: readonly { title: string; tabs: readonly TabDef[] }[] = [
   {
     title: 'Plan & Command',
     tabs: [
       { id: 'board', label: 'Mission Board', icon: 'board' },
       { id: 'engine', label: 'Live Engine', icon: 'engine' },
-      { id: 'cycles', label: 'Cycles & Weeks', icon: 'cycles' },
       { id: 'queue', label: 'Queue', icon: 'queue', devOnly: true },
     ],
   },
   {
     title: 'Deliver & Health',
     tabs: [
+      { id: 'health', label: 'Health', icon: 'kaizen' },
       { id: 'workbooks', label: 'Whitepaper', icon: 'whitepaper' },
-      { id: 'kaizen', label: 'Kaizen', icon: 'kaizen' },
       { id: 'setup', label: 'Setup & Updates', icon: 'setup' },
-      { id: 'guide', label: 'Guide', icon: 'guide' },
     ],
   },
 ];
@@ -57,6 +56,10 @@ function save(key: string, value: string): void {
 // Starting value for the owner of `tab`. Shell keeps it saved from then on.
 export function readSavedTab(): TabId {
   const saved = readSaved('p000-tab');
+  // Two older tabs now live inside other views.
+  if (saved === 'cycles') return 'board';
+  if (saved === 'kaizen') return 'health';
+  if (saved === 'guide') return 'guide';
   return TABS.find((tab) => tab.id === saved)?.id ?? 'board';
 }
 
@@ -197,7 +200,7 @@ export function Shell(props: ShellProps): JSX.Element {
           <h1 id="ptitle" title={title}>{title}</h1>
         </div>
         <span class="spacer" />
-        <button type="button" id="guidebtn" class="icon-btn" aria-label="Open Mission Studio Guide" title="Mission Studio Guide" onClick={() => onSelectTab('guide')}>
+        <button type="button" id="guidebtn" class="icon-btn" aria-label="Open Mission Studio Guide" aria-pressed={tab === 'guide'} title="Mission Studio Guide" onClick={() => onSelectTab('guide')}>
           <Icon name="help" />
         </button>
         <button type="button" id="devbtn" class="pill" aria-label="Developer View" aria-pressed={dev} title="Show branches, models, and raw commands" onClick={toggleDev}>
@@ -250,7 +253,7 @@ export function Shell(props: ShellProps): JSX.Element {
           ))}
           {props.onStartTour && <button type="button" id="tourbtn" class="btn quiet" onClick={props.onStartTour}><Icon name="play" size={16} />Take the tour</button>}
         </nav>
-        <main id="canvas" class="canvas">{allowed ? props.children : null}</main>
+        <main id="canvas" class="canvas" data-active-tab={onHub ? 'hub' : tab}>{allowed ? props.children : null}</main>
         <aside id="insp" class="insp" aria-label="Inspector">
           <div class="insp-head">
             <h2>{props.inspector ? 'Details' : 'Quick status'}</h2>

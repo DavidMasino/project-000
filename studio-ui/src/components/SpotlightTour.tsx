@@ -16,7 +16,7 @@ const STEPS: readonly TourStep[] = [
   {
     icon: 'board',
     title: 'Your calm Mission Board',
-    body: 'Present shows what is waiting on you now, Future shows what is planned next, and Past shows what already shipped.',
+    body: 'Present shows what is waiting on you now, Future holds your cycle plan and North Star, and Past shows what already shipped.',
     targets: ['.tab[data-tab="board"]'],
   },
   {
@@ -32,16 +32,16 @@ const STEPS: readonly TourStep[] = [
     targets: ['[data-tour="wraps"]', '#hubbtn', '.tab[data-tab="board"]'],
   },
   {
-    icon: 'ghost',
-    title: '000 / GHOSTS and the Model Picker',
-    body: 'Ghosts are fixed bugs kept on file, so you can replay them on demand and see whether a test still reacts. The Model Picker saves which Builder each project uses.',
-    targets: ['[data-tour="ghosts"]', '[data-tour="models"]', '.tab[data-tab="setup"]'],
+    icon: 'setup',
+    title: 'Setup & Model Picker',
+    body: 'Setup saves which Builder model each project uses, and keeps Project 000 updates in order.',
+    targets: ['[data-tour="models"]', '.tab[data-tab="setup"]'],
   },
   {
     icon: 'kaizen',
-    title: 'Weekly Kaizen',
-    body: 'See which AI pairings are performing best over time, spot slow slides in first-try approvals early, and check project upkeep — advisory only, never blocks a run.',
-    targets: ['.tab[data-tab="kaizen"]'],
+    title: 'Project Health',
+    body: 'Health brings together Weekly Kaizen, which compares AI pairings and warns of slow slides early, plus upkeep, the captured bug replays in 000 / GHOSTS, and machine readiness — advisory only, never blocks a run.',
+    targets: ['.tab[data-tab="health"]', '[data-tour="ghosts"]'],
   },
 ];
 

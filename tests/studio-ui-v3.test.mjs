@@ -1348,6 +1348,7 @@ async function openApp(t, tab, over = {}) {
     if (/\/runs\/(dismiss|restore)$/.test(url)) return ['change', (init) => app.onChange(init.method, url.split('/').at(-1), JSON.parse(init.body))];
     if (url.endsWith('/job')) return ['job', () => ({ job: done })];
     if (url.endsWith('/settings')) return ['settings', () => settings];
+    if (method !== 'GET' && url.endsWith('/cycles')) return ['cycles', (init) => app.onCycles(JSON.parse(init.body))];
     if (/\/kaizen\?window=/.test(url)) return ['kaizen', () => app.state && { ok: true, kaizen: app.state.kaizen }];
     throw new Error(`unexpected request: ${url}`);
   };
@@ -2797,6 +2798,8 @@ const seen = (node, view, match) => (hasClass(HIDDEN_IN[view])(node) ? []
 // Tooltips count as shown text.
 const textIn = (node, view) => seen(node, view, () => true).flatMap((n) => (n.nodeType === 3 ? [String(n.data)] : n.attrs.title ? [n.attrs.title] : [])).join('');
 const JARGON = ['Wilson', 'CUSUM', '≥', 'Round-1', 'end-to-end median duration', 'claude-opus-5-6', 'gpt-6.3-astra', 'gpt-6-astra-mini', 'gpt-6.3-32k', 'custom-model-v1'];
+const canvasOf = (root) => root.find((n) => n.attrs.id === 'canvas');
+const canvasH2s = (root) => all(canvasOf(root), (n) => n.localName === 'h2').map((n) => n.text);
 const noJargon = (shown) => assert.deepEqual(JARGON.filter((word) => shown.includes(word)), []);
 
 test('Kaizen views: the built styles hide the other view, which the tests below rely on', () => {
@@ -2817,7 +2820,7 @@ test('Kaizen views: Founder View is plain English, and Developer View keeps ever
     'builder (claude-opus-5-6): whole-run Round-1 pass rate dropped 80% → 40% (5 older vs 5 recent runs)',
     'reviewer (gpt-6-astra-mini): end-to-end median duration jumped 5m0s → 12m30s',
   ];
-  const { root } = await settledApp(t, 'kaizen', ({ kaizen }) => ({
+  const { root } = await settledApp(t, 'health', ({ kaizen }) => ({
     kaizen: {
       ...kaizen,
       pairings: [pairing(MODELS[0], 12, 'supported'), pairing(MODELS[1], 4, 'early'), pairing(MODELS[2], 3, 'early')],
@@ -2827,7 +2830,8 @@ test('Kaizen views: Founder View is plain English, and Developer View keeps ever
       milestone_audit: { commits: 16, threshold: 15, due: true },
     },
   }));
-  assert.ok(root.find((n) => n.localName === 'h2' && n.text === 'Weekly Kaizen'));
+  assert.deepEqual(canvasH2s(root), ['Health']);
+  assert.ok(root.find((n) => n.localName === 'h3' && n.text === 'Weekly Kaizen'));
   assert.ok(all(root.find((n) => n.attrs['data-kaizen-window']), hasClass('metric')).length >= 1);
 
   const founder = textIn(root, 'founder');
@@ -2853,7 +2857,7 @@ test('Kaizen views: Founder View is plain English, and Developer View keeps ever
 });
 
 test('Kaizen views: a period without drift says "No alerts", never that things are steady', async (t) => {
-  const { root } = await settledApp(t, 'kaizen', ({ kaizen }) => ({ kaizen: { ...kaizen, cusum_alerts: [], drift_alerts: [] } }));
+  const { root } = await settledApp(t, 'health', ({ kaizen }) => ({ kaizen: { ...kaizen, cusum_alerts: [], drift_alerts: [] } }));
   const badges = (view) => seen(root, view, hasClass('badge')).map((n) => n.text);
   assert.ok(textIn(root, 'founder').includes('No drift alerts in this period.'));
   assert.ok(!textIn(root, 'founder').includes('Steady'));
@@ -2862,18 +2866,146 @@ test('Kaizen views: a period without drift says "No alerts", never that things a
   assert.ok(badges('developer').includes('CUSUM · Advisory') && !badges('developer').includes('No alerts'));
 });
 
-test('tour: the Weekly Kaizen step is plain English', async (t) => {
+test('tour: every step is plain English, and the last two introduce Setup and Health', async (t) => {
   const { root } = await settledApp(t, 'board');
   const tour = () => root.find((n) => n.localName === 'dialog' && hasClass('tour')(n));
   root.click('tourbtn');
   await pause(RENDER_MS);
+  const steps = [tour().text];
   for (let step = 1; step < 5; step++) {
     tour().find((n) => n.localName === 'button' && n.text === 'Next').fire('click');
     await pause(RENDER_MS);
+    steps.push(tour().text);
   }
-  assert.ok(tour().text.includes('Step 5 of 5') && tour().text.includes('Weekly Kaizen'));
-  assert.ok(tour().text.includes('See which AI pairings are performing best over time'));
-  noJargon(tour().text);
+  for (const text of steps) noJargon(text);
+  assert.ok(steps[0].includes('Future holds your cycle plan and North Star'));
+  assert.ok(steps[3].includes('Setup & Model Picker') && !steps[3].includes('GHOSTS'));
+  for (const said of ['Step 5 of 5', 'Project Health', 'Weekly Kaizen', '000 / GHOSTS', 'machine readiness', 'never blocks a run']) assert.ok(steps[4].includes(said), said);
+});
+
+// ── The 5 project views (S2.2-C1) ──
+
+const FIVE = ['board', 'engine', 'health', 'workbooks', 'setup'];
+
+for (const [saved, opens, heading] of [['cycles', 'board', 'Mission Board'], ['kaizen', 'health', 'Health'], ['guide', 'board', 'Mission Board']]) {
+  test(`five views: a saved "${saved}" tab opens ${opens}, and the canvas names the view on screen`, async (t) => {
+    const app = await hubApp(t, { 'proj-a': {} }, { tab: saved });
+    const { root } = app;
+    const active = () => canvasOf(root).attrs['data-active-tab'];
+    assert.equal(active(), 'hub');
+    await app.press(app.card('proj-a'), 'Open');
+    assert.deepEqual([active(), canvasH2s(root)], [opens, [heading]]);
+    assert.deepEqual(seen(root, 'founder', isTab).map((n) => n.attrs['data-tab']), FIVE);
+    assert.deepEqual(seen(root, 'developer', isTab).map((n) => n.attrs['data-tab']), ['board', 'engine', 'queue', 'health', 'workbooks', 'setup']);
+
+    const pressed = () => app.byId('guidebtn').attrs['aria-pressed'];
+    assert.equal(pressed(), 'false');
+    root.click('guidebtn');
+    await pause(RENDER_MS);
+    assert.deepEqual([active(), pressed(), canvasH2s(root)], ['guide', 'true', ['Mission Studio Guide']]);
+    openTab(root, 'health');
+    await pause(RENDER_MS);
+    assert.deepEqual([active(), pressed()], ['health', 'false']);
+  });
+}
+
+test('folded cycles: Future starts calm, and the editor opens in place, keeps typing while closed, and saves', async (t) => {
+  const { app, root, press } = await boardApp(t, {});
+  const byId = (id) => root.find((n) => n.attrs.id === id);
+  const toggle = () => byId('cycles-toggle');
+  assert.ok(sectionOf(root, 'future').find((n) => n === toggle()));
+  assert.deepEqual([toggle().attrs['aria-expanded'], toggle().attrs['aria-controls'], byId('cycles-panel')], ['false', 'cycles-panel', null]);
+  await press(toggle());
+  assert.equal(toggle().attrs['aria-expanded'], 'true');
+  assert.ok(byId('cycles-panel').find((n) => n === byId('cy-northstar')) && byId('cy-save'));
+  assert.deepEqual(canvasH2s(root), ['Mission Board']);
+  assert.ok(byId('cycles-panel').find((n) => n.localName === 'h4' && n.text === 'Cycles & Weeks'));
+
+  byId('cy-northstar').fire('input', 'Ship the five views');
+  await pause(RENDER_MS);
+  await press(toggle());
+  assert.equal(byId('cycles-panel'), null);
+  await press(toggle());
+  assert.equal(byId('cy-save').text, 'Save', 'the unsaved edit is still there');
+  const sent = [];
+  app.onCycles = ({ expectedVersion, ...cycles }) => {
+    sent.push(cycles);
+    return { ok: true, cycles, cyclesVersion: 'v-next' };
+  };
+  await press(byId('cy-save'));
+  assert.ok(sent.length === 1 && sent[0].cycles.some((cycle) => cycle.northStar === 'Ship the five views'));
+  assert.equal(byId('cy-save').text, 'Saved');
+});
+
+test('Copy Fix Prompt: Founder View has it on failed and old cards, without the technical details', async (t) => {
+  const { root } = await boardApp(t, { runs: [failure('feat/new', 1), failure('feat/old', 20)] });
+  const isCopy = (n) => n.attrs['data-action'] === 'copy-fix-prompt';
+  for (const branch of ['feat/new', 'feat/old']) {
+    const card = cardIn(root, `Task ${branch}`);
+    const [button] = seen(card, 'founder', isCopy);
+    assert.ok(button && !hasClass('dev-only')(button), branch);
+    assert.equal(seen(card, 'founder', (n) => n.attrs.role === 'status').length, 1, 'the "Copied" note is shown too');
+    assert.ok(!textIn(card, 'founder').includes('NEEDS_HUMAN') && textIn(card, 'developer').includes('NEEDS_HUMAN'));
+  }
+  assert.equal(seen(root, 'founder', isCopy).length, 2);
+  assert.deepEqual([seen(root, 'founder', hasClass('launcher-panel')).length, seen(root, 'developer', hasClass('launcher-panel')).length], [0, 1]);
+});
+
+test('Health: Kaizen, Upkeep, Ghosts, and Readiness in plain English, with every exact detail in Developer View', async (t) => {
+  const spec = {
+    id: 'ghost-raw-id-7', title: 'Totals were counted twice', file: 'lib/totals.mjs', symbol: 'sumTotals', test_file: 'tests/totals.test.mjs',
+    test_pattern: '^totals: once$', runner: null, captured_at: daysAgo(2), captured_commit: null, status: 'captured', last_verdict: null, disclaimer: GHOST_REPLAY_DISCLAIMER,
+  };
+  const check = (id, over = {}) => ({ id, status: 'PASS', required: true, detail: `raw detail of ${id}`, fix: null, ...over });
+  const checks = [
+    check('node', { status: 'FAIL', detail: 'v18.0.0 (need >= 22)', fix: 'Run: nvm install 22' }), check('git'), check('gh'), check('claude'),
+    check('claude_auth', { status: 'WARN', required: false, detail: 'claude auth expires soon', fix: 'Run: claude auth login' }),
+    check('codex'), check('srt'), check('project'), check('brand_new_check'),
+  ];
+  const app = await settledApp(t, 'health', ({ kaizen, doctor }) => ({
+    kaizen: {
+      ...kaizen,
+      pairings: [{ model: 'claude-opus-5-6 → gpt-6.3-astra', runs: 12, pass: 11, round1_pass: 10, median_duration_ms: 61000, pass_lb_pct: 57, round1_lb_pct: 44, confidence: { tier: 'supported' } }],
+    },
+    ghosts: { status: 'ok', count: 1, specs: [spec], error: null },
+    doctor: { ...doctor, ok: false, checks },
+  }));
+  const { root } = app;
+  const canvas = canvasOf(root);
+  const part = (name) => canvas.find((n) => n.attrs['data-health-section'] === name);
+  assert.equal(all(canvas, (n) => n.attrs['data-krow'] === 'model').length, 1);
+  assert.equal(all(part('upkeep'), hasClass('krow')).length, 2);
+  assert.equal(all(canvas.find((n) => n.attrs['data-tour'] === 'ghosts'), hasClass('ghost-card')).length, 1);
+  assert.deepEqual(all(part('doctor'), (n) => n.localName === 'strong').map((n) => n.text), [
+    'Node.js', 'Git', 'GitHub', 'Claude Code', 'Claude login', 'Codex', 'Sandbox', 'Project hygiene', 'System check',
+  ]);
+
+  const founder = textIn(canvas, 'founder');
+  const developer = textIn(canvas, 'developer');
+  noJargon(founder);
+  for (const shown of ['Claude login', spec.title, 'Needs attention', 'Needs fixing', 'Turn on Developer View for the exact fix.', 'Replays run on demand from the terminal']) {
+    assert.ok(founder.includes(shown), shown);
+  }
+  const RAW = [
+    'project000 ghost haunt', spec.id, spec.file, spec.symbol, spec.test_file, spec.test_pattern,
+    ...checks.flatMap(({ id, detail, fix }) => [`${id}: ${detail}`, detail, ...(fix ? [fix] : [])]), 'claude_auth', 'brand_new_check',
+  ];
+  assert.deepEqual(RAW.filter((raw) => founder.includes(raw)), []);
+  assert.deepEqual(RAW.filter((raw) => !developer.includes(raw)), []);
+
+  app.state = { ...app.state, kaizen: { ...app.state.kaizen, window: '30d' } };
+  app.calls.splice(0);
+  buttonIn(canvas, 'Last 30 days')[0].fire('click');
+  await pause(RENDER_MS);
+  assert.ok(app.calls.some((call) => /^GET \/api\/projects\/[^/]+\/kaizen\?window=30d$/.test(call)), app.calls.join(', '));
+  assert.ok(canvas.find((n) => n.attrs['data-kaizen-window'] === '30d'));
+
+  openTab(root, 'setup');
+  await pause(RENDER_MS);
+  assert.deepEqual(canvasH2s(root), ['Setup & Updates']);
+  assert.equal(canvas.find((n) => n.attrs['data-tour'] === 'ghosts' || n.attrs['data-health-section'] !== undefined), null);
+  assert.ok(!all(canvas, (n) => n.localName === 'h3').some((n) => n.text.startsWith('Readiness')) && !canvas.text.includes('Claude login'));
+  assert.ok(canvas.text.includes('under Health.'));
 });
 
 // ── Mission Hub (S2.2-B1) ──
@@ -3338,6 +3470,51 @@ test('wrap coverage: visibility refresh recovers valid wraps after external remo
   assert.ok(app.root.text.includes('After external removal'));
   assert.ok(!app.root.text.includes('The latest wrap could not be loaded.'));
   assert.equal(app.ackable(), true);
+});
+
+// proj-b was unregistered elsewhere: the page still lists it, and the server already leaves it out of the wrap.
+for (const superseded of [false, true]) {
+  test(`wrap refresh: the button waits for the newest project list (${superseded ? 'replaced by a background request' : 'slow reply'})`, async (t) => {
+    const app = await hubApp(t, { 'proj-a': { githubRefreshing: true }, 'proj-b': {} });
+    const panel = () => app.root.find(isWraps);
+    const warnings = () => all(panel(), (n) => hasClass('note')(n) && hasClass('warn')(n)).map((n) => n.text);
+    const lists = byHand();
+    app.list = lists.reply;
+    app.wraps = app.wrap(['proj-a'], 'After external removal');
+    app.take();
+    await app.press(panel(), 'Refresh');
+    assert.deepEqual(app.take(), [LIST], 'no wrap is asked for yet');
+    if (superseded) {
+      app.runTimeout(app.polls()[0]);
+      await pause(RENDER_MS);
+      assert.deepEqual(app.take(), [LIST]);
+      lists.pending[0](app.listOf({ 'proj-a': {}, 'proj-b': {} }));
+      await pause(RENDER_MS);
+      assert.deepEqual(app.take(), [], 'the replaced reply is not enough');
+    }
+    lists.pending.at(-1)(app.listOf({ 'proj-a': {} }));
+    await pause(RENDER_MS);
+    assert.deepEqual([app.cards(), app.take()], [['proj-a'], [WRAPS]]);
+    assert.ok(panel().text.includes('After external removal'));
+    assert.deepEqual([warnings(), app.ackable()], [[], true]);
+  });
+}
+
+test('wrap refresh: a project that is really missing still fails after one retry, and a later good wrap clears the warning', async (t) => {
+  const app = await hubApp(t, { 'proj-a': { githubRefreshing: true }, 'proj-b': {} });
+  const panel = () => app.root.find(isWraps);
+  const REFUSED = 'The wrap could not be refreshed. Please try again.';
+  app.wraps = app.wrap(['proj-a'], 'Without proj-b');
+  app.take();
+  await app.press(panel(), 'Refresh');
+  assert.deepEqual(app.take(), [LIST, WRAPS, WRAPS]);
+  assert.deepEqual([panel().text.includes(REFUSED), panel().text.includes('Without proj-b'), app.ackable()], [true, false, false]);
+
+  app.list = app.listOf({ 'proj-a': {} });
+  app.runTimeout(app.polls()[0]);
+  await pause(RENDER_MS);
+  assert.deepEqual(app.take(), [LIST, WRAPS]);
+  assert.deepEqual([panel().text.includes(REFUSED), panel().text.includes('Without proj-b'), app.ackable()], [false, true, true]);
 });
 
 test('fixture: the seeded journal is private and everything is removed on close', async () => {

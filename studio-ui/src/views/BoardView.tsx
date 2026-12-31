@@ -1,9 +1,9 @@
-// Mission Board: Present, Future and Past for the founder. Developer View adds the Launch Engine and fix prompts.
+// Mission Board: Present, Future and Past for the founder. Future also holds the cycle editor. Developer View adds the Launch Engine.
 // The data-board-section, .bhead, .gear and .launcher-panel contracts are read by lib/ui-check.mjs.
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api } from '../api/client';
-import type { Gear, Job, LiveState, ProjectState } from '../api/types';
+import type { CyclesDocument, Gear, Job, LiveState, ProjectState } from '../api/types';
 import { Icon } from '../components/Icons';
 import type { TabId } from '../components/Shell';
 import {
@@ -11,6 +11,7 @@ import {
   fmtDuration, fmtRelative, orphanDismissedLabel,
   type BoardItem, type FutureItem, type PlanApproval, type Tone,
 } from '../lib/models';
+import { CyclesView } from './CyclesView';
 import { ActionNote, OUTSIDE_RUN_PROBLEM, gearConsequence, isOutsideRun, queueProblem, useAction } from './QueueView';
 
 // ── Cards ──
@@ -43,8 +44,8 @@ function CopyFixPrompt({ prompt }: { prompt: string }): JSX.Element {
   };
   return (
     <>
-      <button type="button" class="btn dev-only" data-action="copy-fix-prompt" onClick={() => void copy()}>Copy Fix Prompt</button>
-      <span class="meta dev-only" role="status">{note}</span>
+      <button type="button" class="btn" data-action="copy-fix-prompt" onClick={() => void copy()}>Copy Fix Prompt</button>
+      <span class="meta" role="status">{note}</span>
     </>
   );
 }
@@ -104,7 +105,7 @@ function Section({ id, title, note, children }: { id: string; title: string; not
 const FUTURE_LABEL: Partial<Record<FutureItem['kind'], string>> = { 'north-star': 'North Star', cycle: 'Current cycle', 'next-priority': 'Next priority' };
 
 function FuturePlan({ items }: { items: FutureItem[] }): JSX.Element {
-  if (items.length === 0) return <div class="card empty">Nothing planned yet. Set a North Star on Cycles &amp; Weeks to start.</div>;
+  if (items.length === 0) return <div class="card empty">Nothing planned yet. Open Edit Cycles &amp; Weeks below to set a North Star.</div>;
   const planned = items.filter((item) => item.kind === 'planned' || item.kind === 'queued');
   return (
     <div class="card future">
@@ -294,6 +295,7 @@ export interface BoardViewProps {
   onOpenTab: (tab: TabId) => void;
   // Reloads the project and the project list after a dismissal or restore, whether or not it worked.
   onDismissChanged: () => Promise<void>;
+  onCyclesSaved: (id: string, cycles: CyclesDocument, cyclesVersion: string | null) => void;
 }
 
 const PAST_SHOWN = 5;
@@ -305,6 +307,7 @@ export function BoardView(props: BoardViewProps): JSX.Element {
   const { project, github } = state;
   const [showAllPast, setShowAllPast] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [cyclesOpen, setCyclesOpen] = useState(false);
 
   const board = bucketBoardRuns({ ...state, job });
   const urgentPresent = board.present.filter((item) => !item.run?.board?.stale);
@@ -413,7 +416,13 @@ export function BoardView(props: BoardViewProps): JSX.Element {
 
       <LaunchEngine projectId={projectId} state={state} live={live} job={job} jobRefreshing={jobRefreshing} onJob={props.onJob} />
 
-      <Section id="future" title="Future" note="Planned ahead"><FuturePlan items={board.future} /></Section>
+      <Section id="future" title="Future" note="Planned ahead">
+        <FuturePlan items={board.future} />
+        <div class="cycles-fold" data-cycles-fold="true">
+          <button type="button" id="cycles-toggle" class="btn" aria-expanded={cyclesOpen} aria-controls="cycles-panel" onClick={() => setCyclesOpen((open) => !open)}>{cyclesOpen ? 'Hide Cycles & Weeks' : 'Edit Cycles & Weeks'}</button>
+          {cyclesOpen && <div id="cycles-panel" class="cycles-panel"><CyclesView projectId={projectId} state={state} onSaved={props.onCyclesSaved} embedded /></div>}
+        </div>
+      </Section>
 
       <Section id="past" title="Past" note={`Shipped and archived · ${pastTotal}`}>
         <div class="cards">

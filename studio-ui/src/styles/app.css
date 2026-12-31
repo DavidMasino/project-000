@@ -246,7 +246,11 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .orphan-drawer > .list { margin: 0; padding: 0; list-style: none; box-shadow: none; }
 .action-error { margin-top: 14px; }
 
-/* ── Cycles & Weeks ── */
+/* ── Cycles & Weeks, folded under Future ── */
+.cycles-fold { min-width: 0; margin-top: 14px; }
+.cycles-panel { min-width: 0; margin-top: 14px; padding: 20px 22px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }
+.cycles-panel :is(h4, h5) { min-width: 0; margin: 0; font-weight: 600; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.cycles-panel > :last-child { margin-bottom: 0; }
 .weeks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
 .week { min-width: 0; padding: 16px 18px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }
 #cy-northstar { display: block; width: 100%; }
@@ -434,6 +438,6 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
   html[data-rail] .rail.open { display: block; }
   .canvas { padding: 20px 16px 36px; }
   .metrics, .gears, .weeks { grid-template-columns: minmax(0, 1fr); }
-  .card, .panel { padding: 16px; }
+  .card, .panel, .cycles-panel { padding: 16px; }
   .canvas .btn { white-space: normal; }
 }
