@@ -9,8 +9,8 @@ import path from 'node:path';
 import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
-  BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
-  bucketBoardRuns, buildPlaybackReplay, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
+  BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, OS_EXECUTION_GEARS, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
+  activeExecutionGear, bucketBoardRuns, buildPlaybackReplay, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
   evaluatePlanApproval, evaluateWrapAck, fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds,
   orphanDismissedLabel, passCounterLabel, plainCusumSummary, plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
@@ -571,6 +571,44 @@ test('gear and lane badges: known values only', () => {
   for (const bad of [null, undefined, '', 'gear4', 'GEAR1', 'blue', 1, {}, ['red'], 'constructor']) {
     assert.deepEqual([gearBadge(bad), laneBadge(bad)], [null, null], String(bad));
   }
+});
+
+test('execution modes: the 4 real modes in order, frozen, each with its words', () => {
+  assert.deepEqual(OS_EXECUTION_GEARS.map((g) => g.id), ['adaptive', 'gear1', 'gear2', 'gear3']);
+  assert.ok(Object.isFrozen(OS_EXECUTION_GEARS));
+  for (const gear of OS_EXECUTION_GEARS) {
+    for (const field of ['label', 'short', 'detail']) assert.ok(gear[field].trim().length > 0, `${gear.id} ${field}`);
+    assert.ok(Object.isFrozen(gear), gear.id);
+    if (gear.id !== 'adaptive') assert.equal(gear.label, gearBadge(gear.id).label);
+  }
+});
+
+const GEAR_IDS = ['gear1', 'gear2', 'gear3'];
+const NOT_GEARS = ['gear4', 'adaptive', 'constructor', '', null, undefined];
+
+test('execution modes: a selected run shows its own recorded gear, never the live one', () => {
+  const live = activeLive({ queue: null, gear: 'gear1' });
+  for (const gear of GEAR_IDS) {
+    assert.equal(activeExecutionGear({ gear }, live), gear);
+    assert.equal(activeExecutionGear({ gear }, null), gear);
+  }
+  for (const gear of NOT_GEARS) assert.equal(activeExecutionGear({ gear }, live), null, String(gear));
+  assert.equal(activeExecutionGear({}, live), null);
+});
+
+test('execution modes: the live view shows a gear only while a current pulse records it', () => {
+  const queue = { index: 1, total: 2, items: [{ name: 'A', status: 'running' }, { name: 'B', status: 'waiting' }] };
+  const shown = (over) => activeExecutionGear(null, activeLive({ queue: null, ...over }));
+  for (const gear of GEAR_IDS) {
+    assert.equal(shown({ gear }), gear, 'active');
+    assert.equal(shown({ gear, queue }), gear, 'a queue that is still running');
+    for (const phase of ['passed', 'needs_human']) assert.equal(shown({ gear, active: false, phase }), gear, phase);
+    for (const over of [{ phase: 'idle' }, { active: false, phase: 'idle' }, { stale: true }, { active: false, phase: 'passed', queue }]) {
+      assert.equal(shown({ gear, ...over }), null, JSON.stringify(over));
+    }
+  }
+  for (const gear of NOT_GEARS) assert.equal(shown({ gear }), null, String(gear));
+  assert.deepEqual([activeExecutionGear(null, null), activeExecutionGear(undefined, undefined)], [null, null]);
 });
 
 test('pass counter: plan passes and build rounds, never for a finished queue or an unknown round', () => {
@@ -1725,6 +1763,56 @@ test('Live Engine: a recorded run shows its own gear, lane, and stop, and nothin
   assert.deepEqual((await badges(1)).sort(), ['Gear 3 · Mission', 'Needs Human', 'Red Lane']);
   assert.deepEqual(['02', '04', '05', '06'].map(sub), ['Plan Gate · Read-Only', 'Builder Seat', FENCE, 'Diff Gate · Read-Only']);
   assert.deepEqual(await badges(2), [], 'nothing recorded, nothing shown');
+});
+
+test('Live Engine: the execution modes strip is read-only and highlights only a recorded gear', async (t) => {
+  const app = await settledApp(t, 'engine', ({ playback }) => {
+    const [first, second, ...rest] = playback.items;
+    return { playback: { ...playback, items: [{ ...first, gear: 'gear3' }, { ...second, gear: null }, ...rest] } };
+  });
+  const { root } = app;
+  const { send } = engineConsole(app);
+  const strip = () => root.find(hasClass('gear-strip'));
+  const chips = () => all(strip(), hasClass('gear-chip'));
+  const lit = () => {
+    const ids = (match) => chips().filter(match).map((n) => n.attrs['data-gear']);
+    assert.deepEqual(ids((n) => n.attrs['aria-current'] === 'true'), ids(hasClass('active')), 'the highlight is announced too');
+    return ids(hasClass('active'));
+  };
+  assert.deepEqual(chips().map((n) => n.attrs['data-gear']), ['adaptive', ...GEAR_IDS]);
+  assert.equal(all(strip(), (n) => n.localName === 'button' || n.localName === 'a' || hasClass('gear')(n)).length, 0);
+  assert.deepEqual(lit(), [], 'no pulse');
+
+  for (const gear of GEAR_IDS) {
+    await send({ gear });
+    assert.deepEqual(lit(), [gear]);
+  }
+  const queue = { index: 2, total: 2, items: [{ name: 'A', status: 'done' }, { name: 'B', status: 'done' }] };
+  for (const over of [{ gear: null }, { stale: true }, { phase: 'idle' }, { active: false, phase: 'passed', queue }]) {
+    await send({ gear: 'gear2' });
+    assert.deepEqual(lit(), ['gear2'], 'lit before each neutral case');
+    await send({ gear: 'gear2', ...over });
+    assert.deepEqual(lit(), [], JSON.stringify(over));
+  }
+
+  await send({ gear: 'gear1' });
+  const select = root.find((n) => n.attrs.id === 'engine-run');
+  const pick = async (i) => {
+    const option = all(select, (n) => n.localName === 'option')[i];
+    select.fire('change', option.value ?? option.attrs.value ?? '');
+    await pause(RENDER_MS);
+    return lit();
+  };
+  assert.deepEqual(await pick(1), ['gear3']);
+  assert.deepEqual(await pick(2), [], 'an unrecorded gear never borrows the live one');
+  assert.deepEqual(await pick(0), ['gear1'], 'back to the live view');
+});
+
+test('Live Engine: the built app and styles include the execution modes strip', () => {
+  const asset = (name) => fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', name), 'utf8');
+  for (const shown of ['gear-strip', 'Adaptive Builder']) assert.ok(asset('app.js').includes(shown), shown);
+  // The styles hold no display text, so only the class name can appear there.
+  assert.ok(asset('app.css').includes('.gear-strip'));
 });
 
 // The Engine panel's risk-lane tint, or undefined when the panel is neutral.

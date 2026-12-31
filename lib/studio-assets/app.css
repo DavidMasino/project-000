@@ -338,6 +338,14 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .note.ok { background: var(--ok-tint); color: var(--ok); }
 .engine-source { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
 .engine-source select { flex: 0 1 420px; }
+/* The 4 execution modes, read-only. Never name these "gear" alone: ui-check counts exactly 3 of that class on the Board. */
+.gear-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 8px; margin: 0 0 14px; padding: 0; list-style: none; }
+.gear-chip { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.gear-chip-label { color: var(--text); font-size: 12px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.gear-chip-short { color: var(--muted); font-size: 11.5px; line-height: 1.3; overflow-wrap: anywhere; }
+.gear-chip.active { border-color: var(--info-line); background: var(--info-tint); }
+.gear-chip.active .gear-chip-label { color: var(--info); }
+.gear-chip.active .gear-chip-short { color: var(--text); }
 .engine-circuit { min-width: 0; margin: 16px 0; }
 /* The hardware trace: one segment per station, in the station's state color. */
 .spine-rail { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px; margin-bottom: 12px; }

@@ -5,8 +5,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { LinkedPr, LiveState, Playback, PlaybackItem } from '../api/types';
 import { Icon, LabMark, type LabId } from '../components/Icons';
 import {
-  BLUEPRINT_SPINE_ANATOMY, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, buildPlaybackReplay, fmtDuration, fmtRelative, gearBadge, laneBadge,
-  liveStandbyIds, passCounterLabel, summarizePlaybackItem, type PlaybackSummary, type ReplayDisclosures, type SpineStation, type Tone,
+  BLUEPRINT_SPINE_ANATOMY, OS_EXECUTION_GEARS, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY, activeExecutionGear, buildPlaybackReplay,
+  fmtDuration, fmtRelative, gearBadge, laneBadge, liveStandbyIds, passCounterLabel, summarizePlaybackItem,
+  type PlaybackSummary, type ReplayDisclosures, type SpineStation, type Tone,
 } from '../lib/models';
 
 type NodeState = 'idle' | 'active' | 'passed' | 'blocked' | 'waiting' | 'skipped' | 'unrecorded';
@@ -559,6 +560,7 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
       ? live.lane
       : null;
   const activeLane = laneBadge(rawLane) ? (rawLane as 'green' | 'yellow' | 'red') : null;
+  const activeGear = activeExecutionGear(item, live);
 
   // Stricter than `running`: a quiet or idle pulse arms and lights nothing, even when it still says active.
   const liveArmed = Boolean(live && live.active === true && !live.stale && live.phase !== 'idle');
@@ -716,6 +718,20 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
           {!playback && <span class="meta">Recorded runs are still loading.</span>}
           {playback && items.length === 0 && playback.runsStatus !== 'error' && <span class="meta">No runs recorded yet.</span>}
         </div>
+        <ul class="gear-strip" aria-label="Execution modes">
+          {OS_EXECUTION_GEARS.map((mode) => (
+            <li
+              key={mode.id}
+              class={activeGear === mode.id ? 'gear-chip active' : 'gear-chip'}
+              data-gear={mode.id}
+              aria-current={activeGear === mode.id ? 'true' : undefined}
+              title={mode.detail}
+            >
+              <span class="gear-chip-label">{mode.label}</span>
+              <span class="gear-chip-short">{mode.short}</span>
+            </li>
+          ))}
+        </ul>
         {problem && <p class="note warn">{problem}</p>}
         {interrupted && !item && <p class="note warn" role="status">Live updates are interrupted. This shows the last pulse received.</p>}
 
