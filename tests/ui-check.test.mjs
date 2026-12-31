@@ -12,7 +12,7 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
-  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, PAGE_TITLE_JS, PAGE_BOARD_JS, judgeFounderBoard, judgeBoardContrast, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, pageContrastJs, PAGE_TITLE_JS, PAGE_BOARD_JS, judgeFounderBoard, judgeBoardContrast, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
 } from '../lib/ui-check.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
@@ -46,7 +46,7 @@ function gearGeometry(vw, clip = null) {
 }
 // Runs the REAL PAGE_BOARD_JS expression against a tiny fake DOM (no browser). Every field defaults to a healthy Founder
 // View board; override one to inject a defect:
-// { dev, sections: [{ id, heading?, headingHidden?, hidden? }], devLeak, queueNav, guide: { shown, label },
+// { dev, sections: [{ id, heading?, headingHidden?, hidden? }], devLeak, copyFixMissing, queueNav, guide: { shown, label },
 //   plogo: { sibling, ariaHidden, shown, mark: 'img'|'mono'|null, monoText, imgLoaded }, title, titleTag }
 function runBoardProbe(spec = {}) {
   const VIS = { display: 'block', visibility: 'visible', opacity: '1' };
@@ -72,7 +72,8 @@ function runBoardProbe(spec = {}) {
     if (heading !== null) sec.kids['h2, h3'] = el('h3', { parent: sec, text: heading, hidden: x.headingHidden, empty: heading === '' });
     return sec;
   });
-  canvas.kids['.dev-only, .launcher-panel, [data-action="copy-fix-prompt"]'] = spec.devLeak ? [el('button', { parent: canvas })] : [el('button', { parent: canvas, hidden: true })];
+  canvas.kids['.dev-only, .launcher-panel'] = [el('button', { parent: canvas, hidden: !spec.devLeak })];
+  canvas.kids['[data-action="copy-fix-prompt"]'] = [el('button', { parent: canvas, hidden: Boolean(spec.copyFixMissing) })];
   const top = el('div', { parent: body });
   const pl = { sibling: true, ariaHidden: true, shown: true, mark: 'mono', monoText: 'FC', imgLoaded: true, ...(spec.plogo ?? {}) };
   const plogo = el('span', { parent: top, hidden: !pl.shown, empty: !pl.mark, attrs: pl.ariaHidden ? { 'aria-hidden': 'true' } : {} });
@@ -498,7 +499,7 @@ function makeMock(opts = {}) {
   const handlers = new Map();
   // dev: data-dev on <html> — a fresh Chrome profile opens in Founder View ('false').
   // view: Studio always lands on Mother Hub ('hub', no active tab); clicking the project in the rail opens it ('project').
-  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false' };
+  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false', cyclesOpen: false };
   let vp = { width: 1440, height: 900 };
   const closed = { cdp: false, chrome: false, target: false };
   const launched = { chrome: 0 };
@@ -513,41 +514,48 @@ function makeMock(opts = {}) {
     // <= 1100px (the real CSS breakpoint): the inspector drops below the canvas, so only the rail takes width.
     return vp.width - (page.rail === 'open' ? 240 : 0) - (vp.width > 1100 && page.insp === 'open' ? 300 : 0);
   };
-  const TABS = { board: { h2: 'Mission Board', cards: 2 }, engine: { h2: 'Live Engine', engineCircuits: opts.noEngineCircuit ? 0 : 1, xrayToggle: opts.noXray ? 0 : 1 }, cycles: { h2: 'Cycles & Weeks', weeks: 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Whitepaper', wbs: 1 }, kaizen: { h2: 'Weekly Kaizen', metrics: 3, kaizenReport: 3, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, engine: { h2: 'Live Engine', engineCircuits: opts.noEngineCircuit ? 0 : 1, xrayToggle: opts.noXray ? 0 : 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Whitepaper', wbs: 1 }, health: { h2: 'Health', metrics: 3, kaizenReport: 3, upkeepSection: opts.noUpkeep ? 0 : 2, ghostsPanel: opts.noGhosts ? 0 : 1, doctorSection: opts.noDoctor ? 0 : 1, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
+  // Cycles & Weeks is a folded drawer on the Board; opts.stuckCyclesOpen = it opens but never folds away again.
+  const drawerOpen = () => page.tab === 'board' && page.cyclesOpen;
+  const goTab = (tab) => { page.tab = tab; if (tab !== 'board') page.cyclesOpen = false; };
   const stateVal = () => ({
     href: 'http://127.0.0.1:9/', readyState: 'complete', theme: page.theme, rail: page.rail, insp: page.insp, dev: page.dev, activeTab: page.tab, menuOpen: page.menuOpen,
     title: opts.loadingStuck ? 'Loading…' : page.view === 'hub' ? 'Mission Hub' : 'Fixture Cockpit', projects: opts.loadingStuck ? 0 : 1, loading: Boolean(opts.loadingStuck),
-    cards: 0, weeks: 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, engineCircuits: 0, xrayToggle: 0,
+    cards: 0, cyclesOpen: drawerOpen() ? 1 : 0, weeks: drawerOpen() ? 1 : 0, rows: 0, wbs: 0, metrics: 0, kaizenReport: 0, guideCards: 0, engineCircuits: 0, xrayToggle: 0,
+    upkeepSection: 0, ghostsPanel: 0, doctorSection: 0,
     hubCards: 0, addBtn: 0, wraps: 0, wrapsReady: 0, wrapsWarn: 0,
     ...(page.view === 'hub'
       ? { h2: 'Mission Hub', hubCards: opts.hubCards ?? 1, addBtn: opts.addBtn ?? 1, wraps: opts.wraps ?? 1, wrapsReady: opts.wrapsReady ?? 1, wrapsWarn: opts.wrapsWarn ?? 0 }
       : TABS[page.tab]),
   });
-  // Contrast probe result for the Cycles tab: opts.badContrast = { theme, width? } injects one unreadable <select>.
+  // Contrast probe result for the open Cycles drawer: opts.badContrast = { theme, width? } injects one unreadable <select>.
   const contrastVal = () => {
     if (page.view === 'hub') {
       return { checked: 5, bad: opts.badHubContrast ? ['button "Open" 2.1:1'] : [], kinds: { badge: 2, button: opts.noHubButtons ? 0 : 3, input: 0, disabled: 0, select: 0, textarea: 0, text: 0 }, scheme: page.theme };
     }
-    // The unreadable <select> lives on Cycles & Weeks; opts.badBoardContrast injects an unreadable Founder board badge.
-    const hit = opts.badContrast && page.tab === 'cycles' && page.theme === opts.badContrast.theme && (opts.badContrast.width === undefined || opts.badContrast.width === vp.width);
+    // The unreadable <select> lives in the Cycles drawer; opts.badBoardContrast injects an unreadable Founder board badge.
+    if (drawerOpen()) {
+      const hit = opts.badContrast && page.theme === opts.badContrast.theme && (opts.badContrast.width === undefined || opts.badContrast.width === vp.width);
+      return { checked: 6, kinds: { select: 1, textarea: 2, badge: opts.noCyclesBadges ? 0 : 2, disabled: opts.noDisabled ? 0 : 1, input: 1 }, bad: hit ? ['select "Cycle 1" 1.21:1'] : [], scheme: page.theme };
+    }
     if (opts.badBoardContrast && page.tab === 'board' && page.theme === opts.badBoardContrast.theme && opts.badBoardContrast.width === vp.width) {
       return { checked: 4, kinds: { select: 0, textarea: 0, badge: 3, disabled: 0, input: 0, text: 1 }, bad: ['badge "✓ Resolved" 2.10:1'], scheme: page.theme };
     }
-    if (page.tab === 'board') return { checked: 5, kinds: { select: 0, textarea: 0, badge: 2, disabled: 0, input: 0, text: 3 }, bad: [], scheme: page.theme };
-    return { checked: 6, kinds: { select: 1, textarea: 2, badge: 2, disabled: opts.noDisabled ? 0 : 1, input: 1 }, bad: hit ? ['select "Cycle 1" 1.21:1'] : [], scheme: page.theme };
+    return { checked: 5, kinds: { select: 0, textarea: 0, badge: 2, disabled: 0, input: 0, text: 3 }, bad: [], scheme: page.theme };
   };
   // #ptitle probe: opts.titleHiddenAt = width at which the active project name disappears.
   const titleVal = () => ({ exists: true, visible: opts.titleHiddenAt !== vp.width, width: opts.titleHiddenAt === vp.width ? 0 : 120, text: 'Fixture Cockpit' });
-  // Founder View board probe: opts.boardMissing = a section to drop; opts.devLeak = a visible Developer-only control.
+  // Founder View board probe: opts.boardMissing = a section to drop; opts.devLeak = a visible Developer-only control;
+  // opts.copyFixMissing = no visible Copy Fix Prompt.
   // The REAL probe runs against a fake DOM built from the simulated page (see runBoardProbe).
   const boardVal = () => {
     const founderBoard = page.tab === 'board' && page.dev === 'false';
     return runBoardProbe({
       dev: page.dev, sections: founderBoard ? ['present', 'future', 'past'].filter((x) => x !== opts.boardMissing).map((id) => ({ id })) : [],
-      devLeak: founderBoard && opts.devLeak, queueNav: page.dev === 'true', guide: { shown: !opts.noGuideBtn }, plogo: opts.noPlogo ? { sibling: false } : {},
+      devLeak: founderBoard && opts.devLeak, copyFixMissing: founderBoard && opts.copyFixMissing, queueNav: page.dev === 'true', guide: { shown: !opts.noGuideBtn }, plogo: opts.noPlogo ? { sibling: false } : {},
     });
   };
-  // overflowOn / collapseOn: defects that only exist on one tab at one viewport (e.g. { tab: 'kaizen', narrow: true }).
+  // overflowOn / collapseOn: defects that only exist on one tab at one viewport (e.g. { tab: 'health', narrow: true }).
   const onlyOn = (spec) => Boolean(spec) && page.tab === spec.tab && narrow() === Boolean(spec.narrow) && (spec.rail === undefined || page.rail === spec.rail);
   const measureVal = () => {
     const width = onlyOn(opts.collapseOn) ? 0 : canvasWidth();
@@ -555,27 +563,30 @@ function makeMock(opts = {}) {
       selector: opts.mode === 'custom' ? 'main' : '.canvas', width, height: 900, visible: width > 0,
       scrollWidth: opts.overflow || onlyOn(opts.overflowOn) ? vp.width + 40 : vp.width, innerWidth: vp.width,
       clipped: opts.clipped || onlyOn(opts.clippedOn) ? ['#go "Run"'] : [],
-      // Kaizen rows and the North Star are only on their own tabs; opts inject a collision / empty rows / squeezed textarea.
-      collisions: page.tab === 'kaizen' && opts.collisionAt === vp.width ? ['.krow "4 plans checked before building": .grow text overflows its box into .kstats'] : [],
-      krows: page.tab === 'kaizen' && !opts.emptyKrows ? { model: 1, plan: 1, pattern: 2 } : { model: 0, plan: 0, pattern: 0 },
-      northStar: page.tab === 'cycles' ? { width: opts.nsSqueezedAt === vp.width ? 300 : width - 36, available: width - 36 } : null,
+      // Kaizen rows are only on Health and the North Star only in the open Cycles drawer; opts inject a collision / empty rows / squeezed textarea.
+      collisions: page.tab === 'health' && opts.collisionAt === vp.width ? ['.krow "4 plans checked before building": .grow text overflows its box into .kstats'] : [],
+      krows: page.tab === 'health' && !opts.emptyKrows ? { model: 1, plan: 1, pattern: 2 } : { model: 0, plan: 0, pattern: 0 },
+      northStar: drawerOpen() ? { width: opts.nsSqueezedAt === vp.width ? 300 : width - 36, available: width - 36 } : null,
     };
   };
   const click = (sel) => {
     if (sel === '#toggle-rail' && !opts.deadRail) page.rail = page.rail === 'open' ? 'closed' : 'open';
     else if (sel === '#toggle-insp') page.insp = page.insp === 'open' ? 'closed' : 'open';
     else if (sel === '#themebtn' && !opts.deadTheme) page.theme = page.theme === 'light' ? 'dark' : 'light';
-    else if (sel === '#plist .pitem') { if (!opts.deadOpenProject) { page.view = 'project'; page.tab = 'board'; } }
+    else if (sel === '#plist .pitem') { if (!opts.deadOpenProject) { page.view = 'project'; page.tab = 'board'; page.cyclesOpen = false; } }
     else if (sel === '#menu' && !opts.deadMenu) page.menuOpen = !page.menuOpen;
-    else if (sel === '#launcher-toggle') { if (!opts.collapsedLauncher) return false; page.launcherOpen = !page.launcherOpen; }
+    else if (sel === '#cycles-toggle') {
+      if (page.tab !== 'board') return false; // the toggle exists only on the Board
+      if (!opts.deadCyclesToggle && !(opts.stuckCyclesOpen && page.cyclesOpen)) page.cyclesOpen = !page.cyclesOpen;
+    } else if (sel === '#launcher-toggle') { if (!opts.collapsedLauncher) return false; page.launcherOpen = !page.launcherOpen; }
     else if (sel === '#devbtn' && !opts.deadDev) {
       page.dev = page.dev === 'true' ? 'false' : 'true';
       if (page.dev === 'false' && page.tab === 'queue') page.tab = 'board'; // Founder View never stays on the Queue tab
-    } else if (sel === '#guidebtn') { if (!opts.noGuideBtn) page.tab = 'guide'; }
+    } else if (sel === '#guidebtn') { if (!opts.noGuideBtn) goTab('guide'); }
     else if (sel.startsWith('.tab[')) {
       const tabName = sel.match(/data-tab="(\w+)"/)[1];
       // Founder View reconciles the Developer-only Queue tab back to the board, exactly like the real page.
-      if (!(opts.deadTabs ?? []).includes(tabName)) page.tab = tabName === 'queue' && page.dev !== 'true' ? 'board' : tabName;
+      if (!(opts.deadTabs ?? []).includes(tabName)) goTab(tabName === 'queue' && page.dev !== 'true' ? 'board' : tabName);
     }
     return !(opts.missing ?? []).includes(sel);
   };
@@ -649,7 +660,7 @@ async function runMock(opts = {}, vopts = {}) {
   return { m, result, dir };
 }
 const failed = (r, re) => r.failures.some((f) => re.test(f));
-const ALL_TABS = ['board', 'engine', 'cycles', 'queue', 'workbooks', 'kaizen', 'setup', 'guide'];
+const ALL_TABS = ['board', 'engine', 'queue', 'workbooks', 'health', 'setup', 'guide'];
 // Every tab must have PASSED its content check and all 3 geometry checks at desktop AND narrow, in light AND dark.
 function assertAllTabsVerified(r) {
   const ok = (name) => r.checks.some((c) => c.name === name && c.ok);
@@ -685,7 +696,7 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   }
   assert.deepEqual(result.screenshots.map((s) => s.name).sort(), ['studio-desktop-dark.png', 'studio-desktop-light.png', 'studio-narrow-dark.png', 'studio-narrow-light.png']);
   const names = result.checks.map((c) => c.name).join('\n');
-  // All 6 tabs are verified (loaded content + geometry) at BOTH viewports in BOTH themes.
+  // Every view is verified (loaded content + geometry) at BOTH viewports in BOTH themes.
   assertAllTabsVerified(result);
   // Live Engine at the 600px split width in BOTH Day and Dark: loaded circuit + X-Ray toggle, zero overflow / clipping.
   for (const theme of ['light', 'dark']) {
@@ -693,9 +704,9 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
       assert.ok(result.checks.some((c) => c.name === `split/${theme}: ${name}` && c.ok), `split/${theme}: ${name}`);
     }
   }
-  assert.match(names, /desktop\/light: tab kaizen with left rail closed: \.canvas visible with width >= 320/);
-  assert.match(names, /desktop\/dark: tab kaizen with left rail closed: no clipped buttons/);
-  assert.match(names, /narrow\/light: #menu opens rail for tab kaizen/);
+  assert.match(names, /desktop\/light: tab health with left rail closed: \.canvas visible with width >= 320/);
+  assert.match(names, /desktop\/dark: tab health with left rail closed: no clipped buttons/);
+  assert.match(names, /narrow\/light: #menu opens rail for tab health/);
   assert.match(names, /narrow\/dark: #menu closes rail after tab board/);
   assert.match(names, /left rail open → closed/);
   assert.match(names, /inspector closed → open/);
@@ -716,22 +727,29 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   // 842px Board (all 3 gears) AND Cycles, in BOTH Day and Dark.
   for (const theme of ['light', 'dark']) {
     for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons', 'Launch Engine gears fit inside panel and viewport',
-      'tab cycles shows loaded content', 'tab cycles: no horizontal overflow', 'tab cycles: no clipped buttons',
-      'tab cycles controls, badges & disabled buttons contrast >= 4.5:1', 'active project title #ptitle stays visible']) {
+      'Cycles drawer opens', 'Board Cycles drawer: no horizontal overflow', 'Board Cycles drawer: no clipped buttons', 'Cycles drawer closes',
+      'Board Cycles controls, badges & disabled buttons contrast >= 4.5:1', 'active project title #ptitle stays visible']) {
       assert.ok(result.checks.some((c) => c.name === `intermediate/${theme}: ${name}` && c.ok), `intermediate/${theme}: ${name}`);
     }
   }
   // Real computed-style contrast on Cycles & Weeks at desktop in both themes; the active project name at every width.
-  for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) assert.ok(result.checks.some((c) => c.name === `${p}: tab cycles controls, badges & disabled buttons contrast >= 4.5:1` && c.ok), p);
+  const order = result.checks.map((c) => c.name);
+  for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) {
+    for (const name of ['Cycles drawer opens', 'Board Cycles drawer: no horizontal overflow', 'Board Cycles drawer: no clipped buttons',
+      'Board Cycles controls, badges & disabled buttons contrast >= 4.5:1', 'Cycles drawer closes']) {
+      assert.ok(result.checks.some((c) => c.name === `${p}: ${name}` && c.ok), `${p}: ${name}`);
+    }
+    assert.ok(order.indexOf(`${p}: Founder View Mission Board text & badges contrast >= 4.5:1`) < order.indexOf(`${p}: Cycles drawer opens`), `${p}: the calm, folded Board is judged first`);
+  }
   for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) assert.ok(result.checks.some((c) => c.name === `${p}: active project title #ptitle stays visible` && c.ok), p);
   // The Guide tab is visited and verified (all 6 sections) everywhere.
   assert.ok(result.checks.some((c) => c.name === 'narrow/dark: tab guide shows loaded content' && c.ok));
   assert.equal(result.screenshots.length, 4, 'the intermediate check adds measurements, not screenshots');
-  // 600×900 split-screen: Kaizen (populated rows, zero collisions) and Cycles (North Star fills its panel) — measured only.
+  // 600×900 split-screen: Health (populated rows, zero collisions) and the Cycles drawer (North Star fills its panel) — measured only.
   assert.ok(metrics.some((p) => p.width === 600 && p.height === 900 && p.deviceScaleFactor === 2));
-  for (const name of ['tab kaizen shows loaded content', 'tab kaizen: no horizontal overflow', 'tab kaizen: no text/badge collisions',
-    'tab kaizen shows populated model, plan-review & repeated-mistake rows', 'tab kaizen populated rows have no text/badge collisions',
-    'tab cycles shows loaded content', 'tab cycles: no horizontal overflow', 'tab cycles North Star textarea fills the panel width', 'active project title #ptitle stays visible']) {
+  for (const name of ['tab health shows loaded content', 'tab health: no horizontal overflow', 'tab health: no text/badge collisions',
+    'tab health shows populated model, plan-review & repeated-mistake rows', 'tab health populated rows have no text/badge collisions',
+    'Cycles drawer opens', 'Board Cycles drawer: no horizontal overflow', 'Cycles drawer closes', 'Board Cycles North Star textarea fills the panel width', 'active project title #ptitle stays visible']) {
     assert.ok(result.checks.some((c) => c.name === `split/light: ${name}` && c.ok), `split/light: ${name}`);
   }
   assert.ok(!result.screenshots.some((s) => /split/.test(s.name)), 'no split-screen screenshot');
@@ -739,7 +757,7 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   // #ptitle, readable text — at 1440px, 680px, 842px and 600px, in BOTH Day and Dark.
   for (const vp of ['desktop', 'narrow', 'intermediate', 'split']) {
     for (const theme of ['light', 'dark']) {
-      for (const name of ['Founder View Mission Board shows Present · Future · Past', 'Founder View hides Developer-only controls',
+      for (const name of ['Founder View Mission Board shows Present · Future · Past', 'Founder View hides Developer-only controls', 'Founder View shows Copy Fix Prompt on needs-attention cards',
         'top bar shows #guidebtn and #plogo beside an exact #ptitle', 'Founder View Mission Board text & badges contrast >= 4.5:1']) {
         assert.ok(result.checks.some((c) => c.name === `${vp}/${theme}: ${name}` && c.ok), `${vp}/${theme}: ${name}`);
       }
@@ -749,7 +767,7 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
     for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons']) assert.ok(result.checks.some((c) => c.name === `split/${theme}: ${name}` && c.ok), `split/${theme}: ${name}`);
   }
   // The Developer-only Queue tab is visited in Developer View (switched on with #devbtn, then Founder View restored);
-  // the 842px Launch Engine gears are measured the same way; Founder View reaches the Guide through #guidebtn.
+  // the 842px Launch Engine gears are measured the same way; the Guide is always reached through #guidebtn.
   for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) {
     for (const name of ['Developer View on for tab queue', 'Founder View restored after tab queue']) assert.ok(result.checks.some((c) => c.name === `${p}: ${name}` && c.ok), `${p}: ${name}`);
   }
@@ -758,8 +776,9 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   }
   const clicks = m.calls.filter((c) => c.method === 'Runtime.evaluate' && /p000:click:/.test(c.params.expression)).map((c) => decodeURIComponent(c.params.expression.match(/p000:click:([^*]*)\*\//)[1]));
   assert.ok(clicks.includes('#guidebtn'), 'the Guide is opened from the top-bar ? button');
-  assert.ok(!clicks.includes('.tab[data-tab="guide"]'), 'never through the Developer-only sidebar Guide entry while in Founder View');
+  assert.ok(!clicks.includes('.tab[data-tab="guide"]'), 'never through a left-rail Guide tab');
   assert.equal(m.page.dev, 'false', 'the run ends in Founder View');
+  assert.equal(m.page.cyclesOpen, false, 'the run ends with the Cycles drawer folded away');
 });
 
 test('verifyUi (mock CDP): Mother Hub is verified in Day and Dark on cold load, then the fixture project is opened from it', async () => {
@@ -829,6 +848,10 @@ test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clea
   assert.equal(leak.result.failures.length, 8);
   assert.ok(leak.result.failures.every((f) => /Founder View hides Developer-only controls: 1 Developer-only control\(s\) visible$/.test(f)));
 
+  const noCopy = await runMock({ copyFixMissing: true });
+  assert.equal(noCopy.result.failures.length, 8);
+  assert.ok(noCopy.result.failures.every((f) => f.endsWith(': Founder View shows Copy Fix Prompt on needs-attention cards: 0 Copy Fix Prompt button(s) visible')), noCopy.result.failures.join('\n'));
+
   const noBtn = await runMock({ noGuideBtn: true });
   assert.ok(failed(noBtn.result, /^desktop\/light: top bar shows #guidebtn and #plogo beside an exact #ptitle: #guidebtn missing or hidden$/));
   assert.ok(failed(noBtn.result, /^narrow\/dark: tab guide becomes active: expected "guide" after clicking #guidebtn$/), 'the Founder View Guide path really depends on #guidebtn');
@@ -851,8 +874,13 @@ test('PAGE_BOARD_JS + verdicts (real probe on a fake DOM): a hidden/empty logo, 
   // Healthy board: monogram or a loaded logo both pass.
   for (const plogo of [{}, { mark: 'img' }]) {
     const v = verdict({ plogo });
-    assert.ok(v.sections.ok && v.dev.ok && v.top.ok, JSON.stringify(v));
+    assert.deepEqual(Object.keys(v), ['sections', 'dev', 'top', 'copyFix']);
+    assert.ok(Object.values(v).every((x) => x.ok), JSON.stringify(v));
   }
+  // Copy Fix Prompt belongs to the founder: its absence fails only its own verdict, and a leaked Developer control only `dev`.
+  const failing = (spec) => Object.values(verdict(spec)).filter((x) => !x.ok).map((x) => `${x.key}: ${x.detail}`);
+  assert.deepEqual(failing({ copyFixMissing: true }), ['copyFix: 0 Copy Fix Prompt button(s) visible']);
+  assert.deepEqual(failing({ devLeak: true }), ['dev: 1 Developer-only control(s) visible']);
   // An empty, hidden logo container (correctly placed and aria-hidden) is NOT a visible mark.
   for (const plogo of [{ mark: null }, { shown: false }, { mark: 'mono', monoText: '' }, { mark: 'img', imgLoaded: false }]) {
     const v = verdict({ plogo });
@@ -892,18 +920,18 @@ test('PAGE_BOARD_JS + verdicts (real probe on a fake DOM): a hidden/empty logo, 
 test('verifyUi (mock CDP): split-screen 600px — a Kaizen text/badge collision, unpopulated rows, or a squeezed North Star each fail with a clear diagnostic', async () => {
   const hit = await runMock({ collisionAt: 600 });
   assert.deepEqual(hit.result.failures, [
-    'split/light: tab kaizen: no text/badge collisions: .krow "4 plans checked before building": .grow text overflows its box into .kstats',
-    'split/light: tab kaizen populated rows have no text/badge collisions: .krow "4 plans checked before building": .grow text overflows its box into .kstats',
+    'split/light: tab health: no text/badge collisions: .krow "4 plans checked before building": .grow text overflows its box into .kstats',
+    'split/light: tab health populated rows have no text/badge collisions: .krow "4 plans checked before building": .grow text overflows its box into .kstats',
   ]);
   assert.equal(hit.result.ok, false);
   assert.equal(hit.result.screenshots.length, 4);
   // The same collision at the 680px narrow width fails there too (every geometry check now looks for collisions).
   const narrowHit = await runMock({ collisionAt: 680 });
-  assert.ok(failed(narrowHit.result, /^narrow\/light: tab kaizen: no text\/badge collisions: \.krow/), JSON.stringify(narrowHit.result.failures));
+  assert.ok(failed(narrowHit.result, /^narrow\/light: tab health: no text\/badge collisions: \.krow/), JSON.stringify(narrowHit.result.failures));
   const empty = await runMock({ emptyKrows: true });
-  assert.deepEqual(empty.result.failures, ['split/light: tab kaizen shows populated model, plan-review & repeated-mistake rows: model rows 0, plan-review rows 0, repeated-mistake rows 0']);
+  assert.deepEqual(empty.result.failures, ['split/light: tab health shows populated model, plan-review & repeated-mistake rows: model rows 0, plan-review rows 0, repeated-mistake rows 0']);
   const squeezed = await runMock({ nsSqueezedAt: 600 });
-  assert.deepEqual(squeezed.result.failures, ['split/light: tab cycles North Star textarea fills the panel width: textarea width 300 < available panel width 564']);
+  assert.deepEqual(squeezed.result.failures, ['split/light: Board Cycles North Star textarea fills the panel width: textarea width 300 < available panel width 564']);
 });
 
 test('verifyUi (mock CDP): a Launch Engine gear clipped at 842px fails the intermediate-width check only', async () => {
@@ -928,11 +956,11 @@ test('verifyUi (mock CDP): a collapsed Launch Engine is expanded before measurin
 
 test('verifyUi (mock CDP): unreadable Cycles contrast, a missing disabled-button sample, a hidden #ptitle, or a short Guide each fail', async () => {
   const dark = await runMock({ badContrast: { theme: 'dark', width: 1440 } });
-  assert.deepEqual(dark.result.failures, ['desktop/dark: tab cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1']);
+  assert.deepEqual(dark.result.failures, ['desktop/dark: Board Cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1']);
   const mid = await runMock({ badContrast: { theme: 'light', width: 842 } });
-  assert.deepEqual(mid.result.failures, ['intermediate/light: tab cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1']);
+  assert.deepEqual(mid.result.failures, ['intermediate/light: Board Cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1']);
   const narrowBad = await runMock({ badContrast: { theme: 'light', width: 680 } });
-  assert.deepEqual(narrowBad.result.failures, ['narrow/light: tab cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1'], 'the 680px width runs the contrast probe too');
+  assert.deepEqual(narrowBad.result.failures, ['narrow/light: Board Cycles controls, badges & disabled buttons contrast >= 4.5:1: select "Cycle 1" 1.21:1'], 'the 680px width runs the contrast probe too');
   const none = await runMock({ noDisabled: true });
   assert.equal(none.result.failures.length, 6, '1440px, 842px and 680px × Day and Dark');
   assert.ok(none.result.failures.every((f) => f.endsWith('no visible disabled measured')), 'a check that measured nothing never passes');
@@ -970,15 +998,17 @@ test('PAGE_GEARS_JS (real expression, simulated geometry): clean layout passes; 
 // spec: [{ tag, disabled?, badge?, hubButton?, color, bg, text }] painted on a canvas whose own background is `canvasBg` over `pageBg`.
 // opacity (per element) and canvasOpacity (an ancestor) are REAL CSS opacity values, not transparent colors.
 const HUB_BUTTONS = '.hub-card button:not(:disabled), #addbtn:not(:disabled)';
-function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(255, 255, 255)', scheme = 'light', canvasOpacity } = {}) {
+function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(255, 255, 255)', scheme = 'light', canvasOpacity, rootSel = null, noCyclesPanel = false } = {}) {
   const styles = new Map();
   const html = { parentElement: null };
   const canvas = { parentElement: html };
   styles.set(html, { backgroundColor: pageBg, colorScheme: scheme });
   styles.set(canvas, { backgroundColor: canvasBg, ...(canvasOpacity !== undefined ? { opacity: String(canvasOpacity) } : {}) });
+  // inCycles: the element sits inside #cycles-panel, which itself sits on the canvas beside the rest of the Board.
+  const cyclesPanel = { parentElement: canvas };
   const els = spec.map((s) => {
     const el = {
-      tagName: s.tag.toUpperCase(), parentElement: canvas, textContent: s.text ?? '', value: s.value ?? '',
+      tagName: s.tag.toUpperCase(), parentElement: s.inCycles ? cyclesPanel : canvas, textContent: s.text ?? '', value: s.value ?? '',
       getAttribute: () => null, getBoundingClientRect: () => ({ width: 50, height: 20 }),
       // boardText: a Founder View Mission Board text node (e.g. the .allclear strip) matched by the probe's board selector.
       matches: (sel) => (sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled)) || (Boolean(s.boardText) && sel.includes('.allclear'))
@@ -990,9 +1020,11 @@ function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(2
   });
   // An enabled Hub button is found only when the probe's own query asks for Hub buttons.
   canvas.querySelectorAll = (sel) => els.filter((el) => !el.hubOnly || sel.includes(HUB_BUTTONS));
-  const document = { querySelector: (sel) => (sel === '#canvas' ? canvas : null), body: canvas, documentElement: html };
+  cyclesPanel.querySelectorAll = (sel) => canvas.querySelectorAll(sel).filter((el) => el.parentElement === cyclesPanel);
+  const found = { '#canvas': canvas, ...(noCyclesPanel ? {} : { '#cycles-panel': cyclesPanel }) };
+  const document = { querySelector: (sel) => found[sel] ?? null, body: canvas, documentElement: html };
   const getComputedStyle = (n) => styles.get(n) ?? { backgroundColor: 'rgba(0, 0, 0, 0)' };
-  return new Function('document', 'getComputedStyle', `return (${PAGE_CONTRAST_JS});`)(document, getComputedStyle);
+  return new Function('document', 'getComputedStyle', `return (${rootSel ? pageContrastJs(rootSel) : PAGE_CONTRAST_JS});`)(document, getComputedStyle);
 }
 
 test('PAGE_CONTRAST_JS (real expression): readable Day/Dark controls pass; black-on-dark selects, pale badges and faded disabled buttons fail', () => {
@@ -1048,6 +1080,48 @@ test('PAGE_CONTRAST_JS (real expression): readable Day/Dark controls pass; black
   assert.equal(runContrastProbe([{ ...solid, opacity: '0' }]).checked, 0, 'a fully transparent element is not visible, so it is not measured');
   // A color format the probe cannot read is never assumed readable.
   assert.match(runContrastProbe([{ tag: 'select', color: 'oklch(0.2 0 0)', bg: 'rgb(255, 255, 255)' }]).bad[0], /cannot read/);
+});
+
+test("pageContrastJs('#cycles-panel') (real expression): only the drawer is measured, and a missing drawer never falls back to the page", () => {
+  const ink = { color: 'rgb(17, 24, 39)', bg: 'rgb(255, 255, 255)' };
+  const zero = { select: 0, textarea: 0, badge: 0, disabled: 0, button: 0, input: 0, text: 0 };
+  const scoped = { rootSel: '#cycles-panel' };
+  const paleBadge = { tag: 'span', ...ink, color: 'rgb(230, 230, 230)', text: 'Pale' };
+  // Board badges exist but the drawer has none: the page-wide probe counts them, the scoped one reports zero badges.
+  const spec = [
+    { tag: 'span', ...ink, text: 'Needs Your Eye' }, paleBadge,
+    { tag: 'select', inCycles: true, ...ink }, { tag: 'textarea', inCycles: true, ...ink }, { tag: 'button', disabled: true, inCycles: true, ...ink, text: 'Saved' },
+  ];
+  assert.equal(runContrastProbe(spec).kinds.badge, 2);
+  assert.deepEqual(runContrastProbe(spec, scoped), { checked: 3, kinds: { ...zero, select: 1, textarea: 1, disabled: 1 }, bad: [], scheme: 'light' });
+  // A pale badge inside the drawer is still caught.
+  const pale = runContrastProbe([...spec, { ...paleBadge, inCycles: true, text: 'Active' }], scoped);
+  assert.equal(pale.kinds.badge, 1);
+  assert.match(pale.bad.join(), /^badge "Active" 1\.\d\d:1$/);
+  // No drawer on the page: nothing is measured, so every required kind is missing.
+  assert.deepEqual(runContrastProbe(spec, { ...scoped, noCyclesPanel: true, scheme: 'dark' }), { checked: 0, kinds: zero, bad: [], scheme: 'dark' });
+  assert.equal(PAGE_CONTRAST_JS, pageContrastJs());
+});
+
+test('JS_STATE (real expression): the active view comes from the canvas, Mother Hub is no tab, and .tab.active is only a fallback', async () => {
+  const m = makeMock();
+  await verifyUi({ targetDir: tmp(), noScreenshots: true, waitScale: 0.001 }, m.deps);
+  const { expression } = m.calls.find((c) => c.params?.expression?.startsWith('/*p000:state*/')).params;
+  const read = (activeTab, railTab, counts = {}) => {
+    const canvas = { dataset: activeTab ? { activeTab } : {}, textContent: '', querySelector: () => null, querySelectorAll: (sel) => ({ length: counts[sel] ?? 0 }) };
+    const document = {
+      documentElement: { dataset: {} }, readyState: 'complete', querySelectorAll: () => [],
+      querySelector: (sel) => (sel === '.canvas' ? canvas : sel === '.tab.active' && railTab ? { dataset: { tab: railTab } } : null),
+    };
+    return new Function('document', 'location', `return (${expression});`)(document, { href: 'http://127.0.0.1:9/' });
+  };
+  assert.equal(read('guide', null).activeTab, 'guide');
+  assert.equal(read('health', 'board').activeTab, 'health', 'the canvas wins over the rail');
+  assert.equal(read('hub', 'board').activeTab, null);
+  assert.equal(read(null, 'board').activeTab, 'board');
+  assert.equal(read(null, null).activeTab, null);
+  const s = read('health', null, { '#cycles-panel': 1, '[data-health-section="upkeep"] .krow': 2, '[data-tour="ghosts"]': 3, '[data-health-section="doctor"]': 4 });
+  assert.deepEqual([s.cyclesOpen, s.upkeepSection, s.ghostsPanel, s.doctorSection], [1, 2, 3, 4]);
 });
 
 test('PAGE_TITLE_JS (real expression): #ptitle must be on screen with a size, inside the viewport, and not display:none', () => {
@@ -1688,38 +1762,61 @@ http.createServer((q, s) => {
   fs.readFile(f, (e, b) => { if (e) { s.writeHead(404); return s.end('no'); } s.writeHead(200, { 'Content-Type': 'text/html' }); s.end(b); });
 }).listen(port, '127.0.0.1');
 `;
-test('verifyUi (mock CDP): Kaizen tab and narrow-width tab traversal catch tab-specific defects', async () => {
+test('verifyUi (mock CDP): Health tab and narrow-width tab traversal catch tab-specific defects', async () => {
   const emptyKaizen = await runMock({ kaizenEmpty: true });
   assert.equal(emptyKaizen.result.ok, false);
-  assert.ok(failed(emptyKaizen.result, /desktop\/light: tab kaizen shows loaded content: expected "Weekly Kaizen" with metrics >= 1/), JSON.stringify(emptyKaizen.result.failures));
+  assert.ok(failed(emptyKaizen.result, /desktop\/light: tab health shows loaded content: expected "Health" with metrics >= 1/), JSON.stringify(emptyKaizen.result.failures));
 
   // Metric-shaped placeholders without a loaded report (the "data unavailable" screen) are NOT loaded content.
   const placeholderKaizen = await runMock({ kaizenPlaceholders: true });
   assert.equal(placeholderKaizen.result.ok, false);
-  assert.ok(failed(placeholderKaizen.result, /narrow\/dark: tab kaizen shows loaded content: expected "Weekly Kaizen" with metrics >= 1 inside a loaded report \(kaizenReport >= 1\)/), JSON.stringify(placeholderKaizen.result.failures));
+  assert.ok(failed(placeholderKaizen.result, /narrow\/dark: tab health shows loaded content: expected "Health" with metrics >= 1 inside a loaded report \(kaizenReport >= 1, upkeepSection >= 1, ghostsPanel >= 1, doctorSection >= 1\)/), JSON.stringify(placeholderKaizen.result.failures));
 
-  const deadKaizen = await runMock({ deadTabs: ['kaizen'] });
+  const deadKaizen = await runMock({ deadTabs: ['health'] });
   assert.equal(deadKaizen.result.ok, false);
-  assert.ok(failed(deadKaizen.result, /narrow\/dark: tab kaizen becomes active/), JSON.stringify(deadKaizen.result.failures));
+  assert.ok(failed(deadKaizen.result, /narrow\/dark: tab health becomes active/), JSON.stringify(deadKaizen.result.failures));
 
   // Overflow / clipped button that exists ONLY on one tab at 680px: invisible to the old desktop-only tab walk.
-  const narrowOverflow = await runMock({ overflowOn: { tab: 'kaizen', narrow: true } });
+  const narrowOverflow = await runMock({ overflowOn: { tab: 'health', narrow: true } });
   assert.equal(narrowOverflow.result.ok, false);
-  assert.ok(failed(narrowOverflow.result, /narrow\/light: tab kaizen: no horizontal overflow/), JSON.stringify(narrowOverflow.result.failures));
+  assert.ok(failed(narrowOverflow.result, /narrow\/light: tab health: no horizontal overflow/), JSON.stringify(narrowOverflow.result.failures));
   assert.equal(failed(narrowOverflow.result, /desktop\//), false, 'desktop stays clean');
   const narrowClip = await runMock({ clippedOn: { tab: 'setup', narrow: true } });
   assert.ok(failed(narrowClip.result, /narrow\/dark: tab setup: no clipped buttons/), JSON.stringify(narrowClip.result.failures));
   assert.equal(failed(narrowClip.result, /desktop\//), false);
 
   // A12-1 regression shape: the canvas collapses only on a non-board tab while the left rail is closed.
-  const collapsed = await runMock({ collapseOn: { tab: 'kaizen', narrow: false, rail: 'closed' } });
+  const collapsed = await runMock({ collapseOn: { tab: 'health', narrow: false, rail: 'closed' } });
   assert.equal(collapsed.result.ok, false);
-  assert.ok(failed(collapsed.result, /desktop\/light: tab kaizen with left rail closed: \.canvas visible with width >= 320/), JSON.stringify(collapsed.result.failures));
+  assert.ok(failed(collapsed.result, /desktop\/light: tab health with left rail closed: \.canvas visible with width >= 320/), JSON.stringify(collapsed.result.failures));
 
   // A dead #menu means the narrow tabs cannot be reached honestly: reported, never silently skipped.
   const deadMenu = await runMock({ deadMenu: true });
   assert.equal(deadMenu.result.ok, false);
-  assert.ok(failed(deadMenu.result, /narrow\/light: #menu opens rail for tab cycles/), JSON.stringify(deadMenu.result.failures));
+  assert.ok(failed(deadMenu.result, /narrow\/light: #menu opens rail for tab engine/), JSON.stringify(deadMenu.result.failures));
+});
+
+test('verifyUi (mock CDP): Health without Upkeep, Ghosts or Readiness, and a Cycles drawer that is dead, stuck open or has no badges, each fail cleanly', async () => {
+  const four = ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark'];
+  for (const [opts, key] of [[{ noUpkeep: true }, 'upkeepSection'], [{ noGhosts: true }, 'ghostsPanel'], [{ noDoctor: true }, 'doctorSection']]) {
+    const { result } = await runMock(opts);
+    assert.equal(result.ok, false, key);
+    assert.deepEqual(result.failures.map((f) => f.split(':')[0]), [...four, 'split/light'], key);
+    assert.ok(result.failures.every((f) => f.includes(': tab health shows loaded content: ') && f.includes(`${key}=0`)), result.failures.join('\n'));
+    assert.equal(result.cleanup_ok, true);
+  }
+
+  const six = [...four, 'intermediate/light', 'intermediate/dark'];
+  const noBadges = await runMock({ noCyclesBadges: true });
+  assert.deepEqual(noBadges.result.failures, six.map((p) => `${p}: Board Cycles controls, badges & disabled buttons contrast >= 4.5:1: no visible badge measured`));
+
+  const dead = await runMock({ deadCyclesToggle: true });
+  assert.deepEqual(dead.result.failures, [...six, 'split/light'].map((p) => `${p}: Cycles drawer opens: expected true after clicking #cycles-toggle`));
+  assert.ok(!dead.result.checks.some((c) => /Board Cycles|Cycles drawer closes/.test(c.name)), 'nothing inside a drawer that never opened is reported as verified');
+  assert.equal(dead.result.cleanup_ok, true);
+
+  const stuck = await runMock({ stuckCyclesOpen: true });
+  assert.ok(failed(stuck.result, /^desktop\/light: Cycles drawer closes: expected true after clicking #cycles-toggle$/), JSON.stringify(stuck.result.failures));
 });
 
 function livePage(name, html) {
@@ -1789,7 +1886,7 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
     assert.ok(passed(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)), name);
   }
   for (const theme of ['light', 'dark']) {
-    assert.ok(passed(new RegExp(`^desktop/${theme}: tab kaizen with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
+    assert.ok(passed(new RegExp(`^desktop/${theme}: tab health with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
     assert.ok(passed(new RegExp(`^desktop/${theme}: (left rail|inspector) closed: [.#]canvas visible with width >= 320$`)), `collapsed sidebar on the board (${theme})`);
   }
 });
