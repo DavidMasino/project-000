@@ -94,6 +94,9 @@ code, pre, kbd {
   --seat-fence: #B45309;
   --seat-owner: #059669;
   --led-off: rgba(15, 23, 42, 0.2);
+  --lane-green-wash: rgba(6, 95, 70, 0.05);
+  --lane-yellow-wash: rgba(146, 64, 14, 0.05);
+  --lane-red-wash: rgba(153, 27, 27, 0.05);
 }
 html[data-theme="dark"] {
   --ok-tint: rgba(52, 211, 153, 0.12);
@@ -111,6 +114,9 @@ html[data-theme="dark"] {
   --seat-fence: #F59E0B;
   --seat-owner: #10B981;
   --led-off: rgba(255, 255, 255, 0.22);
+  --lane-green-wash: rgba(52, 211, 153, 0.06);
+  --lane-yellow-wash: rgba(251, 191, 36, 0.06);
+  --lane-red-wash: rgba(248, 113, 113, 0.06);
 }
 html[data-rail="closed"] { --rail-w: 0px; }
 html[data-insp="closed"] { --insp-w: 0px; }
@@ -324,6 +330,10 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .tour-actions .btn.quiet { margin-left: -14px; }
 
 /* ── Live Engine ── */
+/* A faint wash in the shown run's risk-lane color. No recorded lane, no wash. */
+.panel[data-lane="green"] { border-color: var(--ok-line); background-image: linear-gradient(180deg, var(--lane-green-wash) 0%, transparent 180px); }
+.panel[data-lane="yellow"] { border-color: var(--warn-line); background-image: linear-gradient(180deg, var(--lane-yellow-wash) 0%, transparent 180px); }
+.panel[data-lane="red"] { border-color: var(--err-line); background-image: linear-gradient(180deg, var(--lane-red-wash) 0%, transparent 180px); }
 .panel-title { font-size: 16px; }
 .note.ok { background: var(--ok-tint); color: var(--ok); }
 .engine-source { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }

@@ -244,6 +244,62 @@ test('Gear 3 accepts an explicit null branch but never a review whose branch is 
   assert.equal(statusOf(branchless, '02'), 'completed');
 });
 
+// Review finished n minutes into the hour before the default run; brief B shares the branch but not the run's brief.
+const reviewAt = (n, verdict, over = {}) => mkReview(T0 - 60 * MIN + n * MIN, { verdict, ...over });
+const BRIEF_B = { brief_sha256: 'c'.repeat(64) };
+const streaksOf = (planReviews, run = mkRun()) => playOne(run, { planReviews }).plan_reviews.map((p) => p.branch_revise_streak);
+
+test('branch REVISE streak: an APPROVE of another brief on the branch resets it', () => {
+  assert.deepEqual(streaksOf([
+    reviewAt(1, 'REVISE'), reviewAt(2, 'REVISE'), reviewAt(3, 'APPROVE', BRIEF_B), reviewAt(4, 'REVISE'), reviewAt(5, 'APPROVE'),
+  ]), [1, 2, 1, 0]);
+});
+
+test('branch REVISE streak: strikes accumulate across briefs until an approval', () => {
+  assert.deepEqual(streaksOf([
+    reviewAt(1, 'REVISE', BRIEF_B), reviewAt(2, 'REVISE', BRIEF_B), reviewAt(3, 'REVISE'), reviewAt(4, 'APPROVE'),
+  ]), [3, 0]);
+});
+
+test('branch REVISE streak: follows file order and counts undated entries, while bound reviews stay sorted by time', () => {
+  const undated = reviewAt(0, 'REVISE');
+  delete undated.timestamp;
+  assert.deepEqual(streaksOf([reviewAt(0, 'REVISE', { timestamp: null }), undated, reviewAt(3, 'REVISE')]), [3]);
+
+  const planReviews = [reviewAt(3, 'REVISE'), reviewAt(1, 'REVISE'), reviewAt(2, 'APPROVE'), reviewAt(4, 'REVISE')];
+  const bound = playOne(mkRun(), { planReviews }).plan_reviews;
+  assert.deepEqual(bound.map((p) => [p.timestamp, p.branch_revise_streak]), [
+    [planReviews[1].timestamp, 2], [planReviews[2].timestamp, 0], [planReviews[0].timestamp, 1], [planReviews[3].timestamp, 1],
+  ]);
+});
+
+test('branch REVISE streak: transient errors, other branches, branchless reviews, and spoofed or frozen inputs', () => {
+  for (const verdict of ['PLAN_REVIEW_ERROR', 'REVIEWER_TAMPER', 'WATCHDOG_CLEANUP_FAILED', undefined]) {
+    assert.deepEqual(streaksOf([reviewAt(1, 'REVISE'), reviewAt(2, verdict), reviewAt(3, 'REVISE')]), [1, 1, 2], String(verdict));
+  }
+  const other = { branch: 'feat/other' };
+  assert.deepEqual(streaksOf([
+    reviewAt(1, 'REVISE', other), reviewAt(2, 'REVISE'), reviewAt(3, 'APPROVE', other), reviewAt(4, 'REVISE'),
+  ]), [1, 2]);
+
+  // A mission also accepts branchless reviews: they have no streak and leave the branch's own streak alone.
+  const [first, last] = mkMission();
+  const mission = { branch: 'feat/m' };
+  const planReviews = [
+    reviewAt(1, 'REVISE', mission), reviewAt(2, 'REVISE', { branch: null, branch_revise_streak: 99 }), reviewAt(3, 'REVISE', mission),
+  ];
+  const item = buildPrPlayback({ runs: [last, first], planReviews }).items[0];
+  assert.deepEqual(item.plan_reviews.map((p) => [p.branch, p.branch_revise_streak]), [['feat/m', 1], [null, null], ['feat/m', 2]]);
+  const padded = { branch: ' feat/a ' };
+  assert.deepEqual(streaksOf([reviewAt(1, 'REVISE', { ...padded, branch_revise_streak: 99 })], mkRun(padded)), [null]);
+  assert.deepEqual(streaksOf([reviewAt(1, 'REVISE', padded), reviewAt(2, 'REVISE')]), [1]);
+
+  const spoofed = [Object.freeze(reviewAt(1, 'REVISE', { branch_revise_streak: 99 })), Object.freeze(reviewAt(2, 'REVISE'))];
+  const before = structuredClone(spoofed);
+  assert.deepEqual(streaksOf(spoofed), [1, 2]);
+  assert.deepEqual(spoofed, before);
+});
+
 test('real Push Guard refusals light push_guard; an ordinary push failure does not', () => {
   const attempts = [mkAttempt(T0 - MIN, T0 - 10)];
   for (const [issue, expected] of [
