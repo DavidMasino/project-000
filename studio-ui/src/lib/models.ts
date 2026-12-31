@@ -1,7 +1,7 @@
 // Pure view-models for Mission Studio. Erasable TypeScript only, with no DOM or Preact imports, so Node 22 can import this
 // file directly. Every helper tolerates null or partial input and never turns missing data into good news.
 import type {
-  BoardRun, Crew, GhostSpec, Job, JsonObject, LiveState, ModelSettings, OrphanDismissedRun, PlanReviewSummary, PlaybackItem,
+  BoardRun, Crew, GhostSpec, Job, JsonObject, LiveGear, LiveState, ModelSettings, OrphanDismissedRun, PlanReviewSummary, PlaybackItem,
   ProjectState, QueueCrew, RunReceipt, SpineStep, WrapsResponse,
 } from '../api/types';
 
@@ -1046,6 +1046,44 @@ const LANE_BADGES: ReadonlyMap<unknown, { label: string; tone: Tone }> = new Map
 // Null means "not recorded", so no badge is shown.
 export const gearBadge = (gear: unknown): { label: string; tone: Tone } | null => GEAR_BADGES.get(gear) ?? null;
 export const laneBadge = (lane: unknown): { label: string; tone: Tone } | null => LANE_BADGES.get(lane) ?? null;
+
+export interface ExecutionGear {
+  readonly id: 'adaptive' | LiveGear;
+  readonly label: string;
+  readonly short: string;
+  readonly detail: string;
+}
+
+// The 4 ways work runs in Project 000. The CLI runner never records the first one, so it is never highlighted.
+export const OS_EXECUTION_GEARS: readonly ExecutionGear[] = Object.freeze([
+  Object.freeze<ExecutionGear>({
+    id: 'adaptive', label: 'Adaptive Builder', short: 'Architect direct (chat)',
+    detail: 'Boss-approved small edit executed directly in chat (Self-verified or Codex-reviewed; not logged by the CLI runner).',
+  }),
+  Object.freeze<ExecutionGear>({
+    id: 'gear1', label: 'Gear 1 · Single Run', short: '1 brief · 1 PR',
+    detail: 'One brief on one feature branch with SawStop checks and Codex diff review.',
+  }),
+  Object.freeze<ExecutionGear>({
+    id: 'gear2', label: 'Gear 2 · Queue', short: 'Independent PRs',
+    detail: 'Multiple independent briefs, each on its own fresh branch and PR.',
+  }),
+  Object.freeze<ExecutionGear>({
+    id: 'gear3', label: 'Gear 3 · Mission', short: 'Linked chain',
+    detail: 'Dependent bricks on one shared mission branch and one combined PR.',
+  }),
+]);
+
+// The recorded gear of the run on screen, or null when nothing proves one. A selected run never borrows the live gear.
+export function activeExecutionGear(
+  item: Pick<PlaybackItem, 'gear'> | null | undefined,
+  live: Pick<LiveState, 'active' | 'stale' | 'phase' | 'queue' | 'gear'> | null | undefined,
+): LiveGear | null {
+  const recorded = (gear: LiveGear | null | undefined): LiveGear | null => (gear && gearBadge(gear) ? gear : null);
+  if (item) return recorded(item.gear);
+  if (!live || live.stale || live.phase === 'idle' || (!live.active && live.queue !== null)) return null;
+  return recorded(live.gear);
+}
 
 // A finished queue's summary pulse still carries its last brick's round, which says nothing about the queue.
 export function passCounterLabel(
