@@ -4907,3 +4907,157 @@ test('[S2.1-D2] a project removed while a dismiss or restore body is still arriv
     assert.notEqual(fs.readFileSync(settingsFile, 'utf8'), saved, what);
   }
 });
+
+// ───────── S2.2-B0: server truth fields on every project list summary ─────────
+const summaryOf = async (call, id) => {
+  const r = await call('GET', '/api/projects');
+  assert.equal(r.status, 200);
+  return r.json.projects.find((p) => p.id === id);
+};
+
+test('[S2.2-B0] runsStatus on GET /api/projects is missing / ok / error and always matches the state route', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const handoff = path.join(repo, '.handoff');
+  const runs = path.join(handoff, 'runs.jsonl');
+  const check = async (want, label) => {
+    const st = await call('GET', `/api/projects/${id}/state`);
+    assert.equal(st.status, 200, label);
+    assert.deepEqual([(await summaryOf(call, id)).runsStatus, st.json.playback.runsStatus], [want, want], label);
+  };
+
+  await check('ok', 'valid logbook');
+  const outside = path.join(base, 'outside.jsonl');
+  fs.renameSync(runs, outside);
+  await check('missing', 'no logbook');
+  fs.symlinkSync(outside, runs);
+  await check('error', 'symlinked logbook');
+  fs.rmSync(runs);
+  fs.writeFileSync(runs, Buffer.from([0x7b, 0xc3, 0x28]));
+  await check('error', 'invalid UTF-8');
+  fs.rmSync(runs);
+  fs.renameSync(handoff, path.join(base, 'real-handoff'));
+  await check('missing', 'no .handoff at all');
+  fs.symlinkSync(path.join(base, 'real-handoff'), handoff);
+  await check('error', 'symlinked .handoff');
+});
+
+test('[S2.2-B0] dismissedSettingsStatus on GET /api/projects is missing / ok / error and always matches the state route', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'studio-projects.json'), env });
+  const id = projectId(repo);
+  const check = async (want) => {
+    const st = (await call('GET', `/api/projects/${id}/state`)).json;
+    const sum = await summaryOf(call, id);
+    assert.deepEqual([sum.dismissedSettingsStatus, st.dismissedSettingsStatus], [want, want]);
+    return sum;
+  };
+
+  // A recent failed run on an unmerged branch: it needs an eye until it is dismissed.
+  const run = { ...RUNS[1], timestamp: hoursAgo(2) };
+  commitOn(repo, env, run.branch, hoursAgo(3), 'bravo.txt');
+  fs.writeFileSync(path.join(repo, '.handoff', 'runs.jsonl'), `${JSON.stringify(run)}\n`);
+  const before = await check('missing');
+  assert.deepEqual([before.needsEyeCount, before.dismissedCount], [1, 0]);
+  assert.equal((await call('POST', `/api/projects/${id}/runs/dismiss`, { body: { keys: [boardRunKey(run)] }, headers: MUT })).status, 200);
+  const dismissed = await check('ok');
+  assert.deepEqual([dismissed.needsEyeCount, dismissed.dismissedCount], [0, 1], 'saved dismissals still reach the board');
+  fs.writeFileSync(path.join(base, 'studio-settings.json'), '{broken');
+  const broken = await check('error');
+  assert.deepEqual([broken.needsEyeCount, broken.dismissedCount], [1, 0], 'unreadable settings hide nothing');
+});
+
+test('[S2.2-B0] liveActive on GET /api/projects is true only for a fresh, active, safely readable pulse', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo } = makeProject(base, env);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const file = path.join(repo, '.handoff', 'live-state.json');
+  const check = async (want, label) => assert.equal((await summaryOf(call, id)).liveActive, want, label);
+
+  await check(false, 'absent');
+  writePulse(repo, livePulse());
+  await check(true, 'fresh and active');
+  writePulse(repo, livePulse({ updated_at: new Date(Date.now() - 66 * 60_000).toISOString() }));
+  await check(false, 'stale');
+  writePulse(repo, livePulse({ active: false }));
+  await check(false, 'inactive');
+  writePulse(repo, '{"schema":1,');
+  await check(false, 'corrupt');
+  writePulse(repo, livePulse({ stream: ['x'.repeat(MAX_LIVE_STATE_BYTES)] }));
+  await check(false, 'oversized');
+  const outside = path.join(base, 'outside.json');
+  fs.writeFileSync(outside, JSON.stringify(livePulse()));
+  fs.rmSync(file);
+  fs.symlinkSync(outside, file);
+  await check(false, 'symlinked');
+});
+
+test('[S2.2-B0] githubRefreshing on GET /api/projects follows the background check, cold and warm, and is false when GitHub is unavailable', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const hold = path.join(base, 'hold');
+  // PR lists wait for as long as the hold file exists, so "in flight" never depends on a guessed delay.
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-held', `const fs = require('node:fs');
+if (args[0] !== 'pr') process.exit(0);
+const tick = () => (fs.existsSync(${JSON.stringify(hold)}) ? setTimeout(tick, 20) : process.stdout.write('[]'));
+tick();`);
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const gh = async () => {
+    const p = await summaryOf(call, id);
+    return [p.githubStatus, p.githubRefreshing];
+  };
+  const settled = () => until(async () => (await gh())[1] === false, 'the GitHub check to settle');
+
+  assert.deepEqual(await gh(), ['unavailable', false], 'no origin');
+  g(['remote', 'add', 'origin', path.join(base, 'origin.git')]);
+  const off = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg-off.json'), env: { ...env, PROJECT000_STUDIO_NO_GH: '1' } });
+  const disabled = await summaryOf(off.call, id);
+  assert.deepEqual([disabled.githubStatus, disabled.githubRefreshing], ['unavailable', false], 'checks disabled');
+
+  fs.writeFileSync(hold, '');
+  assert.deepEqual(await gh(), ['loading', true], 'cold check in flight');
+  fs.rmSync(hold);
+  await settled();
+  assert.deepEqual(await gh(), ['ok', false], 'cold check settled');
+
+  fs.writeFileSync(hold, '');
+  assert.equal((await call('GET', `/api/projects/${id}/state?refresh=1`)).status, 200);
+  assert.deepEqual(await gh(), ['ok', true], 'forced refresh in flight behind a warm cache');
+  fs.rmSync(hold);
+  await settled();
+  assert.deepEqual(await gh(), ['ok', false], 'forced refresh settled');
+});
+
+test('[S2.2-B0] POST and DELETE /api/projects return the same four truth fields as GET', async () => {
+  const base = tmp();
+  const env = { ...studioEnv(base), PROJECT000_STUDIO_NO_GH: '1' };
+  const { repo } = makeProject(base, env);
+  const other = markerRepo(base, 'other');
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const [id, otherId] = [projectId(repo), projectId(other)];
+  writePulse(repo, livePulse());
+  assert.equal((await call('POST', `/api/projects/${id}/runs/dismiss`, { body: { keys: ['k|1'] }, headers: MUT })).status, 200);
+  const truth = ({ githubRefreshing, runsStatus, dismissedSettingsStatus, liveActive }) => ({ githubRefreshing, runsStatus, dismissedSettingsStatus, liveActive });
+  const byId = (projects) => Object.fromEntries(projects.map((p) => [p.id, truth(p)]));
+  const wantRepo = { githubRefreshing: false, runsStatus: 'ok', dismissedSettingsStatus: 'ok', liveActive: true };
+  const wantOther = { githubRefreshing: false, runsStatus: 'missing', dismissedSettingsStatus: 'ok', liveActive: false };
+
+  const added = await call('POST', '/api/projects', { body: { path: other }, headers: MUT });
+  assert.equal(added.status, 201, JSON.stringify(added.json));
+  assert.deepEqual(truth(added.json.project), wantOther);
+  assert.deepEqual(byId(added.json.projects), { [id]: wantRepo, [otherId]: wantOther });
+  assert.deepEqual(byId((await call('GET', '/api/projects')).json.projects), { [id]: wantRepo, [otherId]: wantOther });
+
+  const removed = await call('DELETE', `/api/projects/${otherId}`, { headers: MUT });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.deepEqual(byId(removed.json.projects), { [id]: wantRepo });
+});
