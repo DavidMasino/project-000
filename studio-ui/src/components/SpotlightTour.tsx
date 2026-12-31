@@ -29,7 +29,7 @@ const STEPS: readonly TourStep[] = [
     icon: 'wraps',
     title: 'Since You Were Away',
     body: 'One wrap covers every project: what passed, what was fixed on a second try, and what needs you. Mark it as seen once activity has settled.',
-    targets: ['[data-tour="wraps"]', '.tab[data-tab="board"]'],
+    targets: ['[data-tour="wraps"]', '#hubbtn', '.tab[data-tab="board"]'],
   },
   {
     icon: 'ghost',

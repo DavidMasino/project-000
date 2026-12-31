@@ -54,12 +54,11 @@ function save(key: string, value: string): void {
   }
 }
 
-// Starting values for the owner of `tab` and `activeProjectId`. Shell keeps both saved from then on.
+// Starting value for the owner of `tab`. Shell keeps it saved from then on.
 export function readSavedTab(): TabId {
   const saved = readSaved('p000-tab');
   return TABS.find((tab) => tab.id === saved)?.id ?? 'board';
 }
-export const readSavedProjectId = (): string | null => readSaved('p000-project');
 
 type PrefKey = 'theme' | 'dev' | 'rail' | 'insp';
 
@@ -82,7 +81,7 @@ function monogram(name: string): string {
 }
 
 // The project's own logo from the local Studio route, or its initials when there is none or it fails to load.
-function RepoMark({ name, logoId }: { name: string; logoId: string | null }): JSX.Element {
+export function RepoMark({ name, logoId }: { name: string; logoId: string | null }): JSX.Element {
   const [failed, setFailed] = useState(false);
   if (logoId === null || failed) return <span class="repo-mono" aria-hidden="true">{monogram(name)}</span>;
   return <img class="repo-logo" src={`/api/projects/${encodeURIComponent(logoId)}/logo`} alt="" decoding="async" onError={() => setFailed(true)} />;
@@ -91,73 +90,35 @@ function RepoMark({ name, logoId }: { name: string; logoId: string | null }): JS
 const logoIdOf = (project: ProjectSummary | null): string | null => (project?.hasLogo ? project.id : null);
 
 function projectStatus(project: ProjectSummary): { dot: string; label: string } {
-  if (project.runningJobId) return { dot: 'run', label: 'A run is in progress' };
+  if (project.runningJobId || project.liveActive) return { dot: 'run', label: 'A run is in progress' };
+  if (project.runsStatus === 'error' || project.dismissedSettingsStatus === 'error') return { dot: 'warn', label: 'History could not be read' };
   if (!Number.isFinite(project.needsEyeCount)) return { dot: '', label: 'Status not known yet' };
   const n = project.needsEyeCount;
-  return n > 0 ? { dot: 'warn', label: `${n} need${n === 1 ? 's' : ''} your eye` } : { dot: 'ok', label: 'Nothing needs your eye' };
-}
-
-function AddProject({ onAdd, onBrowse }: { onAdd: ShellProps['onAddProject']; onBrowse: ShellProps['onBrowseFolder'] }): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const [path, setPath] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const attempt = async (work: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await work();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'That did not work. Please try again.');
-    } finally {
-      setBusy(false);
-    }
-  };
-  const submit = () => attempt(async () => {
-    await onAdd(path.trim());
-    setPath('');
-    setOpen(false);
-  });
-  const browse = () => attempt(async () => {
-    const chosen = await onBrowse?.();
-    if (chosen) setPath(chosen);
-  });
-
-  return (
-    <div class="addproject">
-      <button type="button" id="addbtn" class="btn quiet" aria-expanded={open} onClick={() => setOpen(!open)}>+ Add Project</button>
-      {open && (
-        <form
-          id="addform"
-          class="addform"
-          autocomplete="off"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (path.trim() && !busy) void submit();
-          }}
-        >
-          <input
-            id="addpath" class="field" type="text" value={path} placeholder="/path/to/project" aria-label="Project folder path"
-            onInput={(e) => setPath(e.currentTarget.value)}
-          />
-          <div class="addactions">
-            {onBrowse && <button type="button" id="browsebtn" class="btn" disabled={busy} onClick={() => void browse()}>Browse…</button>}
-            <button type="submit" class="btn primary" disabled={busy || !path.trim()}>Add</button>
-          </div>
-          {error && <p class="note err" role="alert">{error}</p>}
-        </form>
-      )}
-    </div>
-  );
+  if (n > 0) return { dot: 'warn', label: `${n} need${n === 1 ? 's' : ''} your eye` };
+  // Until GitHub has answered, a count of zero is not final.
+  if (project.githubRefreshing === true || project.githubStatus === 'loading') return { dot: 'run', label: 'Checking GitHub…' };
+  return { dot: 'ok', label: 'Nothing needs your eye' };
 }
 
 // ── Inspector ──
 
+const known = (n: number) => (Number.isFinite(n) ? n : '—');
+
+// The whole list at a glance. A total that includes an unknown count is unknown too.
+function HubStatus({ projects }: { projects: ProjectSummary[] }): JSX.Element {
+  const eyes = projects.map((project) => project.needsEyeCount);
+  return (
+    <dl class="facts">
+      <div><dt>Projects listed</dt><dd class="num">{projects.length}</dd></div>
+      <div><dt>Needing your eye</dt><dd class="num">{eyes.every(Number.isFinite) ? eyes.reduce((sum, n) => sum + n, 0) : '—'}</dd></div>
+      <div><dt>Active runs</dt><dd class="num">{projects.filter((project) => project.runningJobId !== null || project.liveActive === true).length}</dd></div>
+    </dl>
+  );
+}
+
 function OsStatus({ project }: { project: ProjectSummary | null }): JSX.Element {
   if (!project) return <p class="muted">Choose a project to see its status here.</p>;
   const update = project.osUpdate;
-  const known = (n: number) => (Number.isFinite(n) ? n : '—');
   return (
     <dl class="facts">
       <div><dt>Project 000</dt><dd>{project.osVersion ?? 'Not recorded'}</dd></div>
@@ -173,16 +134,15 @@ function OsStatus({ project }: { project: ProjectSummary | null }): JSX.Element 
 // ── Shell ──
 
 export interface ShellProps {
-  projects: ProjectSummary[];
+  // Null until the list has loaded once.
+  projects: ProjectSummary[] | null;
+  // Null on Mission Hub, and in the Guide when no project is open.
   activeProjectId: string | null;
   tab: TabId;
   // Takes a tab, or a function of the tab chosen by then, like a useState setter.
   onSelectTab: (tab: TabId | ((current: TabId) => TabId)) => void;
   onSelectProject: (id: string) => void;
-  // A rejected promise is shown inside the form.
-  onAddProject: (path: string) => void | Promise<void>;
-  // Omit it where the folder picker is not supported. Resolves to null when the user cancels.
-  onBrowseFolder?: () => Promise<string | null>;
+  onOpenHub: () => void;
   onStartTour?: () => void;
   // Selected-item details. Without them the drawer shows quick status for the project.
   inspector?: ComponentChildren;
@@ -192,15 +152,17 @@ export interface ShellProps {
 }
 
 export function Shell(props: ShellProps): JSX.Element {
-  const { projects, activeProjectId, tab, onSelectTab, onSelectProject, inspectorKey = null } = props;
+  const { activeProjectId, tab, onSelectTab, onSelectProject, inspectorKey = null } = props;
   const [dark, setDark] = usePref('theme', 'dark', 'light');
   const [dev, setDev] = usePref('dev', 'true', 'false');
   const [railOpen, setRailOpen] = usePref('rail', 'open', 'closed');
   const [inspOpen, setInspOpen] = usePref('insp', 'open', 'closed');
   const [menuOpen, setMenuOpen] = useState(false);
 
+  const projects = props.projects ?? [];
   const project = projects.find((p) => p.id === activeProjectId) ?? null;
-  const projectName = project?.name ?? 'No project selected';
+  const onHub = activeProjectId === null && tab !== 'guide';
+  const title = onHub ? 'Mission Hub' : activeProjectId === null ? 'Mission Studio' : project?.name ?? 'No project selected';
 
   // Founder View has no Queue. #devbtn leaves it in the same click; the effect covers a tab restored from last time.
   // The effect runs late, so it checks the tab chosen by then and never overrides a newer click.
@@ -214,9 +176,6 @@ export function Shell(props: ShellProps): JSX.Element {
     if (allowed) save('p000-tab', tab);
     else onSelectTab((current) => (isDevOnly(current) ? 'board' : current));
   }, [tab, allowed]);
-  useEffect(() => {
-    if (activeProjectId !== null) save('p000-project', activeProjectId);
-  }, [activeProjectId]);
   useEffect(() => {
     if (inspectorKey !== null) setInspOpen(true);
   }, [inspectorKey]);
@@ -232,8 +191,10 @@ export function Shell(props: ShellProps): JSX.Element {
         </button>
         <div class="title">
           {/* #ptitle holds the project name alone, directly after #plogo. */}
-          <span id="plogo" class="plogo" aria-hidden="true"><RepoMark key={`${activeProjectId}|${logoIdOf(project)}`} name={projectName} logoId={logoIdOf(project)} /></span>
-          <h1 id="ptitle" title={projectName}>{projectName}</h1>
+          <span id="plogo" class="plogo" aria-hidden="true">
+            {activeProjectId === null ? <FlagshipIcon size={24} /> : <RepoMark key={`${activeProjectId}|${logoIdOf(project)}`} name={title} logoId={logoIdOf(project)} />}
+          </span>
+          <h1 id="ptitle" title={title}>{title}</h1>
         </div>
         <span class="spacer" />
         <button type="button" id="guidebtn" class="icon-btn" aria-label="Open Mission Studio Guide" title="Mission Studio Guide" onClick={() => onSelectTab('guide')}>
@@ -253,6 +214,9 @@ export function Shell(props: ShellProps): JSX.Element {
         {/* On narrow screens only #menu closes the rail: ui-check expects it to stay open after a tab is chosen. */}
         <nav id="rail" class={menuOpen ? 'rail open' : 'rail'} aria-label="Projects and navigation">
           <div class="brand"><FlagshipIcon /><span>Mission Studio</span></div>
+          <button type="button" id="hubbtn" class={onHub ? 'tab active' : 'tab'} data-nav="hub" aria-current={onHub ? 'page' : undefined} onClick={props.onOpenHub}>
+            <Icon name="wraps" /><span>Mission Hub</span>
+          </button>
           <h2 class="rail-label">Projects</h2>
           <ul id="plist" class="plist">
             {projects.map((p) => {
@@ -269,9 +233,8 @@ export function Shell(props: ShellProps): JSX.Element {
               );
             })}
           </ul>
-          {projects.length === 0 && <p class="meta rail-empty">No projects yet. Add one below.</p>}
-          <AddProject onAdd={props.onAddProject} onBrowse={props.onBrowseFolder} />
-          {TAB_GROUPS.map((group) => (
+          {props.projects?.length === 0 && <p class="meta rail-empty">No projects yet. Add one on Mission Hub.</p>}
+          {activeProjectId !== null && TAB_GROUPS.map((group) => (
             <div key={group.title}>
               <h2 class="rail-label">{group.title}</h2>
               <ul class="tabs">
@@ -293,7 +256,7 @@ export function Shell(props: ShellProps): JSX.Element {
             <h2>{props.inspector ? 'Details' : 'Quick status'}</h2>
             <button type="button" class="icon-btn" aria-label="Close inspector" onClick={() => setInspOpen(false)}><Icon name="close" /></button>
           </div>
-          {props.inspector ?? <OsStatus project={project} />}
+          {props.inspector ?? (onHub && props.projects ? <HubStatus projects={props.projects} /> : <OsStatus project={project} />)}
         </aside>
       </div>
     </div>

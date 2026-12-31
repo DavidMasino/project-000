@@ -2,10 +2,28 @@
 // file directly. Every helper tolerates null or partial input and never turns missing data into good news.
 import type {
   BoardRun, Crew, GhostSpec, Job, JsonObject, LiveGear, LiveState, ModelSettings, OrphanDismissedRun, PlanReviewSummary, PlaybackItem,
-  ProjectState, QueueCrew, RunReceipt, SpineStep, WrapsResponse,
+  ProjectState, ProjectSummary, QueueCrew, RunReceipt, SpineStep, WrapsResponse,
 } from '../api/types';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
+
+// ── Mission Hub ──
+
+// One status per project, straight from the server's own fields. Anything unreadable comes before any good news.
+export function hubProjectStatus(project: ProjectSummary): { label: string; tone: Tone } {
+  const eye = project.needsEyeCount;
+  if (project.runningJobId !== null || project.liveActive === true) return { label: 'Run in progress', tone: 'info' };
+  if (project.runsStatus === 'error' || project.dismissedSettingsStatus === 'error') return { label: 'History could not be read', tone: 'warn' };
+  if (!Number.isFinite(eye) || project.statusOk === false) return { label: 'Status not fully verified', tone: 'muted' };
+  if (eye > 0) return { label: `${eye} need${eye === 1 ? 's' : ''} your eye`, tone: 'warn' };
+  if (project.readyCount > 0) return { label: `${project.readyCount} ready for decision`, tone: 'ok' };
+  if (project.githubRefreshing === true || project.githubStatus === 'loading') return { label: 'Checking GitHub…', tone: 'info' };
+  if (project.activeCount > 0 || project.openPrCount > 0 || (project.staleNeedsEyeCount ?? 0) > 0 || project.dirtyCount > 0) {
+    return { label: 'Active work', tone: 'info' };
+  }
+  if (project.queuedCount > 0) return { label: `${project.queuedCount} queued`, tone: 'info' };
+  return project.githubStatus === 'ok' ? { label: 'No items waiting', tone: 'ok' } : { label: 'GitHub not verified', tone: 'muted' };
+}
 
 // ── Blueprint ──
 

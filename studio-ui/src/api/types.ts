@@ -62,6 +62,12 @@ export interface ProjectSummary extends ProjectBase {
   openPrCount: number;
   activeCards: ActiveCard[];
   githubStatus: GithubStatus;
+  // A background GitHub check is under way, even when `githubStatus` still says 'ok' from the last one.
+  githubRefreshing: boolean;
+  runsStatus: ReadStatus;
+  dismissedSettingsStatus: ReadStatus;
+  // A fresh live pulse, which also covers runs that were not started from Studio.
+  liveActive: boolean;
   runningJobId: string | null;
   runningMode: Job['mode'] | null;
   staleNeedsEyeCount?: number;

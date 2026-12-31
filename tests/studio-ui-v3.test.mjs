@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, OS_EXECUTION_GEARS, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
   activeExecutionGear, bucketBoardRuns, buildPlaybackReplay, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
-  evaluatePlanApproval, evaluateWrapAck, fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, laneBadge, liveStandbyIds,
+  evaluatePlanApproval, evaluateWrapAck, fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, hubProjectStatus, laneBadge, liveStandbyIds,
   orphanDismissedLabel, passCounterLabel, plainCusumSummary, plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
@@ -1237,7 +1237,7 @@ class FakeNode {
   constructor(localName, data = '') {
     Object.assign(this, {
       localName, data, nodeType: localName ? 1 : 3, namespaceURI: 'http://www.w3.org/1999/xhtml',
-      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null,
+      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null, oninput: null, onsubmit: null,
     });
   }
   get firstChild() { return this.childNodes[0] ?? null; }
@@ -1269,7 +1269,7 @@ class FakeNode {
   }
   showModal() {}
   focus() {}
-  fire(type, value) { this.listeners[type].call(this, { type, currentTarget: { value } }); }
+  fire(type, value) { this.listeners[type].call(this, { type, currentTarget: { value }, preventDefault() {} }); }
   click(id) { this.find((n) => n.attrs.id === id).fire('click'); }
 }
 
@@ -1295,8 +1295,8 @@ function listenerRegistry() {
 }
 
 let appCopies = 0;
-// Opens the built app on a quiet project whose plan check is running, then ends that check with every reload reply held.
-async function appAfterPlanCheck(t, tab) {
+// Opens the built app, which lands on Mission Hub. `over` replaces parts of `app` before the page starts.
+async function openApp(t, tab, over = {}) {
   const { body: list } = await fixtureGet('/api/projects');
   const { body: real } = await fixtureGet('/api/projects/:id/state');
   const { body: wraps } = await fixtureGet('/api/wraps');
@@ -1321,12 +1321,13 @@ async function appAfterPlanCheck(t, tab) {
     },
     ...over,
   });
-  // A null state makes that request fail.
-  // `states` holds the state of single projects by id; every other project gets `state`.
+  // A null state, list, or wrap makes that request fail. `list` and `wraps` may also be functions that answer each request.
+  // `states` holds the state of single projects by id; every other project gets `state`. `saved` is what the browser kept.
   const app = {
-    state: stateWith({ job }), states: {}, list, done, stateWith, held: null, root: new FakeNode('div'), streams: [], intervals: [],
-    requests: [], timeoutEntries: [],
+    state: stateWith({ job }), states: {}, list, wraps, saved: {}, done, stateWith, held: null, root: new FakeNode('div'), streams: [], intervals: [],
+    requests: [], calls: [], timeoutEntries: [], ...over,
   };
+  const answer = (value) => (typeof value === 'function' ? value() : value);
   const documentEvents = listenerRegistry();
   const windowEvents = listenerRegistry();
   const forgetTimeout = (id) => {
@@ -1337,9 +1338,12 @@ async function appAfterPlanCheck(t, tab) {
     realClearTimeout(id);
     forgetTimeout(id);
   };
-  const route = (url) => {
-    if (url === '/api/projects') return ['projects', () => app.list];
-    if (url === '/api/wraps') return ['wraps', () => wraps];
+  const route = (url, method) => {
+    if (method === 'POST' && url === '/api/browse-folder') return ['browse', () => app.onBrowse()];
+    if (method === 'POST' && url === '/api/projects') return ['add', (init) => app.onAdd(JSON.parse(init.body))];
+    if (method === 'DELETE' && /^\/api\/projects\/[^/]+$/.test(url)) return ['remove', () => app.onRemove(url.split('/')[3])];
+    if (url === '/api/projects') return ['projects', () => answer(app.list)];
+    if (url === '/api/wraps') return ['wraps', () => answer(app.wraps)];
     if (/\/state(\?|$)/.test(url)) return ['state', () => app.states[url.split('/')[3]] ?? app.state];
     if (/\/runs\/(dismiss|restore)$/.test(url)) return ['change', (init) => app.onChange(init.method, url.split('/').at(-1), JSON.parse(init.body))];
     if (url.endsWith('/job')) return ['job', () => ({ job: done })];
@@ -1378,7 +1382,7 @@ async function appAfterPlanCheck(t, tab) {
     },
     clearTimeout: dropTimeout,
     window: { addEventListener: windowEvents.addEventListener, removeEventListener: windowEvents.removeEventListener },
-    localStorage: { getItem: (key) => (key === 'p000-tab' ? tab : null), setItem() {} },
+    localStorage: { getItem: (key) => (key === 'p000-tab' ? tab : app.saved[key] ?? null), setItem() {} },
     EventSource: class {
       static CLOSED = 2;
       readyState = 0; // CONNECTING: after an error the browser retries by itself, so the page starts no timer of its own.
@@ -1400,8 +1404,10 @@ async function appAfterPlanCheck(t, tab) {
       }
     },
     fetch: async (url, init) => {
+      const method = init?.method ?? 'GET';
       app.requests.push(url);
-      const [kind, body] = route(url);
+      app.calls.push(`${method} ${url}`);
+      const [kind, body] = route(url, method);
       if (kind === 'job') app.held = { state: [], projects: [], wraps: [], settings: [] };
       else if (app.held?.[kind]) await new Promise((resolve) => { app.held[kind].push(resolve); });
       const value = await body(init);
@@ -1437,6 +1443,15 @@ async function appAfterPlanCheck(t, tab) {
     await pause(RENDER_MS);
   };
   await import(`../lib/studio-assets/app.js?copy=${++appCopies}`);
+  return app;
+}
+
+// Opens a quiet project whose plan check is running, then ends that check with every reload reply held.
+async function appAfterPlanCheck(t, tab) {
+  const app = await openApp(t, tab);
+  const listed = () => app.root.find((n) => n.localName === 'button' && hasClass('pitem')(n));
+  await until('the project in the rail', listed);
+  listed().fire('click');
   await until('all three reload requests', () => app.held?.state.length && app.held.projects.length && app.held.wraps.length);
   await pause(RENDER_MS);
   return app;
@@ -1632,15 +1647,29 @@ async function syncApp(t) {
   });
 }
 
+// A wrap that covers exactly these projects. `line` is its summary, so a test can tell two wraps apart.
+const wrapFor = (base, ids, line = 'Wrap') => {
+  const [row] = base.delta.projects;
+  const projects = ids.map((id) => ({ ...row, id, name: id }));
+  const part = (wrap) => ({ ...wrap, projects, plain_english_summary: [line] });
+  return { ...base, delta: part(base.delta), fullDay: part(base.fullDay) };
+};
+
 // The same app with proj-a open and proj-b beside it. `open` only clicks, so effects have not run yet when it returns.
 async function twoProjectApp(t) {
   const app = await syncApp(t);
   const [first] = app.list.projects;
-  app.list = { ...app.list, projects: ['proj-a', 'proj-b'].map((id) => ({ ...first, id, name: id, path: `/tmp/${id}` })) };
+  const ids = ['proj-a', 'proj-b'];
+  app.list = { ...app.list, projects: ids.map((id) => ({ ...first, id, name: id, path: `/tmp/${id}` })) };
+  app.wraps = wrapFor(app.wraps, ids);
+  const row = (id) => app.root.find((n) => n.localName === 'button' && n.attrs.title === `/tmp/${id}`);
+  const open = (id) => row(id).fire('click');
   app.root.click('refresh');
+  await until('Mission Hub, because the open project is gone', () => row('proj-a') && app.root.find((n) => n.attrs.id === 'ptitle').text === 'Mission Hub');
+  await pause(RENDER_MS);
+  open('proj-a');
   await until('the stream of proj-a', () => app.stream().url === '/api/projects/proj-a/live');
   await app.baseline();
-  const open = (id) => app.root.find((n) => n.localName === 'button' && n.attrs.title === `/tmp/${id}`).fire('click');
   return Object.assign(app, { open });
 }
 
@@ -2845,6 +2874,470 @@ test('tour: the Weekly Kaizen step is plain English', async (t) => {
   assert.ok(tour().text.includes('Step 5 of 5') && tour().text.includes('Weekly Kaizen'));
   assert.ok(tour().text.includes('See which AI pairings are performing best over time'));
   noJargon(tour().text);
+});
+
+// ── Mission Hub (S2.2-B1) ──
+
+// A project with nothing going on, in the shape of GET /api/projects.
+const QUIET = {
+  needsEyeCount: 0, readyCount: 0, activeCount: 0, openPrCount: 0, staleNeedsEyeCount: 0, dirtyCount: 0, queuedCount: 0, statusOk: true, hasLogo: false,
+  githubStatus: 'ok', githubRefreshing: false, runsStatus: 'ok', dismissedSettingsStatus: 'ok', liveActive: false, runningJobId: null, runningMode: null,
+};
+const HISTORY = 'History could not be read';
+
+test('hub status: every branch, in order of priority', () => {
+  // Each row still has everything the rows below it add, so the order itself is proven.
+  const LADDER = [
+    [{ githubStatus: 'unavailable' }, 'GitHub not verified', 'muted'],
+    [{ githubStatus: 'ok' }, 'No items waiting', 'ok'],
+    [{ queuedCount: 2 }, '2 queued', 'info'],
+    [{ activeCount: 1 }, 'Active work', 'info'],
+    [{ githubRefreshing: true }, 'Checking GitHub…', 'info'],
+    [{ readyCount: 1 }, '1 ready for decision', 'ok'],
+    [{ needsEyeCount: 1 }, '1 needs your eye', 'warn'],
+    [{ needsEyeCount: 3 }, '3 need your eye', 'warn'],
+    [{ statusOk: false }, 'Status not fully verified', 'muted'],
+    [{ dismissedSettingsStatus: 'error' }, HISTORY, 'warn'],
+    [{ liveActive: true }, 'Run in progress', 'info'],
+  ];
+  let project = { ...QUIET };
+  for (const [over, label, tone] of LADDER) {
+    project = { ...project, ...over };
+    assert.deepEqual(hubProjectStatus(project), { label, tone });
+  }
+  const alone = (over) => hubProjectStatus({ ...QUIET, ...over }).label;
+  assert.equal(alone({ runningJobId: 'j1' }), 'Run in progress');
+  assert.equal(alone({ runsStatus: 'error' }), HISTORY);
+  assert.equal(alone({ runsStatus: 'missing', dismissedSettingsStatus: 'missing' }), 'No items waiting', 'a new project has no history yet');
+  for (const needsEyeCount of [null, undefined, NaN]) assert.equal(alone({ needsEyeCount }), 'Status not fully verified');
+  assert.equal(alone({ githubStatus: 'loading' }), 'Checking GitHub…');
+  for (const count of ['activeCount', 'openPrCount', 'staleNeedsEyeCount', 'dirtyCount']) assert.equal(alone({ [count]: 1 }), 'Active work', count);
+  assert.equal(alone({ staleNeedsEyeCount: undefined }), 'No items waiting');
+});
+
+// The built app on Mission Hub. `projects` maps ids to what differs from a quiet project; by default the wrap covers all of
+// them and reads "First wrap". `list` may replace the first list reply.
+async function hubApp(t, projects, { tab = 'board', registryError, list, ...over } = {}) {
+  const { body: real } = await fixtureGet('/api/projects');
+  const { body: baseWraps } = await fixtureGet('/api/wraps');
+  const listOf = (map) => ({
+    ...real, pickerSupported: true, registryError, projects: Object.entries(map).map(([id, own]) => ({ ...real.projects[0], ...QUIET, id, name: id, path: `/tmp/${id}`, ...own })),
+  });
+  const wrap = (ids, line) => wrapFor(baseWraps, ids, line);
+  const app = await openApp(t, tab, { list: list ?? listOf(projects), wraps: wrap(Object.keys(projects), 'First wrap'), ...over });
+  app.state = app.stateWith({ job: null });
+  const { root } = app;
+  const byId = (id) => root.find((n) => n.attrs.id === id);
+  const card = (id) => root.find((n) => n.attrs['data-hub-project'] === id);
+  const press = async (node, label) => {
+    node.find((n) => n.localName === 'button' && n.text === label).fire('click');
+    await pause(RENDER_MS);
+  };
+  await until('the first list', () => app.calls.includes('GET /api/projects'));
+  await pause(RENDER_MS);
+  return Object.assign(app, {
+    listOf, wrap, byId, card, press,
+    cards: () => all(root, (n) => n.attrs['data-hub-project'] !== undefined).map((n) => n.attrs['data-hub-project']),
+    badge: (id) => card(id).find(hasClass('badge')).text,
+    title: () => byId('ptitle').text,
+    count: (match) => all(root, match).length,
+    take: () => app.calls.splice(0),
+    polls: () => app.timeoutEntries.filter(({ ms }) => ms === 2500),
+    ackable: () => byId('wrap-ack').attrs.disabled === undefined,
+  });
+}
+// Answers requests by hand: `reply` is what the page asks, and `pending` holds one resolver per request.
+function byHand() {
+  const pending = [];
+  return { pending, reply: () => new Promise((resolve) => { pending.push(resolve); }) };
+}
+const isWraps = (n) => n.attrs['data-tour'] === 'wraps';
+const isAdd = (n) => n.attrs.id === 'addbtn';
+const isTab = (n) => n.attrs['data-tab'] !== undefined;
+const LIST = 'GET /api/projects';
+const WRAPS = 'GET /api/wraps';
+
+test('hub: a page load always lands on Mission Hub, whatever was saved', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {}, 'proj-b': { needsEyeCount: 2, liveActive: true } }, {
+    tab: 'guide', saved: { 'p000-project': 'proj-b' }, registryError: 'bad file', wraps: null,
+  });
+  const { root } = app;
+  assert.equal(app.title(), 'Mission Hub');
+  assert.equal(root.find((n) => n.attrs.id === 'canvas').find((n) => n.localName === 'h2').text, 'Mission Hub');
+  const logo = app.byId('plogo');
+  assert.deepEqual([logo.nextSibling, logo.attrs['aria-hidden']], [app.byId('ptitle'), 'true']);
+  assert.deepEqual(app.cards(), ['proj-a', 'proj-b']);
+  assert.deepEqual([isWraps, isAdd, isTab].map(app.count), [1, 1, 0]);
+  assert.equal(app.byId('hubbtn').attrs['aria-current'], 'page');
+  assert.ok(root.text.includes('The latest wrap could not be loaded.'));
+  assert.ok(root.text.includes('The saved project list could not be read, so this is the last known one.'));
+  assert.deepEqual(all(app.byId('insp'), (n) => n.localName === 'dd').map((n) => n.text), ['2', '2', '1']);
+  assert.deepEqual([app.requests.filter(isStateUrl), app.streams], [[], []], 'no project is opened');
+
+  root.click('guidebtn');
+  await pause(RENDER_MS);
+  assert.equal(app.cards().length, 0);
+  root.click('hubbtn');
+  await pause(RENDER_MS);
+  assert.deepEqual([app.title(), app.cards()], ['Mission Hub', ['proj-a', 'proj-b']]);
+});
+
+test('hub: cards and rail dots tell the truth of the server, even without a wrap', async (t) => {
+  const app = await hubApp(t, {
+    'proj-runs': { runsStatus: 'error' }, 'proj-dismissals': { dismissedSettingsStatus: 'error' }, 'proj-live': { liveActive: true }, 'proj-quiet': {},
+    'proj-refreshing': { githubRefreshing: true }, 'proj-loading': { githubStatus: 'loading' }, 'proj-eye': { needsEyeCount: 1, githubRefreshing: true },
+  }, { wraps: null });
+  const CHECKING = 'Checking GitHub…';
+  assert.deepEqual(app.cards().map(app.badge), [HISTORY, HISTORY, 'Run in progress', 'No items waiting', CHECKING, CHECKING, '1 needs your eye']);
+  const dots = all(app.byId('plist'), hasClass('dot'));
+  assert.deepEqual(dots.map((n) => n.attrs['aria-label']), [HISTORY, HISTORY, 'A run is in progress', 'Nothing needs your eye', CHECKING, CHECKING, '1 needs your eye']);
+  assert.deepEqual(dots.map(hasClass('ok')), [false, false, false, true, false, false, false], 'only a finished check is green');
+
+  // The live run was not started from Studio. It is still followed, but not while the page is hidden.
+  const [timer] = app.intervals.filter(({ ms, cleared }) => ms === 10_000 && !cleared);
+  app.take();
+  timer.fn();
+  await pause(RENDER_MS);
+  assert.ok(app.take().includes(LIST));
+  globalThis.document.hidden = true;
+  timer.fn();
+  await pause(RENDER_MS);
+  assert.deepEqual(app.take(), []);
+});
+
+test('hub: a GitHub check is followed until it ends, at most 8 times, and not while hidden', async (t) => {
+  const app = await hubApp(t, { 'proj-a': { githubRefreshing: true } });
+  assert.equal(app.badge('proj-a'), 'Checking GitHub…');
+  const poll = async () => {
+    assert.equal(app.polls().length, 1);
+    app.take();
+    app.runTimeout(app.polls()[0]);
+    await pause(RENDER_MS);
+    return app.take();
+  };
+  for (let i = 0; i < 8; i++) assert.deepEqual(await poll(), [LIST]);
+  assert.equal(app.polls().length, 0, 'it gives up');
+
+  app.list = app.listOf({ 'proj-a': { githubStatus: 'loading' } });
+  app.root.click('hubbtn');
+  await pause(RENDER_MS);
+  globalThis.document.hidden = true;
+  assert.deepEqual(await poll(), [], 'hidden');
+  app.setHidden(true);
+  app.setHidden(false);
+  await pause(RENDER_MS);
+  assert.deepEqual(await poll(), [LIST]);
+  app.list = app.listOf({ 'proj-a': {} });
+  await poll();
+  assert.deepEqual([app.badge('proj-a'), app.polls().length], ['No items waiting', 0]);
+});
+
+test('hub and board: going back shows at once what the board knew, and an older list reply is ignored', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {}, 'proj-b': {} });
+  const zero = { activeCount: 0, needsEyeCount: 0, readyCount: 0, openPrCount: 0, historyCount: 0 };
+  app.states['proj-a'] = app.stateWith({ job: null, boardSummary: { ...zero, needsEyeCount: 3 } });
+  app.states['proj-b'] = app.stateWith({ job: null, boardSummary: zero, github: { ...GH_OK, refreshing: true } });
+  await app.press(app.card('proj-a'), 'Open');
+  assert.equal(app.title(), 'proj-a');
+  assert.deepEqual([isWraps, isAdd].map(app.count), [0, 0]);
+  assert.ok(app.count(isTab) > 0);
+  assert.deepEqual(['present', 'future', 'past'].map((id) => Boolean(sectionOf(app.root, id))), [true, true, true]);
+
+  // The first pulse says that a run started, and the reload it causes is not answered yet.
+  const lists = byHand();
+  const quiet = app.list;
+  app.list = lists.reply;
+  app.streams.at(-1).send(livePulse());
+  await settleReload();
+  assert.equal(lists.pending.length, 1);
+  app.root.click('hubbtn');
+  await pause(RENDER_MS);
+  assert.deepEqual([app.title(), app.badge('proj-a'), lists.pending.length], ['Mission Hub', 'Run in progress', 2]);
+  assert.ok(app.card('proj-a').text.includes('3 needing your eye'));
+  lists.pending[0](quiet);
+  await pause(RENDER_MS);
+  assert.equal(app.badge('proj-a'), 'Run in progress', 'the older reply is ignored');
+  lists.pending[1](quiet);
+  await pause(RENDER_MS);
+  assert.equal(app.badge('proj-a'), 'No items waiting');
+
+  await app.press(app.card('proj-b'), 'Open');
+  app.root.click('hubbtn');
+  await pause(RENDER_MS);
+  assert.equal(app.badge('proj-b'), 'Checking GitHub…');
+  lists.pending.at(-1)(quiet);
+  await pause(RENDER_MS);
+});
+
+test('hub: tab returns and focus refresh the list and the wrap, and leave the GitHub refresh of a project alone', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {} });
+  const clock = stopClock(t);
+  const after = async (act) => {
+    app.take();
+    act();
+    await pause(RENDER_MS);
+    return app.take().sort();
+  };
+  const focus = () => app.dispatchWindow('focus');
+  const BOTH = [LIST, WRAPS];
+  assert.deepEqual(await after(() => { app.setHidden(true); app.setHidden(false); focus(); }), BOTH, 'one reload for the return and its focus');
+  assert.deepEqual(await after(() => {
+    app.setHidden(true);
+    globalThis.document.hidden = false;
+    focus();
+    app.dispatchDocument('visibilitychange');
+  }), BOTH, 'the focus may come first');
+  clock.advance(500);
+  assert.deepEqual(await after(focus), BOTH);
+  clock.advance(29_999);
+  assert.deepEqual(await after(focus), []);
+  clock.advance(1);
+  assert.deepEqual(await after(focus), BOTH);
+
+  await app.press(app.card('proj-a'), 'Open');
+  assert.ok((await after(focus)).includes('GET /api/projects/proj-a/state?refresh=1'), 'GitHub is asked at the first focus');
+});
+
+test('hub: adding a project sends its folder, opens it, and shows a refusal beside the form', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {} });
+  const sent = [];
+  app.onBrowse = () => ({ path: '/tmp/picked' });
+  app.onAdd = (body) => {
+    sent.push(body);
+    if (sent.length === 1) return null;
+    app.list = app.listOf({ 'proj-a': {}, 'proj-new': {} });
+    app.wraps = app.wrap(['proj-a', 'proj-new'], 'Second wrap');
+    return { project: app.list.projects[1], projects: app.list.projects };
+  };
+  assert.deepEqual([app.byId('addbtn').attrs['aria-expanded'], app.byId('addform')], ['false', null]);
+  app.root.click('addbtn');
+  await pause(RENDER_MS);
+  assert.equal(app.byId('addbtn').attrs['aria-expanded'], 'true');
+  app.byId('addpath').fire('input', ' /tmp/typed ');
+  await pause(RENDER_MS);
+  app.byId('addform').fire('submit');
+  await pause(RENDER_MS);
+  const section = () => app.root.find((n) => n.attrs['data-hub-section'] === 'add');
+  assert.ok(section().find((n) => hasClass('note')(n) && hasClass('err')(n)));
+  assert.equal(app.title(), 'Mission Hub');
+
+  app.root.click('browsebtn');
+  await pause(RENDER_MS);
+  app.byId('addform').fire('submit');
+  await until('the new project', () => app.title() === 'proj-new');
+  await pause(RENDER_MS);
+  assert.deepEqual(sent, [{ path: '/tmp/typed' }, { path: '/tmp/picked' }]);
+  app.root.click('hubbtn');
+  await pause(RENDER_MS);
+  assert.ok(app.root.text.includes('Second wrap'));
+});
+
+test('hub: with no projects the form is already open', async (t) => {
+  const app = await hubApp(t, {});
+  assert.ok(app.root.text.includes('No projects listed yet. Add a folder below to register it in Mission Studio.'));
+  assert.ok(app.byId('addform'));
+  assert.equal(app.count(isAdd), 1);
+});
+
+// The project list of a server that removes at once. `onRemove` answers with what is left.
+function removing(app) {
+  const left = new Set(app.list.projects.map(({ id }) => id));
+  const rest = () => ({ ...app.list, projects: app.list.projects.filter(({ id }) => left.has(id)) });
+  app.onRemove = (id) => {
+    left.delete(id);
+    app.list = rest();
+    return { ok: true, projects: app.list.projects };
+  };
+}
+
+test('hub: removing takes two steps, says what it does, and waits for a run to end', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {}, 'proj-b': {}, 'proj-busy': { runningJobId: 'j9' } });
+  removing(app);
+  const removeOf = (id) => app.card(id).find((n) => n.localName === 'button' && n.text === 'Remove');
+  assert.deepEqual(['proj-a', 'proj-busy'].map((id) => removeOf(id).attrs.disabled !== undefined), [false, true]);
+  const { text } = app.card('proj-a');
+  for (const said of ['project000 upgrade --all', 'No files on disk are deleted.']) assert.ok(text.includes(said), said);
+  app.take();
+  await app.press(app.card('proj-a'), 'Remove');
+  await app.press(app.card('proj-a'), 'Keep');
+  assert.deepEqual([app.take(), app.cards().length], [[], 3]);
+  await app.press(app.card('proj-a'), 'Remove');
+  await app.press(app.card('proj-a'), 'Yes, remove');
+  assert.equal(app.take()[0], 'DELETE /api/projects/proj-a');
+  assert.deepEqual(app.cards(), ['proj-b', 'proj-busy']);
+});
+
+test('hub: removing the open project under Setup goes back to Mission Hub', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {}, 'proj-b': {} }, { tab: 'setup' });
+  removing(app);
+  await app.press(app.card('proj-b'), 'Open');
+  assert.ok(app.root.text.includes('project000 upgrade --all'));
+  assert.equal(app.count(isAdd), 0);
+  await app.press(app.root, 'Remove');
+  await app.press(app.root, 'Yes, remove');
+  assert.deepEqual([app.title(), app.cards()], ['Mission Hub', ['proj-a']]);
+});
+
+test('wrap coverage: a project found by a background poll drops the old wrap and loads one new one', async (t) => {
+  const app = await hubApp(t, { 'proj-a': { githubRefreshing: true } });
+  assert.ok(app.root.text.includes('First wrap'));
+  const wraps = byHand();
+  app.wraps = wraps.reply;
+  app.list = app.listOf({ 'proj-a': {}, 'proj-b': {} });
+  app.take();
+  app.runTimeout(app.polls()[0]);
+  await pause(RENDER_MS);
+  assert.deepEqual(app.cards(), ['proj-a', 'proj-b']);
+  assert.deepEqual([app.root.text.includes('First wrap'), app.ackable()], [false, false]);
+  wraps.pending[0](app.wrap(['proj-a', 'proj-b'], 'Second wrap'));
+  await pause(RENDER_MS);
+  assert.ok(app.root.text.includes('Second wrap'));
+  assert.deepEqual(app.take(), [LIST, WRAPS]);
+});
+
+for (const first of ['list', 'wrap']) {
+  test(`wrap coverage: at the start, a wrap without a listed project is never shown (${first} first)`, async (t) => {
+    const lists = byHand();
+    const wraps = byHand();
+    const app = await hubApp(t, {}, { list: lists.reply, wraps: wraps.reply });
+    assert.deepEqual([lists.pending.length, wraps.pending.length], [1, 1]);
+    const replies = [
+      () => lists.pending[0](app.listOf({ 'proj-a': {}, 'proj-b': {} })),
+      () => wraps.pending[0](app.wrap(['proj-a'], 'Old wrap')),
+    ];
+    for (const reply of first === 'list' ? replies : replies.reverse()) {
+      reply();
+      await pause(RENDER_MS);
+    }
+    assert.deepEqual([app.root.text.includes('Old wrap'), app.ackable()], [false, false]);
+    assert.equal(wraps.pending.length, 2);
+    wraps.pending[1](app.wrap(['proj-a', 'proj-b'], 'New wrap'));
+    await pause(RENDER_MS);
+    assert.ok(app.root.text.includes('New wrap'));
+    assert.equal(wraps.pending.length, 2, 'it is read again only once');
+  });
+}
+
+test('wrap coverage: when the second reply also leaves out a project, nothing can be marked as seen until a wrap covers it', async (t) => {
+  const wraps = byHand();
+  const app = await hubApp(t, { 'proj-a': {}, 'proj-b': {} }, { wraps: wraps.reply });
+  const answer = async (ids, line) => {
+    wraps.pending.at(-1)(app.wrap(ids, line));
+    await pause(RENDER_MS);
+  };
+  const blocked = (requests) => {
+    assert.equal(wraps.pending.length, requests, 'it is read again only once');
+    assert.deepEqual([app.root.text.includes('Old wrap'), app.ackable()], [false, false]);
+    assert.ok(app.root.text.includes('The latest wrap could not be loaded.'));
+  };
+  await answer(['proj-a'], 'Old wrap');
+  await answer(['proj-a'], 'Old wrap');
+  blocked(2);
+
+  const refresh = () => app.press(app.root.find(isWraps), 'Refresh');
+  await refresh();
+  await answer(['proj-a'], 'Old wrap');
+  await answer(['proj-a'], 'Old wrap');
+  blocked(4);
+  assert.ok(app.root.text.includes('The wrap could not be refreshed. Please try again.'));
+
+  await refresh();
+  await answer(['proj-a', 'proj-b'], 'New wrap');
+  assert.ok(app.root.text.includes('New wrap'));
+  assert.ok(!app.root.text.includes('The latest wrap could not be loaded.'));
+  assert.equal(app.ackable(), true);
+});
+
+test('wrap coverage: an unregistered project that is still busy never causes another wrap request', async (t) => {
+  const app = await hubApp(t, { 'proj-a': {}, 'proj-busy': { runningJobId: 'j9' } });
+  app.wraps = app.wrap(['proj-a'], 'Without the busy one');
+  app.root.click('hubbtn');
+  await pause(RENDER_MS);
+  app.take();
+  const [timer] = app.intervals.filter(({ ms, cleared }) => ms === 10_000 && !cleared);
+  for (let i = 0; i < 3; i++) {
+    timer.fn();
+    await pause(RENDER_MS);
+  }
+  assert.deepEqual(app.take(), [LIST, LIST, LIST]);
+  assert.ok(app.root.text.includes('Without the busy one'));
+});
+
+// Both removals are under way together. `processed` is the order the server handles them in, `answered` the order in which
+// the replies arrive. Holding the authoritative list reply proves no intermediate response is applied (no resurrection) and
+// that a wrap blocked against the old list recovers once the shortened list arrives.
+for (const [processed, answered] of [['ab', 'ab'], ['ab', 'ba'], ['ba', 'ab'], ['ba', 'ba']]) {
+  test(`overlapping removals: processed ${processed}, answered ${answered}, no resurrection and wrap recovers`, async (t) => {
+    const app = await hubApp(t, { a: {}, b: {} });
+    const left = new Set(['a', 'b']);
+    const replies = {};
+    for (const id of processed) {
+      left.delete(id);
+      replies[id] = { ok: true, projects: app.list.projects.filter((project) => left.has(project.id)) };
+    }
+    const answers = {};
+    app.onRemove = (id) => new Promise((resolve) => { answers[id] = () => resolve(replies[id]); });
+    for (const id of ['a', 'b']) {
+      await app.press(app.card(id), 'Remove');
+      await app.press(app.card(id), 'Yes, remove');
+    }
+    const lists = byHand();
+    app.list = lists.reply;
+    app.wraps = app.wrap([], 'After removals');
+    app.take();
+    answers[answered[0]]();
+    await pause(RENDER_MS);
+    assert.deepEqual(app.cards(), ['a', 'b'], 'first overlapping reply is not applied directly');
+    assert.equal(lists.pending.length, 0, 'it waits for the other one');
+    assert.deepEqual([app.root.text.includes('After removals'), app.ackable()], [false, false], 'wrap stays blocked against old list');
+    answers[answered[1]]();
+    await pause(RENDER_MS);
+    assert.deepEqual(app.cards(), ['a', 'b'], 'second overlapping reply never drops then resurrects a project while GET is pending');
+    assert.equal(lists.pending.length, 1, 'authoritative list is read once, from disk');
+    assert.deepEqual([app.root.text.includes('After removals'), app.ackable()], [false, false]);
+    app.take();
+    lists.pending[0](app.listOf({}));
+    await pause(RENDER_MS);
+    assert.deepEqual(app.cards(), []);
+    assert.deepEqual(app.take(), [WRAPS], 'wrap reloads once the shortened list arrives');
+    assert.ok(app.root.text.includes('After removals'));
+    assert.equal(app.ackable(), true);
+  });
+}
+
+test('wrap coverage: visibility refresh recovers valid wraps after external removal without looping on genuinely missing projects', async (t) => {
+  const app = await hubApp(t, { 'proj-a': { githubRefreshing: true }, 'proj-b': {} });
+  const lists = byHand();
+  app.list = lists.reply;
+  app.wraps = app.wrap(['proj-a'], 'After external removal');
+  app.take();
+  app.setHidden(true);
+  app.setHidden(false);
+  await pause(RENDER_MS);
+  assert.equal(lists.pending.length, 1);
+  assert.deepEqual([app.root.text.includes('After external removal'), app.ackable()], [false, false]);
+  assert.ok(app.root.text.includes('The latest wrap could not be loaded.'));
+  assert.equal(app.take().filter((call) => call === WRAPS).length, 2, 'bounded retry while old list is still on screen');
+
+  // If the server still lists proj-b (genuinely missing from wraps), same-membership list replies must not loop wrap loads.
+  lists.pending[0](app.listOf({ 'proj-a': { githubRefreshing: true }, 'proj-b': {} }));
+  await pause(RENDER_MS);
+  assert.deepEqual(app.take(), [], 'no wrap retry when idle membership did not change');
+  assert.equal(app.ackable(), false);
+
+  // Once the shortened list arrives without proj-b, the valid wrap recovers automatically and becomes ackable.
+  assert.equal(app.polls().length, 1);
+  app.runTimeout(app.polls()[0]);
+  await pause(RENDER_MS);
+  assert.equal(lists.pending.length, 2);
+  app.take();
+  lists.pending[1](app.listOf({ 'proj-a': {} }));
+  await pause(RENDER_MS);
+  assert.deepEqual(app.cards(), ['proj-a']);
+  assert.deepEqual(app.take(), [WRAPS]);
+  assert.ok(app.root.text.includes('After external removal'));
+  assert.ok(!app.root.text.includes('The latest wrap could not be loaded.'));
+  assert.equal(app.ackable(), true);
 });
 
 test('fixture: the seeded journal is private and everything is removed on close', async () => {

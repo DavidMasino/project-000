@@ -1,4 +1,4 @@
-// Setup & Updates: is this computer ready, is the project up to date, and which projects does Studio know about.
+// Setup & Updates: is this computer ready, is the project up to date, and should Studio keep listing it.
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api } from '../api/client';
@@ -198,35 +198,6 @@ function PlanReviewRow({ projectId, state, job, busyOutside, jobRefreshing, onJo
 
 // ── Projects ──
 
-function AddProjectRow({ onAdd, onBrowse }: { onAdd: SetupViewProps['onAddProject']; onBrowse: SetupViewProps['onBrowseFolder'] }): JSX.Element {
-  const { busy, message, run } = useAction();
-  const [path, setPath] = useState('');
-  const add = (e: Event) => {
-    e.preventDefault();
-    if (!path.trim() || busy) return;
-    void run('add', async () => {
-      await onAdd(path.trim());
-      setPath('');
-      return { text: 'Project added.', tone: 'ok' };
-    });
-  };
-  const browse = () => run('browse', async () => {
-    const chosen = await onBrowse?.();
-    if (chosen) setPath(chosen);
-    return null;
-  });
-  return (
-    <Row title="Add a project">
-      <form class="additem" autocomplete="off" onSubmit={add}>
-        <input type="text" class="mono" placeholder="/path/to/project" aria-label="Folder of the project to add" value={path} onInput={(e) => setPath(e.currentTarget.value)} />
-        {onBrowse && <button type="button" class="btn" disabled={busy !== null} onClick={() => void browse()}>Browse...</button>}
-        <button type="submit" class="btn primary" disabled={busy !== null || !path.trim()}>Add</button>
-      </form>
-      <ActionNote message={message} />
-    </Row>
-  );
-}
-
 function RemoveProjectRow({ name, running, onRemove }: { name: string; running: boolean; onRemove: () => Promise<void> }): JSX.Element {
   const { busy, message, run } = useAction();
   const [asking, setAsking] = useState(false);
@@ -245,7 +216,7 @@ function RemoveProjectRow({ name, running, onRemove }: { name: string; running: 
         </>
       ) : <button type="button" class="btn" disabled={busy !== null || running} onClick={() => setAsking(true)}>{busy ? 'Removing' : 'Remove'}</button>}
     >
-      <p class="meta">Takes this project off the Studio list. No files are deleted.</p>
+      <p class="meta">Unregisters this project from Mission Studio and project000 upgrade --all. No files on disk are deleted.</p>
       <ActionNote message={message} />
     </Row>
   );
@@ -254,61 +225,49 @@ function RemoveProjectRow({ name, running, onRemove }: { name: string; running: 
 // ── View ──
 
 export interface SetupViewProps {
-  // Null when no project is registered: only "Add a project" is shown then.
-  current: { id: string; state: ProjectState; job: Job | null } | null;
+  current: { id: string; state: ProjectState; job: Job | null };
   // The live pulse, which also covers runs that were not started from Studio.
   live: LiveState | null;
   // A run just ended here, so what it saved may not be in `current.state` yet.
   jobRefreshing: boolean;
-  onAddProject: (path: string) => Promise<void>;
-  // Omitted where the folder picker is not supported. Resolves to null when the picker was cancelled.
-  onBrowseFolder?: () => Promise<string | null>;
   onRemoveProject: (id: string) => Promise<void>;
   // Files, branches or settings changed: reload what is shown.
   onChanged: () => Promise<void>;
   onJob: (projectId: string, job: Job) => void;
 }
 
-export function SetupView({ current, live, jobRefreshing, onAddProject, onBrowseFolder, onRemoveProject, onChanged, onJob }: SetupViewProps): JSX.Element {
-  const running = current?.job?.status === 'running';
-  const busyOutside = isOutsideRun(live, current?.job);
+export function SetupView({ current, live, jobRefreshing, onRemoveProject, onChanged, onJob }: SetupViewProps): JSX.Element {
+  const running = current.job?.status === 'running';
+  const busyOutside = isOutsideRun(live, current.job);
   return (
     <>
       <div class="phead"><h2>Setup &amp; Updates</h2></div>
       <p class="lede">Keep this computer ready and this project up to date.</p>
 
-      {current && (
-        <>
-          <h3 class="sect">This project</h3>
-          <div class="list block">
-            {/* Keyed, so an open confirmation never carries over to another project. */}
-            <UpgradeRow key={current.id} projectId={current.id} update={current.state.project.osUpdate} running={running} busyOutside={busyOutside} onChanged={onChanged} />
-            <SyncRow projectId={current.id} running={running} busyOutside={busyOutside} onChanged={onChanged} />
-            <PlanReviewRow projectId={current.id} state={current.state} job={current.job} busyOutside={busyOutside} jobRefreshing={jobRefreshing} onJob={onJob} />
-          </div>
-          {running && <p class="meta block">Upgrade, sync, plan check and remove unlock when the current run ends.</p>}
-          {busyOutside && <p class="meta block">A run is in progress outside Studio. Upgrade, sync and plan check unlock when it ends.</p>}
+      <h3 class="sect">This project</h3>
+      <div class="list block">
+        {/* Keyed, so an open confirmation never carries over to another project. */}
+        <UpgradeRow key={current.id} projectId={current.id} update={current.state.project.osUpdate} running={running} busyOutside={busyOutside} onChanged={onChanged} />
+        <SyncRow projectId={current.id} running={running} busyOutside={busyOutside} onChanged={onChanged} />
+        <PlanReviewRow projectId={current.id} state={current.state} job={current.job} busyOutside={busyOutside} jobRefreshing={jobRefreshing} onJob={onJob} />
+      </div>
+      {running && <p class="meta block">Upgrade, sync, plan check and remove unlock when the current run ends.</p>}
+      {busyOutside && <p class="meta block">A run is in progress outside Studio. Upgrade, sync and plan check unlock when it ends.</p>}
 
-          <h3 class="sect">Readiness <span class={`badge ${current.state.doctor.ok ? 'ok' : 'err'}`}>{current.state.doctor.ok ? 'Ready to run' : 'Needs attention'}</span></h3>
-          <div class="list block">{current.state.doctor.checks.map((check) => <DoctorRow key={check.id} check={check} />)}</div>
-        </>
-      )}
+      <h3 class="sect">Readiness <span class={`badge ${current.state.doctor.ok ? 'ok' : 'err'}`}>{current.state.doctor.ok ? 'Ready to run' : 'Needs attention'}</span></h3>
+      <div class="list block">{current.state.doctor.checks.map((check) => <DoctorRow key={check.id} check={check} />)}</div>
 
       <h3 class="sect">Projects</h3>
+      <p class="meta sect-note">To add another project, open Mission Hub.</p>
       <div class="list block">
-        <AddProjectRow onAdd={onAddProject} onBrowse={onBrowseFolder} />
-        {current && <RemoveProjectRow name={current.state.project.name} running={running} onRemove={() => onRemoveProject(current.id)} />}
+        <RemoveProjectRow name={current.state.project.name} running={running} onRemove={() => onRemoveProject(current.id)} />
       </div>
 
-      {current && (
-        <>
-          <ModelPickerPanel
-            projectId={current.id} modelSettings={current.state.modelSettings} crew={current.state.crew} crewByGear={current.state.crewByGear}
-            onSaved={() => void onChanged()}
-          />
-          <GhostsPanel ghosts={current.state.ghosts} />
-        </>
-      )}
+      <ModelPickerPanel
+        projectId={current.id} modelSettings={current.state.modelSettings} crew={current.state.crew} crewByGear={current.state.crewByGear}
+        onSaved={() => void onChanged()}
+      />
+      <GhostsPanel ghosts={current.state.ghosts} />
     </>
   );
 }
