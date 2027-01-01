@@ -20,6 +20,7 @@ import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
+import { GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS } from '../lib/studio-gh.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -2392,6 +2393,7 @@ if (args[0] !== 'pr') {
   const state = args[args.indexOf('--state') + 1];
   const limit = Number(args[args.indexOf('--limit') + 1]);
   fs.appendFileSync(dir + '/calls.log', state + ':' + limit + '\\n');
+  fs.appendFileSync(dir + '/fields.log', state + ':' + args[args.indexOf('--json') + 1] + '\\n');
   // Like the real gh: never return more than --limit PRs.
   setTimeout(() => process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(dir + '/' + state + '.json', 'utf8')).slice(0, limit))), delay);
 }`);
@@ -2457,6 +2459,8 @@ if (args[0] !== 'pr') {
   assert.deepEqual({ ...st.boardSummary }, { activeCount: 4, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 1 });
   const calls = () => fs.readFileSync(path.join(ghDir, 'calls.log'), 'utf8').trim().split('\n');
   assert.deepEqual([...new Set(calls())].sort(), ['closed:200', 'open:100'], 'open and closed PRs are separate queries, each with its own --limit');
+  const fields = fs.readFileSync(path.join(ghDir, 'fields.log'), 'utf8').trim().split('\n');
+  assert.deepEqual([...new Set(fields)].sort(), [`closed:${GH_CLOSED_PR_FIELDS}`, `open:${GH_OPEN_PR_FIELDS}`], 'each query asks for exactly its own field list');
 
   // Cached for 60 s: a new PR is not seen until a forced refresh (?refresh=1, which the Refresh button sends).
   const n = calls().length;
@@ -4622,6 +4626,85 @@ const d2Git = (branches = [], over = {}) => ({
 const d2Pr = (number, headRefName, over = {}) => ({ number, headRefName, title: `PR ${number}`, url: `${D2_PR}${number}`, state: 'OPEN', isDraft: false, updatedAt: daysAgo(1), ...over });
 const d2Fail = (branch, d, over = {}) => ({ branch, timestamp: daysAgo(d), verdict: 'NEEDS_HUMAN', title: `T ${branch}`, ...over });
 const SUMMARY_KEYS = ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount'];
+
+// ───────── Studio v3 S2.2-E1b1: PR checks and merge readiness on open Board cards ─────────
+const E1_SHA = 'a'.repeat(40);
+const E1_RUN = { branch: 'feat/a', timestamp: daysAgo(2), verdict: 'PASS', title: 'T', pr_url: `${D2_PR}1`, commit_sha: E1_SHA };
+const E1_CHECK_RUN = { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://ci.example/1', workflowName: 'CI' };
+const E1_CONTEXT = { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', targetUrl: 'https://ci.example/2' };
+const e1Pr = (over = {}) => d2Pr(1, 'feat/a', {
+  baseRefName: 'main', isCrossRepository: false, headRefOid: E1_SHA, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED',
+  statusCheckRollup: [E1_CHECK_RUN, E1_CONTEXT], ...over,
+});
+const e1Board = (runs, pr, git = {}) => {
+  const out = classifyBoardRuns(runs, d2Git(['feat/a'], git), { status: 'ok', openPrs: [pr], closedPrs: [] });
+  assert.equal(out.activeRuns.length, 1);
+  return out.activeRuns[0].board;
+};
+
+test('[S2.2-E1b1] receipt-backed open PR: a fully proven PR is eligible, with sanitized checks and merge metadata', () => {
+  const b = e1Board([E1_RUN], e1Pr());
+  assert.equal(b.status, 'ready');
+  assert.deepEqual([b.mergeReadiness.eligible, b.mergeReadiness.reasonCode], [true, 'ready']);
+  assert.deepEqual(b.pr.checks, {
+    status: 'passing', truncated: false, total: 2, passed: 2, failed: 0, pending: 0, neutral: 0, unknown: 0,
+    items: [
+      { name: 'test', bucket: 'passed', state: 'SUCCESS', url: 'https://ci.example/1' },
+      { name: 'deploy', bucket: 'passed', state: 'SUCCESS', url: 'https://ci.example/2' },
+    ],
+  });
+  assert.deepEqual([b.pr.baseRefName, b.pr.isCrossRepository, b.pr.mergeable, b.pr.mergeStateStatus, b.pr.reviewDecision], ['main', false, 'MERGEABLE', 'CLEAN', 'APPROVED']);
+});
+
+test('[S2.2-E1b1] receipt-backed open PR: every unproven gate is ineligible with its exact reason, and the card status is unchanged', () => {
+  const failing = { ...E1_CHECK_RUN, conclusion: 'FAILURE' };
+  const running = { ...E1_CHECK_RUN, status: 'IN_PROGRESS', conclusion: '' };
+  for (const [reasonCode, status, checks, pr, run = {}, git = {}] of [
+    ['ci_failing', 'ready', 'failing', { statusCheckRollup: [failing, E1_CONTEXT] }],
+    ['ci_pending', 'ready', 'pending', { statusCheckRollup: [running, E1_CONTEXT] }],
+    ['ci_none', 'ready', 'none', { statusCheckRollup: [] }],
+    ['ci_unknown', 'ready', 'unknown', { statusCheckRollup: undefined }],
+    ['changes_since_review', 'changes_since_review', 'passing', { headRefOid: 'b'.repeat(40) }],
+    ['pr_draft', 'pr_draft', 'passing', { isDraft: true }],
+    ['branch_parked', 'parked', 'passing', {}, {}, { stashedBranches: ['feat/a'] }],
+    ['merge_conflict', 'ready', 'passing', { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }],
+    ['pr_fork_or_unknown', 'ready', 'passing', { isCrossRepository: true }],
+    ['run_not_passed', 'needs_eye', 'passing', {}, { verdict: 'NEEDS_HUMAN' }],
+    ['pr_unreviewed', 'pr_unreviewed', 'passing', { headRefOid: 'b'.repeat(40) }, { pr_url: `${D2_PR}7` }],
+  ]) {
+    const b = e1Board([{ ...E1_RUN, ...run }], e1Pr(pr), git);
+    assert.deepEqual([b.mergeReadiness.eligible, b.mergeReadiness.reasonCode, b.status, b.pr.checks.status], [false, reasonCode, status, checks], reasonCode);
+    assert.deepEqual([b.mode, b.closedReason], ['active', null], reasonCode);
+    for (const item of b.pr.checks.items) assert.deepEqual(Object.keys(item), ['name', 'bucket', 'state', 'url'], 'only the sanitized check fields are kept');
+  }
+});
+
+test('[S2.2-E1b1] standalone open PR: checks are shown, the status order is kept, and it is never eligible without a Studio run', () => {
+  const parked = { stashedBranches: ['feat/a'] };
+  for (const [name, status, reasonCode, pr, git] of [
+    ['parked draft', 'parked', 'branch_parked', { isDraft: true }, parked],
+    ['parked', 'parked', 'branch_parked', {}, parked],
+    ['draft', 'pr_draft', 'pr_draft', { isDraft: true }, {}],
+    ['fork', 'pr_open', 'pr_fork_or_unknown', { isCrossRepository: true }, {}],
+    ['open', 'pr_open', 'no_studio_run', {}, {}],
+  ]) {
+    const b = e1Board([], e1Pr(pr), git);
+    assert.deepEqual([b.kind, b.status, b.mergeReadiness.eligible, b.mergeReadiness.reasonCode], ['pr', status, false, reasonCode], name);
+    assert.deepEqual([b.pr.checks.status, b.pr.checks.passed, b.pr.checks.total], ['passing', 2, 2], name);
+  }
+});
+
+test('[S2.2-E1b1] closed and merged PRs have null checks and no merge readiness; malformed metadata reads as null', () => {
+  for (const [state, extra] of [['MERGED', { mergedAt: daysAgo(1) }], ['CLOSED', {}]]) {
+    const closed = { number: 1, headRefName: 'feat/a', title: 'PR 1', url: `${D2_PR}1`, state, headRefOid: E1_SHA, updatedAt: daysAgo(1), ...extra };
+    const { board } = classifyBoardRuns([E1_RUN], d2Git(['feat/a']), { status: 'ok', openPrs: [], closedPrs: [closed] }).historyRuns[0];
+    assert.deepEqual([board.pr.state, board.pr.checks, board.mergeReadiness ?? null], [state, null, null]);
+  }
+  const { pr } = e1Board([E1_RUN], e1Pr({ baseRefName: 7, isCrossRepository: 'false', mergeable: 'yes', mergeStateStatus: {}, reviewDecision: null }));
+  assert.deepEqual([pr.baseRefName, pr.isCrossRepository, pr.mergeable, pr.mergeStateStatus, pr.reviewDecision], [null, null, null, null, null]);
+  const long = e1Board([E1_RUN], e1Pr({ baseRefName: 'x'.repeat(300), mergeStateStatus: 'x'.repeat(300), reviewDecision: 'x'.repeat(300) })).pr;
+  assert.deepEqual([long.baseRefName.length, long.mergeStateStatus.length, long.reviewDecision.length], [200, 40, 40]);
+});
 
 test('[S2.1-D2] boardRunKey: separate per open PR, stable when a closed PR is attached, always a valid run key', () => {
   const t = daysAgo(1);
