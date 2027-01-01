@@ -1,18 +1,18 @@
-// Mission Board: Present, Future and Past for the founder. Future also holds the cycle editor. Developer View adds the Launch Engine.
-// The data-board-section, .bhead, .gear and .launcher-panel contracts are read by lib/ui-check.mjs.
+// Mission Board: Present, Future and Past for the founder. Future also holds the cycle editor.
+// Commands run from the Control Room, never from here. lib/ui-check.mjs reads the data-board-section and .bhead contracts.
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api } from '../api/client';
-import type { CyclesDocument, Gear, Job, LiveState, ProjectState } from '../api/types';
+import type { CyclesDocument, Job, LiveState, ProjectState } from '../api/types';
 import { Icon } from '../components/Icons';
 import type { TabId } from '../components/Shell';
+import { isOutsideRun, useAction } from '../lib/actions';
 import {
-  bucketBoardRuns, canDismissBoardItem, chunkDismissKeys, cleanupUnconfirmed, currentPlanApproval, dismissedBoardItems, endedUnclean,
-  fmtDuration, fmtRelative, orphanDismissedLabel,
-  type BoardItem, type FutureItem, type PlanApproval, type Tone,
+  bucketBoardRuns, canDismissBoardItem, chunkDismissKeys, cleanupUnconfirmed, dismissedBoardItems, endedUnclean, fmtDuration, fmtRelative,
+  orphanDismissedLabel,
+  type BoardItem, type FutureItem,
 } from '../lib/models';
 import { CyclesView } from './CyclesView';
-import { ActionNote, OUTSIDE_RUN_PROBLEM, gearConsequence, isOutsideRun, queueProblem, useAction } from './QueueView';
 
 // ── Cards ──
 
@@ -125,159 +125,6 @@ function FuturePlan({ items }: { items: FutureItem[] }): JSX.Element {
   );
 }
 
-// ── Launch Engine (Developer View) ──
-
-const GEARS: Record<Gear, { name: string; desc: string }> = {
-  single: { name: 'Gear 1 · Single Run', desc: 'One brief, one branch, one reviewed pull request' },
-  queue: { name: 'Gear 2 · Queue', desc: 'Unrelated briefs, each on its own branch' },
-  mission: { name: 'Gear 3 · Linked Mission', desc: 'Dependent briefs stacked in order on one branch' },
-};
-const GEAR_IDS: readonly Gear[] = ['single', 'queue', 'mission'];
-
-function singleProblem(project: ProjectState['project']): string | null {
-  if (!project.hasBuilderBrief) return 'No brief is waiting. Approve one with your Architect first.';
-  if (project.briefClosedReason) return 'The last brief already ran and its branch is closed. Gear 1 unlocks with a fresh brief.';
-  if (project.builderBriefUnverifiable) return 'This brief is too large for Studio to verify. Run it from the terminal instead.';
-  return null;
-}
-
-const STEPS = [['sync', 'Sync'], ['build', 'Build'], ['check', 'Checks'], ['test', 'Tests'], ['review', 'Review'], ['pr', 'Pull request']] as const;
-const STEP_TONE: ReadonlyMap<string, Tone> = new Map([['done', 'ok'], ['running', 'info'], ['failed', 'err'], ['unknown', 'warn']]);
-
-function jobOutcome(job: Job, approval: PlanApproval): { label: string; tone: Tone } {
-  if (job.status === 'running') return job.cancelled || job.stopping ? { label: 'Stopping', tone: 'warn' } : { label: 'Running', tone: 'info' };
-  if (cleanupUnconfirmed(job)) return { label: 'Cleanup not confirmed', tone: 'err' };
-  if (job.cancelled) return { label: 'Stopped', tone: 'muted' };
-  if (job.status !== 'done') return { label: 'Needs your eye', tone: 'warn' };
-  if (job.dryRun) return { label: 'Dry run finished', tone: 'ok' };
-  if (job.mode === 'plan-review') {
-    // An approval that never reached the saved card is not one to rely on. Setup says the same.
-    if (job.planVerdict === 'APPROVE' && job.exitCode === 0) {
-      if (!job.planSaved) return { label: 'Plan approved (not saved)', tone: 'warn' };
-      return approval.eligible ? { label: 'Plan approved', tone: 'ok' } : approval;
-    }
-    // A completed REVISE exits 1, so it is never 'done'. One that exits 0 is not a clean revision.
-    return { label: 'Plan review did not finish', tone: 'warn' };
-  }
-  if (job.prUrl) return { label: 'Pull request ready', tone: 'ok' };
-  return job.pr ? { label: 'Finished, no pull request confirmed', tone: 'warn' } : { label: 'Passed locally', tone: 'ok' };
-}
-
-function JobPanel({ projectId, job, approval, onJob }: { projectId: string; job: Job; approval: PlanApproval; onJob: BoardViewProps['onJob'] }): JSX.Element {
-  const { busy, message, run } = useAction();
-  const outcome = jobOutcome(job, approval);
-  const stopping = job.cancelled || job.stopping;
-  const cancel = () => run('cancel', async () => {
-    const { job: next } = await api.cancelJob(projectId, job.jobId);
-    onJob(projectId, next);
-    return null;
-  });
-  return (
-    <div class="stack">
-      <div class="controls">
-        <span class={`badge ${outcome.tone}`}>{outcome.label}</span>
-        <span class="meta num">{job.mode === 'plan-review' ? 'Plan review' : GEARS[job.mode].name} · started {fmtRelative(job.startedAt, Date.now())}</span>
-        {job.branch && <span class="mono muted">{job.branch}</span>}
-        <span class="spacer" />
-        {job.status === 'running' && (
-          <button type="button" id="stopbtn" class="btn" disabled={busy !== null || stopping} onClick={() => void cancel()}>{stopping ? 'Stopping' : 'Cancel run'}</button>
-        )}
-      </div>
-      {job.stepStatus && !job.dryRun && (
-        <div class="controls">
-          {STEPS.map(([key, label]) => {
-            const status = job.stepStatus?.[key] ?? 'unknown';
-            return <span key={key} class={`badge ${STEP_TONE.get(status) ?? ''}`}>{label} · {status}</span>;
-          })}
-        </div>
-      )}
-      <ActionNote message={message} />
-      <pre id="joblog" aria-label="Run log">{job.logTail.length > 0 ? job.logTail.join('\n') : 'No output yet.'}</pre>
-    </div>
-  );
-}
-
-function LaunchEngine({ projectId, state, live, job, jobRefreshing, onJob }: Pick<BoardViewProps, 'projectId' | 'state' | 'live' | 'job' | 'jobRefreshing' | 'onJob'>): JSX.Element {
-  const { project, queue } = state;
-  const running = job?.status === 'running';
-  const freshBrief = project.hasBuilderBrief && !project.briefClosedReason;
-  // Opens by itself when there is something to launch or watch, until the toggle is used.
-  const [chosenOpen, setChosenOpen] = useState<boolean | null>(null);
-  const open = chosenOpen ?? (running || freshBrief || queue.pending.length > 0);
-  const [gear, setGear] = useState<Gear>('single');
-  // A typed Gear 1 branch belongs to the brief it was typed for: any other brief starts from its own branch again.
-  // Gear 1 and Gear 3 never share a typed branch.
-  const briefId = freshBrief ? `${project.builderBriefSha256}|${project.builderBriefBranch}` : null;
-  const [typedBranch, setTypedBranch] = useState<{ briefId: string | null; value: string } | null>(null);
-  const [missionBranch, setMissionBranch] = useState('');
-  const [pr, setPr] = useState(false);
-  const [dryRun, setDryRun] = useState(false);
-  const { busy, message, run } = useAction();
-
-  const singleValue = typedBranch?.briefId === briefId ? typedBranch.value : (freshBrief && project.builderBriefBranch) || '';
-  const branch = (gear === 'single' ? singleValue : missionBranch).trim();
-  // A plan check covers the current single brief only, so its result is never shown under Gear 2 or Gear 3.
-  const approval = currentPlanApproval(state.planReview, singleValue.trim() || project.builderBriefBranch, jobRefreshing);
-  const shownJob = job?.mode === 'plan-review' && !running && gear !== 'single' ? null : job;
-  const consequence = gearConsequence(gear, pr);
-  const problem = running ? 'A run is already in progress for this project.'
-    : isOutsideRun(live, job) ? OUTSIDE_RUN_PROBLEM
-    : (gear === 'single' ? singleProblem(project) : queueProblem(state, gear))
-      ?? (gear !== 'queue' && !branch ? 'Enter a branch name first.' : null);
-
-  const launch = () => run('launch', async () => {
-    const { job: started } = await api.launch(projectId, {
-      mode: gear, pr, dryRun,
-      ...(gear === 'queue' ? {} : { branch }),
-      // The run refuses to start if the brief changed after this page showed it.
-      ...(gear === 'single' ? { expectedBriefSha256: project.builderBriefSha256 } : {}),
-    });
-    onJob(projectId, started);
-    return null;
-  });
-
-  return (
-    <section class="panel stack launcher-panel dev-only" aria-labelledby="launcher-title">
-      <div class="phead">
-        <h3 id="launcher-title" class="panel-title">Launch Engine</h3>
-        <span class="spacer" />
-        <button type="button" id="launcher-toggle" class="btn" aria-expanded={open} onClick={() => setChosenOpen(!open)}>{open ? 'Collapse' : 'Expand'}</button>
-      </div>
-      {open && (
-        <>
-          <div class="gears" role="group" aria-label="Gear">
-            {GEAR_IDS.map((id) => (
-              <button key={id} type="button" class={id === gear ? 'gear sel' : 'gear'} aria-pressed={id === gear} onClick={() => setGear(id)}>
-                <strong>{GEARS[id].name}</strong><span class="gdesc">{GEARS[id].desc}</span>
-              </button>
-            ))}
-          </div>
-          <p class="meta">
-            {gear === 'single'
-              ? freshBrief ? `Next brief: ${project.builderBriefTitle ?? 'Untitled brief'}` : 'No fresh brief'
-              : `Waiting in the queue: ${queue.pending.map((item) => item.title).join(', ') || 'nothing yet'}`}
-          </p>
-          <div class="controls">
-            {gear === 'single' && <input type="text" class="mono" aria-label="Gear 1 branch name" placeholder="feat/my-next-task" maxLength={200} value={singleValue} onInput={(e) => setTypedBranch({ briefId, value: e.currentTarget.value })} />}
-            {gear === 'mission' && <input type="text" class="mono" aria-label="Gear 3 mission branch name" placeholder="feat/my-mission" maxLength={200} value={missionBranch} onInput={(e) => setMissionBranch(e.currentTarget.value)} />}
-            <label class="check"><input type="checkbox" checked={pr} onChange={(e) => setPr(e.currentTarget.checked)} />Open a pull request on PASS</label>
-            <label class="check"><input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.currentTarget.checked)} />Dry run</label>
-          </div>
-          {consequence && <p class="meta">{consequence}</p>}
-          <div class="controls">
-            <button type="button" id="runbtn" class="btn primary" disabled={busy !== null || problem !== null} onClick={() => void launch()}>
-              {busy ? 'Starting' : `Run ${GEARS[gear].name}`}
-            </button>
-            {problem && <span class="meta grow">{problem}</span>}
-          </div>
-          <ActionNote message={message} />
-          {shownJob && <JobPanel projectId={projectId} job={shownJob} approval={approval} onJob={onJob} />}
-        </>
-      )}
-    </section>
-  );
-}
-
 // ── View ──
 
 export interface BoardViewProps {
@@ -291,7 +138,6 @@ export interface BoardViewProps {
   jobRefreshing: boolean;
   // Reloads the project and asks the server to check GitHub again.
   onRefresh: () => Promise<void>;
-  onJob: (projectId: string, job: Job) => void;
   onOpenTab: (tab: TabId) => void;
   // Reloads the project and the project list after a dismissal or restore, whether or not it worked.
   onDismissChanged: () => Promise<void>;
@@ -413,8 +259,6 @@ export function BoardView(props: BoardViewProps): JSX.Element {
           </details>
         )}
       </Section>
-
-      <LaunchEngine projectId={projectId} state={state} live={live} job={job} jobRefreshing={jobRefreshing} onJob={props.onJob} />
 
       <Section id="future" title="Future" note="Planned ahead">
         <FuturePlan items={board.future} />

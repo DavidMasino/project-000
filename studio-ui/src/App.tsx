@@ -1,5 +1,5 @@
-// Loads everything from the local Studio API and hands it to the views. Shell owns the theme, Developer View, rail and
-// inspector choices (p000-theme, p000-dev, p000-rail, p000-insp) and saves the tab chosen here (p000-tab).
+// Loads everything from the local Studio API and hands it to the views. Shell owns the theme, rail and inspector
+// choices (p000-theme, p000-rail, p000-insp) and saves the tab chosen here (p000-tab). Developer View (p000-dev) is kept here.
 // The open project is not saved: every page load starts on Mission Hub.
 import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
@@ -7,14 +7,15 @@ import { ApiError, api } from './api/client';
 import type {
   CyclesDocument, Job, KaizenReport, KaizenWindow, LiveState, ProjectState, ProjectSummary, WrapsResponse,
 } from './api/types';
-import { Shell, readSavedTab, type TabId } from './components/Shell';
+import { ControlRoomDrawer } from './components/ControlRoomDrawer';
+import { InspectorPanel } from './components/InspectorPanel';
+import { Shell, readSavedTab, usePref, type TabId } from './components/Shell';
 import { SpotlightTour } from './components/SpotlightTour';
 import { BoardView } from './views/BoardView';
 import { GuideView } from './views/GuideView';
 import { HealthView } from './views/HealthView';
 import { HubView } from './views/HubView';
-import { LiveEngineView } from './views/LiveEngineView';
-import { QueueView } from './views/QueueView';
+import { LiveEngineView, type EngineShowing } from './views/LiveEngineView';
 import { SetupView } from './views/SetupView';
 import { WhitepaperView } from './views/WhitepaperView';
 
@@ -200,6 +201,10 @@ function useLivePulse(
 export function App(): JSX.Element {
   const [tab, setTab] = useState(startTab);
   const [tourOpen, setTourOpen] = useState(false);
+  const [dev, setDev] = usePref('dev', 'true', 'false');
+  // Closed whenever Developer View is turned off, or Mission Hub or the Guide opens.
+  const [controlRoomOpen, setControlRoomOpen] = useState(false);
+  const [engineShowing, setEngineShowing] = useState<EngineShowing>('live');
   // Null until the list has loaded once.
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
   const [pickerSupported, setPickerSupported] = useState(false);
@@ -312,6 +317,7 @@ export function App(): JSX.Element {
   };
 
   const select = (id: string | null) => {
+    if (id === null) setControlRoomOpen(false);
     if (id === activeRef.current) return;
     const left = loadedRef.current;
     const leftRunning = left !== null && left.id === activeRef.current && left.job?.status === 'running';
@@ -704,6 +710,15 @@ export function App(): JSX.Element {
     select(id);
   };
 
+  const selectTab = (next: TabId) => {
+    if (next === 'guide') setControlRoomOpen(false);
+    setTab(next);
+  };
+  const toggleDev = () => {
+    if (dev) setControlRoomOpen(false);
+    setDev(!dev);
+  };
+
   const startTour = () => setTourOpen(true);
 
   const view = (): JSX.Element => {
@@ -723,8 +738,7 @@ export function App(): JSX.Element {
     }
     const { id } = current;
     switch (tab) {
-      case 'engine': return <LiveEngineView projectId={id} live={live} interrupted={interrupted} playback={state.playback} />;
-      case 'queue': return <QueueView key={id} projectId={id} state={state} live={live} job={job} onJob={onJob} />;
+      case 'engine': return <LiveEngineView projectId={id} live={live} interrupted={interrupted} playback={state.playback} onShowing={setEngineShowing} />;
       case 'workbooks': return <WhitepaperView projectId={id} project={state.project} />;
       case 'health': return (
         <HealthView
@@ -732,11 +746,11 @@ export function App(): JSX.Element {
           onRetry={() => setKaizenTry((n) => n + 1)} advisory={state.kaizenAdvisory} ghosts={state.ghosts} doctor={state.doctor}
         />
       );
-      case 'setup': return <SetupView key={id} current={current} live={live} jobRefreshing={endedIn === id} onRemoveProject={removeProject} onChanged={reload} onJob={onJob} />;
+      case 'setup': return <SetupView key={id} current={current} onRemoveProject={removeProject} onChanged={reload} />;
       default: return (
         <BoardView
           key={id} projectId={id} state={state} stateError={stateError} live={live} job={job} jobRefreshing={endedIn === id}
-          onRefresh={() => reload(true)} onJob={onJob} onOpenTab={setTab} onDismissChanged={() => reload(false)}
+          onRefresh={() => reload(true)} onOpenTab={selectTab} onDismissChanged={() => reload(false)}
           onCyclesSaved={onCyclesSaved}
         />
       );
@@ -749,12 +763,22 @@ export function App(): JSX.Element {
   return (
     <>
       <Shell
-        projects={railProjects} activeProjectId={activeId} tab={tab} onSelectTab={setTab} onSelectProject={openProject}
-        onOpenHub={openHub} onStartTour={startTour}
+        projects={railProjects} activeProjectId={activeId} tab={tab} onSelectTab={selectTab} onSelectProject={openProject}
+        onOpenHub={openHub} onStartTour={startTour} dev={dev} onToggleDev={toggleDev}
+        controlRoomOpen={controlRoomOpen} onOpenControlRoom={() => setControlRoomOpen(true)}
+        inspector={current && tab !== 'guide'
+          ? <InspectorPanel key={current.id} tab={tab} state={current.state} job={job} live={live} interrupted={interrupted} showing={engineShowing} />
+          : undefined}
       >
         {notice && <p class="note warn block" role="status">{notice} What you see may be out of date.</p>}
         {view()}
       </Shell>
+      {dev && controlRoomOpen && current && tab !== 'guide' && (
+        <ControlRoomDrawer
+          key={current.id} projectId={current.id} state={current.state} live={live} job={job} jobRefreshing={endedIn === current.id}
+          onJob={onJob} onChanged={reload} onClose={() => setControlRoomOpen(false)}
+        />
+      )}
       <SpotlightTour open={tourOpen} onClose={() => setTourOpen(false)} />
     </>
   );

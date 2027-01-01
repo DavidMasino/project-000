@@ -4,7 +4,7 @@ import { useState } from 'preact/hooks';
 import type { ProjectSummary, WrapsResponse } from '../api/types';
 import { RepoMark } from '../components/Shell';
 import { hubProjectStatus } from '../lib/models';
-import { ActionNote, useAction } from './QueueView';
+import { ActionNote, useAction } from '../lib/actions';
 import { WrapsPanel } from './WrapsPanel';
 
 function HubCard({ project, onOpen, onRemove }: { project: ProjectSummary; onOpen: () => void; onRemove: () => Promise<void> }): JSX.Element {

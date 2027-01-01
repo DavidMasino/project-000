@@ -34,7 +34,7 @@ const STEPS: readonly TourStep[] = [
   {
     icon: 'setup',
     title: 'Setup & Model Picker',
-    body: 'Setup saves which Builder model each project uses, and keeps Project 000 updates in order.',
+    body: 'Setup saves which Builder model each project uses, and shows whether Project 000 is up to date.',
     targets: ['[data-tour="models"]', '.tab[data-tab="setup"]'],
   },
   {

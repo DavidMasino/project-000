@@ -4,23 +4,21 @@ import { useEffect, useState } from 'preact/hooks';
 import type { ProjectSummary } from '../api/types';
 import { FlagshipIcon, Icon, type IconName } from './Icons';
 
-export type TabId = 'board' | 'engine' | 'queue' | 'workbooks' | 'health' | 'setup' | 'guide';
+export type TabId = 'board' | 'engine' | 'workbooks' | 'health' | 'setup' | 'guide';
 
 interface TabDef {
   id: TabId;
   label: string;
   icon: IconName;
-  devOnly?: boolean;
 }
 
-// Founder View shows exactly 5 of these. The Guide is not listed: it opens from #guidebtn.
+// The same 5 in Founder View and Developer View. The Guide is not listed: it opens from #guidebtn.
 const TAB_GROUPS: readonly { title: string; tabs: readonly TabDef[] }[] = [
   {
     title: 'Plan & Command',
     tabs: [
       { id: 'board', label: 'Mission Board', icon: 'board' },
       { id: 'engine', label: 'Live Engine', icon: 'engine' },
-      { id: 'queue', label: 'Queue', icon: 'queue', devOnly: true },
     ],
   },
   {
@@ -33,7 +31,6 @@ const TAB_GROUPS: readonly { title: string; tabs: readonly TabDef[] }[] = [
   },
 ];
 const TABS = TAB_GROUPS.flatMap((group) => group.tabs);
-const isDevOnly = (id: TabId): boolean => TABS.find((t) => t.id === id)?.devOnly === true;
 
 // ── Saved choices ──
 
@@ -56,8 +53,8 @@ function save(key: string, value: string): void {
 // Starting value for the owner of `tab`. Shell keeps it saved from then on.
 export function readSavedTab(): TabId {
   const saved = readSaved('p000-tab');
-  // Two older tabs now live inside other views.
-  if (saved === 'cycles') return 'board';
+  // Older tabs now live inside other views, and the queue in the Control Room.
+  if (saved === 'cycles' || saved === 'queue') return 'board';
   if (saved === 'kaizen') return 'health';
   if (saved === 'guide') return 'guide';
   return TABS.find((tab) => tab.id === saved)?.id ?? 'board';
@@ -66,7 +63,7 @@ export function readSavedTab(): TabId {
 type PrefKey = 'theme' | 'dev' | 'rail' | 'insp';
 
 // theme-init.js sets the data-* attributes before first paint, so <html> is the source of truth.
-function usePref(key: PrefKey, on: string, off: string): [boolean, (next: boolean) => void] {
+export function usePref(key: PrefKey, on: string, off: string): [boolean, (next: boolean) => void] {
   const [value, setValue] = useState(() => document.documentElement.dataset[key] === on);
   return [value, (next) => {
     document.documentElement.dataset[key] = next ? on : off;
@@ -105,7 +102,7 @@ function projectStatus(project: ProjectSummary): { dot: string; label: string } 
 
 // ── Inspector ──
 
-const known = (n: number) => (Number.isFinite(n) ? n : '—');
+export const known = (n: number) => (Number.isFinite(n) ? n : '—');
 
 // The whole list at a glance. A total that includes an unknown count is unknown too.
 function HubStatus({ projects }: { projects: ProjectSummary[] }): JSX.Element {
@@ -119,7 +116,9 @@ function HubStatus({ projects }: { projects: ProjectSummary[] }): JSX.Element {
   );
 }
 
-function OsStatus({ project }: { project: ProjectSummary | null }): JSX.Element {
+type OsStatusFacts = Pick<ProjectSummary, 'osVersion' | 'osUpdate' | 'statusOk' | 'dirtyCount' | 'needsEyeCount' | 'queuedCount' | 'branch'>;
+
+export function OsStatus({ project }: { project: OsStatusFacts | null }): JSX.Element {
   if (!project) return <p class="muted">Choose a project to see its status here.</p>;
   const update = project.osUpdate;
   return (
@@ -142,11 +141,15 @@ export interface ShellProps {
   // Null on Mission Hub, and in the Guide when no project is open.
   activeProjectId: string | null;
   tab: TabId;
-  // Takes a tab, or a function of the tab chosen by then, like a useState setter.
-  onSelectTab: (tab: TabId | ((current: TabId) => TabId)) => void;
+  onSelectTab: (tab: TabId) => void;
   onSelectProject: (id: string) => void;
   onOpenHub: () => void;
   onStartTour?: () => void;
+  // Developer View. The owner keeps it, because the Control Room closes with it.
+  dev: boolean;
+  onToggleDev: () => void;
+  controlRoomOpen: boolean;
+  onOpenControlRoom: () => void;
   // Selected-item details. Without them the drawer shows quick status for the project.
   inspector?: ComponentChildren;
   // Identifies the selected item. A new non-null value opens the drawer.
@@ -155,9 +158,8 @@ export interface ShellProps {
 }
 
 export function Shell(props: ShellProps): JSX.Element {
-  const { activeProjectId, tab, onSelectTab, onSelectProject, inspectorKey = null } = props;
+  const { activeProjectId, tab, onSelectTab, onSelectProject, dev, controlRoomOpen, inspectorKey = null } = props;
   const [dark, setDark] = usePref('theme', 'dark', 'light');
-  const [dev, setDev] = usePref('dev', 'true', 'false');
   const [railOpen, setRailOpen] = usePref('rail', 'open', 'closed');
   const [inspOpen, setInspOpen] = usePref('insp', 'open', 'closed');
   const [menuOpen, setMenuOpen] = useState(false);
@@ -167,18 +169,7 @@ export function Shell(props: ShellProps): JSX.Element {
   const onHub = activeProjectId === null && tab !== 'guide';
   const title = onHub ? 'Mission Hub' : activeProjectId === null ? 'Mission Studio' : project?.name ?? 'No project selected';
 
-  // Founder View has no Queue. #devbtn leaves it in the same click; the effect covers a tab restored from last time.
-  // The effect runs late, so it checks the tab chosen by then and never overrides a newer click.
-  const allowed = dev || !isDevOnly(tab);
-  const toggleDev = () => {
-    const next = !dev;
-    setDev(next);
-    if (!next && isDevOnly(tab)) onSelectTab('board');
-  };
-  useEffect(() => {
-    if (allowed) save('p000-tab', tab);
-    else onSelectTab((current) => (isDevOnly(current) ? 'board' : current));
-  }, [tab, allowed]);
+  useEffect(() => save('p000-tab', tab), [tab]);
   useEffect(() => {
     if (inspectorKey !== null) setInspOpen(true);
   }, [inspectorKey]);
@@ -203,7 +194,12 @@ export function Shell(props: ShellProps): JSX.Element {
         <button type="button" id="guidebtn" class="icon-btn" aria-label="Open Mission Studio Guide" aria-pressed={tab === 'guide'} title="Mission Studio Guide" onClick={() => onSelectTab('guide')}>
           <Icon name="help" />
         </button>
-        <button type="button" id="devbtn" class="pill" aria-label="Developer View" aria-pressed={dev} title="Show branches, models, and raw commands" onClick={toggleDev}>
+        {dev && activeProjectId !== null && tab !== 'guide' && (
+          <button type="button" id="control-room-btn" class="pill dev-only" aria-label="Control Room" aria-expanded={controlRoomOpen} aria-controls="control-room" title="Run, check plans, sync, and upgrade" onClick={props.onOpenControlRoom}>
+            <Icon name="sliders" size={16} /><span class="pill-text">Control Room</span>
+          </button>
+        )}
+        <button type="button" id="devbtn" class="pill" aria-label="Developer View" aria-pressed={dev} title="Show branches, models, and raw commands" onClick={props.onToggleDev}>
           <Icon name="eye" size={16} /><span class="pill-text">Developer View</span>
         </button>
         <button type="button" id="themebtn" class="pill" aria-label="Dark theme" aria-pressed={dark} title="Switch Day / Dark" onClick={() => setDark(!dark)}>
@@ -242,7 +238,7 @@ export function Shell(props: ShellProps): JSX.Element {
               <h2 class="rail-label">{group.title}</h2>
               <ul class="tabs">
                 {group.tabs.map((t) => (
-                  <li key={t.id} class={t.devOnly ? 'dev-only' : undefined}>
+                  <li key={t.id}>
                     <button type="button" class={t.id === tab ? 'tab active' : 'tab'} data-tab={t.id} aria-current={t.id === tab ? 'page' : undefined} onClick={() => onSelectTab(t.id)}>
                       <Icon name={t.icon} /><span>{t.label}</span>
                     </button>
@@ -253,7 +249,7 @@ export function Shell(props: ShellProps): JSX.Element {
           ))}
           {props.onStartTour && <button type="button" id="tourbtn" class="btn quiet" onClick={props.onStartTour}><Icon name="play" size={16} />Take the tour</button>}
         </nav>
-        <main id="canvas" class="canvas" data-active-tab={onHub ? 'hub' : tab}>{allowed ? props.children : null}</main>
+        <main id="canvas" class="canvas" data-active-tab={onHub ? 'hub' : tab}>{props.children}</main>
         <aside id="insp" class="insp" aria-label="Inspector">
           <div class="insp-head">
             <h2>{props.inspector ? 'Details' : 'Quick status'}</h2>

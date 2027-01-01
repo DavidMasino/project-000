@@ -513,6 +513,9 @@ function playbackProblem(playback: Playback): string | null {
 
 // ── View ──
 
+// What is on screen: the live view, or a recorded run at rest, playing, or paused.
+export type EngineShowing = 'live' | 'recorded' | 'playing' | 'paused';
+
 export interface LiveEngineViewProps {
   projectId: string;
   // The newest live pulse. App holds the page's only live stream, so this view never opens its own.
@@ -521,6 +524,8 @@ export interface LiveEngineViewProps {
   interrupted: boolean;
   // Null until it has loaded.
   playback: Playback | null;
+  // Told whenever what is on screen changes, and 'live' once this view is gone. Must stay the same function.
+  onShowing: (showing: EngineShowing) => void;
 }
 
 // Keyed by project, so a selected run or an open drawer never carries over to another project.
@@ -528,7 +533,7 @@ export function LiveEngineView(props: LiveEngineViewProps): JSX.Element {
   return <Engine key={props.projectId} {...props} />;
 }
 
-function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps): JSX.Element {
+function Engine({ projectId, live, interrupted, playback, onShowing }: LiveEngineViewProps): JSX.Element {
   const [selectedKey, setSelectedKey] = useState('');
   const [stepIndex, setStepIndex] = useState(0);
   const [openNode, setOpenNode] = useState<string | null>(null);
@@ -666,6 +671,9 @@ function Engine({ projectId, live, interrupted, playback }: LiveEngineViewProps)
   useEffect(() => {
     if (!hasItem) stopReplay();
   }, [hasItem]);
+  const showing: EngineShowing = !hasItem ? 'live' : replayMode === 'idle' ? 'recorded' : replayMode;
+  useEffect(() => onShowing(showing), [showing]);
+  useEffect(() => () => onShowing('live'), []);
   useLayoutEffect(() => () => {
     if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
   }, []);

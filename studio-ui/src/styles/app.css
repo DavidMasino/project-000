@@ -367,6 +367,29 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
 .anatomy h3 { margin-top: 6px; font-size: 14px; }
 .anatomy-code { margin-top: 8px; color: var(--muted); }
 
+/* ── Control Room ── */
+/* A slide-over at the right edge. It lies on top of the page, so the canvas keeps its width. */
+.control-room {
+  width: min(600px, 100vw); max-width: 100vw; height: 100vh; max-height: 100vh; margin: 0 0 0 auto; padding: 0; overflow-y: auto; border: none;
+  border-left: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+}
+.control-room::backdrop { background: rgba(15, 23, 42, 0.5); }
+/* At least as tall as the drawer, so a click below the last section is not taken for one on the backdrop. */
+.control-room-body { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 16px; min-height: 100%; padding: 20px 22px 32px; }
+.control-room-body > .phead { flex-wrap: nowrap; margin: 0; }
+.control-room-body > .panel { margin: 0; }
+.control-room h2 { flex: 1; min-width: 0; font-size: 18px; }
+
+/* ── Inspector sections ── */
+.insp-sections { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.insp-sections h3 { margin-bottom: 8px; color: var(--muted); font-size: 12.5px; letter-spacing: 0; }
+.insp-sections .btn.quiet { margin: 4px 0 0 -14px; }
+/* The width limit keeps a long brief above 4 lines even where the inspector spans the page, so the clamp always has an effect. */
+.insp-text { max-width: 42ch; white-space: pre-line; }
+.insp-clamp { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
+.insp-fence { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.insp-fence li { min-width: 0; overflow-wrap: anywhere; }
+
 /* ── Wraps ── */
 .wraps, .ghosts, .models { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .wrap-summary { display: grid; gap: 4px; font-size: 15px; }
@@ -438,6 +461,6 @@ html[data-rail="closed"] .rail, html[data-insp="closed"] .insp { display: none; 
   html[data-rail] .rail.open { display: block; }
   .canvas { padding: 20px 16px 36px; }
   .metrics, .gears, .weeks { grid-template-columns: minmax(0, 1fr); }
-  .card, .panel, .cycles-panel { padding: 16px; }
-  .canvas .btn { white-space: normal; }
+  .card, .panel, .cycles-panel, .control-room-body { padding: 16px; }
+  .canvas .btn, .control-room .btn { white-space: normal; }
 }
