@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml"><img src="https://github.com/DavidMasino/project-000/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/CLI-v2.5.0-FACC15?style=flat-square&labelColor=0F172A" alt="CLI v2.5.0" />
-  <img src="https://img.shields.io/badge/STUDIO-v2.7-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v2.7" />
+  <img src="https://img.shields.io/badge/STUDIO-v3.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Mission Studio v3.0" />
   <img src="https://img.shields.io/badge/NODE-%3E%3D%2022-339933?style=flat-square&labelColor=0F172A" alt="Node >= 22" />
   <img src="https://img.shields.io/badge/DEPS-ZERO-10B981?style=flat-square&labelColor=0F172A" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/LICENSE-Apache_2.0-64748B?style=flat-square&labelColor=0F172A" alt="Apache 2.0 License" />
@@ -43,17 +43,17 @@ Prose rules in `AGENTS.md` break down the moment an AI coding loop hits multi-ro
 
 ---
 
-## Mission Studio (`project000 studio` · v2.7 Calm Cockpit)
+## Mission Studio (`project000 studio` · v3.0 Living Mirror)
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/studio-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/studio-light.png" />
-    <img src="assets/studio-light.png" alt="Project 000 Mission Studio v2.7 Calm Cockpit — Local Founder Cockpit (Day & Dark)" width="100%" />
+    <img src="assets/studio-light.png" alt="Project 000 Mission Studio v3.0 Living Mirror — Local Founder Cockpit (Day & Dark)" width="100%" />
   </picture>
 </p>
 
-*Mission Studio `v2.7` Calm Cockpit on `127.0.0.1` — Present-Future-Past Mission Board, Live Engine SSE stream & X-Ray terminal, tamper-safe live pulse, and per-repo logos, on top of the `v2.6` features: actionable `Needs Your Eye` / `Work Parked` cards with 1-click `Copy Fix Prompt for Architect`, honest plain-English sync notices, Kaizen Health Read with 1-click Architect prompts, North Star & Kaizen-aligned Cycles, Gear 1/2/3 Launch Engine, native macOS Finder `Browse...` picker, built-in Guide, Whitepaper `.docx` downloads, and Founder vs. Developer View — verified via headless Chrome (`project000 ui-check`).*
+*Mission Studio `v3.0` Living Mirror on `127.0.0.1` — compiled to zero-runtime-dependency static assets under strict CSP, featuring Mother Hub landing with OS-wide Delta & Full-Day Wraps, O(1) SSE local-change live sync, a calm 5-view per-project cockpit (Mission Board with folded 4-Week Cycles & Founder `Copy Fix Prompt`, 10-Node Live Engine with 4-Gear strip & Historical PR Auto-Replay, merged plain-English Health with Wilson/CUSUM Kaizen + Upkeep + `000 / GHOSTS` + Readiness, Whitepaper `.docx` export, and Setup & Updates), a Contextual Right Inspector (Coffee Brief & Scope Fence), and a single Developer Control Room drawer — verified via headless Chrome (`project000 ui-check`).*
 
 ---
 
@@ -139,7 +139,7 @@ project000 studio
 | `project000 sync <dir>` | Fast-forwards `main`, safely prunes merged branches, and prints calm doc/audit/OS-upgrade nudges |
 | `project000 logs <dir> [--failures] [--verbose] [--limit N]` | Inspects `.handoff/runs.jsonl` verdicts, models, durations, and saved failure blockers |
 | `project000 kaizen <dir>` | 100% read-only, zero-LLM weekly funnel, `Builder → Reviewer` scorecard, repeated-mistake radar, and 30-day rule-pruning check |
-| `project000 studio` | Launches Mission Studio `v2.7` Calm Cockpit (with Live Engine) on `127.0.0.1` |
+| `project000 studio` | Launches Mission Studio `v3.0` Living Mirror (Mother Hub, 5-View Cockpit & 10-Node Live Engine) on `127.0.0.1` |
 | `project000 ui-check <dir> [--ui-url <url>]` | Real-Eyes headless Chrome (loopback only) UI gate across desktop/600px viewports and Light/Dark themes |
 | `project000 workbook <dir> [--dark \| --both]` | Compiles `WORKBOOK.md` + PNG diagrams into clickable Master-Teacher Word `.docx` Project Whitepapers (linked TOC & URLs, Word Navigation outline) |
 | `project000 whats-new <dir> [--all]` | Read-only check of OS release highlights your repo is behind on |
@@ -179,8 +179,8 @@ Project 000 splits repo memory into **Layer 1 Always-On (`<= 200` lines total)**
 
 ## Roadmap
 
-- **Shipped (`CLI v2.5.0` · `OS v2.2` · `Studio v2.7` · `Apache 2.0`):** 18-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Quant Kaizen (Wilson 95% CI + Page's CUSUM), headless-Chrome `ui-check`, clickable Master-Teacher `.docx` Project Whitepaper engine, `map` CS Context Engine, read-only `mcp` Local MCP Bridge + Antigravity plugin, Test-Skip Radar v2 + Test-Count Delta Guard, Full Push Guard, Simple Instant Upgrade UX (`upgrade . --commit`), Auto 2-Layer PR Drawer, OS-wide private append-only `.handoff/attempts.jsonl` journal, full `000 / GHOSTS` MVP (`capture`/`list`/`haunt`), and the locked Single A-to-Z Blueprint ([docs/BLUEPRINT.md](docs/BLUEPRINT.md)).
-- **Next (`v3.0` Wave):** Flat calm Swiss 2D Mission Studio `v3.0` Living Mirror (10-Node Spine + Standby Rail + honest PR playback + OS-wide Delta/Full-Day Wraps + Ghost Cards + Model Picker), Bible-grade A-to-Z Whitepaper rewrite, `npm` + Antigravity Marketplace public launch, and voiceover Launch Video (`T06.8`).
+- **Shipped (`CLI v2.5.0` · `OS v2.2` · `Studio v3.0` Cockpit · `Apache 2.0`):** 18-command zero-dep CLI, SawStop Builder & `srt` OS sandbox, 5-Lock security hardening, Green/Yellow/Red 3-Lane `plan-review` + `Big Map, Small Bricks` split hints, Fail-Closed Acceptance Rubrics, Gear 1/2/3 execution, zero-LLM Quant Kaizen (Wilson 95% CI + Page's CUSUM), headless-Chrome `ui-check`, clickable Master-Teacher `.docx` Project Whitepaper engine, `map` CS Context Engine, read-only `mcp` Local MCP Bridge + Antigravity plugin, Test-Skip Radar v2 + Test-Count Delta Guard, Full Push Guard, Simple Instant Upgrade UX (`upgrade . --commit`), Auto 2-Layer PR Drawer, private append-only `.handoff/attempts.jsonl` journal, full `000 / GHOSTS` MVP (`capture`/`list`/`haunt`), Single A-to-Z Blueprint ([docs/BLUEPRINT.md](docs/BLUEPRINT.md)), and Mission Studio `v3.0` Living Mirror (Mother Hub + OS-wide Wraps, O(1) SSE live sync, 5-view IA + folded Cycles + merged Health, 10-Node Live Engine + 4-Gear strip + Historical PR Auto-Replay, Contextual Right Inspector + Developer Control Room, and origin-bound GitHub CI check & merge-readiness wiring).
+- **Next (`v3.0` Finish & Public Launch):** Final Studio `v3.0` bricks (2-step Boss-confirmed `Merge & Sync` + Complete Behind-the-Curtain backlog/decisions/garden mirror), Bible-grade A-to-Z Whitepaper rewrite (`WORKBOOK.md` + Light/Dark `.docx`), `npm` + Antigravity Marketplace public launch, `project000-web`, and voiceover Launch Video (`T06.8`).
 - **Conditional / Post-Launch (`v3.1+`):** Narrow `GHOSTS` Right Alarm pilot, timeboxed synthetic Chronos exam, strictly-separate *Déjà Vu* 3D Live-Engine Hologram showcase, and demand-gated `Project 000 Teams` / `Zero Proof` / Swappable Seats.
 
 ---

@@ -98,7 +98,7 @@ body{
       <span class="arr">→</span>
       ${card('ARCHITECT', 'Gemini 4 Neon', 'High effort', '#38BDF8')}
       <span class="arr">→</span>
-      ${card('BUILDER', 'Claude Opus 5.5', 'xHigh effort', '#F59E0B')}
+      ${card('BUILDER', 'Claude Opus 5.6', 'xHigh effort', '#F59E0B')}
       <span class="arr">→</span>
       ${card('BUILD REVIEW', 'GPT-6.3 Astra','Codex · High', '#A78BFA')}
       <span class="arr">→</span>
@@ -113,7 +113,7 @@ body{
 }
 
 // ── Shared 1600×900 Diagram Frame (@2x = 3200×1800) ────────────────────────────────────────────
-function page(p, eyebrow, title, inner, footerLeft = '', footerRight = 'Project 000 · v2.4.1') {
+function page(p, eyebrow, title, inner, footerLeft = '', footerRight = 'Project 000 · v2.5.0') {
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{width:${VIEW_W}px;height:${VIEW_H}px;overflow:hidden;background:${p.bg};-webkit-font-smoothing:antialiased}
@@ -142,21 +142,21 @@ code{font-family:${MONO};font-size:15px;font-weight:700;color:${p.heading}}
 function seats(p) {
   const cols = [
     {
-      role: 'ARCHITECT · ADAPTIVE BUILDER', name: 'Gemini 4 Neon (High)', sub: 'Antigravity IDE',
+      role: 'ARCHITECT · ADAPTIVE BUILDER', name: 'Gemini 4 Neon (High)', sub: 'Antigravity IDE · Read-Only MCP',
       down: 'lock brief ↓', up: '↑ plan + triage',
-      body: `Plans architecture, writes frontmatter ${c('.handoff/builder.md')}, triages Plan Review (${c('ACCEPT/REJECT/DEFER')}), runs 3-LLM Audits. Small low-risk fixes only with explicit GO.`,
+      body: `Maps 1-hop seams (${c('map')}/${c('mcp')}), writes frontmatter ${c('.handoff/builder.md')}, triages Plan Review (${c('ACCEPT/REJECT/DEFER')}), runs 3-LLM Audits. Small fixes only with GO.`,
       never: 'silent scope creep or unapproved repo edits.',
     },
     {
-      role: 'BUILDER', name: 'Claude Opus 5.5 (xHigh)', sub: 'Claude Code CLI · Fable 5.2 on heavy engines',
+      role: 'BUILDER', name: 'Claude Opus 5.6 (xHigh)', sub: 'Claude Code CLI · Fable 5.2 on heavy engines',
       down: 'approved brief ↓', up: '↑ diff + receipts',
-      body: `Implements approved briefs on feature branches, writes &amp; runs real tests (Step-2 ${c('srt')} sandbox + watchdog), returns clean diffs and plain-English Learning Cards.`,
+      body: `Implements approved briefs on feature branches inside SawStop (${c('srt')}) + Radar v2 + watchdog, returning real test receipts and plain-English 30-Second Learning Cards.`,
       never: `push ${c('main')}, skip/weaken tests, or touch ${c('.env')}.`,
     },
     {
-      role: 'REVIEWER · SINGLE-PASS BUILD REVIEW', name: 'GPT-6.3 Astra (High)', sub: 'OpenAI Codex CLI',
+      role: 'REVIEWER · SINGLE-PASS BUILD REVIEW', name: 'GPT-6.3 Astra (High)', sub: 'OpenAI Codex CLI · Read-Only',
       down: 'plan or diff ↓', up: '↑ verdict',
-      body: `Pre-build red-team (${c('plan-review')}: 1 pass, uncapped [S0]/[S1] blockers + Fail-Closed Rubric) + Single-Pass Build Review (${c('VERDICT: PASS/FAIL')}, test-tamper audit).`,
+      body: `Pre-build plan audit (${c('plan-review')}: 1 pass, uncapped [S0]/[S1] blockers + SHA-256 Rubric) + Single-Pass Build Review (${c('VERDICT: PASS/FAIL')}, tamper &amp; test-skip check).`,
       never: 'edit files, hijack planning, or loop endlessly.',
     },
   ];
@@ -207,10 +207,10 @@ function seats(p) {
       <div style="font-size:22px;font-weight:800;color:${p.heading};margin-top:4px">Git Repository · Single Source of Truth</div>
     </div>
     <div style="font-family:${MONO};font-size:14.5px;color:${p.body}">
-      AGENTS.md (v2.4.1) + SawStop srt + Watchdog + gitMetaHash + reviewed_hash
+      AGENTS.md (v2.5.0) + SawStop srt + Radar v2 + 000 / GHOSTS + reviewed_hash
     </div>
   </div>`;
-  return page(p, 'Diagram 01 · The Zero Layer (v2.4.1)', 'Four seats, one human owner: authority flows down, findings flow up', inner);
+  return page(p, 'Diagram 01 · The Zero Layer (v2.5.0)', 'Four seats, one human owner: authority flows down, findings flow up', inner);
 }
 
 // ── Diagram 02 · One Job End-to-End ────────────────────────────────────────────────────────────
@@ -222,11 +222,11 @@ function oneJob(p) {
     </div>`;
   const inner = `
   <div style="display:grid;grid-template-columns:1fr 22px 1fr 22px 1fr 22px 1fr 22px 150px;align-items:center">
-    ${step('01', 'PLAN + RED-TEAM', `Gemini 4 Neon (High) writes ${c('.handoff/builder.md')}. Green/Yellow/Red 3-Lane ${c('plan-review')} locks Fail-Closed Rubric + Split HINT → Human GO.`, p.amber, p.amberTint, p.amberInk)}
+    ${step('01', 'PLAN + AUDIT', `Gemini 4 Neon maps seams (${c('map')}/${c('mcp')}) &amp; writes ${c('builder.md')}. Green/Yellow/Red 3-Lane ${c('plan-review')} locks SHA-256 Rubric → Human GO.`, p.amber, p.amberTint, p.amberInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
-    ${step('02', 'BUILD', `Claude Opus 5.5 edits feature branch + tests under process-group watchdog. Gear 1 ${c('run . --pr')} · Gear 2 ${c('queue')} · Gear 3 mission.`, p.blue, p.surface, p.blueInk)}
+    ${step('02', 'BUILD', `Claude Opus 5.6 edits feature branch + tests inside SawStop ${c('srt')} + watchdog. Gear 1 ${c('run . --pr')} · Gear 2 ${c('queue')} · Gear 3 mission.`, p.blue, p.surface, p.blueInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
-    ${step('03', 'VERIFY (srt)', `${c('project000 check')} (incl. Context-Rot Detector) + ${c('--test-cmd')} inside OS sandbox with SIGKILL watchdog &amp; env isolation.`, p.blue, p.surface, p.blueInk)}
+    ${step('03', 'VERIFY (srt)', `${c('project000 check')} + ${c('--test-cmd')} in OS sandbox + ${c('0.01s')} Test-Skip Radar v2, Count Delta Guard &amp; hidden-file scan.`, p.blue, p.surface, p.blueInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
     ${step('04', 'BUILD REVIEW', `Codex ${c('GPT-6.3 Astra (High)')} Single-Pass read-only audit against Fail-Closed Rubric, ${c('lock_tests')}, and before/after tamper hash.`, p.blue, p.surface, p.blueInk)}
     <div style="text-align:center;color:${p.blue};font-size:24px;font-weight:800">→</div>
@@ -253,18 +253,18 @@ function oneJob(p) {
   </div>
 
   <div style="display:grid;grid-template-columns:1fr 24px 1fr 24px 1fr;align-items:center">
-    ${step('05', 'LEARNING CARD & HASH', `Embeds parsed 4-line Learning Card (<i>What / How / Why / Watch</i>) on PRs and logs SHA-256 ${c('reviewed_hash')} + ${c('commit_sha')} in ${c('runs.jsonl')}.`, p.green, p.greenTint, p.greenInk, 185)}
+    ${step('05', 'RECEIPTS &amp; PR', `Logs per-round ${c('attempts.jsonl')} + SHA-256 ${c('reviewed_hash')} in ${c('runs.jsonl')}, runs Push Guard, and opens a 2-Layer PR Learning Card.`, p.green, p.greenTint, p.greenInk, 185)}
     <div style="text-align:center;color:${p.green};font-size:24px;font-weight:800">→</div>
-    ${step('06', 'HUMAN MERGE GO', `Owner audits the 30-Second Learning Card (desktop or mobile) and clicks Merge — zero blind commits, zero unreviewed bytes.`, p.green, p.greenTint, p.greenInk, 185)}
+    ${step('06', 'HUMAN MERGE GO', `Owner audits the 30-Second Learning Card (GitHub or Mission Studio v3.0) and clicks Merge — zero blind commits, zero unreviewed bytes.`, p.green, p.greenTint, p.greenInk, 185)}
     <div style="text-align:center;color:${p.green};font-size:24px;font-weight:800">→</div>
-    ${step('07', 'SYNC & KAIZEN', `${c('project000 sync')} fast-forwards ${c('main')} &amp; nudges docs/audit drift · ${c('project000 kaizen')} scores funnels, pairings &amp; 30-day rule pruning.`, p.green, p.greenTint, p.greenInk, 185)}
+    ${step('07', 'SYNC, KAIZEN &amp; GHOSTS', `${c('sync')} fast-forwards ${c('main')} · ${c('kaizen')} (Wilson 95% CI + CUSUM) scores health · ${c('ghost haunt')} replays past bugs in ${c('srt')} copies.`, p.green, p.greenTint, p.greenInk, 185)}
   </div>`;
   return page(
     p,
-    'Diagram 02 · One Job End-to-End (v2.4.1)',
+    'Diagram 02 · One Job End-to-End (v2.5.0)',
     'One job end-to-end: pre-build plan check + hard breakers stop AI slop',
     inner,
-    `Build runs log to ${c('.handoff/runs.jsonl')} · Pre-build red-team checks log separately to ${c('.handoff/plan-reviews.jsonl')}.`,
+    `Per-round catches log to ${c('.handoff/attempts.jsonl')} · Runs to ${c('runs.jsonl')} · Plan audits to ${c('plan-reviews.jsonl')}.`,
   );
 }
 
@@ -280,7 +280,7 @@ function twoLayer(p) {
         <div style="font-size:26px;font-weight:800;color:${p.heading};margin:6px 0 10px">Hard cap &lt;= 200 lines</div>
         <span class="pill" style="background:${p.blueTint};border-color:${p.blue};color:${p.blueInk};margin-bottom:14px">project000 check --strict</span>
         <div style="font-size:14.5px;color:${p.muted};margin-bottom:8px">Loaded on Message #1 (Context-Rot Detector checks inline repo paths):</div>
-        ${row('AGENTS.md', 'Zone 1 · OS v2.4.1 laws &amp; Build Review')}
+        ${row('AGENTS.md', 'Zone 1 · OS v2.5.0 laws &amp; Build Review')}
         ${row('PROFILE.md', 'Zone 1 · partner tone &amp; guardrails')}
         ${row('GEMINI.md', 'Zone 1 · Architect adapter &amp; Gears 1–3')}
         ${row('CLAUDE.md', 'Zone 1 · Builder adapter &amp; custom blocks')}
@@ -300,7 +300,7 @@ function twoLayer(p) {
       <div class="role" style="color:${p.muted}">LAYER 2 · ON-DEMAND · ZONE 2 BRAIN</div>
       <div style="font-size:26px;font-weight:800;color:${p.heading};margin:6px 0 14px">Untouched by OS upgrades</div>
       ${rowStack('WORKBOOK.md', 'Project Encyclopedia &amp; Light/Dark diagrams')}
-      ${rowStack('README.md', 'Product-First GitHub hub + 15-command CLI')}
+      ${rowStack('README.md', 'Product-First GitHub hub + 18-command CLI')}
       ${rowStack('SECURITY.md', 'Secrets, spend gates &amp; srt sandbox law')}
       ${rowStack('DECISIONS.md', 'Append-only architecture &amp; benchmark log')}
       ${rowStack('.agents/skills/', 'model-audit, x-craft (editorial covers)')}
@@ -332,17 +332,17 @@ function twoLayer(p) {
         </div>
       </div>
       <div class="card" style="background:${p.greenTint};border-color:${p.green};padding:15px 18px">
-        <code style="color:${p.greenInk};font-size:15.5px">project000 kaizen · studio</code>
-        <div style="font-size:14.5px;color:${p.body};margin-top:4px;line-height:1.4">Zero-token weekly funnel &amp; pairing scorecard · Mission Studio + ui-check</div>
+        <code style="color:${p.greenInk};font-size:15.5px">project000 studio · kaizen · ghost</code>
+        <div style="font-size:14.5px;color:${p.body};margin-top:4px;line-height:1.4">Mission Studio v3.0 cockpit · Wilson/CUSUM Kaizen · 000 / GHOSTS replay</div>
       </div>
     </div>
   </div>
 
   <div class="card" style="background:${p.band};border-color:${p.bandBorder};padding:16px 26px;font-size:16.5px;line-height:1.45">
     <span class="role" style="color:${p.muted};margin-right:14px">INIT &amp; OPT-IN UPGRADES</span>
-    ${c('project000 init --github')} stamps a private-by-default repo · ${c('project000 upgrade --all')} refreshes the 5 Zone 1 OS rule files (skipping Project 000's own checkout) while keeping ${c('&lt;!-- PROJECT-SPECIFIC --&gt;')} blocks &amp; Zone 2/3 intact.
+    ${c('project000 init --github')} stamps a private-by-default repo · ${c('project000 upgrade --commit')} / ${c('--all')} refreshes the 5 Zone 1 OS rule files while keeping ${c('&lt;!-- PROJECT-SPECIFIC --&gt;')} blocks &amp; Zone 2/3 intact.
   </div>`;
-  return page(p, 'Diagram 03 · Two-Layer Brain & 3-Zone Upgrades (v2.4.1)', 'Lean always-on context, rich on-demand truth, safe opt-in upgrades', inner);
+  return page(p, 'Diagram 03 · Two-Layer Brain & 3-Zone Upgrades (v2.5.0)', 'Lean always-on context, rich on-demand truth, safe opt-in upgrades', inner);
 }
 
 const DIAGRAMS = [
