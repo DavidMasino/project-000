@@ -82,7 +82,7 @@ git --version
 > *Prefer not to install Homebrew? You can still run Local-Only Mode by downloading the macOS `.pkg` installer from [nodejs.org](https://nodejs.org) and installing Git with `xcode-select --install`.*
 
 **Optional AI Seats (for automated building & reviewing):**
-- **Claude Code CLI** (`Claude Opus 5.5 · xHigh`) — the **Builder** seat that writes code and runs tests during automated runs.
+- **Claude Code CLI** (`Claude Opus 5.6 · xHigh`) — the **Builder** seat that writes code and runs tests during automated runs.
 - **Codex CLI** (`GPT-6.3 Astra · High`) — the **Reviewer** seat that double-checks the Builder's diff in one read-only pass (**Single-Pass Build Review · Max 2 Attempts**).
 
 > *You can start onboarding and planning with Antigravity + Node + Git alone, and add Claude Code / Codex later — or use them right away if you already have them.*
@@ -134,7 +134,7 @@ What each line does in plain English:
 
 ```text
 ~/code/project-000/                         ← Created right now by `git clone` (the OS tool — leave it alone except `git pull`)
-├── bin/ & lib/                             ← The 17-command `project000` CLI, Switchboard, Studio & Real-Eyes `ui-check`
+├── bin/ & lib/                             ← The 18-command `project000` CLI, Switchboard, Studio & Real-Eyes `ui-check`
 ├── project-template/                       ← The canonical 12-file starter kit stamped by `init` & `upgrade`
 ├── srt/                                    ← Safe OS sandbox runtime config
 ├── presets/ & tests/                       ← Word v3.1 workbook presets & automated test suite
@@ -160,7 +160,7 @@ It checks each tool and prints one of 3 clear labels:
 | :--- | :--- | :--- |
 | `node` (>= 22), `git` | **Required** (`FAIL` if missing) | Runs Project 000 and tracks your work safely |
 | `gh` (+ logged in) | Optional (`WARN` if missing) | Creates private GitHub repos and opens PRs |
-| `claude` (Claude Code CLI) | Optional (`WARN` if missing) | Builder seat (`Claude Opus 5.5 · xHigh`) for automated runs |
+| `claude` (Claude Code CLI) | Optional (`WARN` if missing) | Builder seat (`Claude Opus 5.6 · xHigh`) for automated runs |
 | `codex` (Codex CLI) | Optional (`WARN` if missing) | Reviewer seat (`GPT-6.3 Astra · High · Single-Pass Build Review · Max 2 Attempts`) |
 | `srt` (sandbox runtime) | Optional (`WARN` if missing) | SawStop OS sandbox for Builder & tests (`run` fails closed without it unless you pass `--sandbox none`) |
 
@@ -543,7 +543,7 @@ max_rounds: 2
 
 ## 7. Model Selection & Daily Crew Habits
 
-Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.5 · xHigh`) Builder · Codex (`GPT-6.3 Astra · High`) Reviewer** *(3 separate labs so no model reviews its own family — see `DECISIONS.md` `P000-v2-009` and `P000-v2-010`)*. You can pick any model inside each seat:
+Our tested production lineup is **Antigravity (`Gemini 4 Neon · High`) Architect · Claude Code (`Claude Opus 5.6 · xHigh`) Builder · Codex (`GPT-6.3 Astra · High`) Reviewer** *(3 separate labs so no model reviews its own family — see `DECISIONS.md` `P000-v2-009` and `P000-v2-010`)*. You can pick any model inside each seat:
 
 | Seat | How to choose the model |
 | :--- | :--- |
@@ -566,4 +566,4 @@ To pin a different Reviewer model across Terminal restarts, add `export PROJECT0
 
 ## 8. Mission Studio (Visual Cockpit) & Real-Eyes `ui-check`
 
-Prefer visual buttons over Terminal? Run **`project000 studio`** to open **Mission Studio** on `127.0.0.1` — your local visual cockpit featuring a Decision-First Mission Board, collapsible Launch Engine (Gear 1/2/3 + Check Plan First), Queue, 4-Week Multi-Cycle Manager, Kaizen analytics, OS Upgrade Due alerts, Project Whitepaper downloads, and a built-in 6-section **Guide** tab. For web UIs, **`project000 ui-check`** runs headless Chrome layout, console, and WCAG contrast checks automatically. Two read-only helpers round out the 17 commands: **`project000 map .`** prints a code overview (top hub files, 1-hop import seams, and keyword function search) so your Architect sees a change's neighbors before planning, and **`project000 mcp`** runs an offline, read-only bridge that lets the Antigravity Architect seat (via the bundled `antigravity-plugin/`) read `map`, `doctor`, and status without ever editing files.
+Prefer visual buttons over Terminal? Run **`project000 studio`** to open **Mission Studio `v3.0`** on `127.0.0.1` — your local founder cockpit featuring Mother Hub landing with OS-wide Wraps, a 5-view per-project layout (Mission Board with folded 4-Week Cycles & Founder `Copy Fix Prompt`, 10-Node Live Engine with Historical PR Auto-Replay, merged plain-English Health with Wilson/CUSUM Kaizen + Upkeep + `000 / GHOSTS`, Project Whitepaper `.docx` export, and Setup & Updates), Contextual Right Inspector, and a single Developer Control Room drawer. For web UIs, **`project000 ui-check`** runs headless Chrome layout, console, and WCAG contrast checks automatically. Three read-only / replay helpers round out the 18 commands: **`project000 map .`** prints a code overview (top hub files, 1-hop import seams, and keyword function search) so your Architect sees a change's neighbors before planning, **`project000 mcp`** runs an offline, read-only bridge that lets the Antigravity Architect seat (via the bundled `antigravity-plugin/`) read `map`, `doctor`, and status without ever editing files, and **`project000 ghost <capture|list|haunt>`** replays captured fixed bugs in throwaway `srt`-sandboxed copies to prove tests still catch them.
