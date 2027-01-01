@@ -5,7 +5,7 @@ import * as readers from '../lib/studio-telemetry-readers.mjs';
 import * as telemetry from '../lib/studio-telemetry.mjs';
 import { isVerifiedMerge } from '../lib/studio.mjs';
 
-const { buildPrPlayback, resolveLinkedPrs, BLUEPRINT_SPINE_NODES, ROUND_HISTORY_MISSING_NOTE } = telemetry;
+const { buildPrPlayback, resolveLinkedPrs, resolveMissionContexts,BLUEPRINT_SPINE_NODES, ROUND_HISTORY_MISSING_NOTE } = telemetry;
 
 const T0 = Date.parse('2026-09-01T10:00:00.000Z');
 const MIN = 60_000;
@@ -119,6 +119,160 @@ test('Gear 3: a mission without commits gets no merge credit, and one brick need
   assert.equal(linkOne(single, { digestMeta: DIGEST }).is_linked_mission, true);
   assert.equal(linkOne(single, { digestMeta: { ...DIGEST, mode: 'queue' } }).is_linked_mission, false);
   assert.equal(linkOne(single, {}).is_linked_mission, false);
+});
+
+const deepFreeze = (v) => {
+  if (v && typeof v === 'object') Object.values(Object.freeze(v)).forEach(deepFreeze);
+  return v;
+};
+const LINK_KEYS = ['pr_url', 'pr_state', 'pr_number', 'pr_source', 'is_linked_mission', 'queue_id', 'queue_brick_index', 'queue_brick_total'];
+const stationNine = (runs, opts) => buildPrPlayback({ runs, ...opts }).items.map((i) => {
+  const { status, detail } = i.spine_nodes.find((n) => n.id === '09');
+  return [status, detail];
+});
+
+test('resolveMissionContexts: every brick shares the tail, the last recorded commit, and the next independent run', () => {
+  const [first, last] = mkMission();
+  const other = (min, over = {}) => mkRun({ branch: 'feat/m', queue_id: 'q2', pr_url: url(3), timestamp: iso(T0 + min * MIN), ...over });
+  const runs = deepFreeze([
+    other(9), last, other(7), first, null,
+    other(1, { verdict: 'QUEUE_BRIEF_CHANGED' }), other(2, { branch: 'feat/z', queue_id: null }), other(-5), other(3, { timestamp: 'soon' }),
+  ]);
+  const digestMeta = deepFreeze({ ...DIGEST });
+  const before = structuredClone(runs);
+  const map = resolveMissionContexts(runs, { digestMeta });
+  assert.deepEqual(runs, before);
+  const shared = {
+    queueId: 'q1', branch: 'feat/m', brickTotal: 2, tailVerdict: 'PASS', tailTimestamp: iso(T0), tailTs: T0, reviewedCommitSha: sha('a'),
+    isNoCommitMission: false, nextIndependentRunTs: T0 + 7 * MIN, linkedPrUrl: url(9), isDigestMission: true,
+  };
+  assert.deepEqual([...map], [[first, { ...shared, brickIndex: 1 }], [last, { ...shared, brickIndex: 2 }]]);
+
+  const bare = resolveMissionContexts([last, first]).get(last);
+  assert.deepEqual([bare.nextIndependentRunTs, bare.linkedPrUrl, bare.isDigestMission], [Infinity, null, false]);
+  const linked = (over) => resolveMissionContexts([last, first], { digestMeta: { queueId: 'q1', mode: 'mission', ...over } }).get(last).linkedPrUrl;
+  assert.equal(linked({ prUrl: url(8) }), url(8));
+  for (const bad of ['https://evil.example/pull/9', 'https://github.com/acme/../pull/9', undefined]) assert.equal(linked({ combinedPrUrl: bad }), null, String(bad));
+  assert.equal(resolveMissionContexts().size, 0);
+  assert.equal(resolveMissionContexts(null, {}).size, 0);
+});
+
+test('resolveMissionContexts: only proven missions qualify', () => {
+  const qualifies = (runs, digestMeta = null) => resolveMissionContexts(runs, { digestMeta }).size === runs.length;
+  const single = (over = {}) => mkMission({}, over)[0];
+  for (const digestMeta of [null, { ...DIGEST, queueId: 'newer', mode: 'queue' }]) {
+    const run = single({ gear: 'gear3' });
+    assert.equal(qualifies([run], digestMeta), true);
+    const item = playOne(run, { digestMeta });
+    assert.deepEqual([item.gear, item.linked_pr.is_linked_mission], ['gear3', true]);
+    for (const gear of [undefined, null, 'gear1', 'gear2']) {
+      assert.equal(linkOne(single({ gear }), { digestMeta }).is_linked_mission, false, String(gear));
+    }
+  }
+  assert.equal(qualifies([single()], DIGEST), true);
+  assert.equal(qualifies([single({ gear: 'gear2' })], DIGEST), false, 'a recorded gear outranks the digest');
+
+  const contradicting = { ...DIGEST, mode: 'queue' };
+  assert.equal(qualifies([single({ gear: 'gear3' })], contradicting), false);
+  for (const [label, runs, digestMeta] of [
+    ['non-mission digest', mkMission(), contradicting],
+    ['direct link', mkMission({ pr_url: url(1) }), DIGEST],
+    ['invalid link', mkMission({}, { pr_url: 'https://evil.example/pull/1' }), DIGEST],
+    ['gear2 brick', mkMission({ gear: 'gear2' }), DIGEST],
+    ['two branches', mkMission({ branch: 'feat/n' }), DIGEST],
+    ['no branch', mkMission({ branch: null }, { branch: null }), DIGEST],
+  ]) {
+    assert.equal(resolveMissionContexts(runs, { digestMeta }).size, 0, label);
+    const links = resolveLinkedPrs(runs, { digestMeta });
+    assert.deepEqual(runs.map((r) => links.get(r).is_linked_mission), [false, false], label);
+  }
+  assert.equal(qualifies(mkMission(), { ...DIGEST, mode: undefined }), true, 'a digest without a mode contradicts nothing');
+});
+
+test('resolveMissionContexts: a malformed tail commit is kept and an unreadable tail time stays unknown', () => {
+  const broken = mkMission({ commit_sha: 'not-a-sha' });
+  const ctx = resolveMissionContexts(broken).get(broken[1]);
+  assert.deepEqual([ctx.reviewedCommitSha, ctx.isNoCommitMission], ['not-a-sha', false]);
+  const link = resolveLinkedPrs(broken, { github: gh(missionPr(9)), digestMeta: DIGEST }).get(broken[1]);
+  assert.deepEqual(facts(link), [url(9), null, 'queue_digest']);
+  assert.deepEqual(Object.keys(link), LINK_KEYS);
+
+  for (const timestamp of ['soon', '', null, undefined]) {
+    const undated = mkMission({ timestamp });
+    const later = mkRun({ branch: 'feat/m', queue_id: 'q2', timestamp: iso(T0 + MIN) });
+    const c = resolveMissionContexts([undated[1], later, undated[0]]).get(undated[1]);
+    assert.deepEqual([c.brickIndex, c.tailTimestamp, c.tailTs, c.nextIndependentRunTs], [2, null, null, Infinity], String(timestamp));
+  }
+});
+
+test('Gear 3: a no-commit mission never gets merge credit through its digest link', () => {
+  const mission = mkMission({}, { commit_sha: null });
+  const ctx = resolveMissionContexts(mission, { digestMeta: DIGEST }).get(mission[1]);
+  assert.deepEqual([ctx.reviewedCommitSha, ctx.isNoCommitMission], [null, true]);
+  for (const [pr, state, station] of [
+    [missionPr(9), null, ['unrecorded', 'No verified merge evidence for PR #9']],
+    [missionPr(9, { state: 'OPEN', mergedAt: null }), 'OPEN', ['pending', 'PR #9 is waiting for the Boss']],
+    [missionPr(9, { state: 'CLOSED', mergedAt: null }), 'CLOSED', ['blocked', 'PR #9 was closed without merging']],
+  ]) {
+    const opts = { github: gh(pr), digestMeta: DIGEST };
+    const links = resolveLinkedPrs(mission, opts);
+    for (const run of mission) {
+      assert.deepEqual(facts(links.get(run)), [url(9), state, 'queue_digest']);
+      assert.deepEqual(Object.keys(links.get(run)), LINK_KEYS);
+    }
+    assert.deepEqual(stationNine(mission, opts), [station, station]);
+  }
+});
+
+test('a linked PR merged with a different commit than reviewed is flagged, never credited', () => {
+  const direct = mkRun({ pr_url: url(1) });
+  const directOpts = { github: gh(mkPr(1, { headRefOid: sha('d') })) };
+  assert.deepEqual(linkOne(direct, directOpts), {
+    pr_url: url(1), pr_state: null, pr_number: 1, pr_source: 'direct', is_linked_mission: false, queue_id: null, queue_brick_index: null, queue_brick_total: null,
+    merged_after_review: true,
+  });
+  assert.deepEqual(stationNine([direct], directOpts), [['unrecorded', 'PR #1 merged · different commit than reviewed']]);
+
+  const mission = mkMission();
+  const missionOpts = { github: gh(missionPr(9, { headRefOid: sha('d') })), digestMeta: DIGEST };
+  const links = resolveLinkedPrs(mission, missionOpts);
+  for (const run of mission) {
+    assert.deepEqual(facts(links.get(run)), [url(9), null, 'queue_digest']);
+    assert.equal(links.get(run).merged_after_review, true);
+  }
+  const station = ['unrecorded', 'PR #9 merged · different commit than reviewed'];
+  assert.deepEqual(stationNine(mission, missionOpts), [station, station]);
+});
+
+test('merged_after_review is absent whenever the mismatch is not proven', () => {
+  const other = { headRefOid: sha('d') };
+  const stateless = { headRefName: 'feat/a', url: url(2) };
+  for (const [label, github, { runOver = {}, git = null, extra = [], state = null } = {}] of [
+    ['stashed', gh(mkPr(1, other)), { git: { stashedBranches: ['feat/a'] } }],
+    ['open PR on the branch', gh(mkPr(1, other), openPr(2))],
+    ['open PR without a state', { status: 'ok', openPrs: [stateless], closedPrs: [mkPr(1, other)] }],
+    ['merged before the run', gh(mkPr(1, { ...other, mergedAt: iso(T0 - MIN) }))],
+    ['merged at the run time', gh(mkPr(1, { ...other, mergedAt: iso(T0) }))],
+    ['merged after the next run', gh(mkPr(1, other)), { extra: [mkRun({ timestamp: iso(T0 + MIN) })] }],
+    ['not a PASS', gh(mkPr(1, other)), { runOver: { verdict: 'NEEDS_HUMAN' } }],
+    ['invalid commit', gh(mkPr(1, other)), { runOver: { commit_sha: 'not-a-sha' } }],
+    ['short GitHub head', gh(mkPr(1, { headRefOid: 'ddddddd' }))],
+    ['offline', null],
+    ['PR not listed', gh(mkPr(2, other))],
+    ['verified', gh(mkPr(1)), { state: 'MERGED' }],
+    ['open', gh(openPr(1, other)), { state: 'OPEN' }],
+    ['closed', gh(mkPr(1, { ...other, state: 'CLOSED', mergedAt: null })), { state: 'CLOSED' }],
+  ]) {
+    const run = mkRun({ pr_url: url(1), ...runOver });
+    const link = resolveLinkedPrs([run, ...extra], { github, git }).get(run);
+    assert.deepEqual(facts(link), [url(1), state, 'direct'], label);
+    assert.deepEqual(Object.keys(link), LINK_KEYS, label);
+  }
+  // Still provable when a newer run bounds the window after the merge, even with a new PR open on the branch.
+  const run = mkRun({ pr_url: url(1) });
+  const newer = mkRun({ timestamp: iso(T0 + 10 * MIN), commit_sha: sha('e') });
+  const bounded = resolveLinkedPrs([run, newer], { github: gh(mkPr(1, other), openPr(2, { headRefOid: sha('e') })) });
+  assert.equal(bounded.get(run).merged_after_review, true);
 });
 
 test('merge credit is vetoed on every path by a stash, a wrong head, a bad commit, the window, or an open PR', () => {
@@ -387,11 +541,7 @@ test('maxItems is clamped and never changes how the returned runs are linked', (
 });
 
 test('inputs are never mutated, and empty or malformed input is tolerated', () => {
-  const freeze = (v) => {
-    if (v && typeof v === 'object') Object.values(Object.freeze(v)).forEach(freeze);
-    return v;
-  };
-  const input = freeze({
+  const input = deepFreeze({
     runs: [...mkMission({ rubric_items: 2 }).reverse(), mkRun({ rounds: 2 })],
     attempts: [mkAttempt(T0 - MIN, T0 - 10, { attempt: 2 }), mkAttempt(T0 - MIN, T0 - 30_000)],
     planReviews: [mkReview(T0 - 3 * MIN), mkReview(T0 - 5 * MIN)],
