@@ -20,7 +20,9 @@ import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
-import { GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, resolveGithubOriginSlugAsync } from '../lib/studio-gh.mjs';
+import {
+  GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, resolveGithubOriginSlugAsync,
+} from '../lib/studio-gh.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -5451,6 +5453,241 @@ process.stdout.write(JSON.stringify(lists[args[args.indexOf('--state') + 1]]));`
     assert.ok(![...activeRuns, ...historyRuns].some((r) => r.board.verifiedMerge), `${label}: no false verified merge`);
   }
   await expectOk('recovers on the next valid answer', ...good);
+});
+
+// ───────── S2.2-E1b1-3b: linked PRs past a full GitHub list are looked up one by one, within fixed limits ─────────
+const viewUrl = (n, slug = 'org/a') => `https://github.com/${slug}/pull/${n}`;
+const viewPr = (number, state, over = {}) => ({
+  number, state, headRefName: `feat/pr-${number}`, baseRefName: 'main', title: `PR ${number}`, url: viewUrl(number), isDraft: false,
+  headRefOid: 'a'.repeat(40), mergedAt: state === 'MERGED' ? '2026-12-01T10:00:00Z' : null, updatedAt: '2026-12-01T10:00:00Z', ...over,
+});
+const fillerPrs = (from, count, state) => Array.from({ length: count }, (_, i) => viewPr(from + i, state));
+const FULL_OPEN = fillerPrs(5000, 100, 'OPEN');
+const FULL_CLOSED = fillerPrs(6000, 200, 'MERGED');
+// The PR numbers that were added behind a full list.
+const numbersPast = (prs, filler) => prs.slice(filler.length).map((p) => p.number);
+// One run per PR number, newest run first, each on its own branch unless `over` says otherwise (runs.jsonl is oldest first).
+const linkedRuns = (numbers, over = () => ({})) => numbers.map((n, i) => s1bRun(i + 1, { branch: `feat/pr-${n}`, pr_url: viewUrl(n), ...over(n) })).reverse();
+const missionDigest = (n) => `# Morning Coffee Digest\n\n- **Queue ID:** \`q-1\`\n- **Mode:** linked mission\n- **Combined PR:** ${viewUrl(n)}\n`;
+
+// A project on origin org/a whose fake gh answers from files: both PR lists, and one record per PR number for `gh pr view`
+// (no record: gh fails). `views()` is the sorted PR numbers looked up since the last call. Lookups wait while `hold` is on.
+async function prViewFixture(t) {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const file = (name) => path.join(base, name);
+  fs.writeFileSync(file('view-calls.log'), '');
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-views', `const fs = require('node:fs');
+if (args[0] !== 'pr') process.exit(0);
+const read = (name) => JSON.parse(fs.readFileSync(${JSON.stringify(base)} + '/' + name, 'utf8'));
+if (args[1] === 'list') process.stdout.write(JSON.stringify(read('lists.json')[args[args.indexOf('--state') + 1]]));
+else {
+  const pr = read('views.json')[args[2]];
+  fs.appendFileSync(${JSON.stringify(file('view-calls.log'))}, JSON.stringify(args) + '\\n');
+  const tick = () => {
+    if (fs.existsSync(${JSON.stringify(file('hold-views'))})) setTimeout(tick, 20);
+    else if (pr === undefined) process.exitCode = 1;
+    else process.stdout.write(JSON.stringify(pr));
+  };
+  tick();
+}`);
+  const { call } = await startStudio({ projects: [repo], configPath: file('cfg.json'), env, allowNonGithubOriginGh: false });
+  const github = async (query = '') => (await call('GET', `/api/projects/${projectId(repo)}/state${query}`)).json.github;
+  const viewArgs = () => fs.readFileSync(file('view-calls.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  let seen = 0;
+  return {
+    github, viewArgs,
+    setOrigin: (name) => g(['remote', 'set-url', 'origin', ghUrl(name)]),
+    hold: (on) => (on ? fs.writeFileSync(file('hold-views'), '') : fs.rmSync(file('hold-views'))),
+    lists: (open, closed) => fs.writeFileSync(file('lists.json'), JSON.stringify({ open, closed })),
+    // Each entry is a PR, or [number asked for, whatever gh answers].
+    records: (prs) => fs.writeFileSync(file('views.json'), JSON.stringify(Object.fromEntries(prs.map((p) => (Array.isArray(p) ? p : [p.number, p]))))),
+    runs: (rows) => writeJsonl(repo, 'runs.jsonl', rows),
+    digest: (text) => fs.writeFileSync(path.join(repo, '.handoff', 'queue-last.md'), text),
+    views: () => {
+      const fresh = viewArgs().slice(seen);
+      seen += fresh.length;
+      return fresh.map((a) => Number(a[2])).sort((x, y) => x - y);
+    },
+    forced: () => github('?refresh=1&awaitGh=1'),
+    // The ordinary refresh once the 60 s cache window is over, which keeps what earlier lookups learned.
+    expired: async () => {
+      const realNow = Date.now;
+      const clock = t.mock.method(Date, 'now', () => realNow.call(Date) + 61000);
+      try {
+        return await github('?awaitGh=1');
+      } finally {
+        clock.mock.restore();
+      }
+    },
+  };
+}
+
+test('[S2.2-E1b1-3b] lists below their limits never run gh pr view', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.records([viewPr(1, 'MERGED')]);
+  f.lists(FULL_OPEN.slice(1), FULL_CLOSED.slice(1));
+  const gh = await f.forced();
+  assert.deepEqual([gh.status, gh.incompleteOpen, gh.incompleteClosed, gh.unresolvedPrViews], ['ok', false, false, 0]);
+  assert.deepEqual([gh.openPrs.length, gh.closedPrs.length, f.views()], [99, 199, []]);
+});
+
+test('[S2.2-E1b1-3b] full closed list: run and mission PRs are recovered by --repo; merged ones are remembered until a forced refresh or a complete list', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs([
+    s1bRun(10, { branch: 'feat/case', pr_url: viewUrl(1, 'Org/A') }), s1bRun(9, { branch: 'feat/foreign', pr_url: viewUrl(3, 'other/a') }),
+    ...linkedRuns([1, 6000]),
+  ]);
+  f.digest(missionDigest(2));
+  f.records([viewPr(1, 'MERGED'), viewPr(2, 'MERGED')]);
+  f.lists([], FULL_CLOSED);
+  const first = await f.forced();
+  assert.deepEqual([first.status, first.incompleteClosed, first.unresolvedPrViews], ['ok', true, 0]);
+  assert.deepEqual(numbersPast(first.closedPrs, FULL_CLOSED), [1, 2], 'the run PR, then the mission PR');
+  assert.deepEqual(f.views(), [1, 2], 'not the listed PR, the other repository, or the same PR twice');
+  for (const a of f.viewArgs()) assert.deepEqual(a, ['pr', 'view', a[2], '--repo', 'github.com/org/a', '--json', PR_VIEW_FIELDS]);
+
+  const again = await f.expired();
+  assert.notEqual(again.checkedAt, first.checkedAt, 'really refreshed');
+  assert.deepEqual([again.closedPrs, again.unresolvedPrViews, f.views()], [first.closedPrs, 0, []], 'merged PRs need no second lookup');
+
+  await f.forced();
+  assert.deepEqual(f.views(), [1, 2], 'a forced refresh forgets them');
+
+  // PR 1 now shows up in the full list itself: no duplicate, and its remembered copy is dropped.
+  f.lists([], [viewPr(1, 'MERGED'), ...FULL_CLOSED.slice(1)]);
+  assert.equal((await f.expired()).closedPrs.filter((p) => p.number === 1).length, 1);
+  f.views();
+  f.lists([], FULL_CLOSED);
+  await f.expired();
+  assert.deepEqual(f.views(), [1], 'only the dropped one is looked up again');
+
+  f.lists([], FULL_CLOSED.slice(1));
+  assert.deepEqual([(await f.expired()).closedPrs.length, f.views()], [199, []]);
+  f.lists([], FULL_CLOSED);
+  await f.expired();
+  assert.deepEqual(f.views(), [1, 2], 'a complete list forgets them too');
+});
+
+test('[S2.2-E1b1-3b] at most five lookups per refresh: latest run per branch, then the mission PR, then older runs', async (t) => {
+  const f = await prViewFixture(t);
+  // 11 and 12 are older runs of the branch of 10, so they rank behind every other branch and the mission.
+  f.runs(linkedRuns([10, 11, 12, 13, 14, 15], (n) => (n <= 12 ? { branch: 'feat/shared' } : {})));
+  f.digest(missionDigest(20));
+  const all = [10, 11, 12, 13, 14, 15, 20];
+  f.records(all.map((n) => viewPr(n, 'MERGED')));
+  f.lists([], FULL_CLOSED);
+  const first = await f.forced();
+  assert.equal(MAX_PR_VIEW_LOOKUPS, 5);
+  assert.deepEqual([numbersPast(first.closedPrs, FULL_CLOSED), first.unresolvedPrViews], [[10, 13, 14, 15, 20], 2]);
+  assert.deepEqual(f.views(), [10, 13, 14, 15, 20]);
+  const second = await f.expired();
+  assert.deepEqual([numbersPast(second.closedPrs, FULL_CLOSED).sort((a, b) => a - b), second.unresolvedPrViews, f.views()], [all, 0, [11, 12]], 'the rest follows');
+});
+
+test('[S2.2-E1b1-3b] an invalid or failed lookup is counted, never shown and never remembered', async (t) => {
+  const f = await prViewFixture(t);
+  const nums = [1, 2, 3, 4, 5];
+  f.runs(linkedRuns(nums));
+  f.lists([], FULL_CLOSED);
+  const badSets = [
+    [
+      [1, viewPr(99, 'MERGED')], // another PR
+      [2, viewPr(2, 'MERGED', { url: viewUrl(2, 'other/a') })],
+      [3, viewPr(3, 'CLOSED', { mergedAt: '2026-12-01T10:00:00Z' })],
+      [4, viewPr(4, 'MERGED', { mergedAt: '2026-02-30T10:00:00Z' })],
+      // 5: gh fails
+    ],
+    [
+      [1, [viewPr(1, 'MERGED')]], [2, null], [3, viewPr(3, 'MERGED', { mergedAt: null })], [4, viewPr(4, 'OPEN', { isDraft: undefined })],
+      [5, viewPr(5, 'MERGED', { headRefOid: 'abc1234' })],
+    ],
+  ];
+  for (const bad of badSets) {
+    f.records(bad);
+    const gh = await f.expired();
+    assert.deepEqual([gh.status, gh.openPrs, gh.closedPrs.length, gh.unresolvedPrViews, f.views()], ['ok', [], 200, 5, nums]);
+  }
+  f.records(nums.map((n) => viewPr(n, 'MERGED')));
+  const good = await f.expired();
+  assert.deepEqual([numbersPast(good.closedPrs, FULL_CLOSED), good.unresolvedPrViews, f.views()], [nums, 0, nums], 'all asked again, and now recovered');
+});
+
+test('[S2.2-E1b1-3b] at most 50 merged PRs are remembered; the oldest is dropped first', async (t) => {
+  const f = await prViewFixture(t);
+  const nums = Array.from({ length: 52 }, (_, i) => i + 1);
+  f.runs(linkedRuns(nums));
+  f.records(nums.map((n) => viewPr(n, 'MERGED')));
+  f.lists([], FULL_CLOSED);
+  assert.equal(MAX_PR_VIEW_CACHE, 50);
+  for (let found = 5; found <= 50; found += 5) assert.equal((await f.expired()).unresolvedPrViews, 52 - found);
+  assert.deepEqual(f.views(), nums.slice(0, 50));
+  for (const [asked, label] of [[[51, 52], 'the last two push out the first two'], [[1, 2], 'so exactly those are asked again']]) {
+    const gh = await f.expired();
+    assert.deepEqual([gh.closedPrs.length, gh.unresolvedPrViews, f.views()], [252, 0, asked], label);
+  }
+});
+
+test('[S2.2-E1b1-3b] both lists full: a closed PR is never remembered, so a reopened one shows as open', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.lists(FULL_OPEN, FULL_CLOSED);
+  for (const [state, refresh] of [['CLOSED', f.forced], ['OPEN', f.expired], ['CLOSED', f.expired]]) {
+    f.records([viewPr(1, state)]);
+    const gh = await refresh();
+    assert.deepEqual([gh.incompleteOpen, gh.incompleteClosed, gh.unresolvedPrViews], [true, true, 0]);
+    assert.deepEqual(
+      [numbersPast(gh.openPrs, FULL_OPEN), numbersPast(gh.closedPrs, FULL_CLOSED), f.views()],
+      state === 'OPEN' ? [[1], [], [1]] : [[], [1], [1]], state,
+    );
+  }
+});
+
+test('[S2.2-E1b1-3b] a full open list alone also recovers a linked PR', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.lists(FULL_OPEN, []);
+  f.records([viewPr(1, 'OPEN')]);
+  const gh = await f.forced();
+  assert.deepEqual([gh.incompleteOpen, gh.incompleteClosed, numbersPast(gh.openPrs, FULL_OPEN), gh.closedPrs, f.views()], [true, false, [1], [], [1]]);
+});
+
+test('[S2.2-E1b1-3b] a lookup that outlives its refresh or its origin is never published', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.lists([], FULL_CLOSED);
+  const titles = (gh) => [...gh.openPrs, ...gh.closedPrs].filter((p) => p.number === 1).map((p) => p.title);
+
+  // Superseded: a newer forced refresh starts while the old lookup still waits with an outdated record.
+  f.records([viewPr(1, 'MERGED', { title: 'outdated' })]);
+  f.hold(true);
+  await f.github('?refresh=1');
+  await until(() => f.viewArgs().length === 1, 'the first lookup');
+  f.records([viewPr(1, 'OPEN', { title: 'current' })]);
+  const second = f.forced();
+  await until(() => f.viewArgs().length === 2, 'the second lookup');
+  f.hold(false);
+  assert.deepEqual(titles(await second), ['current']);
+  await sleep(300); // time for the old lookup to end as well
+  assert.deepEqual(titles(await f.github()), ['current']);
+  f.views();
+  assert.deepEqual([titles(await f.expired()), f.views()], [['current'], [1]], 'and the outdated merged record was not remembered');
+
+  // The origin is replaced while the lookup waits.
+  f.records([viewPr(1, 'MERGED')]);
+  f.hold(true);
+  const pending = f.forced();
+  await until(() => f.views().length === 1, 'the lookup for org/a');
+  f.setOrigin('b');
+  f.hold(false);
+  const late = await pending;
+  assert.deepEqual([late.status, late.openPrs, late.closedPrs, late.unresolvedPrViews, late.originSlug], ['unavailable', [], [], 0, null]);
+  f.setOrigin('a');
+  const back = await f.github();
+  assert.deepEqual([back.status, back.closedPrs], ['loading', []], 'nothing was kept for org/a either');
 });
 
 test('[S2.2-B0] POST and DELETE /api/projects return the same four truth fields as GET', async () => {
