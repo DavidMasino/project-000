@@ -5882,6 +5882,151 @@ test('[S2.2-E1b2b1] Gear 3: a final no-change brick shares the reviewed commit; 
   assert.deepEqual([redToGreen.each, redToGreen.closed], [[false, true], 'merged'], 'the failed tail itself still resolves through its verified merge');
 });
 
+// ── S2.2-E1b2b2: the Board, the rail and Project State use the same mission context and merge proof ──
+// Oldest-first runs → the classified Board, with the newest run's card (wherever it landed) as `card`.
+function mpBoard(runs, git, github, digestMeta = null) {
+  const out = classifyBoardRuns(runs.slice().reverse(), git, github, { digestMeta });
+  const { timestamp } = runs[runs.length - 1];
+  const isCard = (r) => r.timestamp === timestamp && !r.board.kind;
+  const [active, closed] = [out.activeRuns.find(isCard), out.historyRuns.find(isCard)];
+  assert.ok(Boolean(active) !== Boolean(closed), 'the newest run has exactly one card');
+  return { ...out, card: (active ?? closed).board, isActive: Boolean(active) };
+}
+const mpDirect = (extra = {}) => [mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1), ...extra })];
+const mpMission = () => [mpBrick(10, { commit_sha: MP_A }), mpBrick(11, { commit_sha: null })];
+const mpOpen = (n, headRefOid, extra = {}) => ({
+  number: n, headRefName: MP_BRANCH, url: mpUrl(n), state: 'OPEN', isDraft: false, headRefOid, updatedAt: '2026-12-13T11:00:00Z', baseRefName: 'main',
+  isCrossRepository: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', statusCheckRollup: [E1_CHECK_RUN], ...extra,
+});
+const mpClosed = (n, headRefOid) => ({ number: n, headRefName: MP_BRANCH, url: mpUrl(n), state: 'CLOSED', mergedAt: null, updatedAt: '2026-12-14T09:00:00Z', headRefOid });
+const mpPruned = (git) => ({ ...git, localBranches: ['main'] });
+
+test('[S2.2-E1b2b2] Board: a linked PR merged with another commit closes as merged_unverified, behind a newer closed PR and without the local branch', () => {
+  for (const [runs, digest] of [[mpDirect(), null], [mpMission(), mpDigest()]]) {
+    for (const git of [mpGit(MP_A), mpPruned(mpGit(MP_A))]) {
+      for (const url of [mpUrl(1), mpUrl(1, 'Org/A')]) {
+        const out = mpBoard(runs, git, mpGh([mpClosed(4, MP_C), mpMerged(MP_B, { url, updatedAt: '2026-12-13T10:00:00Z' })]), digest);
+        const { mode, status, closedReason, verifiedMerge, mergedAfterReview, resolved, resolvedLabel, pr } = out.card;
+        assert.deepEqual({ mode, status, closedReason, verifiedMerge, mergedAfterReview, resolved, resolvedLabel, number: pr.number }, {
+          mode: 'closed', status: 'merged_unverified', closedReason: 'merged', verifiedMerge: false, mergedAfterReview: true, resolved: false, resolvedLabel: null, number: 1,
+        });
+        assert.equal(out.activeRuns.length, 0);
+        if (runs.length === 2) {
+          const first = out.historyRuns.find((r) => r.timestamp === runs[0].timestamp).board;
+          assert.deepEqual([first.mode, first.closedReason, first.verifiedMerge], ['superseded', null, false]);
+        }
+      }
+    }
+  }
+  const current = mpBoard(mpDirect(), { ...mpGit(MP_A), branch: MP_BRANCH }, mpGh([mpMerged(MP_B)]));
+  assert.deepEqual([current.isActive, current.card.status], [true, 'pr_not_open'], 'the checked-out branch stays active');
+});
+
+test('[S2.2-E1b2b2] Board: a verified card names only the PR that proves its merge, closed or still checked out', () => {
+  const nine = mpMerged(MP_A, { number: 9, url: mpUrl(9), updatedAt: '2026-12-13T10:00:00Z' });
+  const twelve = mpMerged(MP_A, { number: 12, url: mpUrl(12), mergedAt: '2026-12-14T10:00:00Z', updatedAt: '2026-12-14T10:00:00Z' });
+  for (const [runs, digest] of [[mpDirect({ pr_url: mpUrl(9) }), null], [mpMission(), mpDigest(mpUrl(9))]]) {
+    for (const branch of ['main', MP_BRANCH]) {
+      const git = { ...mpGit(MP_A), branch };
+      const { card, isActive } = mpBoard(runs, git, mpGh([twelve, nine]), digest);
+      assert.deepEqual([isActive, card.verifiedMerge, card.pr?.number], [branch === MP_BRANCH, true, 9], `${runs.length} run(s), on ${branch}`);
+      // Proven by the local commit only: GitHub did not confirm the merged head, so no PR is named.
+      const local = mpBoard(runs, git, mpGh([{ ...nine, headRefOid: undefined }]), digest);
+      assert.deepEqual([local.isActive, local.card.verifiedMerge, local.card.pr], [branch === MP_BRANCH, true, null], `missing head, on ${branch}`);
+    }
+  }
+});
+
+test('[S2.2-E1b2b2] Board: a mission that committed nothing never closes as merged; a direct legacy receipt still can', () => {
+  for (const extra of [{ commit_sha: null }, {}]) {
+    for (const digest of [null, mpDigest()]) {
+      for (const github of [{}, mpGh(), mpGh([mpMerged(MP_B)])]) {
+        const { card, isActive } = mpBoard([mpBrick(10, extra), mpBrick(11, extra)], mpGit(MP_A, MP_B), github, digest);
+        assert.deepEqual([isActive, card.verifiedMerge, card.closedReason], [true, false, null], JSON.stringify([extra, digest, github.status]));
+      }
+    }
+  }
+  assert.equal(mpBoard([mpRun(10)], mpGit(), {}).card.closedReason, 'merged', 'offline ancestry of a legacy receipt is unchanged');
+});
+
+test('[S2.2-E1b2b2] Board: a Gear 3 mission with a final no-change brick is ready on its reviewed commit, until the PR gets another one', () => {
+  const check = (head, digest) => {
+    const { card, boardSummary } = mpBoard(mpMission(), mpGit(), mpGh([], { openPrs: [mpOpen(1, head)] }), digest);
+    return [card.status, card.reviewMatchesPr, card.codeUpdatedSinceRun, card.mergeReadiness.eligible, card.mergeReadiness.reasonCode, boardSummary.readyCount];
+  };
+  for (const digest of [mpDigest(), null]) assert.deepEqual(check(MP_A, digest), ['ready', true, false, true, 'ready', 1]);
+  assert.deepEqual(check(MP_B, mpDigest()), ['changes_since_review', true, true, false, 'changes_since_review', 0]);
+  assert.deepEqual(check(MP_B, null), ['pr_unreviewed', false, true, false, 'pr_unreviewed', 0], 'without the digest nothing links that PR');
+
+  // The mission's own PR wins over a newer open PR on the branch, whatever the repository casing.
+  const two = mpBoard(mpMission(), mpGit(), mpGh([], { openPrs: [mpOpen(2, MP_B, { updatedAt: '2026-12-14T11:00:00Z' }), mpOpen(1, MP_A, { url: mpUrl(1, 'Org/A') })] }), mpDigest());
+  assert.deepEqual([two.card.status, two.card.pr.number, two.activeRuns.length], ['ready', 1, 2]);
+});
+
+test('[S2.2-E1b2b2] Board: incomplete GitHub lists hold a linked PASS as pr_unverified; no other proof or PR bypasses the hold', () => {
+  for (const [runs, digest] of [[mpDirect(), null], [mpMission(), mpDigest()]]) {
+    for (const gap of [{ incompleteOpen: true }, { incompleteClosed: true }, { unresolvedPrViews: 1 }]) {
+      for (const git of [mpGit(MP_A), mpPruned(mpGit(MP_A))]) {
+        const label = JSON.stringify([runs.length, gap, git.localBranches]);
+        const held = (github) => {
+          const out = mpBoard(runs, git, mpGh(github.closed ?? [], { openPrs: github.open ?? [], ...gap }), digest);
+          const { status, pr, verifiedMerge, closedReason } = out.card;
+          assert.deepEqual([out.isActive, status, pr, verifiedMerge, closedReason], [true, 'pr_unverified', null, false, null], label);
+          return out;
+        };
+        held({});
+        held({ closed: [mpClosed(4, MP_A)] });
+        held({ closed: [mpMerged(MP_A, { number: 4, url: mpUrl(4) })] });
+        const other = held({ open: [mpOpen(2, MP_A)] });
+        assert.deepEqual(other.activeRuns.filter((r) => r.board.kind === 'pr').map((r) => [r.board.status, r.board.pr.number]), [['pr_open', 2]], label);
+      }
+    }
+    assert.equal(mpBoard(runs, mpGit(MP_A), mpGh(), digest).card.status, 'merged', 'complete lists do not hold');
+  }
+});
+
+test('[S2.2-E1b2b2] GET /api/projects and GET /state agree on a Gear 3 mission: open and ready, merged as reviewed, merged with another commit', async () => {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const brief = '---\nbranch: feat/a\n---\n# Mission\nDo it.\n';
+  fs.writeFileSync(path.join(repo, '.handoff', 'builder.md'), brief);
+  g(['branch', 'feat/a']);
+  const brick = (h, over) => s1bRun(h, { queue_id: 'q-1', gear: 'gear3', brief_sha256: sha256(brief), ...over });
+  writeJsonl(repo, 'runs.jsonl', [brick(5, { commit_sha: MP_A }), brick(4)]);
+  fs.writeFileSync(path.join(repo, '.handoff', 'queue-last.md'), missionDigest(1));
+  const open = mpOpen(1, MP_A, { headRefName: 'feat/a', title: 'Mission', updatedAt: hoursAgo(3) });
+  s1bGithub(base, env, repo, g, { open: [open] });
+  const { call } = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env });
+  const id = projectId(repo);
+  const both = async () => {
+    const r = await call('GET', `/api/projects/${id}/state?refresh=1&awaitGh=1`);
+    assert.deepEqual([r.status, r.json.github.status], [200, 'ok']);
+    const st = r.json;
+    const rail = await summaryOf(call, id);
+    const shared = { ...st.project, readyCount: st.boardSummary.readyCount, openPrCount: st.boardSummary.openPrCount };
+    for (const key of ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'briefClosedReason']) assert.equal(rail[key], shared[key], key);
+    assert.deepEqual(rail.activeCards.map((c) => [c.runKey, c.ready]), st.activeRuns.map((a) => [a.board.runKey, a.board.status === 'ready']));
+    return { st, rail };
+  };
+  const setLists = (openPrs, closedPrs) => {
+    fs.writeFileSync(path.join(base, 'gh-data', 'open.json'), JSON.stringify(openPrs));
+    fs.writeFileSync(path.join(base, 'gh-data', 'closed.json'), JSON.stringify(closedPrs));
+  };
+
+  const ready = await both();
+  assert.deepEqual([ready.rail.readyCount, ready.rail.openPrCount, ready.rail.briefClosedReason], [1, 1, null]);
+  assert.equal(ready.st.activeRuns[0].board.mergeReadiness.eligible, true);
+  assert.equal(ready.st.reviews.allTime.verifiedMerges, 0);
+
+  for (const [head, status, merges, closed] of [[MP_A, 'merged', 1, 'merged'], [MP_B, 'merged_unverified', 0, null]]) {
+    setLists([], [{ ...open, state: 'MERGED', headRefOid: head, mergedAt: hoursAgo(1), updatedAt: hoursAgo(1) }]);
+    const { st, rail } = await both();
+    const card = st.historyRuns.find((r) => r.branch === 'feat/a' && r.board.mode === 'closed').board;
+    assert.deepEqual([card.status, card.pr.number, st.reviews.allTime.verifiedMerges, rail.briefClosedReason, rail.activeCount], [status, 1, merges, closed, 0]);
+  }
+});
+
 test('[S2.2-D0] GET /state returns scopeFence beside an unchanged coffeeBrief', async () => {
   const base = tmp();
   const env = { ...studioEnv(base), PROJECT000_STUDIO_NO_GH: '1' };
