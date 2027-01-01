@@ -20,7 +20,7 @@ import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
-import { GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS } from '../lib/studio-gh.mjs';
+import { GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, resolveGithubOriginSlugAsync } from '../lib/studio-gh.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -137,7 +137,8 @@ function memSocketPair() {
 
 // Real 127.0.0.1:0 listener when allowed; in-memory transport to the same server when the sandbox returns EPERM/EACCES.
 async function startStudio(opts) {
-  const studio = createStudioServer({ port: 0, ...opts });
+  // Most fixtures use a local bare repository as origin; production refuses `gh` for those.
+  const studio = createStudioServer({ port: 0, allowNonGithubOriginGh: true, ...opts });
   servers.push(studio);
   let port;
   let listening = true;
@@ -3076,11 +3077,11 @@ test('[Brick 3] real server: Kaizen counts post-approval failures and pre-review
 
 test('v2.6 sanitizedGitEnv: strips repo/index/config-injection overrides (case-insensitively), keeps hermetic config isolation', () => {
   const out = sanitizedGitEnv({
-    PATH: '/usr/bin', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/idx', GIT_OBJECT_DIRECTORY: '/o',
+    PATH: '/usr/bin', GIT_CONFIG: '/x/other-config', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/idx', GIT_OBJECT_DIRECTORY: '/o',
     GIT_CONFIG_PARAMETERS: "'core.pager=evil'", GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.pager', git_config_value_0: 'evil',
     GIT_CONFIG_GLOBAL: '/hermetic/gitconfig', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Test',
   });
-  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'git_config_value_0']) {
+  for (const k of ['GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'git_config_value_0']) {
     assert.equal(k in out, false, k);
   }
   assert.equal(out.GIT_CONFIG_GLOBAL, '/hermetic/gitconfig');
@@ -5118,6 +5119,263 @@ tick();`);
   fs.rmSync(hold);
   await settled();
   assert.deepEqual(await gh(), ['ok', false], 'forced refresh settled');
+});
+
+// ───────── S2.2-E1b1-2: GitHub evidence is bound to the verified origin it was fetched for ─────────
+const ghUrl = (name) => `https://github.com/org/${name}.git`;
+const prUrlOf = (name) => `https://github.com/org/${name}/pull/1`;
+
+// One project with origin org/a and one passed run. The fake gh answers for the repository named by --repo with an open PR
+// on that run's branch and commit, so the PR link alone shows whose evidence was used. It logs every call it gets, and its
+// PR lists wait while `hold(name)` is on.
+async function originFixture(opts = {}) {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const head = 'a'.repeat(40);
+  writeJsonl(repo, 'runs.jsonl', [s1bRun(2, { commit_sha: head })]);
+  const log = path.join(base, 'gh-calls.log');
+  fs.writeFileSync(log, '');
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-origin', `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] !== 'pr') process.exit(0);
+const i = args.indexOf('--repo');
+const name = i < 0 ? 'none' : args[i + 1].split('/').pop();
+const pr = { number: 1, url: 'https://github.com/org/' + name + '/pull/1', title: name, state: 'OPEN', isDraft: false, headRefName: 'feat/a', headRefOid: ${JSON.stringify(head)}, updatedAt: new Date().toISOString() };
+const tick = () => (fs.existsSync(${JSON.stringify(base)} + '/hold-' + name) ? setTimeout(tick, 20) : process.stdout.write(JSON.stringify(args.includes('open') ? [pr] : [])));
+tick();`);
+  const server = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env, allowNonGithubOriginGh: false, ...opts });
+  const at = `/api/projects/${projectId(repo)}`;
+  const github = async (query = '') => (await server.call('GET', `${at}/state${query}`)).json.github;
+  const allCalls = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return {
+    ...server, base, env, repo, g, at, github, allCalls,
+    prCalls: () => allCalls().filter((a) => a[0] === 'pr'),
+    setOrigin: (url) => g(['remote', 'set-url', 'origin', url]),
+    hold: (name, on) => (on ? fs.writeFileSync(path.join(base, `hold-${name}`), '') : fs.rmSync(path.join(base, `hold-${name}`))),
+    // The PR link that the two read-only routes attach to the run.
+    links: async () => [
+      (await server.call('GET', `${at}/playback`)).json.items[0].linked_pr.pr_url,
+      (await server.call('GET', '/api/wraps')).json.fullDay.projects[0].technical_receipts.pr_urls[0] ?? null,
+    ],
+  };
+}
+const openUrls = (github) => github.openPrs.map((p) => p.url);
+
+test('[S2.2-E1b1-2] [S0] origin credentials, raw origin URLs and fingerprints never reach any response', async () => {
+  const { gitInfoAsync } = await import('../lib/studio.mjs');
+  const f = await originFixture({ allowNonGithubOriginGh: true });
+  for (const [url, status] of [
+    ['https://user:s3cr3t-token@github.com/org/repo.git', 'unavailable'],
+    ['https://user:s3cr3t-token@gitlab.example/org/repo.git', 'unavailable'],
+    ['https://s3cr3t-token@gitlab.example/org/repo.git', 'ok'], // accepted here, so its cached evidence is served too
+  ]) {
+    f.setOrigin(url);
+    const { originFingerprint } = await gitInfoAsync(f.repo, sanitizedGitEnv(f.env));
+    assert.match(originFingerprint, /^[0-9a-f]{64}$/);
+    for (const route of [`${f.at}/state`, `${f.at}/state?awaitGh=1`, `${f.at}/playback`, '/api/wraps', '/api/projects']) {
+      const res = await f.call('GET', route);
+      assert.equal(res.status, 200, route);
+      if (route.endsWith('awaitGh=1')) assert.equal(res.json.github.status, status, url);
+      const body = res.buf.toString();
+      for (const secret of ['s3cr3t-token', 'gitlab.example', url, originFingerprint, 'originFingerprint', 'originUrl']) {
+        assert.equal(body.includes(secret), false, `${route} leaks ${secret}`);
+      }
+    }
+  }
+});
+
+test('[S2.2-E1b1-2] gitInfoAsync: any origin fact that cannot be read means no origin and no fingerprint', async () => {
+  const { gitInfoAsync } = await import('../lib/studio.mjs');
+  const { gitAsync } = await import('../lib/runner.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const origin = async (runGit) => {
+    const { hasOrigin, originFingerprint } = await gitInfoAsync(repo, env, runGit);
+    return [hasOrigin, originFingerprint];
+  };
+  assert.deepEqual(await origin(), [false, null], 'no origin');
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const [has, fp] = await origin();
+  assert.deepEqual([has, /^[0-9a-f]{64}$/.test(fp)], [true, true]);
+  for (const cmd of [
+    'rev-parse --git-dir', 'rev-parse --git-common-dir', 'remote', 'config --get-all --null remote.origin.url',
+    'config --get-all --null remote.origin.pushurl', 'config --get-all --null remote.origin.vcs',
+    'config --get-regexp --null ^url\\..*\\.(push)?insteadof$', 'remote get-url --all origin', 'remote get-url --push --all origin',
+  ]) {
+    let hits = 0;
+    const failing = (cwd, args, opts) => {
+      if (args.join(' ') !== cmd) return gitAsync(cwd, args, opts);
+      hits += 1;
+      return Promise.resolve({ status: 128, stdout: '', stderr: 'fatal: simulated' });
+    };
+    assert.deepEqual(await origin(failing), [false, null], cmd);
+    assert.equal(hits, 1, cmd);
+  }
+  g(['config', 'remote.origin.vcs', 'helper']);
+  assert.deepEqual(await origin(), [false, null], 'an external remote helper');
+  g(['config', '--unset', 'remote.origin.vcs']);
+  assert.deepEqual(await origin(), [true, fp], 'the same origin has the same fingerprint again');
+  g(['config', 'remote.origin.pushurl', ghUrl('b')]);
+  assert.notEqual((await origin())[1], fp, 'a different push destination is a different origin');
+});
+
+test('[S2.2-E1b1-2] a legacy origin definition withdraws cached PR evidence at once, without any gh call', async () => {
+  const f = await originFixture();
+  assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf('a')]);
+  const served = [prUrlOf('a'), prUrlOf('a')];
+  assert.deepEqual(await f.links(), served);
+  const calls = f.prCalls().length;
+  const branches = path.join(f.repo, '.git', 'branches');
+  const remotes = path.join(f.repo, '.git', 'remotes');
+  const check = async (label) => {
+    const gh = await f.github('?awaitGh=1');
+    assert.deepEqual([gh.status, gh.openPrs, gh.originSlug], ['unavailable', [], null], label);
+    assert.deepEqual(await f.links(), [null, null], label);
+  };
+
+  fs.mkdirSync(remotes, { recursive: true });
+  fs.writeFileSync(path.join(remotes, 'origin'), `URL: ${ghUrl('b')}\n`);
+  await check('.git/remotes/origin');
+  fs.rmSync(remotes, { recursive: true });
+  assert.deepEqual(await f.links(), served, 'control: the evidence was still cached');
+
+  fs.rmSync(branches, { recursive: true, force: true });
+  fs.mkdirSync(path.join(f.base, 'elsewhere'));
+  fs.symlinkSync(path.join(f.base, 'elsewhere'), branches);
+  await check('symlinked .git/branches');
+  assert.equal(f.prCalls().length, calls);
+});
+
+test('[S2.2-E1b1-2] production: a non-GitHub origin never runs gh pr and settles; a GitHub origin is queried by --repo', async () => {
+  const f = await originFixture();
+  f.setOrigin('https://gitlab.example/org/a.git');
+  f.g(['remote', 'add', 'upstream', ghUrl('upstream')]);
+  const first = await f.github('?awaitGh=1');
+  assert.deepEqual([first.status, first.error, first.originSlug, first.refreshing], ['unavailable', 'origin is not a GitHub remote', null, false]);
+  assert.ok(Number.isFinite(Date.parse(first.checkedAt)));
+  assert.deepEqual(await f.github(), first, 'settled: an immediate read starts nothing');
+  assert.deepEqual(f.prCalls(), []);
+
+  f.setOrigin(ghUrl('a'));
+  const ok = await f.github('?awaitGh=1');
+  assert.deepEqual([ok.status, ok.originSlug, openUrls(ok)], ['ok', 'org/a', [prUrlOf('a')]]);
+  const calls = f.prCalls();
+  assert.deepEqual(calls.map((a) => a[a.indexOf('--state') + 1]).sort(), ['closed', 'open']);
+  for (const a of calls) assert.equal(a[a.indexOf('--repo') + 1], 'github.com/org/a');
+});
+
+test('[S2.2-E1b1-2] a replaced origin never sees the old evidence, also when it is replaced during a cold refresh', async () => {
+  const f = await originFixture();
+  f.hold('a', true);
+  const pendingA = f.github('?awaitGh=1');
+  await until(() => f.prCalls().length === 2, 'the PR queries for org/a');
+  f.setOrigin(ghUrl('b'));
+  const b = await f.github('?awaitGh=1');
+  assert.deepEqual([b.status, b.originSlug, openUrls(b)], ['ok', 'org/b', [prUrlOf('b')]], 'org/b never waits for org/a');
+  f.hold('a', false);
+  const a = await pendingA;
+  assert.deepEqual([a.status, a.openPrs, a.originSlug], ['unavailable', [], null], 'the late answer carries nobody\'s PRs');
+  assert.deepEqual(await f.github(), b, 'and leaves org/b untouched');
+
+  // Warm org/b → org/c: nothing of org/b shows while org/c is still loading.
+  f.hold('c', true);
+  f.setOrigin(ghUrl('c'));
+  assert.deepEqual(await f.links(), [null, null]);
+  const loading = await f.github();
+  assert.deepEqual([loading.status, loading.openPrs, loading.originSlug], ['loading', [], null]);
+  f.hold('c', false);
+  assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf('c')]);
+  assert.deepEqual(await f.links(), [prUrlOf('c'), prUrlOf('c')]);
+});
+
+test('[S2.2-E1b1-2] an origin removed during a refresh: the waiting request gets no PRs and nothing restarts', async () => {
+  const f = await originFixture();
+  f.hold('a', true);
+  const pending = f.github('?awaitGh=1');
+  await until(() => f.prCalls().length === 2, 'the PR queries for org/a');
+  f.g(['remote', 'remove', 'origin']);
+  f.hold('a', false);
+  const late = await pending;
+  assert.deepEqual([late.status, late.openPrs, late.refreshing], ['unavailable', [], false]);
+  const after1 = await f.github('?refresh=1&awaitGh=1');
+  assert.deepEqual([after1.status, after1.error, after1.refreshing], ['unavailable', 'no origin remote', false]);
+  assert.equal(f.prCalls().length, 2);
+});
+
+test('[S2.2-E1b1-2] an origin that changes and changes back while it is resolved aborts before any gh call', async () => {
+  let flip = null;
+  const f = await originFixture({
+    resolveOriginSlug: async (...args) => {
+      flip?.('b');
+      const res = await resolveGithubOriginSlugAsync(...args);
+      flip?.('a');
+      return res;
+    },
+  });
+  flip = (name) => f.setOrigin(ghUrl(name));
+  const gh = await f.github('?awaitGh=1');
+  assert.deepEqual([gh.status, gh.error, gh.openPrs], ['unavailable', 'origin changed during request', []]);
+  assert.deepEqual(f.prCalls(), []);
+  flip = null;
+  assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf('a')], 'control: a steady origin is checked normally');
+});
+
+test('[S2.2-E1b1-2] a forced refresh always runs, and wraps or an ack never touch the cached evidence', async () => {
+  const f = await originFixture();
+  await f.github('?awaitGh=1');
+  assert.equal(f.prCalls().length, 2);
+  const [wraps, fresh] = await Promise.all([f.call('GET', '/api/wraps'), f.github('?refresh=1&awaitGh=1')]);
+  assert.equal(fresh.status, 'ok');
+  assert.equal(f.prCalls().length, 4, 'refreshed beside a wrap');
+
+  f.hold('a', true);
+  await f.github('?refresh=1');
+  await until(() => f.prCalls().length === 6, 'the first forced refresh');
+  const second = f.github('?refresh=1&awaitGh=1');
+  await until(() => f.prCalls().length === 8, 'a second forced refresh beside the first');
+  f.hold('a', false);
+  assert.deepEqual(openUrls(await second), [prUrlOf('a')]);
+
+  const ack = await f.call('POST', '/api/wraps/ack', { body: { timestamp: wraps.json.ack_timestamp }, headers: MUT });
+  assert.equal(ack.status, 200, JSON.stringify(ack.json));
+  assert.deepEqual(await f.links(), [prUrlOf('a'), prUrlOf('a')]);
+  assert.equal((await f.github()).status, 'ok');
+  assert.equal(f.prCalls().length, 8);
+});
+
+test('[S2.2-E1b1-2] at most four origins stay cached per project; the oldest is dropped first', async () => {
+  const f = await originFixture();
+  for (const name of ['a', 'b', 'c', 'd', 'e']) {
+    f.setOrigin(ghUrl(name));
+    assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf(name)]);
+  }
+  assert.equal(f.prCalls().length, 10);
+  f.setOrigin(ghUrl('b'));
+  assert.deepEqual(await f.links(), [prUrlOf('b'), prUrlOf('b')], 'second-oldest: still cached');
+  f.setOrigin(ghUrl('a'));
+  assert.deepEqual(await f.links(), [null, null], 'oldest: dropped');
+  assert.equal(f.prCalls().length, 10);
+});
+
+test('[S2.2-E1b1-2] no gh process starts after shutdown, even when the origin check finishes later', async () => {
+  let asked = false;
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  const f = await originFixture({
+    resolveOriginSlug: () => {
+      asked = true;
+      return held;
+    },
+  });
+  assert.equal((await summaryOf(f.call, projectId(f.repo))).githubStatus, 'loading');
+  await until(() => asked, 'the origin check');
+  await f.studio.close();
+  answer({ ok: true, kind: 'github', slug: 'org/a', error: null });
+  await sleep(500);
+  assert.deepEqual(f.allCalls(), []);
 });
 
 test('[S2.2-B0] POST and DELETE /api/projects return the same four truth fields as GET', async () => {
