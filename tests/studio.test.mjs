@@ -20,6 +20,9 @@ import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
+import {
+  GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, resolveGithubOriginSlugAsync,
+} from '../lib/studio-gh.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -136,7 +139,8 @@ function memSocketPair() {
 
 // Real 127.0.0.1:0 listener when allowed; in-memory transport to the same server when the sandbox returns EPERM/EACCES.
 async function startStudio(opts) {
-  const studio = createStudioServer({ port: 0, ...opts });
+  // Most fixtures use a local bare repository as origin; production refuses `gh` for those.
+  const studio = createStudioServer({ port: 0, allowNonGithubOriginGh: true, ...opts });
   servers.push(studio);
   let port;
   let listening = true;
@@ -2392,6 +2396,7 @@ if (args[0] !== 'pr') {
   const state = args[args.indexOf('--state') + 1];
   const limit = Number(args[args.indexOf('--limit') + 1]);
   fs.appendFileSync(dir + '/calls.log', state + ':' + limit + '\\n');
+  fs.appendFileSync(dir + '/fields.log', state + ':' + args[args.indexOf('--json') + 1] + '\\n');
   // Like the real gh: never return more than --limit PRs.
   setTimeout(() => process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(dir + '/' + state + '.json', 'utf8')).slice(0, limit))), delay);
 }`);
@@ -2457,6 +2462,8 @@ if (args[0] !== 'pr') {
   assert.deepEqual({ ...st.boardSummary }, { activeCount: 4, needsEyeCount: 1, readyCount: 1, openPrCount: 3, historyCount: 1 });
   const calls = () => fs.readFileSync(path.join(ghDir, 'calls.log'), 'utf8').trim().split('\n');
   assert.deepEqual([...new Set(calls())].sort(), ['closed:200', 'open:100'], 'open and closed PRs are separate queries, each with its own --limit');
+  const fields = fs.readFileSync(path.join(ghDir, 'fields.log'), 'utf8').trim().split('\n');
+  assert.deepEqual([...new Set(fields)].sort(), [`closed:${GH_CLOSED_PR_FIELDS}`, `open:${GH_OPEN_PR_FIELDS}`], 'each query asks for exactly its own field list');
 
   // Cached for 60 s: a new PR is not seen until a forced refresh (?refresh=1, which the Refresh button sends).
   const n = calls().length;
@@ -3072,11 +3079,11 @@ test('[Brick 3] real server: Kaizen counts post-approval failures and pre-review
 
 test('v2.6 sanitizedGitEnv: strips repo/index/config-injection overrides (case-insensitively), keeps hermetic config isolation', () => {
   const out = sanitizedGitEnv({
-    PATH: '/usr/bin', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/idx', GIT_OBJECT_DIRECTORY: '/o',
+    PATH: '/usr/bin', GIT_CONFIG: '/x/other-config', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/idx', GIT_OBJECT_DIRECTORY: '/o',
     GIT_CONFIG_PARAMETERS: "'core.pager=evil'", GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.pager', git_config_value_0: 'evil',
     GIT_CONFIG_GLOBAL: '/hermetic/gitconfig', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Test',
   });
-  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'git_config_value_0']) {
+  for (const k of ['GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'git_config_value_0']) {
     assert.equal(k in out, false, k);
   }
   assert.equal(out.GIT_CONFIG_GLOBAL, '/hermetic/gitconfig');
@@ -4623,6 +4630,85 @@ const d2Pr = (number, headRefName, over = {}) => ({ number, headRefName, title: 
 const d2Fail = (branch, d, over = {}) => ({ branch, timestamp: daysAgo(d), verdict: 'NEEDS_HUMAN', title: `T ${branch}`, ...over });
 const SUMMARY_KEYS = ['activeCount', 'needsEyeCount', 'readyCount', 'openPrCount', 'historyCount'];
 
+// ───────── Studio v3 S2.2-E1b1: PR checks and merge readiness on open Board cards ─────────
+const E1_SHA = 'a'.repeat(40);
+const E1_RUN = { branch: 'feat/a', timestamp: daysAgo(2), verdict: 'PASS', title: 'T', pr_url: `${D2_PR}1`, commit_sha: E1_SHA };
+const E1_CHECK_RUN = { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://ci.example/1', workflowName: 'CI' };
+const E1_CONTEXT = { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', targetUrl: 'https://ci.example/2' };
+const e1Pr = (over = {}) => d2Pr(1, 'feat/a', {
+  baseRefName: 'main', isCrossRepository: false, headRefOid: E1_SHA, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED',
+  statusCheckRollup: [E1_CHECK_RUN, E1_CONTEXT], ...over,
+});
+const e1Board = (runs, pr, git = {}) => {
+  const out = classifyBoardRuns(runs, d2Git(['feat/a'], git), { status: 'ok', openPrs: [pr], closedPrs: [] });
+  assert.equal(out.activeRuns.length, 1);
+  return out.activeRuns[0].board;
+};
+
+test('[S2.2-E1b1] receipt-backed open PR: a fully proven PR is eligible, with sanitized checks and merge metadata', () => {
+  const b = e1Board([E1_RUN], e1Pr());
+  assert.equal(b.status, 'ready');
+  assert.deepEqual([b.mergeReadiness.eligible, b.mergeReadiness.reasonCode], [true, 'ready']);
+  assert.deepEqual(b.pr.checks, {
+    status: 'passing', truncated: false, total: 2, passed: 2, failed: 0, pending: 0, neutral: 0, unknown: 0,
+    items: [
+      { name: 'test', bucket: 'passed', state: 'SUCCESS', url: 'https://ci.example/1' },
+      { name: 'deploy', bucket: 'passed', state: 'SUCCESS', url: 'https://ci.example/2' },
+    ],
+  });
+  assert.deepEqual([b.pr.baseRefName, b.pr.isCrossRepository, b.pr.mergeable, b.pr.mergeStateStatus, b.pr.reviewDecision], ['main', false, 'MERGEABLE', 'CLEAN', 'APPROVED']);
+});
+
+test('[S2.2-E1b1] receipt-backed open PR: every unproven gate is ineligible with its exact reason, and the card status is unchanged', () => {
+  const failing = { ...E1_CHECK_RUN, conclusion: 'FAILURE' };
+  const running = { ...E1_CHECK_RUN, status: 'IN_PROGRESS', conclusion: '' };
+  for (const [reasonCode, status, checks, pr, run = {}, git = {}] of [
+    ['ci_failing', 'ready', 'failing', { statusCheckRollup: [failing, E1_CONTEXT] }],
+    ['ci_pending', 'ready', 'pending', { statusCheckRollup: [running, E1_CONTEXT] }],
+    ['ci_none', 'ready', 'none', { statusCheckRollup: [] }],
+    ['ci_unknown', 'ready', 'unknown', { statusCheckRollup: undefined }],
+    ['changes_since_review', 'changes_since_review', 'passing', { headRefOid: 'b'.repeat(40) }],
+    ['pr_draft', 'pr_draft', 'passing', { isDraft: true }],
+    ['branch_parked', 'parked', 'passing', {}, {}, { stashedBranches: ['feat/a'] }],
+    ['merge_conflict', 'ready', 'passing', { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }],
+    ['pr_fork_or_unknown', 'ready', 'passing', { isCrossRepository: true }],
+    ['run_not_passed', 'needs_eye', 'passing', {}, { verdict: 'NEEDS_HUMAN' }],
+    ['pr_unreviewed', 'pr_unreviewed', 'passing', { headRefOid: 'b'.repeat(40) }, { pr_url: `${D2_PR}7` }],
+  ]) {
+    const b = e1Board([{ ...E1_RUN, ...run }], e1Pr(pr), git);
+    assert.deepEqual([b.mergeReadiness.eligible, b.mergeReadiness.reasonCode, b.status, b.pr.checks.status], [false, reasonCode, status, checks], reasonCode);
+    assert.deepEqual([b.mode, b.closedReason], ['active', null], reasonCode);
+    for (const item of b.pr.checks.items) assert.deepEqual(Object.keys(item), ['name', 'bucket', 'state', 'url'], 'only the sanitized check fields are kept');
+  }
+});
+
+test('[S2.2-E1b1] standalone open PR: checks are shown, the status order is kept, and it is never eligible without a Studio run', () => {
+  const parked = { stashedBranches: ['feat/a'] };
+  for (const [name, status, reasonCode, pr, git] of [
+    ['parked draft', 'parked', 'branch_parked', { isDraft: true }, parked],
+    ['parked', 'parked', 'branch_parked', {}, parked],
+    ['draft', 'pr_draft', 'pr_draft', { isDraft: true }, {}],
+    ['fork', 'pr_open', 'pr_fork_or_unknown', { isCrossRepository: true }, {}],
+    ['open', 'pr_open', 'no_studio_run', {}, {}],
+  ]) {
+    const b = e1Board([], e1Pr(pr), git);
+    assert.deepEqual([b.kind, b.status, b.mergeReadiness.eligible, b.mergeReadiness.reasonCode], ['pr', status, false, reasonCode], name);
+    assert.deepEqual([b.pr.checks.status, b.pr.checks.passed, b.pr.checks.total], ['passing', 2, 2], name);
+  }
+});
+
+test('[S2.2-E1b1] closed and merged PRs have null checks and no merge readiness; malformed metadata reads as null', () => {
+  for (const [state, extra] of [['MERGED', { mergedAt: daysAgo(1) }], ['CLOSED', {}]]) {
+    const closed = { number: 1, headRefName: 'feat/a', title: 'PR 1', url: `${D2_PR}1`, state, headRefOid: E1_SHA, updatedAt: daysAgo(1), ...extra };
+    const { board } = classifyBoardRuns([E1_RUN], d2Git(['feat/a']), { status: 'ok', openPrs: [], closedPrs: [closed] }).historyRuns[0];
+    assert.deepEqual([board.pr.state, board.pr.checks, board.mergeReadiness ?? null], [state, null, null]);
+  }
+  const { pr } = e1Board([E1_RUN], e1Pr({ baseRefName: 7, isCrossRepository: 'false', mergeable: 'yes', mergeStateStatus: {}, reviewDecision: null }));
+  assert.deepEqual([pr.baseRefName, pr.isCrossRepository, pr.mergeable, pr.mergeStateStatus, pr.reviewDecision], [null, null, null, null, null]);
+  const long = e1Board([E1_RUN], e1Pr({ baseRefName: 'x'.repeat(300), mergeStateStatus: 'x'.repeat(300), reviewDecision: 'x'.repeat(300) })).pr;
+  assert.deepEqual([long.baseRefName.length, long.mergeStateStatus.length, long.reviewDecision.length], [200, 40, 40]);
+});
+
 test('[S2.1-D2] boardRunKey: separate per open PR, stable when a closed PR is attached, always a valid run key', () => {
   const t = daysAgo(1);
   const r = { branch: 'feat/a', timestamp: t };
@@ -5035,6 +5121,573 @@ tick();`);
   fs.rmSync(hold);
   await settled();
   assert.deepEqual(await gh(), ['ok', false], 'forced refresh settled');
+});
+
+// ───────── S2.2-E1b1-2: GitHub evidence is bound to the verified origin it was fetched for ─────────
+const ghUrl = (name) => `https://github.com/org/${name}.git`;
+const prUrlOf = (name) => `https://github.com/org/${name}/pull/1`;
+
+// One project with origin org/a and one passed run. The fake gh answers for the repository named by --repo with an open PR
+// on that run's branch and commit, so the PR link alone shows whose evidence was used. It logs every call it gets, and its
+// PR lists wait while `hold(name)` is on.
+async function originFixture(opts = {}) {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const head = 'a'.repeat(40);
+  writeJsonl(repo, 'runs.jsonl', [s1bRun(2, { commit_sha: head })]);
+  const log = path.join(base, 'gh-calls.log');
+  fs.writeFileSync(log, '');
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-origin', `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] !== 'pr') process.exit(0);
+const i = args.indexOf('--repo');
+const name = i < 0 ? 'none' : args[i + 1].split('/').pop();
+const pr = { number: 1, url: 'https://github.com/org/' + name + '/pull/1', title: name, state: 'OPEN', isDraft: false, headRefName: 'feat/a', headRefOid: ${JSON.stringify(head)}, updatedAt: new Date().toISOString() };
+const tick = () => (fs.existsSync(${JSON.stringify(base)} + '/hold-' + name) ? setTimeout(tick, 20) : process.stdout.write(JSON.stringify(args.includes('open') ? [pr] : [])));
+tick();`);
+  const server = await startStudio({ projects: [repo], configPath: path.join(base, 'cfg.json'), env, allowNonGithubOriginGh: false, ...opts });
+  const at = `/api/projects/${projectId(repo)}`;
+  const github = async (query = '') => (await server.call('GET', `${at}/state${query}`)).json.github;
+  const allCalls = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return {
+    ...server, base, env, repo, g, at, github, allCalls,
+    prCalls: () => allCalls().filter((a) => a[0] === 'pr'),
+    setOrigin: (url) => g(['remote', 'set-url', 'origin', url]),
+    hold: (name, on) => (on ? fs.writeFileSync(path.join(base, `hold-${name}`), '') : fs.rmSync(path.join(base, `hold-${name}`))),
+    // The PR link that the two read-only routes attach to the run.
+    links: async () => [
+      (await server.call('GET', `${at}/playback`)).json.items[0].linked_pr.pr_url,
+      (await server.call('GET', '/api/wraps')).json.fullDay.projects[0].technical_receipts.pr_urls[0] ?? null,
+    ],
+  };
+}
+const openUrls = (github) => github.openPrs.map((p) => p.url);
+
+test('[S2.2-E1b1-2] [S0] origin credentials, raw origin URLs and fingerprints never reach any response', async () => {
+  const { gitInfoAsync } = await import('../lib/studio.mjs');
+  const f = await originFixture({ allowNonGithubOriginGh: true });
+  for (const [url, status] of [
+    ['https://user:s3cr3t-token@github.com/org/repo.git', 'unavailable'],
+    ['https://user:s3cr3t-token@gitlab.example/org/repo.git', 'unavailable'],
+    ['https://s3cr3t-token@gitlab.example/org/repo.git', 'ok'], // accepted here, so its cached evidence is served too
+  ]) {
+    f.setOrigin(url);
+    const { originFingerprint } = await gitInfoAsync(f.repo, sanitizedGitEnv(f.env));
+    assert.match(originFingerprint, /^[0-9a-f]{64}$/);
+    for (const route of [`${f.at}/state`, `${f.at}/state?awaitGh=1`, `${f.at}/playback`, '/api/wraps', '/api/projects']) {
+      const res = await f.call('GET', route);
+      assert.equal(res.status, 200, route);
+      if (route.endsWith('awaitGh=1')) assert.equal(res.json.github.status, status, url);
+      const body = res.buf.toString();
+      for (const secret of ['s3cr3t-token', 'gitlab.example', url, originFingerprint, 'originFingerprint', 'originUrl']) {
+        assert.equal(body.includes(secret), false, `${route} leaks ${secret}`);
+      }
+    }
+  }
+});
+
+test('[S2.2-E1b1-2] gitInfoAsync: any origin fact that cannot be read means no origin and no fingerprint', async () => {
+  const { gitInfoAsync } = await import('../lib/studio.mjs');
+  const { gitAsync } = await import('../lib/runner.mjs');
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  const origin = async (runGit) => {
+    const { hasOrigin, originFingerprint } = await gitInfoAsync(repo, env, runGit);
+    return [hasOrigin, originFingerprint];
+  };
+  assert.deepEqual(await origin(), [false, null], 'no origin');
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const [has, fp] = await origin();
+  assert.deepEqual([has, /^[0-9a-f]{64}$/.test(fp)], [true, true]);
+  for (const cmd of [
+    'rev-parse --git-dir', 'rev-parse --git-common-dir', 'remote', 'config --get-all --null remote.origin.url',
+    'config --get-all --null remote.origin.pushurl', 'config --get-all --null remote.origin.vcs',
+    'config --get-regexp --null ^url\\..*\\.(push)?insteadof$', 'remote get-url --all origin', 'remote get-url --push --all origin',
+  ]) {
+    let hits = 0;
+    const failing = (cwd, args, opts) => {
+      if (args.join(' ') !== cmd) return gitAsync(cwd, args, opts);
+      hits += 1;
+      return Promise.resolve({ status: 128, stdout: '', stderr: 'fatal: simulated' });
+    };
+    assert.deepEqual(await origin(failing), [false, null], cmd);
+    assert.equal(hits, 1, cmd);
+  }
+  g(['config', 'remote.origin.vcs', 'helper']);
+  assert.deepEqual(await origin(), [false, null], 'an external remote helper');
+  g(['config', '--unset', 'remote.origin.vcs']);
+  assert.deepEqual(await origin(), [true, fp], 'the same origin has the same fingerprint again');
+  g(['config', 'remote.origin.pushurl', ghUrl('b')]);
+  assert.notEqual((await origin())[1], fp, 'a different push destination is a different origin');
+});
+
+test('[S2.2-E1b1-2] a legacy origin definition withdraws cached PR evidence at once, without any gh call', async () => {
+  const f = await originFixture();
+  assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf('a')]);
+  const served = [prUrlOf('a'), prUrlOf('a')];
+  assert.deepEqual(await f.links(), served);
+  const calls = f.prCalls().length;
+  const branches = path.join(f.repo, '.git', 'branches');
+  const remotes = path.join(f.repo, '.git', 'remotes');
+  const check = async (label) => {
+    const gh = await f.github('?awaitGh=1');
+    assert.deepEqual([gh.status, gh.openPrs, gh.originSlug], ['unavailable', [], null], label);
+    assert.deepEqual(await f.links(), [null, null], label);
+  };
+
+  fs.mkdirSync(remotes, { recursive: true });
+  fs.writeFileSync(path.join(remotes, 'origin'), `URL: ${ghUrl('b')}\n`);
+  await check('.git/remotes/origin');
+  fs.rmSync(remotes, { recursive: true });
+  assert.deepEqual(await f.links(), served, 'control: the evidence was still cached');
+
+  fs.rmSync(branches, { recursive: true, force: true });
+  fs.mkdirSync(path.join(f.base, 'elsewhere'));
+  fs.symlinkSync(path.join(f.base, 'elsewhere'), branches);
+  await check('symlinked .git/branches');
+  assert.equal(f.prCalls().length, calls);
+});
+
+test('[S2.2-E1b1-2] production: a non-GitHub origin never runs gh pr and settles; a GitHub origin is queried by --repo', async () => {
+  const f = await originFixture();
+  f.setOrigin('https://gitlab.example/org/a.git');
+  f.g(['remote', 'add', 'upstream', ghUrl('upstream')]);
+  const first = await f.github('?awaitGh=1');
+  assert.deepEqual([first.status, first.error, first.originSlug, first.refreshing], ['unavailable', 'origin is not a GitHub remote', null, false]);
+  assert.ok(Number.isFinite(Date.parse(first.checkedAt)));
+  assert.deepEqual(await f.github(), first, 'settled: an immediate read starts nothing');
+  assert.deepEqual(f.prCalls(), []);
+
+  f.setOrigin(ghUrl('a'));
+  const ok = await f.github('?awaitGh=1');
+  assert.deepEqual([ok.status, ok.originSlug, openUrls(ok)], ['ok', 'org/a', [prUrlOf('a')]]);
+  const calls = f.prCalls();
+  assert.deepEqual(calls.map((a) => a[a.indexOf('--state') + 1]).sort(), ['closed', 'open']);
+  for (const a of calls) assert.equal(a[a.indexOf('--repo') + 1], 'github.com/org/a');
+});
+
+test('[S2.2-E1b1-2] a replaced origin never sees the old evidence, also when it is replaced during a cold refresh', async () => {
+  const f = await originFixture();
+  f.hold('a', true);
+  const pendingA = f.github('?awaitGh=1');
+  await until(() => f.prCalls().length === 2, 'the PR queries for org/a');
+  f.setOrigin(ghUrl('b'));
+  const b = await f.github('?awaitGh=1');
+  assert.deepEqual([b.status, b.originSlug, openUrls(b)], ['ok', 'org/b', [prUrlOf('b')]], 'org/b never waits for org/a');
+  f.hold('a', false);
+  const a = await pendingA;
+  assert.deepEqual([a.status, a.openPrs, a.originSlug], ['unavailable', [], null], 'the late answer carries nobody\'s PRs');
+  assert.deepEqual(await f.github(), b, 'and leaves org/b untouched');
+
+  // Warm org/b → org/c: nothing of org/b shows while org/c is still loading.
+  f.hold('c', true);
+  f.setOrigin(ghUrl('c'));
+  assert.deepEqual(await f.links(), [null, null]);
+  const loading = await f.github();
+  assert.deepEqual([loading.status, loading.openPrs, loading.originSlug], ['loading', [], null]);
+  f.hold('c', false);
+  assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf('c')]);
+  assert.deepEqual(await f.links(), [prUrlOf('c'), prUrlOf('c')]);
+});
+
+test('[S2.2-E1b1-2] an origin removed during a refresh: the waiting request gets no PRs and nothing restarts', async () => {
+  const f = await originFixture();
+  f.hold('a', true);
+  const pending = f.github('?awaitGh=1');
+  await until(() => f.prCalls().length === 2, 'the PR queries for org/a');
+  f.g(['remote', 'remove', 'origin']);
+  f.hold('a', false);
+  const late = await pending;
+  assert.deepEqual([late.status, late.openPrs, late.refreshing], ['unavailable', [], false]);
+  const after1 = await f.github('?refresh=1&awaitGh=1');
+  assert.deepEqual([after1.status, after1.error, after1.refreshing], ['unavailable', 'no origin remote', false]);
+  assert.equal(f.prCalls().length, 2);
+});
+
+test('[S2.2-E1b1-2] an origin that changes and changes back while it is resolved aborts before any gh call', async () => {
+  let flip = null;
+  const f = await originFixture({
+    resolveOriginSlug: async (...args) => {
+      flip?.('b');
+      const res = await resolveGithubOriginSlugAsync(...args);
+      flip?.('a');
+      return res;
+    },
+  });
+  flip = (name) => f.setOrigin(ghUrl(name));
+  const gh = await f.github('?awaitGh=1');
+  assert.deepEqual([gh.status, gh.error, gh.openPrs], ['unavailable', 'origin changed during request', []]);
+  assert.deepEqual(f.prCalls(), []);
+  flip = null;
+  assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf('a')], 'control: a steady origin is checked normally');
+});
+
+test('[S2.2-E1b1-2] a forced refresh always runs, and wraps or an ack never touch the cached evidence', async () => {
+  const f = await originFixture();
+  await f.github('?awaitGh=1');
+  assert.equal(f.prCalls().length, 2);
+  const [wraps, fresh] = await Promise.all([f.call('GET', '/api/wraps'), f.github('?refresh=1&awaitGh=1')]);
+  assert.equal(fresh.status, 'ok');
+  assert.equal(f.prCalls().length, 4, 'refreshed beside a wrap');
+
+  f.hold('a', true);
+  await f.github('?refresh=1');
+  await until(() => f.prCalls().length === 6, 'the first forced refresh');
+  const second = f.github('?refresh=1&awaitGh=1');
+  await until(() => f.prCalls().length === 8, 'a second forced refresh beside the first');
+  f.hold('a', false);
+  assert.deepEqual(openUrls(await second), [prUrlOf('a')]);
+
+  const ack = await f.call('POST', '/api/wraps/ack', { body: { timestamp: wraps.json.ack_timestamp }, headers: MUT });
+  assert.equal(ack.status, 200, JSON.stringify(ack.json));
+  assert.deepEqual(await f.links(), [prUrlOf('a'), prUrlOf('a')]);
+  assert.equal((await f.github()).status, 'ok');
+  assert.equal(f.prCalls().length, 8);
+});
+
+test('[S2.2-E1b1-2] at most four origins stay cached per project; the oldest is dropped first', async () => {
+  const f = await originFixture();
+  for (const name of ['a', 'b', 'c', 'd', 'e']) {
+    f.setOrigin(ghUrl(name));
+    assert.deepEqual(openUrls(await f.github('?awaitGh=1')), [prUrlOf(name)]);
+  }
+  assert.equal(f.prCalls().length, 10);
+  f.setOrigin(ghUrl('b'));
+  assert.deepEqual(await f.links(), [prUrlOf('b'), prUrlOf('b')], 'second-oldest: still cached');
+  f.setOrigin(ghUrl('a'));
+  assert.deepEqual(await f.links(), [null, null], 'oldest: dropped');
+  assert.equal(f.prCalls().length, 10);
+});
+
+test('[S2.2-E1b1-2] no gh process starts after shutdown, even when the origin check finishes later', async () => {
+  let asked = false;
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  const f = await originFixture({
+    resolveOriginSlug: () => {
+      asked = true;
+      return held;
+    },
+  });
+  assert.equal((await summaryOf(f.call, projectId(f.repo))).githubStatus, 'loading');
+  await until(() => asked, 'the origin check');
+  await f.studio.close();
+  answer({ ok: true, kind: 'github', slug: 'org/a', error: null });
+  await sleep(500);
+  assert.deepEqual(f.allCalls(), []);
+});
+
+// ───────── S2.2-E1b1-3a: one invalid PR record fails the whole GitHub refresh closed ─────────
+test('[S2.2-E1b1-3a] any invalid record in either PR list empties both lists; valid records of every state pass', async () => {
+  const f = await originFixture();
+  commitOn(f.repo, f.env, 'feat/a', hoursAgo(3), 'a.txt'); // only a merged PR can close the run of a branch with unmerged work
+  const lists = path.join(f.base, 'lists.json');
+  f.env.PROJECT000_GH_BIN = fake(path.join(f.base, 'bins'), 'gh-lists', `if (args[0] !== 'pr') process.exit(0);
+const lists = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(lists)}, 'utf8'));
+process.stdout.write(JSON.stringify(lists[args[args.indexOf('--state') + 1]]));`);
+  // A second server, so the env with this fake gh is used from its start.
+  const { call } = await startStudio({ projects: [f.repo], configPath: path.join(f.base, 'cfg-lists.json'), env: f.env, allowNonGithubOriginGh: false });
+  const load = async (open, closed) => {
+    fs.writeFileSync(lists, JSON.stringify({ open, closed }));
+    const res = await call('GET', `${f.at}/state?refresh=1&awaitGh=1`);
+    assert.equal(res.status, 200);
+    return res.json;
+  };
+  const sha = 'a'.repeat(40);
+  const rec = (number, state, over = {}) => ({
+    number, state, headRefName: number === 1 ? 'feat/a' : `feat/pr-${number}`, title: `PR ${number}`, url: `https://github.com/org/a/pull/${number}`, headRefOid: sha, updatedAt: hoursAgo(1), ...over,
+  });
+  const open = (over) => rec(1, 'OPEN', { isDraft: false, ...over });
+  const merged = (over) => rec(2, 'MERGED', { mergedAt: hoursAgo(1), ...over });
+  const closed = (over) => rec(3, 'CLOSED', { mergedAt: null, ...over });
+  const good = [[open()], [merged(), closed()]];
+  const expectOk = async (label, o, c) => {
+    const { github } = await load(o, c);
+    assert.deepEqual([github.status, github.error, github.openPrs, github.closedPrs], ['ok', null, o, c], label);
+  };
+
+  await expectOk('every valid state', ...good);
+  await expectOk('optional fields omitted or null, uppercase commit, other slug casing', [
+    open({ headRefOid: null, updatedAt: null, mergedAt: null, url: 'https://github.com/Org/A/pull/1' }),
+  ], [merged({ headRefOid: 'A'.repeat(40), mergedAt: '2026-02-28T10:00:00Z' }), closed({ mergedAt: undefined, updatedAt: undefined })].map((p) => JSON.parse(JSON.stringify(p))));
+  await expectOk('empty lists', [], []);
+
+  const badDate = '2026-02-30T10:00:00Z';
+  const foreign = (n) => ({ url: `https://github.com/other/a/pull/${n}` });
+  const badOpen = [
+    ['null', null], ['number', 7], ['string', 'x'], ['nested array', [open()]], ['empty object', {}],
+    ['foreign repository', open(foreign(1))], ['MERGED in the open list', merged()], ['CLOSED in the open list', closed()],
+    ['missing isDraft', open({ isDraft: undefined })], ['malformed commit', open({ headRefOid: 'not-a-sha' })], ['short commit', open({ headRefOid: 'abc1234' })],
+    ['impossible updatedAt', open({ updatedAt: badDate })], ['non-string updatedAt', open({ updatedAt: 1765000000000 })], ['OPEN with mergedAt', open({ mergedAt: hoursAgo(1) })],
+  ];
+  // The merged variants sit on the run's own branch: accepted, they could pass for a verified merge of it.
+  const own = (over) => merged({ headRefName: 'feat/a', ...over });
+  const control = await load([], [own()]);
+  assert.ok(control.historyRuns.some((r) => r.branch === 'feat/a' && r.board.verifiedMerge), 'control: the valid variant verifies the merge');
+  const badClosed = [
+    ['null', null], ['number', 7], ['nested array', [merged()]],
+    ['foreign repository', own(foreign(2))], ['OPEN in the closed list', open()],
+    ['malformed commit', own({ headRefOid: 'not-a-sha' })], ['short commit', own({ headRefOid: 'abc1234' })],
+    ['impossible mergedAt', own({ mergedAt: badDate })], ['non-string mergedAt', own({ mergedAt: 1765000000000 })],
+    ['MERGED with null mergedAt', own({ mergedAt: null })], ['MERGED without mergedAt', own({ mergedAt: undefined })],
+    ['impossible updatedAt', own({ updatedAt: badDate })], ['non-string updatedAt', own({ updatedAt: 0 })],
+    ['CLOSED with mergedAt', closed({ mergedAt: hoursAgo(1) })],
+  ];
+  const cases = [
+    // The bad record comes last, behind valid ones: every element is checked, not just the first.
+    ...badOpen.map(([label, bad]) => [`open: ${label}`, [...good[0], bad], good[1]]),
+    ...badClosed.map(([label, bad]) => [`closed: ${label}`, good[0], [...good[1], bad]]),
+    ['open: only [null]', [null], []], ['closed: only [null]', [], [null]],
+  ];
+  for (const [label, o, c] of cases) {
+    const { github, activeRuns, historyRuns } = await load(o, c);
+    assert.deepEqual(
+      [github.status, github.error, github.openPrs, github.closedPrs, github.originSlug],
+      ['unavailable', 'GitHub returned an invalid or mismatched pull request record', [], [], null], label,
+    );
+    assert.ok(Number.isFinite(Date.parse(github.checkedAt)), label);
+    assert.ok(activeRuns.some((r) => r.branch === 'feat/a'), `${label}: the run stays visible as unresolved work`);
+    assert.ok(![...activeRuns, ...historyRuns].some((r) => r.board.verifiedMerge), `${label}: no false verified merge`);
+  }
+  await expectOk('recovers on the next valid answer', ...good);
+});
+
+// ───────── S2.2-E1b1-3b: linked PRs past a full GitHub list are looked up one by one, within fixed limits ─────────
+const viewUrl = (n, slug = 'org/a') => `https://github.com/${slug}/pull/${n}`;
+const viewPr = (number, state, over = {}) => ({
+  number, state, headRefName: `feat/pr-${number}`, baseRefName: 'main', title: `PR ${number}`, url: viewUrl(number), isDraft: false,
+  headRefOid: 'a'.repeat(40), mergedAt: state === 'MERGED' ? '2026-12-01T10:00:00Z' : null, updatedAt: '2026-12-01T10:00:00Z', ...over,
+});
+const fillerPrs = (from, count, state) => Array.from({ length: count }, (_, i) => viewPr(from + i, state));
+const FULL_OPEN = fillerPrs(5000, 100, 'OPEN');
+const FULL_CLOSED = fillerPrs(6000, 200, 'MERGED');
+// The PR numbers that were added behind a full list.
+const numbersPast = (prs, filler) => prs.slice(filler.length).map((p) => p.number);
+// One run per PR number, newest run first, each on its own branch unless `over` says otherwise (runs.jsonl is oldest first).
+const linkedRuns = (numbers, over = () => ({})) => numbers.map((n, i) => s1bRun(i + 1, { branch: `feat/pr-${n}`, pr_url: viewUrl(n), ...over(n) })).reverse();
+const missionDigest = (n) => `# Morning Coffee Digest\n\n- **Queue ID:** \`q-1\`\n- **Mode:** linked mission\n- **Combined PR:** ${viewUrl(n)}\n`;
+
+// A project on origin org/a whose fake gh answers from files: both PR lists, and one record per PR number for `gh pr view`
+// (no record: gh fails). `views()` is the sorted PR numbers looked up since the last call. Lookups wait while `hold` is on.
+async function prViewFixture(t) {
+  const base = tmp();
+  const env = studioEnv(base);
+  const { repo, g } = makeProject(base, env);
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const file = (name) => path.join(base, name);
+  fs.writeFileSync(file('view-calls.log'), '');
+  env.PROJECT000_GH_BIN = fake(path.join(base, 'bins'), 'gh-views', `const fs = require('node:fs');
+if (args[0] !== 'pr') process.exit(0);
+const read = (name) => JSON.parse(fs.readFileSync(${JSON.stringify(base)} + '/' + name, 'utf8'));
+if (args[1] === 'list') process.stdout.write(JSON.stringify(read('lists.json')[args[args.indexOf('--state') + 1]]));
+else {
+  const pr = read('views.json')[args[2]];
+  fs.appendFileSync(${JSON.stringify(file('view-calls.log'))}, JSON.stringify(args) + '\\n');
+  const tick = () => {
+    if (fs.existsSync(${JSON.stringify(file('hold-views'))})) setTimeout(tick, 20);
+    else if (pr === undefined) process.exitCode = 1;
+    else process.stdout.write(JSON.stringify(pr));
+  };
+  tick();
+}`);
+  const { call } = await startStudio({ projects: [repo], configPath: file('cfg.json'), env, allowNonGithubOriginGh: false });
+  const github = async (query = '') => (await call('GET', `/api/projects/${projectId(repo)}/state${query}`)).json.github;
+  const viewArgs = () => fs.readFileSync(file('view-calls.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  let seen = 0;
+  return {
+    github, viewArgs,
+    setOrigin: (name) => g(['remote', 'set-url', 'origin', ghUrl(name)]),
+    hold: (on) => (on ? fs.writeFileSync(file('hold-views'), '') : fs.rmSync(file('hold-views'))),
+    lists: (open, closed) => fs.writeFileSync(file('lists.json'), JSON.stringify({ open, closed })),
+    // Each entry is a PR, or [number asked for, whatever gh answers].
+    records: (prs) => fs.writeFileSync(file('views.json'), JSON.stringify(Object.fromEntries(prs.map((p) => (Array.isArray(p) ? p : [p.number, p]))))),
+    runs: (rows) => writeJsonl(repo, 'runs.jsonl', rows),
+    digest: (text) => fs.writeFileSync(path.join(repo, '.handoff', 'queue-last.md'), text),
+    views: () => {
+      const fresh = viewArgs().slice(seen);
+      seen += fresh.length;
+      return fresh.map((a) => Number(a[2])).sort((x, y) => x - y);
+    },
+    forced: () => github('?refresh=1&awaitGh=1'),
+    // The ordinary refresh once the 60 s cache window is over, which keeps what earlier lookups learned.
+    expired: async () => {
+      const realNow = Date.now;
+      const clock = t.mock.method(Date, 'now', () => realNow.call(Date) + 61000);
+      try {
+        return await github('?awaitGh=1');
+      } finally {
+        clock.mock.restore();
+      }
+    },
+  };
+}
+
+test('[S2.2-E1b1-3b] lists below their limits never run gh pr view', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.records([viewPr(1, 'MERGED')]);
+  f.lists(FULL_OPEN.slice(1), FULL_CLOSED.slice(1));
+  const gh = await f.forced();
+  assert.deepEqual([gh.status, gh.incompleteOpen, gh.incompleteClosed, gh.unresolvedPrViews], ['ok', false, false, 0]);
+  assert.deepEqual([gh.openPrs.length, gh.closedPrs.length, f.views()], [99, 199, []]);
+});
+
+test('[S2.2-E1b1-3b] full closed list: run and mission PRs are recovered by --repo; merged ones are remembered until a forced refresh or a complete list', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs([
+    s1bRun(10, { branch: 'feat/case', pr_url: viewUrl(1, 'Org/A') }), s1bRun(9, { branch: 'feat/foreign', pr_url: viewUrl(3, 'other/a') }),
+    ...linkedRuns([1, 6000]),
+  ]);
+  f.digest(missionDigest(2));
+  f.records([viewPr(1, 'MERGED'), viewPr(2, 'MERGED')]);
+  f.lists([], FULL_CLOSED);
+  const first = await f.forced();
+  assert.deepEqual([first.status, first.incompleteClosed, first.unresolvedPrViews], ['ok', true, 0]);
+  assert.deepEqual(numbersPast(first.closedPrs, FULL_CLOSED), [1, 2], 'the run PR, then the mission PR');
+  assert.deepEqual(f.views(), [1, 2], 'not the listed PR, the other repository, or the same PR twice');
+  for (const a of f.viewArgs()) assert.deepEqual(a, ['pr', 'view', a[2], '--repo', 'github.com/org/a', '--json', PR_VIEW_FIELDS]);
+
+  const again = await f.expired();
+  assert.notEqual(again.checkedAt, first.checkedAt, 'really refreshed');
+  assert.deepEqual([again.closedPrs, again.unresolvedPrViews, f.views()], [first.closedPrs, 0, []], 'merged PRs need no second lookup');
+
+  await f.forced();
+  assert.deepEqual(f.views(), [1, 2], 'a forced refresh forgets them');
+
+  // PR 1 now shows up in the full list itself: no duplicate, and its remembered copy is dropped.
+  f.lists([], [viewPr(1, 'MERGED'), ...FULL_CLOSED.slice(1)]);
+  assert.equal((await f.expired()).closedPrs.filter((p) => p.number === 1).length, 1);
+  f.views();
+  f.lists([], FULL_CLOSED);
+  await f.expired();
+  assert.deepEqual(f.views(), [1], 'only the dropped one is looked up again');
+
+  f.lists([], FULL_CLOSED.slice(1));
+  assert.deepEqual([(await f.expired()).closedPrs.length, f.views()], [199, []]);
+  f.lists([], FULL_CLOSED);
+  await f.expired();
+  assert.deepEqual(f.views(), [1, 2], 'a complete list forgets them too');
+});
+
+test('[S2.2-E1b1-3b] at most five lookups per refresh: latest run per branch, then the mission PR, then older runs', async (t) => {
+  const f = await prViewFixture(t);
+  // 11 and 12 are older runs of the branch of 10, so they rank behind every other branch and the mission.
+  f.runs(linkedRuns([10, 11, 12, 13, 14, 15], (n) => (n <= 12 ? { branch: 'feat/shared' } : {})));
+  f.digest(missionDigest(20));
+  const all = [10, 11, 12, 13, 14, 15, 20];
+  f.records(all.map((n) => viewPr(n, 'MERGED')));
+  f.lists([], FULL_CLOSED);
+  const first = await f.forced();
+  assert.equal(MAX_PR_VIEW_LOOKUPS, 5);
+  assert.deepEqual([numbersPast(first.closedPrs, FULL_CLOSED), first.unresolvedPrViews], [[10, 13, 14, 15, 20], 2]);
+  assert.deepEqual(f.views(), [10, 13, 14, 15, 20]);
+  const second = await f.expired();
+  assert.deepEqual([numbersPast(second.closedPrs, FULL_CLOSED).sort((a, b) => a - b), second.unresolvedPrViews, f.views()], [all, 0, [11, 12]], 'the rest follows');
+});
+
+test('[S2.2-E1b1-3b] an invalid or failed lookup is counted, never shown and never remembered', async (t) => {
+  const f = await prViewFixture(t);
+  const nums = [1, 2, 3, 4, 5];
+  f.runs(linkedRuns(nums));
+  f.lists([], FULL_CLOSED);
+  const badSets = [
+    [
+      [1, viewPr(99, 'MERGED')], // another PR
+      [2, viewPr(2, 'MERGED', { url: viewUrl(2, 'other/a') })],
+      [3, viewPr(3, 'CLOSED', { mergedAt: '2026-12-01T10:00:00Z' })],
+      [4, viewPr(4, 'MERGED', { mergedAt: '2026-02-30T10:00:00Z' })],
+      // 5: gh fails
+    ],
+    [
+      [1, [viewPr(1, 'MERGED')]], [2, null], [3, viewPr(3, 'MERGED', { mergedAt: null })], [4, viewPr(4, 'OPEN', { isDraft: undefined })],
+      [5, viewPr(5, 'MERGED', { headRefOid: 'abc1234' })],
+    ],
+  ];
+  for (const bad of badSets) {
+    f.records(bad);
+    const gh = await f.expired();
+    assert.deepEqual([gh.status, gh.openPrs, gh.closedPrs.length, gh.unresolvedPrViews, f.views()], ['ok', [], 200, 5, nums]);
+  }
+  f.records(nums.map((n) => viewPr(n, 'MERGED')));
+  const good = await f.expired();
+  assert.deepEqual([numbersPast(good.closedPrs, FULL_CLOSED), good.unresolvedPrViews, f.views()], [nums, 0, nums], 'all asked again, and now recovered');
+});
+
+test('[S2.2-E1b1-3b] at most 50 merged PRs are remembered; the oldest is dropped first', async (t) => {
+  const f = await prViewFixture(t);
+  const nums = Array.from({ length: 52 }, (_, i) => i + 1);
+  f.runs(linkedRuns(nums));
+  f.records(nums.map((n) => viewPr(n, 'MERGED')));
+  f.lists([], FULL_CLOSED);
+  assert.equal(MAX_PR_VIEW_CACHE, 50);
+  for (let found = 5; found <= 50; found += 5) assert.equal((await f.expired()).unresolvedPrViews, 52 - found);
+  assert.deepEqual(f.views(), nums.slice(0, 50));
+  for (const [asked, label] of [[[51, 52], 'the last two push out the first two'], [[1, 2], 'so exactly those are asked again']]) {
+    const gh = await f.expired();
+    assert.deepEqual([gh.closedPrs.length, gh.unresolvedPrViews, f.views()], [252, 0, asked], label);
+  }
+});
+
+test('[S2.2-E1b1-3b] both lists full: a closed PR is never remembered, so a reopened one shows as open', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.lists(FULL_OPEN, FULL_CLOSED);
+  for (const [state, refresh] of [['CLOSED', f.forced], ['OPEN', f.expired], ['CLOSED', f.expired]]) {
+    f.records([viewPr(1, state)]);
+    const gh = await refresh();
+    assert.deepEqual([gh.incompleteOpen, gh.incompleteClosed, gh.unresolvedPrViews], [true, true, 0]);
+    assert.deepEqual(
+      [numbersPast(gh.openPrs, FULL_OPEN), numbersPast(gh.closedPrs, FULL_CLOSED), f.views()],
+      state === 'OPEN' ? [[1], [], [1]] : [[], [1], [1]], state,
+    );
+  }
+});
+
+test('[S2.2-E1b1-3b] a full open list alone also recovers a linked PR', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.lists(FULL_OPEN, []);
+  f.records([viewPr(1, 'OPEN')]);
+  const gh = await f.forced();
+  assert.deepEqual([gh.incompleteOpen, gh.incompleteClosed, numbersPast(gh.openPrs, FULL_OPEN), gh.closedPrs, f.views()], [true, false, [1], [], [1]]);
+});
+
+test('[S2.2-E1b1-3b] a lookup that outlives its refresh or its origin is never published', async (t) => {
+  const f = await prViewFixture(t);
+  f.runs(linkedRuns([1]));
+  f.lists([], FULL_CLOSED);
+  const titles = (gh) => [...gh.openPrs, ...gh.closedPrs].filter((p) => p.number === 1).map((p) => p.title);
+
+  // Superseded: a newer forced refresh starts while the old lookup still waits with an outdated record.
+  f.records([viewPr(1, 'MERGED', { title: 'outdated' })]);
+  f.hold(true);
+  await f.github('?refresh=1');
+  await until(() => f.viewArgs().length === 1, 'the first lookup');
+  f.records([viewPr(1, 'OPEN', { title: 'current' })]);
+  const second = f.forced();
+  await until(() => f.viewArgs().length === 2, 'the second lookup');
+  f.hold(false);
+  assert.deepEqual(titles(await second), ['current']);
+  await sleep(300); // time for the old lookup to end as well
+  assert.deepEqual(titles(await f.github()), ['current']);
+  f.views();
+  assert.deepEqual([titles(await f.expired()), f.views()], [['current'], [1]], 'and the outdated merged record was not remembered');
+
+  // The origin is replaced while the lookup waits.
+  f.records([viewPr(1, 'MERGED')]);
+  f.hold(true);
+  const pending = f.forced();
+  await until(() => f.views().length === 1, 'the lookup for org/a');
+  f.setOrigin('b');
+  f.hold(false);
+  const late = await pending;
+  assert.deepEqual([late.status, late.openPrs, late.closedPrs, late.unresolvedPrViews, late.originSlug], ['unavailable', [], [], 0, null]);
+  f.setOrigin('a');
+  const back = await f.github();
+  assert.deepEqual([back.status, back.closedPrs], ['loading', []], 'nothing was kept for org/a either');
 });
 
 test('[S2.2-B0] POST and DELETE /api/projects return the same four truth fields as GET', async () => {
