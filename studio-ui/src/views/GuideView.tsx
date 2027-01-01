@@ -51,7 +51,7 @@ const CARDS: readonly GuideCard[] = [
   {
     id: 'views', icon: 'eye', title: 'Views and Keyboard',
     points: [
-      'Founder View is plain English. Developer View adds branches, raw logs, the Queue and the Launch Engine.',
+      'Founder View is plain English. Developer View adds branches, raw logs and the Control Room, the one place that runs commands: runs, plan checks, sync and updates.',
       'Tab moves between controls, and Enter or Space presses them.',
       'In the tour, the left and right arrows change steps and Escape closes it.',
     ],

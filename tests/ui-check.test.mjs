@@ -12,82 +12,167 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
-  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, pageContrastJs, PAGE_TITLE_JS, PAGE_BOARD_JS, judgeFounderBoard, judgeBoardContrast, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, pageContrastJs, PAGE_TITLE_JS, PAGE_BOARD_JS, PAGE_FOUNDER_CLEAN_JS, PAGE_INSP_JS, judgeFounderBoard, judgeBoardContrast, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
 } from '../lib/ui-check.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
 
-// Runs the REAL PAGE_GEARS_JS expression against simulated layout geometry (a fake window/document; no browser).
-// geom: { vw, scrollWidth?, panel: {left,right} | null, gears: [{ text, left, right, width?, height?, scrollWidth?, clientWidth? }] }
-function runGearsProbe(geom) {
-  const panelEl = geom.panel ? { getBoundingClientRect: () => ({ ...geom.panel, width: geom.panel.right - geom.panel.left, height: 200 }) } : null;
-  const gears = geom.gears.map((g) => {
-    const width = g.width ?? g.right - g.left;
-    return {
-      textContent: g.text,
-      scrollWidth: g.scrollWidth ?? 150, clientWidth: g.clientWidth ?? 150,
-      getBoundingClientRect: () => ({ left: g.left, right: g.right, width, height: g.height ?? 60 }),
-      closest: (sel) => (sel === '.panel' ? panelEl : null),
-    };
+// ───────── A small fake page: REAL probe expressions run against it with their REAL selectors (no browser) ─────────
+// An unsupported selector throws, so a probe can never pass because the fake quietly found nothing.
+function simpleMatch(el, sel) {
+  const parts = sel.match(/:not\((?:[^()]|\([^()]*\))*\)|:disabled|\[[^\]]+\]|[#.]?[\w-]+/g) ?? [];
+  assert.equal(parts.join(''), sel, `the fake page cannot read the selector ${sel}`);
+  return parts.every((p) => {
+    if (p.startsWith(':not(')) return !simpleMatch(el, p.slice(5, -1));
+    if (p === ':disabled') return Boolean(el.disabled);
+    if (p[0] === '#') return el.id === p.slice(1);
+    if (p[0] === '.') return el.cls.split(' ').includes(p.slice(1));
+    if (p[0] !== '[') return el.tagName === p.toUpperCase();
+    const [, key, value] = p.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+    return key in el.attrs && (value === undefined || el.attrs[key] === value);
   });
-  const document = { querySelectorAll: () => gears, documentElement: { scrollWidth: geom.scrollWidth ?? geom.vw } };
-  return new Function('window', 'document', `return (${PAGE_GEARS_JS});`)({ innerWidth: geom.vw }, document);
 }
-// A clean 842px board: 3 gears side by side inside the Launch Engine panel. clip: 'panel' | 'viewport' | 'text' adds a 1px fault.
+function chainMatch(el, steps) {
+  if (!simpleMatch(el, steps.at(-1))) return false;
+  if (steps.length === 1) return true;
+  const child = steps.at(-2) === '>';
+  const rest = steps.slice(0, child ? -2 : -1);
+  for (let n = el.parentElement; n; n = child ? null : n.parentElement) if (chainMatch(n, rest)) return true;
+  return false;
+}
+const descendants = (el) => el.children.flatMap((c) => [c, ...descendants(c)]);
+// h(tag, { id, cls, attrs, text, hidden, disabled, rect: { left, right, width, height }, textRects, style, … }, ...children)
+function h(tag, { cls = '', text = '', hidden = false, rect = {}, textRects, style = {}, ...props } = {}, ...children) {
+  const left = rect.left ?? 0;
+  const right = rect.right ?? left + (rect.width ?? 100);
+  const top = rect.top ?? 0;
+  const box = { left, right, top, bottom: top + (rect.height ?? 20),width: rect.width ?? right - left, height: rect.height ?? 20 };
+  const el = {
+    tagName: tag.toUpperCase(), id: '', cls, attrs: {}, dataset: {}, value: '', scrollWidth: 100, clientWidth: 100, complete: true, naturalWidth: 0,
+    ...props, children, parentElement: null, style: { ...style, ...(hidden ? { display: 'none' } : {}) }, textRects: textRects ?? (text ? [box] : []),
+    get textContent() { return text + children.map((c) => c.textContent).join(''); },
+    get nextElementSibling() { const all = el.parentElement?.children ?? []; return all[all.indexOf(el) + 1] ?? null; },
+    getAttribute: (k) => el.attrs[k] ?? null,
+    // Like a browser: nothing under display:none has a box.
+    getBoundingClientRect: () => { for (let n = el; n; n = n.parentElement) if (n.style.display === 'none') return { left: 0, right: 0, width: 0, height: 0 }; return box; },
+    matches: (sel) => sel.split(',').some((s) => chainMatch(el, s.trim().split(/\s+/))),
+    closest: (sel) => { for (let n = el; n; n = n.parentElement) if (n.matches(sel)) return n; return null; },
+    querySelectorAll: (sel) => descendants(el).filter((n) => n.matches(sel)),
+    querySelector: (sel) => el.querySelectorAll(sel)[0] ?? null,
+  };
+  for (const c of children) c.parentElement = el;
+  // Like a browser: an element's own text is a child node of its own, painted where the element's text rects are.
+  el.childNodes = [...(text ? [{ nodeType: 3, textContent: text, parentElement: el, children: [], textRects: el.textRects }] : []), ...children];
+  return el;
+}
+function runProbe(expression, html, vw = 1440) {
+  const rendered = (n) => !n || (n.style?.display !== 'none' && rendered(n.parentElement)); // like a browser, nothing under display:none is painted
+  const createRange = () => { let node = null; return { selectNodeContents: (n) => { node = n; }, getClientRects: () => [node, ...descendants(node)].filter(rendered).flatMap((n) => n.textRects) }; };
+  const document = { documentElement: html, body: html.children[0], querySelector: html.querySelector, querySelectorAll: html.querySelectorAll, createRange };
+  const getComputedStyle = (el) => {
+    let painted = el;
+    while (painted && !painted.style.color) painted = painted.parentElement; // text color is inherited
+    return { display: 'block', visibility: 'visible', opacity: '1', backgroundColor: 'rgba(0, 0, 0, 0)', ...el.style, color: painted?.style.color };
+  };
+  return new Function('window', 'document', 'getComputedStyle', `return (${expression});`)({ innerWidth: vw }, document, getComputedStyle);
+}
+const INK = { light: { color: 'rgb(15, 23, 42)', backgroundColor: 'rgb(255, 255, 255)' }, dark: { color: 'rgb(245, 245, 247)', backgroundColor: 'rgb(28, 30, 34)' } };
+const PALE = { light: { color: 'rgb(200, 205, 210)' }, dark: { color: 'rgb(70, 74, 80)' } };
+const page$ = ({ dev = 'false', theme = 'light', scrollWidth = 0 }, ...kids) => h('html', { dataset: { dev }, scrollWidth, style: { ...INK[theme], colorScheme: theme } }, h('body', {}, ...kids));
+
+// The open Control Room.
+// geo: { vw, scrollWidth?, drawer: {left,right} | null, panel: {left,right} | null, gears: [{ name, left, right, … }], buttons?: { runbtn: overrides | null } }
+function controlRoomPage(geo, { theme = 'light', pale = false, queueLaunch = false, drawerHidden = false } = {}) {
+  const extra = queueLaunch ? [h('button', { id: 'queue-launch', text: 'Launch Queue' })] : [];
+  const opts = { dev: 'true', theme, scrollWidth: geo.scrollWidth ?? geo.vw };
+  if (!geo.drawer) return page$(opts, ...extra);
+  const button = (id, text, disabled) => {
+    const over = geo.buttons?.[id];
+    if (over === null) return [];
+    const { kids = [], ...rest } = over ?? {};
+    return [h('button', { id, cls: 'btn', text, disabled, rect: { left: geo.drawer.left + 40, right: geo.drawer.left + 180 }, ...rest }, ...kids)];
+  };
+  const gears = geo.gears.map(({ name, left, right, ...rest }) => h('button', { cls: 'gear', rect: { left, right }, ...rest },
+    h('strong', { text: name }), h('span', { cls: 'gdesc', text: ' · what it runs', style: pale ? PALE[theme] : {} })));
+  const run = [h('h3', { text: 'Run Engine' }), ...gears, ...button('runbtn', 'Run Gear 1 · Single Run', true)];
+  return page$(opts, ...extra, h('dialog', { id: 'control-room', rect: geo.drawer, hidden: drawerHidden },
+    h('h2', { text: 'Control Room' }), h('p', { text: 'Everything that runs a command.' }),
+    geo.panel ? h('section', { cls: 'panel launcher-panel', rect: geo.panel }, ...run) : h('section', {}, ...run),
+    ...button('planbtn', 'Check plan', true), ...button('syncbtn', 'Sync', false)));
+}
+const runGearsProbe = (geo, opts) => runProbe(PAGE_GEARS_JS, controlRoomPage(geo, opts), geo.vw);
+// A clean drawer at the right edge: 3 gears side by side inside the Run Engine panel. clip: 'panel' | 'viewport' | 'text' adds a 1px fault.
 function gearGeometry(vw, clip = null) {
-  const panel = { left: 280, right: vw - 20 };
+  const drawer = { left: vw - 600, right: vw };
+  const panel = { left: drawer.left + 22, right: vw - 22 };
   const w = Math.floor((panel.right - panel.left - 2 * 12 - 2 * 8) / 3);
-  const names = ['Gear 1 · Single Mission', 'Gear 2 · Batch Mission', 'Gear 3 · Linked Mission'];
-  const gears = names.map((text, i) => ({ text, left: panel.left + 12 + i * (w + 8), right: panel.left + 12 + i * (w + 8) + w }));
+  const names = ['Gear 1 · Single Run', 'Gear 2 · Queue', 'Gear 3 · Linked Mission'];
+  const gears = names.map((name, i) => ({ name, left: panel.left + 12 + i * (w + 8), right: panel.left + 12 + i * (w + 8) + w }));
   if (clip === 'panel') gears[2].right = panel.right + 1;
   if (clip === 'viewport') { panel.right = vw + 1; gears[2].right = vw + 1; }
   if (clip === 'text') Object.assign(gears[2], { scrollWidth: 151, clientWidth: 150 });
-  return { vw, panel, gears };
+  return { vw, drawer, panel, gears };
 }
-// Runs the REAL PAGE_BOARD_JS expression against a tiny fake DOM (no browser). Every field defaults to a healthy Founder
-// View board; override one to inject a defect:
-// { dev, sections: [{ id, heading?, headingHidden?, hidden? }], devLeak, copyFixMissing, queueNav, guide: { shown, label },
-//   plogo: { sibling, ariaHidden, shown, mark: 'img'|'mono'|null, monoText, imgLoaded }, title, titleTag }
-function runBoardProbe(spec = {}) {
-  const VIS = { display: 'block', visibility: 'visible', opacity: '1' };
-  const HID = { display: 'none', visibility: 'visible', opacity: '1' };
-  const el = (tag, o = {}) => {
-    const e = {
-      tagName: tag.toUpperCase(), textContent: o.text ?? '', parentElement: o.parent ?? null, style: o.hidden ? HID : VIS,
-      attrs: o.attrs ?? {}, kids: {}, complete: o.complete ?? true, naturalWidth: o.naturalWidth ?? 0,
-      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
-      getBoundingClientRect: () => (o.hidden || o.empty ? { width: 0, height: 0 } : { width: o.w ?? 100, height: 20 }),
-      querySelector(sel) { return this.kids[sel] ?? null; },
-      querySelectorAll(sel) { return this.kids[sel] ?? []; },
-    };
-    return e;
+// A probe names a gear by the first 30 characters of its text.
+const gearName = (name) => `.gear "${`${name} · what it runs`.slice(0, 30)}"`;
+const GEAR3 = gearName('Gear 3 · Linked Mission');
+
+// The Inspector beside an open project. Faults name one section: { closed, missing, headingOnly, hiddenProse, wrongText, pale, clip: { id, how: 'scroll' | 'box' | 'range', by? } }
+// buried: { id, how: 'hidden' | 'clipped' } = the section reads "Nothing recorded yet." and its real words sit in a child nobody can see.
+// inner: { id, style } = the section's words sit in a child with this style, inside an otherwise readable paragraph or item.
+// fence: { overflow, x?, y?, crushed?, height?, range?, sectionRight? } = the Scope Fence list ends at 1400px with this CSS overflow on both axes, and its
+// 2nd item runs x px past its right edge or starts y px further down (still inside the Inspector). crushed = the 2nd item is a clipping box without a width.
+// range = how many px the list can really scroll on both axes. sectionRight = the section around it hides everything past this edge.
+function inspectorPage({ theme = 'light', closed, missing, headingOnly, hiddenProse, wrongText, pale, clip, buried, inner, fence } = {}) {
+  const edge = 1440 + (clip?.by ?? 20);
+  const listRight = fence ? 1400 : 1423;
+  const end = { left: 1157, right: listRight + (fence?.x ?? 0), top: fence?.y ?? 0, height: 20 };
+  const range = fence?.range ?? 0;
+  // Like the real page: the Scope Fence items sit in one list.
+  const list = (first) => h('ul', { cls: 'insp-fence', hidden: hiddenProse === 'scope-fence', rect: { left: 1157, right: listRight, height: fence?.height }, scrollWidth: 100 + range, clientHeight: 20, scrollHeight: 20 + range, style: fence ? { overflowX: fence.overflow, overflowY: fence.overflow } : {} }, first,
+    h('li', { text: 'Unscheduled extras.', rect: fence?.crushed ? { left: 1157, width: 0 } : end, style: fence?.crushed ? { overflowX: 'hidden', overflowY: 'hidden' } : {},
+      textRects: [{ ...end, bottom: end.top + end.height, width: end.right - end.left }] }));
+  const section = (id, title, tag, text, ...kids) => {
+    const how = clip?.id === id ? clip.how : null;
+    const cutAt = id === 'scope-fence' ? fence?.sectionRight : undefined;
+    return id === missing ? [] : [h('section', { attrs: { 'data-insp-section': id }, rect: { left: 1157, right: cutAt ?? 1423 }, style: cutAt ? { overflowX: 'hidden' } : {} },
+      h('h3', { text: title, rect: { left: 1157, right: 1423 } }),
+      ...(id === headingOnly ? [] : [(tag === 'li' ? list : (el) => el)(h(tag, {
+        text: id === inner?.id ? '' : id === wrongText || id === buried?.id ? 'Nothing recorded yet.' : text, hidden: id === hiddenProse, style: id === pale ? PALE[theme] : {},
+        rect: { left: 1157, right: how === 'box' ? edge : tag === 'li' ? listRight : 1423 }, ...(how === 'scroll' ? { scrollWidth: 102, clientWidth: 100 } : {}),
+        textRects: [{ left: 1157, right: how === 'range' ? edge : 1400, top: 0, bottom: 20, width: 243, height: 20 }],
+      }, ...(id === inner?.id ? [h('span', { text, style: inner.style, rect: { left: 1157, right: 1400 } })] : []), ...(id !== buried?.id ? [] : [buried.how === 'hidden' ? h('span', { text, hidden: true })
+        : h('span', { text, style: { overflowX: 'hidden', overflowY: 'hidden' }, rect: { left: 1157, width: 1, height: 1 }, textRects: [{ left: 1157, right: 1400, top: 0, bottom: 20, width: 243, height: 20 }] })]), ...kids))]))];
   };
-  const html = el('html');
-  html.dataset = { dev: spec.dev ?? 'false' };
-  const body = el('body', { parent: html });
-  const canvas = el('div', { parent: body });
-  canvas.kids['[data-board-section]'] = (spec.sections ?? [{ id: 'present' }, { id: 'future' }, { id: 'past' }]).map((x) => {
-    const sec = el('section', { parent: canvas, hidden: x.hidden, attrs: { 'data-board-section': x.id } });
-    const heading = x.heading === undefined ? x.id[0].toUpperCase() + x.id.slice(1) : x.heading;
-    if (heading !== null) sec.kids['h2, h3'] = el('h3', { parent: sec, text: heading, hidden: x.headingHidden, empty: heading === '' });
-    return sec;
-  });
-  canvas.kids['.dev-only, .launcher-panel'] = [el('button', { parent: canvas, hidden: !spec.devLeak })];
-  canvas.kids['[data-action="copy-fix-prompt"]'] = [el('button', { parent: canvas, hidden: Boolean(spec.copyFixMissing) })];
-  const top = el('div', { parent: body });
-  const pl = { sibling: true, ariaHidden: true, shown: true, mark: 'mono', monoText: 'FC', imgLoaded: true, ...(spec.plogo ?? {}) };
-  const plogo = el('span', { parent: top, hidden: !pl.shown, empty: !pl.mark, attrs: pl.ariaHidden ? { 'aria-hidden': 'true' } : {} });
-  if (pl.mark === 'img') plogo.kids['img.repo-logo'] = el('img', { parent: plogo, complete: true, naturalWidth: pl.imgLoaded ? 20 : 0, empty: !pl.imgLoaded });
-  if (pl.mark === 'mono') plogo.kids['.repo-mono'] = el('span', { parent: plogo, text: pl.monoText, empty: !pl.monoText });
-  const ptitle = el(spec.titleTag ?? 'h1', { parent: top, text: spec.title ?? 'Fixture Cockpit' });
-  plogo.nextElementSibling = pl.sibling ? ptitle : null;
-  const g = { shown: true, label: 'Open Mission Studio Guide', ...(spec.guide ?? {}) };
-  const guide = el('button', { parent: top, hidden: !g.shown, attrs: { 'aria-label': g.label } });
-  const queueTab = el('button', { parent: body, hidden: !spec.queueNav });
-  const ids = { '#canvas': canvas, '#plogo': plogo, '#ptitle': ptitle, '#guidebtn': guide, '.tab[data-tab="queue"]': queueTab };
-  const document = { documentElement: html, querySelector: (sel) => ids[sel] ?? null };
-  return new Function('document', 'getComputedStyle', `return (${PAGE_BOARD_JS});`)(document, (e) => e.style);
+  return page$({ theme }, h('aside', { id: 'insp', hidden: closed, rect: { left: 1140, right: 1440, height: 800 } },
+    h('h2', { text: 'Details', rect: { left: 1157, right: 1300 } }),
+    ...section('coffee-brief', 'Coffee Brief', 'p', 'The fixture is humming. Next we ship the fixture bridge.'),
+    ...section('scope-fence', 'Scope Fence', 'li', 'Ship the fixture bridge cleanly.', h('strong', { cls: 'badge', text: 'In scope now', rect: { left: 1157, right: 1240 } }))));
 }
+// The Founder View page. Every field defaults to a healthy Mission Board; override one to inject a defect:
+// { dev, sections: [{ id, heading?, headingHidden?, hidden? }], devLeak, copyFixMissing, queueNav, guide: { shown, label },
+//   plogo: { sibling, ariaHidden, shown, mark: 'img'|'mono'|null, monoText, imgLoaded }, title, titleTag,
+//   outside: nodes beside the canvas (top bar, rail, dialogs) }
+function boardPage(spec = {}) {
+  const sections = (spec.sections ?? [{ id: 'present' }, { id: 'future' }, { id: 'past' }]).map((x) => h('section', { hidden: x.hidden, attrs: { 'data-board-section': x.id } },
+    ...(x.heading === null ? [] : [h('h3', { text: x.heading ?? x.id[0].toUpperCase() + x.id.slice(1), hidden: x.headingHidden })])));
+  const pl = { sibling: true, ariaHidden: true, shown: true, mark: 'mono', monoText: 'FC', imgLoaded: true, ...(spec.plogo ?? {}) };
+  const mark = pl.mark === 'img' ? [h('img', { cls: 'repo-logo', naturalWidth: pl.imgLoaded ? 20 : 0 })] : pl.mark === 'mono' ? [h('span', { cls: 'repo-mono', text: pl.monoText })] : [];
+  const g = { shown: true, label: 'Open Mission Studio Guide', ...(spec.guide ?? {}) };
+  return page$({ dev: spec.dev },
+    h('header', {},
+      h('span', { id: 'plogo', hidden: !pl.shown, attrs: pl.ariaHidden ? { 'aria-hidden': 'true' } : {} }, ...mark),
+      ...(pl.sibling ? [] : [h('span')]),
+      h(spec.titleTag ?? 'h1', { id: 'ptitle', text: spec.title ?? 'Fixture Cockpit' }),
+      h('button', { id: 'guidebtn', hidden: !g.shown, attrs: { 'aria-label': g.label } })),
+    h('button', { cls: 'tab', attrs: { 'data-tab': 'queue' }, hidden: !spec.queueNav }),
+    h('main', { id: 'canvas', cls: 'canvas' }, ...sections,
+      h('span', { cls: 'dev-only', text: 'feat/branch', hidden: !spec.devLeak }),
+      h('button', { attrs: { 'data-action': 'copy-fix-prompt' }, text: 'Copy Fix Prompt', hidden: Boolean(spec.copyFixMissing) })),
+    ...(spec.outside ?? []));
+}
+const runBoardProbe = (spec) => runProbe(PAGE_BOARD_JS, boardPage(spec));
+const runCleanProbe = (spec) => runProbe(PAGE_FOUNDER_CLEAN_JS, boardPage(spec));
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
 const NODE = process.execPath;
 
@@ -439,6 +524,9 @@ test('createStudioFixture: real candidate Studio over in-memory sockets; stubs i
   assert.equal(kz.repeated_patterns.length, 2, 'two repeated failure patterns');
   assert.equal(kz.planner.total_reviews, 2, 'in-window plan reviews');
   assert.equal(state.json.queue.pending.length, 1);
+  // The Inspector's two STATUS.md sections, which PAGE_INSP_JS looks for on screen.
+  assert.equal(state.json.coffeeBrief, 'The fixture is humming. Next we ship the fixture bridge.');
+  assert.deepEqual(state.json.scopeFence, [{ label: 'In scope now', text: 'Ship the fixture bridge cleanly.' }, { label: 'Not now', text: 'Unscheduled extras.' }]);
   assert.ok(Array.isArray(state.json.doctor.checks));
   // The Mother Hub gate needs a complete wrap: an incomplete one shows a warning, which ui-check rejects.
   const wraps = await memGet(fx.server, '/api/wraps');
@@ -499,7 +587,7 @@ function makeMock(opts = {}) {
   const handlers = new Map();
   // dev: data-dev on <html> — a fresh Chrome profile opens in Founder View ('false').
   // view: Studio always lands on Mother Hub ('hub', no active tab); clicking the project in the rail opens it ('project').
-  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false', cyclesOpen: false };
+  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false', cyclesOpen: false, controlRoomOpen: false };
   let vp = { width: 1440, height: 900 };
   const closed = { cdp: false, chrome: false, target: false };
   const launched = { chrome: 0 };
@@ -514,7 +602,7 @@ function makeMock(opts = {}) {
     // <= 1100px (the real CSS breakpoint): the inspector drops below the canvas, so only the rail takes width.
     return vp.width - (page.rail === 'open' ? 240 : 0) - (vp.width > 1100 && page.insp === 'open' ? 300 : 0);
   };
-  const TABS = { board: { h2: 'Mission Board', cards: 2 }, engine: { h2: 'Live Engine', engineCircuits: opts.noEngineCircuit ? 0 : 1, xrayToggle: opts.noXray ? 0 : 1 }, queue: { h2: 'Queue', rows: 1 }, workbooks: { h2: 'Project Whitepaper', wbs: 1 }, health: { h2: 'Health', metrics: 3, kaizenReport: 3, upkeepSection: opts.noUpkeep ? 0 : 2, ghostsPanel: opts.noGhosts ? 0 : 1, doctorSection: opts.noDoctor ? 0 : 1, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
+  const TABS = { board: { h2: 'Mission Board', cards: 2 }, engine: { h2: 'Live Engine', engineCircuits: opts.noEngineCircuit ? 0 : 1, xrayToggle: opts.noXray ? 0 : 1 }, workbooks: { h2: 'Project Whitepaper', wbs: 1 }, health: { h2: 'Health', metrics: 3, kaizenReport: 3, upkeepSection: opts.noUpkeep ? 0 : 2, ghostsPanel: opts.noGhosts ? 0 : 1, doctorSection: opts.noDoctor ? 0 : 1, ...(opts.kaizenEmpty ? { metrics: 0, kaizenReport: 0 } : {}), ...(opts.kaizenPlaceholders ? { kaizenReport: 0 } : {}) }, setup: { h2: 'Setup & Updates', rows: 3 }, guide: { h2: 'Mission Studio Guide', guideCards: opts.guideCards ?? 6 } };
   // Cycles & Weeks is a folded drawer on the Board; opts.stuckCyclesOpen = it opens but never folds away again.
   const drawerOpen = () => page.tab === 'board' && page.cyclesOpen;
   const goTab = (tab) => { page.tab = tab; if (tab !== 'board') page.cyclesOpen = false; };
@@ -528,8 +616,20 @@ function makeMock(opts = {}) {
       ? { h2: 'Mission Hub', hubCards: opts.hubCards ?? 1, addBtn: opts.addBtn ?? 1, wraps: opts.wraps ?? 1, wrapsReady: opts.wrapsReady ?? 1, wrapsWarn: opts.wrapsWarn ?? 0 }
       : TABS[page.tab]),
   });
+  // The Inspector and the Control Room are fake pages that the REAL probes (layout and contrast) run against.
+  // opts.insp = inspectorPage faults; opts.room = controlRoomPage options; opts.roomButtons = per-button overrides;
+  // opts.gearClip = a 1px gear fault at 842px only, in opts.gearClipTheme or in both themes.
+  const inspPage = () => inspectorPage({ theme: page.theme, closed: page.insp === 'closed', ...opts.insp });
+  const roomPage = () => {
+    const geo = gearGeometry(vp.width, opts.gearClip && vp.width === 842 && (!opts.gearClipTheme || opts.gearClipTheme === page.theme) ? opts.gearClip : null);
+    if (opts.twoGears) geo.gears = geo.gears.slice(0, 2);
+    return controlRoomPage({ ...geo, buttons: opts.roomButtons, ...(page.controlRoomOpen ? {} : { drawer: null }) }, { theme: page.theme, ...opts.room });
+  };
+  const controlRoomBtn = () => page.view === 'project' && page.dev === 'true' && page.tab !== 'guide' && !opts.noControlRoomBtn;
   // Contrast probe result for the open Cycles drawer: opts.badContrast = { theme, width? } injects one unreadable <select>.
-  const contrastVal = () => {
+  const contrastVal = (e) => {
+    if (e.includes('p000:contrast:[data-insp-section')) return runProbe(e, inspPage(), vp.width);
+    if (e.includes('p000:contrast:#control-room')) return runProbe(e, roomPage(), vp.width);
     if (page.view === 'hub') {
       return { checked: 5, bad: opts.badHubContrast ? ['button "Open" 2.1:1'] : [], kinds: { badge: 2, button: opts.noHubButtons ? 0 : 3, input: 0, disabled: 0, select: 0, textarea: 0, text: 0 }, scheme: page.theme };
     }
@@ -547,12 +647,14 @@ function makeMock(opts = {}) {
   const titleVal = () => ({ exists: true, visible: opts.titleHiddenAt !== vp.width, width: opts.titleHiddenAt === vp.width ? 0 : 120, text: 'Fixture Cockpit' });
   // Founder View board probe: opts.boardMissing = a section to drop; opts.devLeak = a visible Developer-only control;
   // opts.copyFixMissing = no visible Copy Fix Prompt.
-  // The REAL probe runs against a fake DOM built from the simulated page (see runBoardProbe).
-  const boardVal = () => {
+  // opts.setupLeak = the label of a command button without an id that shows on Setup only; opts.stuckControlRoom = the
+  // drawer outlives Developer View. The REAL board and read-only probes run against the same simulated page.
+  const founderPage = () => {
     const founderBoard = page.tab === 'board' && page.dev === 'false';
-    return runBoardProbe({
+    return boardPage({
+      outside: [...(opts.setupLeak && page.tab === 'setup' ? [h('button', { cls: 'btn', text: opts.setupLeak })] : []), ...(page.controlRoomOpen ? [h('dialog', { id: 'control-room', text: 'Control Room' })] : [])],
       dev: page.dev, sections: founderBoard ? ['present', 'future', 'past'].filter((x) => x !== opts.boardMissing).map((id) => ({ id })) : [],
-      devLeak: founderBoard && opts.devLeak, copyFixMissing: founderBoard && opts.copyFixMissing, queueNav: page.dev === 'true', guide: { shown: !opts.noGuideBtn }, plogo: opts.noPlogo ? { sibling: false } : {},
+      devLeak: founderBoard && opts.devLeak, copyFixMissing: founderBoard && opts.copyFixMissing, guide: { shown: !opts.noGuideBtn }, plogo: opts.noPlogo ? { sibling: false } : {},
     });
   };
   // overflowOn / collapseOn: defects that only exist on one tab at one viewport (e.g. { tab: 'health', narrow: true }).
@@ -578,15 +680,17 @@ function makeMock(opts = {}) {
     else if (sel === '#cycles-toggle') {
       if (page.tab !== 'board') return false; // the toggle exists only on the Board
       if (!opts.deadCyclesToggle && !(opts.stuckCyclesOpen && page.cyclesOpen)) page.cyclesOpen = !page.cyclesOpen;
-    } else if (sel === '#launcher-toggle') { if (!opts.collapsedLauncher) return false; page.launcherOpen = !page.launcherOpen; }
-    else if (sel === '#devbtn' && !opts.deadDev) {
+    } else if (sel === '#control-room-btn') {
+      if (!controlRoomBtn()) return false; // the button exists only in Developer View
+      if (!opts.deadControlRoom) page.controlRoomOpen = true;
+    } else if (sel === '#devbtn' && !opts.deadDev) {
       page.dev = page.dev === 'true' ? 'false' : 'true';
-      if (page.dev === 'false' && page.tab === 'queue') page.tab = 'board'; // Founder View never stays on the Queue tab
+      if (page.dev === 'false' && !opts.stuckControlRoom) page.controlRoomOpen = false; // it closes with Developer View
     } else if (sel === '#guidebtn') { if (!opts.noGuideBtn) goTab('guide'); }
     else if (sel.startsWith('.tab[')) {
       const tabName = sel.match(/data-tab="(\w+)"/)[1];
-      // Founder View reconciles the Developer-only Queue tab back to the board, exactly like the real page.
-      if (!(opts.deadTabs ?? []).includes(tabName)) goTab(tabName === 'queue' && page.dev !== 'true' ? 'board' : tabName);
+      if (!(tabName in TABS)) return false;
+      if (!(opts.deadTabs ?? []).includes(tabName)) goTab(tabName);
     }
     return !(opts.missing ?? []).includes(sel);
   };
@@ -608,19 +712,15 @@ function makeMock(opts = {}) {
         }
         case 'Runtime.evaluate': {
           const e = params.expression;
+          opts.beforeEval?.(e, { page, vp, opts }); // lets a test change the page between two measurements
           if (e.includes('p000:state')) return { result: { value: stateVal() } };
           if (e.includes('p000:measure')) return { result: { value: measureVal() } };
-          // The real probe expression is executed against simulated geometry; a 1px fault is injected at 842px only.
-          if (e.includes('p000:gears')) {
-            // The Launch Engine is a Developer View panel: in Founder View there are no gears at all.
-            if (page.dev !== 'true' || (opts.collapsedLauncher && !page.launcherOpen)) return { result: { value: { gears: 0, bad: [], scrollWidth: vp.width, innerWidth: vp.width } } };
-            const geo = gearGeometry(vp.width, opts.gearClip && vp.width === 842 && (!opts.gearClipTheme || opts.gearClipTheme === page.theme) ? opts.gearClip : null);
-            if (opts.twoGears) geo.gears = geo.gears.slice(0, 2);
-            return { result: { value: runGearsProbe(geo) } };
-          }
-          if (e.includes('p000:contrast')) return { result: { value: contrastVal() } };
+          if (e.includes('p000:shown:')) return { result: { value: e.includes(encodeURIComponent('#control-room-btn')) && controlRoomBtn() } };
+          if (e.includes('p000:gears')) return { result: { value: runProbe(e, roomPage(), vp.width) } };
+          if (e.includes('p000:insp')) return { result: { value: runProbe(e, inspPage(), vp.width) } };
+          if (e.includes('p000:contrast')) return { result: { value: contrastVal(e) } };
           if (e.includes('p000:title')) return { result: { value: titleVal() } };
-          if (e.includes('p000:board')) return { result: { value: boardVal() } };
+          if (e.includes('p000:board') || e.includes('p000:founder-clean')) return { result: { value: runProbe(e, founderPage(), vp.width) } };
           const m = e.match(/p000:click:([^*]*)\*\//);
           if (m) return { result: { value: click(decodeURIComponent(m[1])) } };
           return { result: { value: null } };
@@ -660,7 +760,7 @@ async function runMock(opts = {}, vopts = {}) {
   return { m, result, dir };
 }
 const failed = (r, re) => r.failures.some((f) => re.test(f));
-const ALL_TABS = ['board', 'engine', 'queue', 'workbooks', 'health', 'setup', 'guide'];
+const ALL_TABS = ['board', 'engine', 'workbooks', 'health', 'setup', 'guide'];
 // Every tab must have PASSED its content check and all 3 geometry checks at desktop AND narrow, in light AND dark.
 function assertAllTabsVerified(r) {
   const ok = (name) => r.checks.some((c) => c.name === name && c.ok);
@@ -677,6 +777,20 @@ function assertAllTabsVerified(r) {
         assert.ok(ok(`${p}: no clipped buttons`), `${p} no clipped buttons`);
       }
     }
+  }
+}
+// The read-only Founder View on Setup (4×), the desktop Inspector (Day and Dark) and the 842px Control Room (Day and Dark)
+// must each have PASSED. Shared by the mock run and the live run.
+const ROOM_FIT = 'Control Room gears & action buttons fit inside the drawer and viewport';
+const INSP_FIT = 'inspector shows an unclipped Coffee Brief and Scope Fence';
+function assertInspectorAndControlRoomVerified(r) {
+  const ok = (name) => assert.ok(r.checks.some((c) => c.name === name && c.ok), name);
+  for (const theme of ['light', 'dark']) {
+    for (const vp of ['desktop', 'narrow']) ok(`${vp}/${theme}: Founder View is read-only on Setup & Updates`);
+    for (const name of [INSP_FIT, 'inspector Coffee Brief text contrast >= 4.5:1', 'inspector Scope Fence text contrast >= 4.5:1']) ok(`desktop/${theme}: ${name}`);
+    for (const name of ['Developer View on for the Control Room', '#control-room-btn is visible in Developer View', 'Developer Control Room: no horizontal overflow',
+      'Developer Control Room: no clipped buttons', 'Developer Control Room: no text/badge collisions', ROOM_FIT, 'Control Room text & buttons contrast >= 4.5:1',
+      'Founder View restored after the Control Room', 'Founder View is read-only after the Control Room']) ok(`intermediate/${theme}: ${name}`);
   }
 }
 
@@ -722,11 +836,11 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   const metrics = m.calls.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').map((c) => c.params);
   assert.ok(metrics.some((p) => p.width === 1440 && p.height === 900 && p.deviceScaleFactor === 2 && p.mobile === false));
   assert.ok(metrics.some((p) => p.width === 680 && p.height === 900 && p.deviceScaleFactor === 2));
-  // Intermediate 842px width (between the 1100px and 760px breakpoints): board geometry + every Launch Engine gear fits.
+  // Intermediate 842px width (between the 1100px and 760px breakpoints): board geometry + every Control Room gear fits.
   assert.ok(metrics.some((p) => p.width === 842 && p.height === 800 && p.deviceScaleFactor === 2));
-  // 842px Board (all 3 gears) AND Cycles, in BOTH Day and Dark.
+  // 842px Board, Control Room (all 3 gears) AND Cycles, in BOTH Day and Dark.
   for (const theme of ['light', 'dark']) {
-    for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons', 'Launch Engine gears fit inside panel and viewport',
+    for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons', ROOM_FIT,
       'Cycles drawer opens', 'Board Cycles drawer: no horizontal overflow', 'Board Cycles drawer: no clipped buttons', 'Cycles drawer closes',
       'Board Cycles controls, badges & disabled buttons contrast >= 4.5:1', 'active project title #ptitle stays visible']) {
       assert.ok(result.checks.some((c) => c.name === `intermediate/${theme}: ${name}` && c.ok), `intermediate/${theme}: ${name}`);
@@ -766,14 +880,17 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   for (const theme of ['light', 'dark']) {
     for (const name of ['tab board: no horizontal overflow', 'tab board: no clipped buttons']) assert.ok(result.checks.some((c) => c.name === `split/${theme}: ${name}` && c.ok), `split/${theme}: ${name}`);
   }
-  // The Developer-only Queue tab is visited in Developer View (switched on with #devbtn, then Founder View restored);
-  // the 842px Launch Engine gears are measured the same way; the Guide is always reached through #guidebtn.
-  for (const p of ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark']) {
-    for (const name of ['Developer View on for tab queue', 'Founder View restored after tab queue']) assert.ok(result.checks.some((c) => c.name === `${p}: ${name}` && c.ok), `${p}: ${name}`);
-  }
+  // The Control Room is the only reason to enter Developer View, and Founder View is proven read-only before going on.
+  assertInspectorAndControlRoomVerified(result);
+  assert.equal(result.checks.filter((c) => /: Developer View on /.test(c.name)).length, 2, '842px × Day and Dark');
+  assert.ok(!/queue/i.test(names), 'the retired Queue tab is never visited');
   for (const theme of ['light', 'dark']) {
-    for (const name of ['Developer View on for the Launch Engine', 'Founder View restored after the Launch Engine']) assert.ok(result.checks.some((c) => c.name === `intermediate/${theme}: ${name}` && c.ok), `intermediate/${theme}: ${name}`);
+    const at = (name) => order.indexOf(`intermediate/${theme}: ${name}`);
+    const flow = ['Founder View Mission Board shows Present · Future · Past', 'Developer View on for the Control Room', ROOM_FIT, 'Founder View restored after the Control Room',
+      'Founder View is read-only after the Control Room', 'Cycles drawer opens'].map(at);
+    assert.deepEqual(flow, [...flow].sort((a, b) => a - b), `${theme}: Founder board → Control Room → Founder View → Cycles`);
   }
+  // The Guide is always reached through #guidebtn.
   const clicks = m.calls.filter((c) => c.method === 'Runtime.evaluate' && /p000:click:/.test(c.params.expression)).map((c) => decodeURIComponent(c.params.expression.match(/p000:click:([^*]*)\*\//)[1]));
   assert.ok(clicks.includes('#guidebtn'), 'the Guide is opened from the top-bar ? button');
   assert.ok(!clicks.includes('.tab[data-tab="guide"]'), 'never through a left-rail Guide tab');
@@ -845,8 +962,10 @@ test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clea
   assert.equal(missing.result.failures.length, 8);
 
   const leak = await runMock({ devLeak: true });
-  assert.equal(leak.result.failures.length, 8);
-  assert.ok(leak.result.failures.every((f) => /Founder View hides Developer-only controls: 1 Developer-only control\(s\) visible$/.test(f)));
+  const [onBoard, afterRoom] = [/: Founder View hides Developer-only controls: 1 Developer-only control\(s\) visible$/, /^intermediate\/(light|dark): Founder View is read-only after the Control Room: visible: span "feat\/branch"$/];
+  assert.equal(leak.result.failures.filter((f) => onBoard.test(f)).length, 8);
+  assert.equal(leak.result.failures.filter((f) => afterRoom.test(f)).length, 2, 'the read-only sweep after the Control Room sees it too');
+  assert.equal(leak.result.failures.length, 10);
 
   const noCopy = await runMock({ copyFixMissing: true });
   assert.equal(noCopy.result.failures.length, 8);
@@ -863,9 +982,68 @@ test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clea
 
   const deadDev = await runMock({ deadDev: true });
   assert.equal(deadDev.result.ok, false);
-  assert.ok(failed(deadDev.result, /^desktop\/light: Developer View on for tab queue: expected "true" after clicking #devbtn$/));
-  assert.ok(failed(deadDev.result, /^intermediate\/light: Launch Engine gears fit inside panel and viewport: no \.gear buttons found$/), 'no Developer View → no gears measured → fail, never a silent pass');
-  assert.ok(!deadDev.result.checks.some((c) => c.name === 'desktop/light: tab queue shows loaded content' && c.ok), 'the Queue tab is never "verified" from Founder View');
+  // No Developer View → no Control Room → every check of it fails, never a silent pass.
+  assert.deepEqual(deadDev.result.failures, ['light', 'dark'].flatMap((t) => [
+    'Developer View on for the Control Room: expected "true" after clicking #devbtn', '#control-room-btn is visible in Developer View: missing or hidden',
+    `${ROOM_FIT}: the Control Room is not open`, 'Control Room text & buttons contrast >= 4.5:1: nothing measured (0 element(s), 0 text), no visible button measured',
+  ].map((f) => `intermediate/${t}: ${f}`)));
+  assert.ok(!deadDev.result.checks.some((c) => c.name.includes('Developer Control Room')), 'the page behind a drawer that never opened is not measured as the drawer');
+});
+
+test('verifyUi (mock CDP): a command button leaked on Setup, or a Control Room that outlives Developer View, fails the read-only Founder View', async () => {
+  for (const label of ['Upgrade', 'Preview', 'Confirm upgrade']) {
+    const { result } = await runMock({ setupLeak: label });
+    assert.deepEqual(result.failures, ['desktop/light', 'desktop/dark', 'narrow/light', 'narrow/dark'].map((p) => `${p}: Founder View is read-only on Setup & Updates: visible: button "${label}"`));
+  }
+  const stuck = await runMock({ stuckControlRoom: true });
+  assert.ok(failed(stuck.result, /^intermediate\/light: Founder View is read-only after the Control Room: visible: #control-room "Control Room"$/), JSON.stringify(stuck.result.failures));
+  assert.ok(failed(stuck.result, /^split\/dark: Founder View hides Developer-only controls: 0 Developer-only control\(s\) visible, Control Room visible$/), JSON.stringify(stuck.result.failures));
+});
+
+test('verifyUi (mock CDP): a prohibited control seen once in Founder View fails, even when it is gone at the next look', async () => {
+  // Upgrade shows on Setup for the first read-only reading only.
+  let reads = 0;
+  const brief = await runMock({ setupLeak: 'Upgrade', beforeEval: (e, { page, opts }) => { if (e.includes('p000:founder-clean') && page.tab === 'setup' && ++reads > 1) opts.setupLeak = null; } });
+  assert.deepEqual(brief.result.failures, ['desktop/light: Founder View is read-only on Setup & Updates: visible: button "Upgrade"']);
+  // The Control Room outlives Developer View for one reading.
+  let seen = false;
+  const room = await runMock({ stuckControlRoom: true, beforeEval: (e, { page }) => {
+    if (seen && page.dev === 'false') page.controlRoomOpen = false;
+    if (e.includes('p000:founder-clean') && page.controlRoomOpen) seen = true;
+  } });
+  assert.deepEqual(room.result.failures, ['intermediate/light: Founder View is read-only after the Control Room: visible: #control-room "Control Room"']);
+});
+
+test('verifyUi (mock CDP): a Control Room button that clips while the layout settles is judged by the settled layout', async () => {
+  const clipped = { planbtn: { scrollWidth: 101, clientWidth: 100 } };
+  // The first gear reading is clean; the label clips during the geometry check that follows it.
+  const late = await runMock({ beforeEval: (e, { page, opts }) => { if (e.includes('p000:measure') && page.controlRoomOpen) opts.roomButtons = clipped; } });
+  assert.deepEqual(late.result.failures, ['light', 'dark'].map((t) => `intermediate/${t}: ${ROOM_FIT}: #planbtn clips its label`));
+  // The other way round: a label that only clips before the layout settles is no defect.
+  const early = await runMock({ roomButtons: clipped, beforeEval: (e, { page, opts }) => { if (e.includes('p000:measure') && page.controlRoomOpen) opts.roomButtons = undefined; } });
+  assert.deepEqual(early.result.failures, []);
+});
+
+test('verifyUi (mock CDP): Inspector defects each fail on desktop in Day and Dark — missing, clipped, unreadable or heading-only sections', async () => {
+  const both = (...fs) => ['light', 'dark'].flatMap((t) => fs.map((f) => `desktop/${t}: ${f}`));
+  const failures = async (insp) => (await runMock({ insp })).result.failures;
+  for (const [id, label, text] of [['coffee-brief', 'Coffee Brief', 'fixture is humming'], ['scope-fence', 'Scope Fence', 'Ship the fixture bridge cleanly']]) {
+    const contrast = `inspector ${label} text contrast >= 4.5:1`;
+    assert.deepEqual(await failures({ headingOnly: id }), both(`${INSP_FIT}: ${id} does not show "${text}"`, `${contrast}: no visible prose measured`));
+    assert.deepEqual(await failures({ missing: id }), both(`${INSP_FIT}: ${id} section is missing or hidden`, `${contrast}: nothing measured (0 element(s), 0 text)`));
+    const clipped = await failures({ clip: { id, how: 'scroll' } });
+    assert.equal(clipped.length, 2);
+    assert.ok(clipped.every((f) => f.includes(`${INSP_FIT}: ${id} <`) && f.endsWith('clips its text')), clipped.join('\n'));
+    const pale = await failures({ pale: id });
+    assert.equal(pale.length, 2, 'the readable section never masks the unreadable one');
+    assert.ok(pale.every((f) => f.includes(`: ${contrast}: text "`)), pale.join('\n'));
+    const nested = await failures({ inner: { id, style: { opacity: '0.3' } } });
+    assert.equal(nested.length, 2, 'a readable paragraph never masks its own unreadable child');
+    assert.ok(nested.every((f) => f.includes(`: ${contrast}: text "`)), nested.join('\n'));
+  }
+  // Only the 2nd Scope Fence item is cut off, by its own list: the readable 1st item never hides that.
+  assert.deepEqual(await failures({ fence: { overflow: 'hidden', x: 33 } }),
+    both(`${INSP_FIT}: scope-fence <li> "Unscheduled extras." is cut off by <ul>, scope-fence text "Unscheduled extras." is cut off by <ul>`));
 });
 
 test('PAGE_BOARD_JS + verdicts (real probe on a fake DOM): a hidden/empty logo, sections without visible headings, a padded or non-<h1> title, and a contrast pass that measured nothing all FAIL', () => {
@@ -881,6 +1059,23 @@ test('PAGE_BOARD_JS + verdicts (real probe on a fake DOM): a hidden/empty logo, 
   const failing = (spec) => Object.values(verdict(spec)).filter((x) => !x.ok).map((x) => `${x.key}: ${x.detail}`);
   assert.deepEqual(failing({ copyFixMissing: true }), ['copyFix: 0 Copy Fix Prompt button(s) visible']);
   assert.deepEqual(failing({ devLeak: true }), ['dev: 1 Developer-only control(s) visible']);
+  // A control leaked outside the canvas (top bar, rail, dialog) is caught, even a button without an id.
+  const outside = (...nodes) => failing({ outside: nodes });
+  for (const text of ['Upgrade', ' preview ', 'Confirm upgrade', 'Check plan', 'Sync']) {
+    assert.deepEqual(outside(h('button', { cls: 'btn', text })), ['dev: 0 Developer-only control(s) visible, 1 command button(s) visible'], text);
+  }
+  assert.deepEqual(outside(h('button', { id: 'syncbtn', text: 'Sync' })), ['dev: 0 Developer-only control(s) visible, 1 command button(s) visible'], 'matched by id and by label, counted once');
+  for (const id of ['control-room-btn', 'control-room']) assert.deepEqual(outside(h('div', { id })), ['dev: 0 Developer-only control(s) visible, Control Room visible'], id);
+  assert.deepEqual(failing({ queueNav: true }), ['dev: 0 Developer-only control(s) visible, Queue tab visible']);
+  assert.deepEqual(outside(h('button', { text: 'Upgrade', hidden: true }), h('button', { text: 'See update' }), h('p', { text: 'Upgrade' })), [], 'hidden buttons, other labels and plain text are fine');
+  // A field the probe did not report is never read as "nothing visible".
+  const healthy = runBoardProbe();
+  for (const key of ['devVisible', 'queueNav', 'controlRoomVisible', 'cliMutatorsVisible']) {
+    const { [key]: _, ...partial } = healthy;
+    const dev = judgeFounderBoard(partial, NAME).find((v) => v.key === 'dev');
+    assert.equal(dev.ok, false, key);
+    assert.match(dev.detail, /not measured/, key);
+  }
   // An empty, hidden logo container (correctly placed and aria-hidden) is NOT a visible mark.
   for (const plogo of [{ mark: null }, { shown: false }, { mark: 'mono', monoText: '' }, { mark: 'img', imgLoaded: false }]) {
     const v = verdict({ plogo });
@@ -934,24 +1129,29 @@ test('verifyUi (mock CDP): split-screen 600px — a Kaizen text/badge collision,
   assert.deepEqual(squeezed.result.failures, ['split/light: Board Cycles North Star textarea fills the panel width: textarea width 300 < available panel width 564']);
 });
 
-test('verifyUi (mock CDP): a Launch Engine gear clipped at 842px fails the intermediate-width check only', async () => {
+test('verifyUi (mock CDP): a Control Room gear clipped at 842px fails the intermediate-width check only', async () => {
   const { result } = await runMock({ gearClip: 'panel', gearClipTheme: 'light' });
   assert.equal(result.ok, false);
-  assert.deepEqual(result.failures, ['intermediate/light: Launch Engine gears fit inside panel and viewport: .gear "Gear 3 · Linked Mission" overflows its panel']);
+  assert.deepEqual(result.failures, [`intermediate/light: ${ROOM_FIT}: ${GEAR3} overflows its panel`]);
   const dark = await runMock({ gearClip: 'panel', gearClipTheme: 'dark' });
-  assert.deepEqual(dark.result.failures, ['intermediate/dark: Launch Engine gears fit inside panel and viewport: .gear "Gear 3 · Linked Mission" overflows its panel'], 'Dark mode at 842px is verified too');
+  assert.deepEqual(dark.result.failures, [`intermediate/dark: ${ROOM_FIT}: ${GEAR3} overflows its panel`], 'Dark mode at 842px is verified too');
 });
 
-test('verifyUi (mock CDP): a collapsed Launch Engine is expanded before measuring; fewer than 3 gears fails', async () => {
-  const collapsed = await runMock({ collapsedLauncher: true });
-  assert.deepEqual(collapsed.result.failures, [], 'the check expands the Launcher itself, then all 3 gears are measured');
-  assert.ok(collapsed.result.checks.some((c) => c.name === 'intermediate/light: tab board (Launch Engine expanded): no clipped buttons' && c.ok));
-  const two = await runMock({ twoGears: true });
-  assert.equal(two.result.ok, false);
-  assert.deepEqual(two.result.failures, [
-    'intermediate/light: Launch Engine gears fit inside panel and viewport: expected 3 .gear buttons, found 2',
-    'intermediate/dark: Launch Engine gears fit inside panel and viewport: expected 3 .gear buttons, found 2',
-  ]);
+test('verifyUi (mock CDP): Control Room defects each fail — a dead or missing opener, fewer than 3 gears, a clipped or missing action button, a second queue launcher, unreadable text', async () => {
+  const both = (...fs) => ['light', 'dark'].flatMap((t) => fs.map((f) => `intermediate/${t}: ${f}`));
+  const failures = async (opts) => (await runMock(opts)).result.failures;
+  const closed = [`${ROOM_FIT}: the Control Room is not open`, 'Control Room text & buttons contrast >= 4.5:1: nothing measured (0 element(s), 0 text), no visible button measured'];
+  assert.deepEqual(await failures({ deadControlRoom: true }), both(...closed));
+  assert.deepEqual(await failures({ noControlRoomBtn: true }), both('#control-room-btn is visible in Developer View: missing or hidden', ...closed));
+  assert.deepEqual(await failures({ twoGears: true }), both(`${ROOM_FIT}: expected 3 .gear buttons, found 2`));
+  for (const id of ['planbtn', 'syncbtn', 'runbtn']) {
+    assert.deepEqual(await failures({ roomButtons: { [id]: { scrollWidth: 101, clientWidth: 100 } } }), both(`${ROOM_FIT}: #${id} clips its label`));
+    assert.deepEqual(await failures({ roomButtons: { [id]: null } }), both(`${ROOM_FIT}: #${id} is missing or hidden`, `Control Room text & buttons contrast >= 4.5:1: #${id} was not measured`));
+  }
+  assert.deepEqual(await failures({ room: { queueLaunch: true } }), both(`${ROOM_FIT}: duplicate #queue-launch buttons: 1`));
+  const pale = await failures({ room: { pale: true } });
+  assert.equal(pale.length, 2);
+  assert.ok(pale.every((f) => /^intermediate\/(light|dark): Control Room text & buttons contrast >= 4\.5:1: text "· what it runs" \d\.\d\d:1/.test(f)), pale.join('\n'));
 });
 
 test('verifyUi (mock CDP): unreadable Cycles contrast, a missing disabled-button sample, a hidden #ptitle, or a short Guide each fail', async () => {
@@ -974,57 +1174,174 @@ test('verifyUi (mock CDP): unreadable Cycles contrast, a missing disabled-button
 
 test('PAGE_GEARS_JS (real expression, simulated geometry): clean layout passes; a 1px panel, viewport, or text overflow fails', () => {
   const clean = runGearsProbe(gearGeometry(842));
-  assert.deepEqual(clean, { gears: 3, bad: [], scrollWidth: 842, innerWidth: 842 });
+  assert.deepEqual(clean, { drawerOpen: true, gears: 3, bad: [], planBtn: true, syncBtn: true, runBtn: true, duplicateQueueLaunch: 0, scrollWidth: 842, innerWidth: 842 });
   // Exactly touching the panel / viewport edge is still inside (zero overflow, not "negative" overflow).
   const flush = gearGeometry(842);
   flush.gears[2].right = flush.panel.right;
   assert.deepEqual(runGearsProbe(flush).bad, []);
-  assert.deepEqual(runGearsProbe(gearGeometry(842, 'panel')).bad, ['.gear "Gear 3 · Linked Mission" overflows its panel']);
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'panel')).bad, [`${GEAR3} overflows its panel`]);
   // The panel itself is 1px past the viewport: Gear 3 leaves it, and Gears 1–2 are flagged for their overflowing panel.
   assert.deepEqual(runGearsProbe(gearGeometry(842, 'viewport')).bad, [
-    '.gear "Gear 1 · Single Mission" panel leaves the viewport', '.gear "Gear 2 · Batch Mission" panel leaves the viewport', '.gear "Gear 3 · Linked Mission" leaves the viewport',
+    `${gearName('Gear 1 · Single Run')} panel leaves the viewport`, `${gearName('Gear 2 · Queue')} panel leaves the viewport`, `${GEAR3} leaves the viewport`,
   ]);
-  assert.deepEqual(runGearsProbe(gearGeometry(842, 'text')).bad, ['.gear "Gear 3 · Linked Mission" clips its text']);
+  assert.deepEqual(runGearsProbe(gearGeometry(842, 'text')).bad, [`${GEAR3} clips its text`]);
   const left = gearGeometry(842);
   left.gears[0].left = left.panel.left - 1;
-  assert.deepEqual(runGearsProbe(left).bad, ['.gear "Gear 1 · Single Mission" overflows its panel']);
+  assert.deepEqual(runGearsProbe(left).bad, [`${gearName('Gear 1 · Single Run')} overflows its panel`]);
+  // A panel wider than the drawer: the gear fits its panel but not the Control Room.
+  const wide = gearGeometry(842);
+  wide.panel.left = wide.gears[0].left = wide.drawer.left - 1;
+  assert.deepEqual(runGearsProbe(wide).bad, [`${gearName('Gear 1 · Single Run')} overflows the Control Room`]);
   const orphan = gearGeometry(842);
   orphan.panel = null;
   assert.equal(runGearsProbe(orphan).bad.length, 3, 'a gear outside any .panel is never silently accepted');
   assert.equal(runGearsProbe({ ...gearGeometry(842), scrollWidth: 843 }).scrollWidth, 843, 'page overflow is reported for the caller to reject');
 });
 
+test('PAGE_GEARS_JS (real expression): a closed drawer, a clipped, escaping, hidden or missing action button, and a leaked #queue-launch are all reported', () => {
+  const missing = ['#planbtn is missing or hidden', '#syncbtn is missing or hidden', '#runbtn is missing or hidden'];
+  const none = runGearsProbe({ ...gearGeometry(842), drawer: null });
+  assert.deepEqual([none.drawerOpen, none.gears, none.bad], [false, 0, missing]);
+  const hidden = runGearsProbe(gearGeometry(842), { drawerHidden: true });
+  assert.deepEqual([hidden.drawerOpen, hidden.planBtn, hidden.syncBtn, hidden.runBtn], [false, false, false, false]);
+  assert.equal(hidden.bad.length, 6, 'the gears and buttons of a hidden drawer are hidden too');
+  for (const [id, key] of [['planbtn', 'planBtn'], ['syncbtn', 'syncBtn'], ['runbtn', 'runBtn']]) {
+    for (const [over, why] of [
+      [{ scrollWidth: 101, clientWidth: 100 }, 'clips its label'], [{ rect: { left: 700, right: 843 } }, 'leaves the viewport'],
+      [{ rect: { left: 241, right: 400 } }, 'overflows the Control Room'], [{ hidden: true }, 'is missing or hidden'], [null, 'is missing or hidden'],
+    ]) {
+      const r = runGearsProbe({ ...gearGeometry(842), buttons: { [id]: over } });
+      assert.deepEqual(r.bad, [`#${id} ${why}`]);
+      assert.deepEqual(['planBtn', 'syncBtn', 'runBtn'].filter((k) => !r[k]), [key]);
+    }
+  }
+  assert.equal(runGearsProbe(gearGeometry(842), { queueLaunch: true }).duplicateQueueLaunch, 1);
+});
+
+test('PAGE_FOUNDER_CLEAN_JS (real expression): a clean page passes; any visible Developer control or command button is named', () => {
+  assert.deepEqual(runCleanProbe(), { dev: 'false', prohibited: [] });
+  assert.equal(runCleanProbe({ dev: 'true' }).dev, 'true', 'the caller rejects anything but Founder View');
+  const leaked = (...outside) => runCleanProbe({ outside }).prohibited;
+  // Upgrade, Preview and Confirm upgrade carry no id in the real page: only their label gives them away.
+  for (const text of ['Upgrade', 'Preview', 'Confirm upgrade']) assert.deepEqual(leaked(h('button', { cls: 'btn', text })), [`button "${text}"`]);
+  for (const id of ['control-room-btn', 'control-room', 'runbtn', 'planbtn', 'syncbtn', 'queue-launch']) assert.deepEqual(leaked(h('button', { id, text: 'x' })), [`#${id} "x"`]);
+  assert.deepEqual(leaked(h('button', { id: 'planbtn', text: 'Check plan' })), ['#planbtn "Check plan"'], 'matched by id and by label, listed once');
+  assert.deepEqual(leaked(h('section', { cls: 'panel launcher-panel', text: 'Run Engine' })), ['section "Run Engine"']);
+  assert.deepEqual(runCleanProbe({ devLeak: true }).prohibited, ['span "feat/branch"']);
+  assert.deepEqual(runCleanProbe({ queueNav: true }).prohibited, ['button ""']);
+  // Hidden itself, or inside a hidden parent.
+  assert.deepEqual(leaked(h('button', { text: 'Upgrade', hidden: true }), h('div', { hidden: true }, h('button', { id: 'syncbtn', text: 'Sync' }))), []);
+});
+
+test('PAGE_INSP_JS (real expression): both sections must be on screen with their own words, and no prose may run out of the inspector', () => {
+  const run = (faults, vw) => runProbe(PAGE_INSP_JS, inspectorPage(faults), vw);
+  assert.deepEqual(run(), { open: true, sections: 2, bad: [] });
+  assert.deepEqual(run({ closed: true }), { open: false, sections: 0, bad: ['#insp is missing or hidden'] });
+  for (const [id, text] of [['coffee-brief', 'fixture is humming'], ['scope-fence', 'Ship the fixture bridge cleanly']]) {
+    assert.deepEqual(run({ missing: id }), { open: true, sections: 1, bad: [`${id} section is missing or hidden`] });
+    for (const fault of ['headingOnly', 'hiddenProse', 'wrongText']) assert.deepEqual(run({ [fault]: id }).bad, [`${id} does not show "${text}"`], `${fault} ${id}`);
+    for (const [how, want] of [['scroll', /clips its text$/], ['box', /leaves the inspector$/], ['range', /paints text outside the inspector$/]]) {
+      const { bad } = run({ clip: { id, how } });
+      assert.equal(bad.length, 1, `${how} ${id}: ${bad.join(', ')}`);
+      assert.ok(bad[0].startsWith(id));
+      assert.match(bad[0], want);
+    }
+    // Painted text and boxes get no tolerance: the edge itself is inside, 1px (or less) past it is not.
+    for (const how of ['box', 'range']) {
+      assert.deepEqual(run({ clip: { id, how, by: 0 } }).bad, [], `${how} ${id} flush with the edge`);
+      for (const by of [0.5, 1]) assert.equal(run({ clip: { id, how, by } }).bad.length, 1, `${how} ${id} ${by}px past the edge`);
+    }
+    // The words are in the page, but nobody can see them.
+    const unseen = `${id} does not show "${text}"`;
+    assert.deepEqual(run({ buried: { id, how: 'hidden' } }).bad, [unseen]);
+    const { bad } = run({ buried: { id, how: 'clipped' } });
+    assert.equal(bad.length, 2, bad.join(', '));
+    assert.equal(bad[0], unseen);
+    assert.match(bad[1], / text ".+" is cut off by <span>$/);
+  }
+  // The 1st Scope Fence item is readable, but the 2nd runs past a list that hides what does not fit, all inside the Inspector.
+  const cut = ['scope-fence <li> "Unscheduled extras." is cut off by <ul>', 'scope-fence text "Unscheduled extras." is cut off by <ul>'];
+  for (const overflow of ['hidden', 'clip']) {
+    for (const over of [{ x: 33 }, { y: 33 }, { x: 0.5 }]) assert.deepEqual(run({ fence: { overflow, ...over } }), { open: true, sections: 2, bad: cut }, `${overflow} ${JSON.stringify(over)}`);
+    assert.deepEqual(run({ fence: { overflow } }).bad, [], 'flush with the list');
+  }
+  assert.deepEqual(run({ fence: { overflow: 'visible', x: 33 } }).bad, [], 'overflow visible does not cut text off');
+  // A scrolling list only helps as far as it can really scroll, and only where the boxes around it still show it.
+  const second = (fence) => run({ fence }).bad.filter((b) => b.includes('Unscheduled extras.'));
+  const cutBySection = cut.map((c) => c.replace('<ul>', '<section>'));
+  for (const overflow of ['auto', 'scroll']) {
+    for (const over of [{ x: 33 }, { y: 33 }]) {
+      assert.deepEqual(run({ fence: { overflow, range: 33, ...over } }).bad, [], `${overflow}: within reach`);
+      assert.deepEqual(run({ fence: { overflow, ...over } }).bad, cut, `${overflow} without a scroll range`);
+      assert.deepEqual(run({ fence: { overflow, range: 20, ...over } }).bad, cut, `${overflow} with too short a scroll range`);
+    }
+    // The list has room for its items, so it cannot scroll, but the section around it hides them.
+    assert.deepEqual(second({ overflow, sectionRight: 1390 }), cutBySection);
+    assert.deepEqual(second({ overflow, range: 33, sectionRight: 1390 }), [], `${overflow}: scrolls into the part the section shows`);
+    assert.deepEqual(second({ overflow, range: 33, sectionRight: 1160 }), cutBySection, 'only a 3px sliver of the list is on screen');
+    assert.deepEqual(second({ overflow, range: 33, height: 4 }), [cut[1]], 'a 4px window never shows a line of text');
+  }
+  assert.deepEqual(run({ fence: { overflow: 'visible', crushed: true } }).bad, ['scope-fence text "Unscheduled extras." is cut off by <li>'], 'an item crushed to zero width is not skipped');
+  assert.ok(run({}, 1400).bad.length > 0, 'prose inside the inspector but past the viewport is clipped too');
+});
+
+test('pageContrastJs on the Inspector sections and the Control Room (real expression): each region is judged on its own prose and buttons', () => {
+  const sel = (id) => `[data-insp-section="${id}"]`;
+  const verdict = (id, faults) => judgeBoardContrast(runProbe(pageContrastJs(sel(id)), inspectorPage(faults)), faults.theme);
+  for (const theme of ['light', 'dark']) {
+    for (const [id, other] of [['coffee-brief', 'scope-fence'], ['scope-fence', 'coffee-brief']]) {
+      assert.deepEqual(verdict(id, { theme }), { ok: true, detail: '' });
+      // A readable heading, a readable #insp h2 or a healthy neighbor never stands in for missing prose.
+      for (const fault of ['headingOnly', 'hiddenProse']) assert.deepEqual(verdict(id, { theme, [fault]: id }), { ok: false, detail: 'no visible prose measured' });
+      for (const how of ['hidden', 'clipped']) assert.match(verdict(id, { theme, buried: { id, how } }).detail, /^no visible "(fixture is humming|Ship the fixture bridge cleanly)" measured$/);
+      assert.match(verdict(id, { theme, missing: id }).detail, /^nothing measured/);
+      assert.match(verdict(id, { theme, pale: id }).detail, /^text ".+" \d\.\d\d:1$/);
+      // The words sit in a child: its own color and fading count, not those of the readable paragraph around it.
+      const nested = (style) => verdict(id, { theme, inner: { id, style } });
+      const same = { color: INK[theme].backgroundColor };
+      assert.equal(nested({}).ok, true);
+      assert.match(nested(same).detail, /^text "[^"]+" 1\.00:1$/);
+      for (const style of [PALE[theme], { opacity: '0.3' }]) assert.match(nested(style).detail, /^text "[^"]+" \d\.\d\d:1$/);
+      assert.deepEqual(runProbe(PAGE_INSP_JS, inspectorPage({ theme, inner: { id, style: same } })).bad, [], 'the geometry probe cannot tell, so the contrast probe has to');
+      for (const fault of ['headingOnly', 'missing', 'pale']) assert.equal(verdict(other, { theme, [fault]: id }).ok, true, `${fault} ${id} leaves ${other} alone`);
+    }
+    const room = (opts, geoOver = {}) => runProbe(pageContrastJs('#control-room'), controlRoomPage({ ...gearGeometry(842), ...geoOver }, { theme, ...opts }), 842);
+    const c = room();
+    assert.deepEqual([c.bad, c.scheme], [[], theme]);
+    assert.deepEqual([c.kinds.button, c.kinds.disabled], [4, 2], '3 gears + Sync enabled; Check plan + Run disabled');
+    assert.equal(c.kinds.text, 9, 'h2, h3, p, and a name and description per gear');
+    assert.equal(room({ pale: true }).bad.length, 3);
+    assert.equal(room({ drawerHidden: true }).checked, 0);
+    // Required action labels stay caught even when a button drops .btn or wraps its label in a low-contrast <span>.
+    const sameBg = { color: INK[theme].backgroundColor };
+    const noBtnClass = room({}, { buttons: { syncbtn: { cls: '', style: sameBg } } });
+    assert.ok(noBtnClass.bad.some((msg) => /^button "Sync" 1\.00:1$/.test(msg)), `${theme}: classless #syncbtn`);
+    const wrappedLabel = room({}, { buttons: { syncbtn: { text: '', kids: [h('span', { text: 'Sync', style: sameBg, rect: { left: 290, right: 330 }, textRects: [{ left: 290, right: 330, width: 40, height: 18 }] })] } } });
+    assert.ok(wrappedLabel.bad.some((msg) => /^text "Sync" 1\.00:1$/.test(msg)), `${theme}: nested span inside #syncbtn`);
+    const missingSync = room({}, { buttons: { syncbtn: null } });
+    assert.ok(missingSync.bad.includes('#syncbtn was not measured'), `${theme}: missing #syncbtn`);
+  }
+  assert.equal(judgeBoardContrast(runProbe(pageContrastJs(sel('scope-fence')), inspectorPage({ theme: 'light' })), 'dark').ok, false, 'the wrong color scheme fails');
+});
+
 // Runs the REAL PAGE_CONTRAST_JS expression against simulated computed styles (no browser).
-// spec: [{ tag, disabled?, badge?, hubButton?, color, bg, text }] painted on a canvas whose own background is `canvasBg` over `pageBg`.
-// opacity (per element) and canvasOpacity (an ancestor) are REAL CSS opacity values, not transparent colors.
-const HUB_BUTTONS = '.hub-card button:not(:disabled), #addbtn:not(:disabled)';
-function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(255, 255, 255)', scheme = 'light', canvasOpacity, rootSel = null, noCyclesPanel = false } = {}) {
-  const styles = new Map();
-  const html = { parentElement: null };
-  const canvas = { parentElement: html };
-  styles.set(html, { backgroundColor: pageBg, colorScheme: scheme });
-  styles.set(canvas, { backgroundColor: canvasBg, ...(canvasOpacity !== undefined ? { opacity: String(canvasOpacity) } : {}) });
+// spec: [{ tag, disabled?, hubButton?, boardText?, inCycles?, color, bg, text }] painted on a canvas whose own background is `canvasBg` over `pageBg`.
+// A <span> is a .badge. opacity (per element) and canvasOpacity (an ancestor) are REAL CSS opacity values, not transparent colors.
+function runContrastProbe(spec, { canvasBg = 'rgba(0, 0, 0, 0)', pageBg = 'rgb(255, 255, 255)', scheme = 'light', canvasOpacity = 1, rootSel = null, noCyclesPanel = false } = {}) {
+  const node = (s) => {
+    const el = h(s.tag, {
+      // boardText: a Founder View Mission Board text node (the .allclear strip).
+      cls: s.boardText ? 'allclear' : s.tag === 'span' ? 'badge' : '', disabled: s.disabled, text: s.text, value: s.value ?? '',
+      style: { color: s.color, backgroundColor: s.bg ?? 'rgba(0, 0, 0, 0)', opacity: s.opacity ?? '1' },
+    });
+    return s.hubButton ? h('div', { cls: 'hub-card' }, el) : el;
+  };
   // inCycles: the element sits inside #cycles-panel, which itself sits on the canvas beside the rest of the Board.
-  const cyclesPanel = { parentElement: canvas };
-  const els = spec.map((s) => {
-    const el = {
-      tagName: s.tag.toUpperCase(), parentElement: s.inCycles ? cyclesPanel : canvas, textContent: s.text ?? '', value: s.value ?? '',
-      getAttribute: () => null, getBoundingClientRect: () => ({ width: 50, height: 20 }),
-      // boardText: a Founder View Mission Board text node (e.g. the .allclear strip) matched by the probe's board selector.
-      matches: (sel) => (sel === 'button:disabled' && s.tag === 'button' && Boolean(s.disabled)) || (Boolean(s.boardText) && sel.includes('.allclear'))
-        || (Boolean(s.hubButton) && !s.disabled && sel === HUB_BUTTONS),
-      hubOnly: Boolean(s.hubButton) && !s.disabled,
-    };
-    styles.set(el, { color: s.color, backgroundColor: s.bg ?? 'rgba(0, 0, 0, 0)', visibility: 'visible', display: 'inline-flex', opacity: s.opacity ?? '1' });
-    return el;
-  });
-  // An enabled Hub button is found only when the probe's own query asks for Hub buttons.
-  canvas.querySelectorAll = (sel) => els.filter((el) => !el.hubOnly || sel.includes(HUB_BUTTONS));
-  cyclesPanel.querySelectorAll = (sel) => canvas.querySelectorAll(sel).filter((el) => el.parentElement === cyclesPanel);
-  const found = { '#canvas': canvas, ...(noCyclesPanel ? {} : { '#cycles-panel': cyclesPanel }) };
-  const document = { querySelector: (sel) => found[sel] ?? null, body: canvas, documentElement: html };
-  const getComputedStyle = (n) => styles.get(n) ?? { backgroundColor: 'rgba(0, 0, 0, 0)' };
-  return new Function('document', 'getComputedStyle', `return (${rootSel ? pageContrastJs(rootSel) : PAGE_CONTRAST_JS});`)(document, getComputedStyle);
+  const inCycles = spec.filter((s) => s.inCycles).map(node);
+  const canvas = h('main', { id: 'canvas', style: { backgroundColor: canvasBg, opacity: String(canvasOpacity) } },
+    ...spec.filter((s) => !s.inCycles).map(node), ...(noCyclesPanel ? [] : [h('div', { id: 'cycles-panel' }, ...inCycles)]));
+  const html = h('html', { style: { backgroundColor: pageBg, colorScheme: scheme } }, h('body', {}, canvas));
+  return runProbe(rootSel ? pageContrastJs(rootSel) : PAGE_CONTRAST_JS, html);
 }
 
 test('PAGE_CONTRAST_JS (real expression): readable Day/Dark controls pass; black-on-dark selects, pale badges and faded disabled buttons fail', () => {
@@ -1142,8 +1459,8 @@ test('verifyUi (mock CDP): a 1px text clip or viewport overflow at 842px also fa
     const { result } = await runMock({ gearClip: clip, gearClipTheme: 'light' });
     assert.equal(result.ok, false);
     assert.equal(result.failures.length, 1);
-    assert.ok(result.failures[0].startsWith('intermediate/light: Launch Engine gears fit inside panel and viewport: '));
-    assert.ok(result.failures[0].includes(`.gear "Gear 3 · Linked Mission" ${msg}`), result.failures[0]);
+    assert.ok(result.failures[0].startsWith(`intermediate/light: ${ROOM_FIT}: `));
+    assert.ok(result.failures[0].includes(`${GEAR3} ${msg}`), result.failures[0]);
   }
 });
 
@@ -1882,9 +2199,8 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
   for (const s of r.screenshots) validatePngBuffer(fs.readFileSync(s.path), { label: s.name });
   assertAllTabsVerified(r);
   // Real browser at 842px: the actual gear probe ran against real geometry (zero overflow), not a mocked answer.
-  for (const name of ['intermediate/light: tab board: no horizontal overflow', 'intermediate/light: Launch Engine gears fit inside panel and viewport']) {
-    assert.ok(passed(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)), name);
-  }
+  assert.ok(r.checks.some((c) => c.name === 'intermediate/light: tab board: no horizontal overflow' && c.ok));
+  assertInspectorAndControlRoomVerified(r);
   for (const theme of ['light', 'dark']) {
     assert.ok(passed(new RegExp(`^desktop/${theme}: tab health with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
     assert.ok(passed(new RegExp(`^desktop/${theme}: (left rail|inspector) closed: [.#]canvas visible with width >= 320$`)), `collapsed sidebar on the board (${theme})`);

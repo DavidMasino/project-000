@@ -645,6 +645,8 @@ export interface ProjectState {
   crew: Crew;
   crewByGear: { single: Crew; queue: QueueCrew; mission: QueueCrew };
   coffeeBrief: string | null;
+  // The STATUS.md Scope Fence. Null when the file has none.
+  scopeFence?: Array<{ label: string | null; text: string }> | null;
   activeTask: string | null;
   futureTasks: { open: string[]; done: string[] };
   runs: RunReceipt[];

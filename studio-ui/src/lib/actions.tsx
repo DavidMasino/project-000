@@ -1,8 +1,7 @@
-// Queue (Developer View only): the briefs waiting for the next batch, who would build and review them, and Run.
-// Also home to the two helpers every view with a button shares: `useAction` and `ActionNote`.
+// Shared by every view with a button: one action at a time with a visible result, and what the next queue batch would be.
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { ApiError, api } from '../api/client';
+import { ApiError } from '../api/client';
 import type { Gear, Job, LiveState, ProjectState, QueueItem } from '../api/types';
 
 // ── One button press at a time, always ending in a visible result ──
@@ -64,11 +63,11 @@ function isGitBranch(name: string): boolean {
   if (/^[-/]|[/.]$|\.\.|@\{|[\x00-\x1f\x7f\s~^:?*[\\]/.test(name)) return false;
   return name.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
 }
-const byFile =(a: { file: string }, b: { file: string }) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+const byFile = (a: { file: string }, b: { file: string }) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
 
 // The same choice as lib/queue.mjs: briefs in file-name order, the first `maxItems` of them. A brief the server could
 // not read is missing from `pending` and only named in `warnings`, but the runner still counts it, so it is added back.
-function nextBatch(queue: ProjectState['queue']): { batch: QueueItem[]; all: QueueItem[] } {
+export function nextBatch(queue: ProjectState['queue']): { batch: QueueItem[]; all: QueueItem[] } {
   const unreadable = queue.warnings.flatMap((warning): QueueItem[] => {
     const file = UNREADABLE.exec(warning)?.[1];
     return file ? [{ file, title: file, branch: null, eligible: false, previewed: false }] : [];
@@ -100,91 +99,4 @@ export function queueProblem(state: ProjectState, mode: 'queue' | 'mission'): st
   if (badModel) return `The whole batch would stop before its first step: ${badModel} is not a valid model name.`;
   if (state.crewByGear.queue.unverified) return 'A queued brief is too large for Studio to verify. Run this batch from the terminal instead.';
   return null;
-}
-
-// ── View ──
-
-export interface QueueViewProps {
-  projectId: string;
-  state: ProjectState;
-  live: LiveState | null;
-  job: Job | null;
-  onJob: (projectId: string, job: Job) => void;
-}
-
-export function QueueView({ projectId, state, live, job, onJob }: QueueViewProps): JSX.Element {
-  const [pr, setPr] = useState(false);
-  const [dryRun, setDryRun] = useState(false);
-  const { busy, message, run } = useAction();
-  const { queue } = state;
-  const { batch, all } = nextBatch(queue);
-  const crew = new Map(state.crewByGear.queue.items.map((item) => [item.file, item]));
-  const problem = job?.status === 'running' ? 'A run is already in progress for this project.'
-    : isOutsideRun(live, job) ? OUTSIDE_RUN_PROBLEM : queueProblem(state, 'queue');
-  const consequence = gearConsequence('queue', pr);
-
-  const launch = () => run('launch', async () => {
-    const { job: started } = await api.launch(projectId, { mode: 'queue', pr, dryRun });
-    onJob(projectId, started);
-    return { text: dryRun ? 'Dry run started. Nothing will be changed.' : 'The queue is running. Follow it on the Mission Board or the Live Engine.', tone: 'ok' };
-  });
-
-  return (
-    <>
-      <div class="phead">
-        <h2>Queue</h2>
-        <span class="spacer" />
-        <span class="badge">{all.length} waiting</span>
-        <span class="badge">{queue.doneCount} done</span>
-        <span class={`badge ${queue.failedCount > 0 ? 'warn' : ''}`}>{queue.failedCount} parked</span>
-      </div>
-      <p class="lede">Approved briefs waiting to run, in order. Each batch takes up to {queue.maxItems}.</p>
-
-      <div class="list block">
-        {all.length === 0 && <div class="row"><div class="grow muted">Nothing is waiting. Your Architect queues approved briefs here.</div></div>}
-        {all.map((item, i) => {
-          const who = crew.get(item.file);
-          const next = batch.includes(item);
-          return (
-            <div key={item.file} class="row krow">
-              <span class="badge">{i + 1}</span>
-              <div class="grow">
-                <strong>{item.title}</strong>
-                <p class="mono muted">{item.branch ?? 'No branch named'} · {item.file}</p>
-                <p class="meta">{who ? `${who.builderLabel} builds · ${who.reviewerLabel} reviews` : 'Crew not known yet'}</p>
-              </div>
-              <div class="kstats">
-                {item.eligible ? <span class={`badge ${next ? 'info' : ''}`}>{next ? 'Next batch' : 'Later batch'}</span> : <span class="badge warn">Will be refused</span>}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      {queue.warnings.map((warning) => <p key={warning} class="note warn block">{warning}</p>)}
-
-      <section class="panel stack" aria-labelledby="queue-run-title">
-        <h3 id="queue-run-title" class="panel-title">Run the next batch</h3>
-        <div class="controls">
-          <label class="check"><input type="checkbox" checked={pr} onChange={(e) => setPr(e.currentTarget.checked)} />Open a pull request on PASS</label>
-          <label class="check"><input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.currentTarget.checked)} />Dry run</label>
-        </div>
-        {consequence && <p class="meta">{consequence}</p>}
-        <p class="meta">Dependent briefs belong in Gear 3 on the Mission Board. {gearConsequence('mission', pr)}</p>
-        <div class="controls">
-          <button type="button" id="queue-launch" class="btn primary" disabled={busy !== null || problem !== null} onClick={() => void launch()}>
-            {busy ? 'Starting' : 'Run Gear 2 · Queue'}
-          </button>
-          {problem && <span class="meta grow">{problem}</span>}
-        </div>
-        <ActionNote message={message} />
-      </section>
-
-      {queue.lastDigest && (
-        <details class="panel">
-          <summary>Last queue run</summary>
-          <pre>{queue.lastDigest}</pre>
-        </details>
-      )}
-    </>
-  );
 }

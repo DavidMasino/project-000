@@ -264,7 +264,7 @@ export const ROUND_HISTORY_MISSING_NOTE = 'Round-level history not recorded';
 // ── Shared helpers ──
 
 const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
-const plain = (v: unknown): string => text(v).replace(/\*\*|`/g, '').trim();
+export const plain = (v: unknown): string => text(v).replace(/\*\*|`/g, '').trim();
 const finite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const listOf = <T>(v: readonly T[] | null | undefined): readonly T[] => (Array.isArray(v) ? v : []);
 const parseMs = (v: unknown): number | null => (typeof v === 'string' ? finite(Date.parse(v)) : null);
@@ -1245,7 +1245,7 @@ export function describeLaunchScope(builderLabel: string | null, { crew, crewByG
   const overridden = Boolean(crew && ((crew.reviewerSlug && crew.reviewerSlug !== FIXED_REVIEWER)
     || crew.reviewerSource === 'brief' || crew.reviewerSource === 'auto'));
   return {
-    queueNote: queueDiffers ? 'Queued briefs pin their own models (see Queue / Launch Engine).' : null,
+    queueNote: queueDiffers ? 'Queued briefs pin their own models (see Developer View → Control Room).' : null,
     activeReviewer: overridden && crew ? crew.reviewerLabel : null,
   };
 }

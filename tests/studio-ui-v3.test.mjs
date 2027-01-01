@@ -961,11 +961,11 @@ for (const [name, review, branch, eligible, label, tone] of [
 // ── OS upgrade ──
 
 test('upgrade: the confirmation names exactly the files the engine updates, and only Confirm runs it', () => {
-  const setup = fs.readFileSync(path.join(ROOT, 'studio-ui', 'src', 'views', 'SetupView.tsx'), 'utf8');
-  const [, count, names] = /This updates the (\d+) shared rule files: (.+?)\. SECURITY\.md is not touched\./.exec(setup);
+  const drawer = fs.readFileSync(path.join(ROOT, 'studio-ui', 'src', 'components', 'ControlRoomDrawer.tsx'), 'utf8');
+  const [, count, names] = /This updates the (\d+) shared rule files: (.+?)\. SECURITY\.md is not touched\./.exec(drawer);
   assert.equal(Number(count), ZONE1_FILES.length);
   assert.deepEqual(names.split(/, | and /).sort(), [...ZONE1_FILES].sort());
-  const callers = setup.split('\n').filter((line) => line.includes('upgrade(false)'));
+  const callers = drawer.split('\n').filter((line) => line.includes('upgrade(false)'));
   assert.equal(callers.length, 1);
   assert.match(callers[0], />Confirm upgrade<\/button>/);
 });
@@ -1027,7 +1027,7 @@ test('launch scope: queued briefs that differ from the single-brief Builder are 
   const same = { batchSize: 2, mixed: false, unverified: false, builderLabel: 'Claude Opus 5.6' };
   const note = (queue, builder = 'Claude Opus 5.6') => describeLaunchScope(builder, { crewByGear: { queue: { ...same, ...queue } } }).queueNote;
   for (const differs of [{ mixed: true }, { unverified: true }, { builderLabel: 'Claude Sonnet 5.6' }]) {
-    assert.equal(note(differs), 'Queued briefs pin their own models (see Queue / Launch Engine).');
+    assert.equal(note(differs), 'Queued briefs pin their own models (see Developer View → Control Room).');
     assert.equal(note({ ...differs, batchSize: 0 }), null);
   }
   assert.equal(note({}), null);
@@ -1237,7 +1237,7 @@ class FakeNode {
   constructor(localName, data = '') {
     Object.assign(this, {
       localName, data, nodeType: localName ? 1 : 3, namespaceURI: 'http://www.w3.org/1999/xhtml',
-      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null, oninput: null, onsubmit: null,
+      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null, oninput: null, onsubmit: null, onclose: null,
     });
   }
   get firstChild() { return this.childNodes[0] ?? null; }
@@ -1269,7 +1269,7 @@ class FakeNode {
   }
   showModal() {}
   focus() {}
-  fire(type, value) { this.listeners[type].call(this, { type, currentTarget: { value }, preventDefault() {} }); }
+  fire(type, value) { this.listeners[type].call(this, { type, target: this, currentTarget: { value }, preventDefault() {} }); }
   click(id) { this.find((n) => n.attrs.id === id).fire('click'); }
 }
 
@@ -1322,6 +1322,7 @@ async function openApp(t, tab, over = {}) {
     ...over,
   });
   // A null state, list, or wrap makes that request fail. `list` and `wraps` may also be functions that answer each request.
+  // `job`, when set, is what the run poll answers instead of `done`.
   // `states` holds the state of single projects by id; every other project gets `state`. `saved` is what the browser kept.
   const app = {
     state: stateWith({ job }), states: {}, list, wraps, saved: {}, done, stateWith, held: null, root: new FakeNode('div'), streams: [], intervals: [],
@@ -1346,7 +1347,7 @@ async function openApp(t, tab, over = {}) {
     if (url === '/api/wraps') return ['wraps', () => answer(app.wraps)];
     if (/\/state(\?|$)/.test(url)) return ['state', () => app.states[url.split('/')[3]] ?? app.state];
     if (/\/runs\/(dismiss|restore)$/.test(url)) return ['change', (init) => app.onChange(init.method, url.split('/').at(-1), JSON.parse(init.body))];
-    if (url.endsWith('/job')) return ['job', () => ({ job: done })];
+    if (url.endsWith('/job')) return ['job', () => ({ job: app.job ?? done })];
     if (url.endsWith('/settings')) return ['settings', () => settings];
     if (method !== 'GET' && url.endsWith('/cycles')) return ['cycles', (init) => app.onCycles(JSON.parse(init.body))];
     if (/\/kaizen\?window=/.test(url)) return ['kaizen', () => app.state && { ok: true, kaizen: app.state.kaizen }];
@@ -1447,6 +1448,20 @@ async function openApp(t, tab, over = {}) {
   return app;
 }
 
+const byIdIn = (root, id) => root.find((n) => n.attrs.id === id);
+const drawerOf = (root) => byIdIn(root, 'control-room');
+const controlSection = (root, id) => drawerOf(root).find((n) => n.attrs['data-control-section'] === id);
+const gearOneBranch = (root) => root.find((n) => n.attrs['aria-label'] === 'Gear 1 branch name');
+// Turns Developer View on if needed, then opens the Control Room of the open project.
+async function openControlRoom({ root }) {
+  if (!byIdIn(root, 'control-room-btn')) {
+    root.click('devbtn');
+    await pause(RENDER_MS);
+  }
+  root.click('control-room-btn');
+  await pause(RENDER_MS);
+}
+
 // Opens a quiet project whose plan check is running, then ends that check with every reload reply held.
 async function appAfterPlanCheck(t, tab) {
   const app = await openApp(t, tab);
@@ -1470,15 +1485,17 @@ test('run end: "All clear" waits for the project, the project list, and the wrap
   }
   assert.ok(app.root.text.includes('All clear'));
   assert.ok(!app.root.text.includes(UPDATING));
+  await openControlRoom(app);
   assert.ok(app.root.text.includes('Plan approved'), 'the confirmed approval is shown');
 });
 
-for (const [tab, stale] of [['board', 'Plan approved'], ['setup', 'Approved']]) {
-  test(`run end: ${tab} never shows the earlier approval as the new result, even when the reload fails`, async (t) => {
+for (const tab of ['board', 'setup']) {
+  test(`run end: the Control Room over ${tab} never shows the earlier approval as the new result, even when the reload fails`, async (t) => {
     const app = await appAfterPlanCheck(t, tab);
+    await openControlRoom(app);
+    const verdicts = () => ['run', 'plan'].map((id) => controlSection(app.root, id).text);
     const waiting = (when) => {
-      assert.ok(app.root.text.includes('Reading the saved result'), when);
-      assert.ok(!app.root.text.includes(stale), when);
+      for (const text of verdicts()) assert.ok(text.includes('Reading the saved result') && !/approved/i.test(text), when);
     };
     waiting('while the reload is pending');
     app.state = null;
@@ -1488,8 +1505,8 @@ for (const [tab, stale] of [['board', 'Plan approved'], ['setup', 'Approved']]) 
     app.held = null;
     app.state = app.stateWith({ job: app.done, planReview: { ...PLAN, branch: 'feat/b', timestamp: new Date().toISOString() } });
     app.root.click('refresh');
-    await until('the new review', () => app.root.text.includes('Approved for another branch'));
-    assert.ok(!app.root.text.includes(stale));
+    await until('the new review', () => verdicts().every((text) => text.includes('Approved for another branch')));
+    assert.ok(!app.root.text.includes('Plan approved'));
   });
 }
 
@@ -1513,6 +1530,7 @@ const livePulse = (over = {}) => ({
 test('outside run: Launch is blocked until it ends', async (t) => {
   const NOTE = 'A run is already in progress outside Studio. Wait for it to finish before launching here.';
   const board = await settledApp(t, 'board');
+  await openControlRoom(board);
   const blocked = () => [board.disabled('runbtn'), board.root.text.includes(NOTE)];
   assert.deepEqual(blocked(), [false, false]);
   board.streams.at(-1).send(livePulse());
@@ -1522,6 +1540,7 @@ test('outside run: Launch is blocked until it ends', async (t) => {
 
 test('outside run: Preview, Upgrade, Sync, and Check plan are blocked until it ends', async (t) => {
   const setup = await settledApp(t, 'setup');
+  await openControlRoom(setup);
   const BUTTONS = ['Preview', 'Upgrade', 'syncbtn', 'planbtn'];
   const states = () => BUTTONS.map((button) => setup.disabled(button));
   assert.deepEqual(states(), [false, false, false, false]);
@@ -1550,7 +1569,9 @@ test('all clear: withdrawn when a refresh fails', async (t) => {
 });
 
 test('gears: the single-brief approval stays under Gear 1, and Gears 2 and 3 state their consequences', async (t) => {
-  const { root } = await settledApp(t, 'board');
+  const app = await settledApp(t, 'board');
+  await openControlRoom(app);
+  const { root } = app;
   const pick = async (name) => {
     root.find((n) => n.localName === 'button' && n.text.startsWith(name)).fire('click');
     await pause(RENDER_MS);
@@ -1619,10 +1640,11 @@ const OTHER_BRANCH = 'Approved for another branch';
 const settleReload = () => pause(DEBOUNCE_MS + 50 + RENDER_MS);
 const isStateUrl = (url) => /\/state(\?|$)/.test(url);
 
-// The settled board. `take` returns the requests made since the last look; `local` and `forced` are the open project's
-// two "/state" addresses.
+// The settled board with the Control Room open. `take` returns the requests made since the last look; `local` and `forced`
+// are the open project's two "/state" addresses.
 async function syncApp(t) {
   const app = await settledApp(t, 'board');
+  await openControlRoom(app);
   const local = app.requests.find(isStateUrl).split('?')[0];
   const take = () => app.requests.splice(0);
   take();
@@ -1634,7 +1656,7 @@ async function syncApp(t) {
     stream: () => app.streams.at(-1),
     waiting: (ms) => app.timeoutEntries.filter((entry) => entry.ms === ms),
     blocked: () => [app.disabled('runbtn'), app.root.text.includes(OUTSIDE_NOTE)],
-    // A change on disk that the board shows once it is read again, and its reverse.
+    // A change on disk that the Control Room shows once it is read again, and its reverse.
     edit: (on = true) => {
       app.state = app.stateWith({ job: app.done, ...(on && { planReview: { ...PLAN, branch: 'feat/b', timestamp: new Date().toISOString() } }) });
     },
@@ -1670,6 +1692,8 @@ async function twoProjectApp(t) {
   await pause(RENDER_MS);
   open('proj-a');
   await until('the stream of proj-a', () => app.stream().url === '/api/projects/proj-a/live');
+  await pause(RENDER_MS);
+  await openControlRoom(app); // Mission Hub closed it.
   await app.baseline();
   return Object.assign(app, { open });
 }
@@ -2887,7 +2911,7 @@ test('tour: every step is plain English, and the last two introduce Setup and He
 
 const FIVE = ['board', 'engine', 'health', 'workbooks', 'setup'];
 
-for (const [saved, opens, heading] of [['cycles', 'board', 'Mission Board'], ['kaizen', 'health', 'Health'], ['guide', 'board', 'Mission Board']]) {
+for (const [saved, opens, heading] of [['cycles', 'board', 'Mission Board'], ['queue', 'board', 'Mission Board'], ['kaizen', 'health', 'Health'], ['guide', 'board', 'Mission Board']]) {
   test(`five views: a saved "${saved}" tab opens ${opens}, and the canvas names the view on screen`, async (t) => {
     const app = await hubApp(t, { 'proj-a': {} }, { tab: saved });
     const { root } = app;
@@ -2895,8 +2919,7 @@ for (const [saved, opens, heading] of [['cycles', 'board', 'Mission Board'], ['k
     assert.equal(active(), 'hub');
     await app.press(app.card('proj-a'), 'Open');
     assert.deepEqual([active(), canvasH2s(root)], [opens, [heading]]);
-    assert.deepEqual(seen(root, 'founder', isTab).map((n) => n.attrs['data-tab']), FIVE);
-    assert.deepEqual(seen(root, 'developer', isTab).map((n) => n.attrs['data-tab']), ['board', 'engine', 'queue', 'health', 'workbooks', 'setup']);
+    for (const view of ['founder', 'developer']) assert.deepEqual(seen(root, view, isTab).map((n) => n.attrs['data-tab']), FIVE, view);
 
     const pressed = () => app.byId('guidebtn').attrs['aria-pressed'];
     assert.equal(pressed(), 'false');
@@ -2948,7 +2971,7 @@ test('Copy Fix Prompt: Founder View has it on failed and old cards, without the 
     assert.ok(!textIn(card, 'founder').includes('NEEDS_HUMAN') && textIn(card, 'developer').includes('NEEDS_HUMAN'));
   }
   assert.equal(seen(root, 'founder', isCopy).length, 2);
-  assert.deepEqual([seen(root, 'founder', hasClass('launcher-panel')).length, seen(root, 'developer', hasClass('launcher-panel')).length], [0, 1]);
+  assert.equal(all(root, hasClass('launcher-panel')).length, 0);
 });
 
 test('Health: Kaizen, Upkeep, Ghosts, and Readiness in plain English, with every exact detail in Developer View', async (t) => {
@@ -3006,6 +3029,265 @@ test('Health: Kaizen, Upkeep, Ghosts, and Readiness in plain English, with every
   assert.equal(canvas.find((n) => n.attrs['data-tour'] === 'ghosts' || n.attrs['data-health-section'] !== undefined), null);
   assert.ok(!all(canvas, (n) => n.localName === 'h3').some((n) => n.text.startsWith('Readiness')) && !canvas.text.includes('Claude login'));
   assert.ok(canvas.text.includes('under Health.'));
+});
+
+// ── Control Room and inspector (S2.2-D) ──
+
+const launchersIn = (root) => ['control-room-btn', 'control-room', 'runbtn', 'stopbtn', 'joblog', 'planbtn', 'syncbtn', 'queue-launch'].filter((id) => byIdIn(root, id));
+
+test('Founder View: no command can be started from any project view, and Developer View adds only the one trigger', async (t) => {
+  const { root } = await settledApp(t, 'board');
+  const COMMANDS = ['Preview', 'Upgrade', 'Sync', 'Check plan', 'Confirm upgrade'];
+  const commands = () => all(root, (n) => n.localName === 'button' && (COMMANDS.includes(n.text) || n.text.startsWith('Run Gear') || hasClass('gear')(n))).map((n) => n.text);
+  for (const [view, launchers] of [['founder', []], ['developer', ['control-room-btn']]]) {
+    if (view === 'developer') root.click('devbtn');
+    for (const tab of FIVE) {
+      openTab(root, tab);
+      await pause(RENDER_MS);
+      assert.deepEqual([launchersIn(root), all(root, hasClass('launcher-panel')).length, commands()], [launchers, 0, []], `${view} ${tab}`);
+    }
+  }
+});
+
+test('Setup: the version row only reports, and points to the Control Room', async (t) => {
+  const release = { version: '9.9.9', date: '2026-12-01', title: 'Calmer runs', scope: 'os', highlights: ['Quieter logs'] };
+  const osUpdate = { cliVersion: '9.9.9', repoVersion: '9.8.0', updateAvailable: true, ahead: false, pendingReleases: [release], hasTemplateUpdates: false, summary: null };
+  const app = await settledApp(t, 'setup', ({ project }) => ({ project: { ...project, osUpdate } }));
+  const row = () => all(canvasOf(app.root), hasClass('krow')).find((n) => n.text.startsWith('Project 000 rules'));
+  for (const said of ['Update ready', 'on v9.8.0. Installed: v9.9.9.', 'What is new', 'Calmer runs', 'Quieter logs', 'Developer View → Control Room']) assert.ok(row().text.includes(said), said);
+  assert.equal(all(row(), (n) => n.localName === 'button').length, 0);
+  for (const [repoVersion, label] of [['9.9.9', 'Up to date'], [null, 'Version not recorded']]) {
+    app.state = { ...app.state, project: { ...app.state.project, osUpdate: { ...osUpdate, repoVersion, updateAvailable: false, pendingReleases: [] } } };
+    app.streams.at(-1).sendChanged();
+    await until(label, () => row().text.includes(label));
+    assert.ok(!row().text.includes('What is new'));
+  }
+  await pause(RENDER_MS);
+});
+
+test('Control Room: all five actions in one drawer, and the queue is only a preview', async (t) => {
+  const item = (n, over) => ({ file: `0${n}-brief.md`, title: `Brief ${n}`, branch: `feat/q${n}`, eligible: true, previewed: true, ...over });
+  const app = await settledApp(t, 'board', ({ queue }) => ({
+    queue: { ...queue, pending: [item(1), item(2, { eligible: false }), item(3)], maxItems: 2, doneCount: 4, failedCount: 1, warnings: ['a queue warning'], lastDigest: 'digest text' },
+  }));
+  const { root } = app;
+  await openControlRoom(app);
+  const drawer = drawerOf(root);
+  assert.equal(drawer.localName, 'dialog');
+  assert.deepEqual(all(drawer, (n) => n.attrs['data-control-section'] !== undefined).map((n) => n.attrs['data-control-section']), ['run', 'plan', 'queue', 'sync', 'upgrade']);
+  assert.deepEqual(launchersIn(drawer), ['control-room', 'runbtn', 'joblog', 'planbtn', 'syncbtn']);
+  assert.equal(all(controlSection(root, 'run'), hasClass('gear')).length, 3);
+  assert.equal(all(root, (n) => n.attrs['aria-controls'] === 'control-room').length, 1, 'one trigger');
+  assert.equal(byIdIn(root, 'control-room-btn').attrs['aria-expanded'], 'true');
+
+  const queue = controlSection(root, 'queue');
+  assert.equal(all(queue, (n) => n.localName === 'button').length, 0);
+  assert.deepEqual(all(queue, hasClass('kstats')).map((n) => n.text), ['Next batch', 'Will be refused', 'Later batch']);
+  for (const said of ['3 waiting', '4 done', '1 parked', 'a queue warning', 'Last queue run', 'digest text']) assert.ok(queue.text.includes(said), said);
+});
+
+test('Control Room: another Gear 1 branch changes the one approval everywhere', async (t) => {
+  const app = await settledApp(t, 'board');
+  await openControlRoom(app);
+  const type = async (value) => {
+    gearOneBranch(app.root).fire('input', value);
+    await pause(RENDER_MS);
+  };
+  const verdicts = () => ['run', 'plan'].map((id) => controlSection(app.root, id).find((n) => hasClass('badge')(n) && n.text.includes('pproved')).text);
+  assert.deepEqual(verdicts(), ['Plan approved', 'Approved']);
+  await type('feat/other');
+  assert.deepEqual(verdicts(), [OTHER_BRANCH, OTHER_BRANCH]);
+  await type(' feat/a ');
+  assert.deepEqual(verdicts(), ['Plan approved', 'Approved']);
+});
+
+test('Control Room: closes by button, backdrop, Escape, Founder View, the Guide, and Mission Hub, and stays closed', async (t) => {
+  const app = await settledApp(t, 'board');
+  const { root } = app;
+  for (const [way, close, comeBack] of [
+    ['button', () => root.click('control-room-close')],
+    ['native close', () => {
+      const dialog = drawerOf(root);
+      Object.assign(dialog, { open: true, close: () => dialog.fire('close') });
+      root.click('control-room-close');
+    }],
+    ['backdrop', () => drawerOf(root).fire('click')],
+    ['Escape', () => drawerOf(root).fire('close')], // The browser turns Escape into a close event.
+    ['Founder View', () => root.click('devbtn'), () => root.click('devbtn')],
+    ['Guide', () => root.click('guidebtn'), () => openTab(root, 'board')],
+    ['Mission Hub', () => root.click('hubbtn'), () => railLabel(root, '').fire('click')],
+  ]) {
+    await openControlRoom(app);
+    assert.ok(drawerOf(root), way);
+    close();
+    await pause(RENDER_MS);
+    assert.deepEqual([drawerOf(root), byIdIn(root, 'control-room-btn') !== null], [null, comeBack === undefined], way);
+    comeBack?.();
+    await pause(RENDER_MS);
+    assert.deepEqual([drawerOf(root), byIdIn(root, 'control-room-btn') !== null], [null, true], `after ${way}`);
+  }
+});
+
+test('Control Room: a project switch resets a typed branch and an open confirmation', async (t) => {
+  const app = await twoProjectApp(t);
+  const branch = () => gearOneBranch(app.root).attrs.value;
+  const asking = () => app.root.find((n) => n.attrs['aria-label'] === 'Confirm upgrade') !== null;
+  gearOneBranch(app.root).fire('input', 'feat/typed');
+  buttonIn(controlSection(app.root, 'upgrade'), 'Upgrade')[0].fire('click');
+  await pause(RENDER_MS);
+  assert.deepEqual([branch(), asking()], ['feat/typed', true]);
+  app.open('proj-b');
+  await until('the stream of proj-b', () => app.stream().url === '/api/projects/proj-b/live');
+  await pause(RENDER_MS);
+  assert.deepEqual([branch(), asking()], ['feat/a', false]);
+});
+
+const inspPart = (root, id) => root.find((n) => n.attrs['data-insp-section'] === id);
+
+test('inspector: Coffee Brief and Scope Fence come from STATUS.md, fold when long, and admit when missing', async (t) => {
+  const app = await settledApp(t, 'board', () => ({
+    coffeeBrief: `**Project** ships ${'calm words '.repeat(30)}end.`,
+    scopeFence: [{ label: 'In scope now', text: 'The `Control Room`' }, { label: null, text: 'No label here' }],
+  }));
+  const { root } = app;
+  const brief = () => inspPart(root, 'coffee-brief');
+  const clamped = () => brief().find(hasClass('insp-clamp')) !== null;
+  const press = async (label) => {
+    buttonIn(brief(), label)[0].fire('click');
+    await pause(RENDER_MS);
+  };
+  const show = async (over) => {
+    app.state = { ...app.state, ...over };
+    root.click('refresh');
+    await pause(RENDER_MS);
+  };
+  assert.ok(brief().text.includes('Project ships calm words'));
+  assert.equal(clamped(), true);
+  await press('Show more');
+  assert.equal(clamped(), false);
+  await press('Show less');
+  assert.equal(clamped(), true);
+  assert.deepEqual(all(inspPart(root, 'scope-fence'), (n) => n.localName === 'li').map((n) => n.text), ['In scope now The Control Room', 'No label here']);
+
+  for (const [coffeeBrief, scopeFence] of [[null, null], ['', []], [null, undefined]]) {
+    await show({ coffeeBrief, scopeFence });
+    assert.ok(brief().text.includes('No Coffee Brief recorded in STATUS.md yet.'));
+    assert.ok(inspPart(root, 'scope-fence').text.includes('No Scope Fence recorded in STATUS.md yet.'));
+  }
+  for (const [length, long] of [[220, false], [221, true]]) {
+    await show({ coffeeBrief: 'x'.repeat(length) });
+    assert.deepEqual([clamped(), buttonIn(brief(), 'Show more').length], [long, long ? 1 : 0], `${length} characters`);
+  }
+});
+
+test('inspector: the facts follow the view, start nothing, and give way on the Guide and Mission Hub', async (t) => {
+  const check = (id, status) => ({ id, status, required: true, detail: '', fix: null });
+  const app = await settledApp(t, 'board', ({ project, boardSummary, playback, ghosts, doctor }) => ({
+    activeTask: 'Ship the **drawer**', coffeeBrief: 'Short.', project: { ...project, hasWorkbook: true }, boardSummary: { ...boardSummary, needsEyeCount: 2, openPrCount: 3 },
+    playback: { ...playback, counts: { ...playback.counts, totalRuns: 7 } }, ghosts: { ...ghosts, status: 'ok', count: 4 },
+    doctor: { ...doctor, ok: false, checks: [check('node', 'PASS'), check('git', 'FAIL')] },
+  }));
+  const { root } = app;
+  const facts = (id) => all(inspPart(root, id), (n) => n.localName === 'dd').map((n) => n.text);
+  const { cliVersion, repoVersion } = app.state.project.osUpdate;
+  const WANT = {
+    board: ['Ship the drawer', '2', '3'],
+    engine: ['Live view', 'No run in progress', '7'],
+    health: ['Needs attention', '1 of 2', '4'],
+    workbooks: ['Ready to download', 'WORKBOOK.md'],
+    setup: [repoVersion ? `v${repoVersion}` : 'Not recorded', `v${cliVersion}`, 'Project Default'],
+  };
+  for (const tab of FIVE) {
+    openTab(root, tab);
+    await pause(RENDER_MS);
+    assert.deepEqual(facts('context'), WANT[tab], tab);
+    assert.deepEqual([facts('status').length, facts('status')[3]], [6, '2']);
+    assert.deepEqual(all(byIdIn(root, 'insp'), (n) => n.localName === 'button').map((n) => n.attrs['aria-label']), ['Close inspector']);
+  }
+  assert.ok(!textIn(inspPart(root, 'status'), 'founder').includes('Branch') && textIn(inspPart(root, 'status'), 'developer').includes('Branch'));
+
+  openTab(root, 'board');
+  await pause(RENDER_MS);
+  app.state = { ...app.state, github: { ...app.state.github, incompleteOpen: true } };
+  root.click('refresh');
+  await pause(RENDER_MS);
+  assert.equal(facts('context')[2], '3 or more', 'a list that was cut off is not an exact count');
+  app.state = { ...app.state, github: { ...app.state.github, status: 'unavailable', incompleteOpen: false } };
+  root.click('refresh');
+  await pause(RENDER_MS);
+  assert.equal(facts('context')[2], 'GitHub not available', 'an unverified count is not shown');
+
+  for (const [button, shown] of [['guidebtn', 'Unsaved files'], ['hubbtn', 'Projects listed']]) {
+    root.click(button);
+    await pause(RENDER_MS);
+    assert.equal(inspPart(root, 'context'), null, button);
+    assert.ok(byIdIn(root, 'insp').text.includes(shown), button);
+  }
+});
+
+const engineFacts = (root) => all(inspPart(root, 'context'), (n) => n.localName === 'dd').map((n) => n.text).slice(0, 2);
+
+test('inspector: a run that went quiet is never reported as no run', async (t) => {
+  const { root, streams } = await settledApp(t, 'engine');
+  // As the server's readLiveState reports it: inactive and stale.
+  for (const [over, want] of [
+    [{}, 'Run in progress'], [{ active: false, stale: true }, 'Last signal went quiet'], [{ active: false, phase: 'passed', verdict: 'PASS' }, 'No run in progress'],
+  ]) {
+    streams.at(-1).send(livePulse(over));
+    await pause(RENDER_MS);
+    assert.deepEqual(engineFacts(root), ['Live view', want]);
+  }
+});
+
+test('inspector: a job Studio is running is in progress, whatever its last signal says', async (t) => {
+  const app = await settledApp(t, 'board');
+  const { root, streams } = app;
+  app.job = { ...app.done, mode: 'mission', status: 'running', exitCode: null, finishedAt: null, planVerdict: null, planSaved: false };
+  app.state = app.stateWith({ job: app.job });
+  root.click('refresh');
+  await pause(RENDER_MS);
+  openTab(root, 'engine');
+  await openControlRoom(app);
+  const ended = { active: false, phase: 'passed', verdict: 'PASS' };
+  const send = async (live) => {
+    streams.at(-1).send(live);
+    await pause(RENDER_MS);
+  };
+  // No signal yet, a brick's signal that ended while its mission goes on, and one that went quiet.
+  for (const [name, live] of [['missing', null], ['inactive', livePulse(ended)], ['quiet', livePulse({ active: false, stale: true })]]) {
+    await send(live);
+    assert.equal(engineFacts(root)[1], 'Run in progress', name);
+    const run = controlSection(root, 'run').text;
+    assert.ok(run.includes('Running') && run.includes('Cancel run'), name);
+  }
+  streams.at(-1).onerror();
+  await pause(RENDER_MS);
+  assert.equal(engineFacts(root)[1], 'Run in progress', 'interrupted');
+
+  await send(livePulse(ended));
+  app.job = null;
+  app.state = app.stateWith({ job: app.done });
+  await until('the end of the job', () => engineFacts(root)[1] === 'No run in progress');
+  assert.ok(!controlSection(root, 'run').text.includes('Cancel run'));
+});
+
+test('inspector: the engine facts say when a recorded run is on screen, playing, or paused', async (t) => {
+  const { root, press, select, settle } = await replayApp(t, failedRun());
+  const showing = () => engineFacts(root)[0];
+  assert.equal(showing(), 'Recorded run');
+  await press('Play');
+  assert.equal(showing(), 'Recorded run · playing');
+  await press('Pause');
+  assert.equal(showing(), 'Recorded run · paused');
+  await select(0);
+  assert.equal(showing(), 'Live view');
+  await select(1);
+  assert.equal(showing(), 'Recorded run');
+  for (const tab of ['board', 'engine']) {
+    openTab(root, tab);
+    await settle();
+  }
+  assert.equal(showing(), 'Live view', 'leaving the tab forgets the selected run');
 });
 
 // ── Mission Hub (S2.2-B1) ──

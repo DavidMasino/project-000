@@ -5,7 +5,7 @@ import type { JSX } from 'preact';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, api } from '../api/client';
 import type { Cycle, CyclesDocument, CycleWeek, ProjectState } from '../api/types';
-import { ActionNote, type ActionMessage } from './QueueView';
+import { ActionNote, type ActionMessage } from '../lib/actions';
 
 // Limits enforced by validateCycles in lib/studio.mjs; a cycle is four weeks by design.
 const MAX_CYCLES = 24;
