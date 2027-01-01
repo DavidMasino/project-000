@@ -12,7 +12,7 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
-  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge,
+  classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, resolveBriefClosedReason,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
   activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint, parseScopeFence,
 } from '../lib/studio.mjs';
@@ -23,6 +23,7 @@ import { isValidRunKey } from '../lib/studio-settings.mjs';
 import {
   GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, resolveGithubOriginSlugAsync,
 } from '../lib/studio-gh.mjs';
+import { resolveMissionContexts } from '../lib/studio-telemetry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
@@ -2261,6 +2262,11 @@ test('v2.5 buildReviews: fixed clock — 8 weekly + 6 monthly non-overlapping bu
   // weeklyReview counts the same window as weekly[0] (no boundary disagreement).
   const boundary = [at(NOW_FIXED - 1000), at(NOW_FIXED - 7 * 86400000)];
   assert.equal(weeklyReview(boundary, NOW_FIXED).totalRuns, buildReviews(boundary, NOW_FIXED).weekly[0].totalRuns);
+  // A numeric timestamp is never coerced into a date (Date.parse(2027) falls inside this window): both ignore it.
+  const jan2 = Date.parse('2027-01-02T12:00:00Z');
+  const mixed = [{ ...at(0), timestamp: '2027-01-01T12:00:00Z' }, { ...at(0), timestamp: 2027 }];
+  assert.ok(jan2 - Date.parse(2027) < 3 * 86400000, 'the coerced date would be inside the window');
+  assert.deepEqual([weeklyReview(mixed, jan2).totalRuns, buildReviews(mixed, jan2).weekly[0].totalRuns], [1, 1]);
 
   // verifiedMerges needs PROOF: a PASS whose commit reached base, or a MERGED PR merged after the run.
   const mk = (branch, extra = {}) => ({ timestamp: new Date(NOW_FIXED - 3600000).toISOString(), verdict: 'PASS', rounds: 1, branch, ...extra });
@@ -5771,6 +5777,109 @@ test('[S2.2-D0] parseScopeFence: item, label and text caps', () => {
     assert.ok(label && label.length <= 80, `label ${label?.length}`);
     assert.ok(text && text.length <= 500, `text ${text.length}`);
   }
+});
+
+// ── S2.2-E1b2b1: one fail-closed merge-proof rule for Reviews and brief closure ──
+const MP_NOW = Date.parse('2026-12-14T12:00:00Z');
+const MP_BRANCH = 'feat/proof';
+const [MP_A, MP_B, MP_C] = ['a', 'b', 'c'].map((c) => c.repeat(40));
+const mpUrl = (n, slug = 'org/a') => `https://github.com/${slug}/pull/${n}`;
+const mpRun = (day, extra = {}) => ({ timestamp: `2026-12-${day}T10:00:00Z`, branch: MP_BRANCH, verdict: 'PASS', rounds: 1, brief_sha256: 'f'.repeat(64), ...extra });
+const mpBrick = (day, extra = {}) => mpRun(day, { queue_id: 'q1', gear: 'gear3', ...extra });
+const mpDigest = (prUrl = mpUrl(1)) => ({ queueId: 'q1', mode: 'mission', prUrl });
+const mpGit = (...onBase) => ({ localBranches: ['main', MP_BRANCH], baseBranch: 'main', branch: 'main', baseCommits: new Set(onBase), stashedBranches: [], mergedBranches: [MP_BRANCH], atBaseBranches: [] });
+const mpGh = (closedPrs = [], extra = {}) => ({ status: 'ok', openPrs: [], closedPrs, ...extra });
+const mpMerged = (headRefOid, extra = {}) => ({ number: 1, headRefName: MP_BRANCH, url: mpUrl(1), state: 'MERGED', mergedAt: '2026-12-13T10:00:00Z', headRefOid, ...extra });
+// Oldest-first runs → what every consumer of the shared rule says about them.
+function mergeProof(runs, git, github, digestMeta = null) {
+  const newestFirst = runs.slice().reverse();
+  const contexts = resolveMissionContexts(newestFirst, { digestMeta });
+  return {
+    each: runs.map((r, i) => {
+      const meta = contexts.get(r);
+      const opts = meta ? {
+        nextRunTs: meta.nextIndependentRunTs, linkedPrUrl: meta.linkedPrUrl, reviewedCommitSha: meta.reviewedCommitSha,
+        isNoCommitMission: meta.isNoCommitMission, windowStartTimestamp: meta.tailTimestamp ?? '', missionVerdict: meta.tailVerdict ?? '',
+      } : { nextRunTs: i + 1 < runs.length ? Date.parse(runs[i + 1].timestamp) : Infinity };
+      return isVerifiedMerge(r, git, github, opts);
+    }),
+    merges: buildReviews(newestFirst, MP_NOW, { git, github, digestMeta }).allTime.verifiedMerges,
+    closed: resolveBriefClosedReason({ exists: true, branch: MP_BRANCH, sha256: 'f'.repeat(64), mtimeMs: 0 }, newestFirst, git, git, github, digestMeta),
+  };
+}
+const unproven = (n) => ({ each: Array(n).fill(false), merges: 0, closed: null });
+const proven = (n) => ({ each: Array(n).fill(true), merges: 1, closed: 'merged' });
+
+test('[S2.2-E1b2b1] a linked PR merged with another commit vetoes local commit proof: replacement PR, repository casing, superseded runs', () => {
+  const direct = [mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1) })];
+  const mission = [mpBrick(10, { commit_sha: MP_A }), mpBrick(11, { commit_sha: null })];
+  const git = mpGit(MP_A);
+  for (const [runs, digest] of [[direct, null], [mission, mpDigest()]]) {
+    const n = runs.length;
+    const replacement = { number: 2, headRefName: MP_BRANCH, url: mpUrl(2), state: 'OPEN', headRefOid: MP_B, updatedAt: '2026-12-13T11:00:00Z' };
+    assert.deepEqual(mergeProof(runs, git, mpGh([mpMerged(MP_B)]), digest), unproven(n));
+    assert.deepEqual(mergeProof(runs, git, mpGh([mpMerged(MP_B)], { openPrs: [replacement] }), digest), unproven(n), 'another open PR');
+    assert.deepEqual(mergeProof(runs, git, mpGh([mpMerged(MP_B, { url: mpUrl(1, 'Org/A') })]), digest), unproven(n), 'repository casing');
+    assert.deepEqual(mergeProof(runs, git, mpGh([mpMerged(MP_B, { mergedAt: null })]), digest), unproven(n), 'unreadable merge time');
+    assert.deepEqual(mergeProof(runs, mpGit(), mpGh([mpMerged(MP_A, { url: mpUrl(1, 'Org/A') })]), digest), proven(n), 'the same casing difference still proves a matching head');
+  }
+  const superseded = [mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1) }), mpRun(11, { commit_sha: MP_B, pr_url: mpUrl(1) })];
+  assert.deepEqual(mergeProof(superseded, mpGit(MP_A, MP_B), mpGh([mpMerged(MP_C)])), unproven(2));
+});
+
+test('[S2.2-E1b2b1] a mission that committed nothing is never merged, through GitHub or legacy branch ancestry', () => {
+  for (const extra of [{ commit_sha: null }, {}]) {
+    const runs = [mpBrick(10, extra), mpBrick(11, extra)];
+    for (const digest of [null, mpDigest()]) {
+      for (const github of [{}, mpGh([mpMerged(MP_B)])]) assert.deepEqual(mergeProof(runs, mpGit(MP_A, MP_B), github, digest), unproven(2));
+    }
+  }
+});
+
+test('[S2.2-E1b2b1] incomplete GitHub lists hold merge credit for a linked PR they miss; offline local proof still works', () => {
+  const git = mpGit(MP_A);
+  const cases = [
+    [[mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1) })], null],
+    [[mpBrick(10, { commit_sha: MP_A }), mpBrick(11, { commit_sha: null })], mpDigest()],
+  ];
+  for (const [runs, digest] of cases) {
+    for (const gap of [{ incompleteOpen: true }, { incompleteClosed: true }, { unresolvedPrViews: 1 }]) {
+      assert.deepEqual(mergeProof(runs, git, mpGh([], gap), digest), unproven(runs.length), JSON.stringify(gap));
+      assert.deepEqual(mergeProof(runs, git, mpGh([mpMerged(MP_A)], gap), digest), proven(runs.length), 'the linked PR itself is listed');
+      assert.deepEqual(mergeProof(runs, git, { status: 'unavailable', openPrs: [], closedPrs: [], ...gap }, digest), proven(runs.length), 'offline');
+    }
+    assert.deepEqual(mergeProof(runs, git, mpGh(), digest), proven(runs.length), 'complete lists do not hold');
+  }
+});
+
+test('[S2.2-E1b2b1] Gear 3: a final no-change brick shares the reviewed commit; unreadable times and failed tails earn no credit', () => {
+  const mission = [mpBrick(10, { commit_sha: MP_A }), mpBrick(11, { commit_sha: null })];
+  assert.deepEqual(mergeProof(mission, mpGit(), mpGh([mpMerged(MP_A)]), mpDigest()), proven(2), 'matching merged PR');
+  assert.deepEqual(mergeProof(mission, mpGit(MP_A), {}), proven(2), 'offline, commit on base');
+
+  const other = mpGh([mpMerged(MP_B)]);
+  for (const timestamp of ['not a date', 0]) {
+    const tail = [mission[0], mpBrick(11, { commit_sha: null, timestamp })];
+    assert.deepEqual(mergeProof(tail, mpGit(MP_A), other, mpDigest()), unproven(2), `mission tail ${timestamp}`);
+    assert.deepEqual(mergeProof(tail, mpGit(MP_A), {}, mpDigest()), unproven(2), `mission tail ${timestamp}, offline`);
+    assert.deepEqual(mergeProof([mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1), timestamp })], mpGit(MP_A), other), unproven(1), `direct ${timestamp}`);
+  }
+
+  // A pre-hash receipt is matched to the brief by time: a numeric timestamp is not a time.
+  const legacyBrief = { exists: true, branch: MP_BRANCH, sha256: 'f'.repeat(64), mtimeMs: Date.parse('2026-12-31T00:00:00Z') };
+  const legacyRun = (timestamp) => ({ timestamp, branch: MP_BRANCH, verdict: 'PASS', brief: 'builder.md', commit_sha: MP_A });
+  const legacy = (timestamp) => resolveBriefClosedReason(legacyBrief, [legacyRun(timestamp)], mpGit(MP_A), mpGit(MP_A));
+  assert.deepEqual([legacy('2027-01-01T12:00:00Z'), legacy(2027)], ['merged', null]);
+
+  for (const verdict of ['APPROVED_STATE_CHANGED', null, undefined]) {
+    const failed = [mission[0], mpBrick(11, { commit_sha: MP_B, verdict })];
+    for (const github of [{}, mpGh([mpMerged(MP_B)])]) {
+      const proof = mergeProof(failed, mpGit(MP_A, MP_B), github, mpDigest());
+      assert.deepEqual([proof.each[0], proof.merges], [false, 0], `tail verdict ${verdict}`);
+    }
+  }
+  const redToGreen = mergeProof([mission[0], mpBrick(11, { commit_sha: MP_B, verdict: 'APPROVED_STATE_CHANGED' })], mpGit(), mpGh([mpMerged(MP_B)]), mpDigest());
+  assert.deepEqual([redToGreen.each, redToGreen.closed], [[false, true], 'merged'], 'the failed tail itself still resolves through its verified merge');
 });
 
 test('[S2.2-D0] GET /state returns scopeFence beside an unchanged coffeeBrief', async () => {
