@@ -5378,6 +5378,81 @@ test('[S2.2-E1b1-2] no gh process starts after shutdown, even when the origin ch
   assert.deepEqual(f.allCalls(), []);
 });
 
+// ───────── S2.2-E1b1-3a: one invalid PR record fails the whole GitHub refresh closed ─────────
+test('[S2.2-E1b1-3a] any invalid record in either PR list empties both lists; valid records of every state pass', async () => {
+  const f = await originFixture();
+  commitOn(f.repo, f.env, 'feat/a', hoursAgo(3), 'a.txt'); // only a merged PR can close the run of a branch with unmerged work
+  const lists = path.join(f.base, 'lists.json');
+  f.env.PROJECT000_GH_BIN = fake(path.join(f.base, 'bins'), 'gh-lists', `if (args[0] !== 'pr') process.exit(0);
+const lists = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(lists)}, 'utf8'));
+process.stdout.write(JSON.stringify(lists[args[args.indexOf('--state') + 1]]));`);
+  // A second server, so the env with this fake gh is used from its start.
+  const { call } = await startStudio({ projects: [f.repo], configPath: path.join(f.base, 'cfg-lists.json'), env: f.env, allowNonGithubOriginGh: false });
+  const load = async (open, closed) => {
+    fs.writeFileSync(lists, JSON.stringify({ open, closed }));
+    const res = await call('GET', `${f.at}/state?refresh=1&awaitGh=1`);
+    assert.equal(res.status, 200);
+    return res.json;
+  };
+  const sha = 'a'.repeat(40);
+  const rec = (number, state, over = {}) => ({
+    number, state, headRefName: number === 1 ? 'feat/a' : `feat/pr-${number}`, title: `PR ${number}`, url: `https://github.com/org/a/pull/${number}`, headRefOid: sha, updatedAt: hoursAgo(1), ...over,
+  });
+  const open = (over) => rec(1, 'OPEN', { isDraft: false, ...over });
+  const merged = (over) => rec(2, 'MERGED', { mergedAt: hoursAgo(1), ...over });
+  const closed = (over) => rec(3, 'CLOSED', { mergedAt: null, ...over });
+  const good = [[open()], [merged(), closed()]];
+  const expectOk = async (label, o, c) => {
+    const { github } = await load(o, c);
+    assert.deepEqual([github.status, github.error, github.openPrs, github.closedPrs], ['ok', null, o, c], label);
+  };
+
+  await expectOk('every valid state', ...good);
+  await expectOk('optional fields omitted or null, uppercase commit, other slug casing', [
+    open({ headRefOid: null, updatedAt: null, mergedAt: null, url: 'https://github.com/Org/A/pull/1' }),
+  ], [merged({ headRefOid: 'A'.repeat(40), mergedAt: '2026-02-28T10:00:00Z' }), closed({ mergedAt: undefined, updatedAt: undefined })].map((p) => JSON.parse(JSON.stringify(p))));
+  await expectOk('empty lists', [], []);
+
+  const badDate = '2026-02-30T10:00:00Z';
+  const foreign = (n) => ({ url: `https://github.com/other/a/pull/${n}` });
+  const badOpen = [
+    ['null', null], ['number', 7], ['string', 'x'], ['nested array', [open()]], ['empty object', {}],
+    ['foreign repository', open(foreign(1))], ['MERGED in the open list', merged()], ['CLOSED in the open list', closed()],
+    ['missing isDraft', open({ isDraft: undefined })], ['malformed commit', open({ headRefOid: 'not-a-sha' })], ['short commit', open({ headRefOid: 'abc1234' })],
+    ['impossible updatedAt', open({ updatedAt: badDate })], ['non-string updatedAt', open({ updatedAt: 1765000000000 })], ['OPEN with mergedAt', open({ mergedAt: hoursAgo(1) })],
+  ];
+  // The merged variants sit on the run's own branch: accepted, they could pass for a verified merge of it.
+  const own = (over) => merged({ headRefName: 'feat/a', ...over });
+  const control = await load([], [own()]);
+  assert.ok(control.historyRuns.some((r) => r.branch === 'feat/a' && r.board.verifiedMerge), 'control: the valid variant verifies the merge');
+  const badClosed = [
+    ['null', null], ['number', 7], ['nested array', [merged()]],
+    ['foreign repository', own(foreign(2))], ['OPEN in the closed list', open()],
+    ['malformed commit', own({ headRefOid: 'not-a-sha' })], ['short commit', own({ headRefOid: 'abc1234' })],
+    ['impossible mergedAt', own({ mergedAt: badDate })], ['non-string mergedAt', own({ mergedAt: 1765000000000 })],
+    ['MERGED with null mergedAt', own({ mergedAt: null })], ['MERGED without mergedAt', own({ mergedAt: undefined })],
+    ['impossible updatedAt', own({ updatedAt: badDate })], ['non-string updatedAt', own({ updatedAt: 0 })],
+    ['CLOSED with mergedAt', closed({ mergedAt: hoursAgo(1) })],
+  ];
+  const cases = [
+    // The bad record comes last, behind valid ones: every element is checked, not just the first.
+    ...badOpen.map(([label, bad]) => [`open: ${label}`, [...good[0], bad], good[1]]),
+    ...badClosed.map(([label, bad]) => [`closed: ${label}`, good[0], [...good[1], bad]]),
+    ['open: only [null]', [null], []], ['closed: only [null]', [], [null]],
+  ];
+  for (const [label, o, c] of cases) {
+    const { github, activeRuns, historyRuns } = await load(o, c);
+    assert.deepEqual(
+      [github.status, github.error, github.openPrs, github.closedPrs, github.originSlug],
+      ['unavailable', 'GitHub returned an invalid or mismatched pull request record', [], [], null], label,
+    );
+    assert.ok(Number.isFinite(Date.parse(github.checkedAt)), label);
+    assert.ok(activeRuns.some((r) => r.branch === 'feat/a'), `${label}: the run stays visible as unresolved work`);
+    assert.ok(![...activeRuns, ...historyRuns].some((r) => r.board.verifiedMerge), `${label}: no false verified merge`);
+  }
+  await expectOk('recovers on the next valid answer', ...good);
+});
+
 test('[S2.2-B0] POST and DELETE /api/projects return the same four truth fields as GET', async () => {
   const base = tmp();
   const env = { ...studioEnv(base), PROJECT000_STUDIO_NO_GH: '1' };
