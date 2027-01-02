@@ -395,8 +395,15 @@ function presentFace(run: BoardRun): Face {
   const pr = Number.isInteger(run.board?.pr?.number) ? `PR #${run.board.pr?.number}` : 'PR';
   const active = (label: string, tone: Tone, summary: string): Face => ({ kind: 'active', label, tone, summary });
   switch (run.board?.status) {
-    case 'ready':
-      return { kind: 'ready-to-merge', label: `${pr} Ready for Decision`, tone: 'ok', summary: 'Local checks and review passed. Confirm GitHub CI, then merge.' };
+    case 'ready': {
+      const ready = (tone: Tone, summary: string): Face => ({ kind: 'ready-to-merge', label: `${pr} Ready for Decision`, tone, summary });
+      const unchecked = 'Local checks and review passed. Confirm GitHub CI, then merge.';
+      const readiness = run.board.mergeReadiness;
+      if (!readiness) return ready('ok', unchecked);
+      if (readiness.eligible === true) return ready('ok', plain(readiness.reason) || 'All GitHub CI checks passed and the reviewed commit matches.');
+      const broken = readiness.reasonCode === 'ci_failing' || readiness.reasonCode === 'merge_conflict';
+      return ready(broken ? 'warn' : 'info', plain(readiness.reason) || unchecked);
+    }
     case 'parked':
       return { kind: 'needs-attention', label: 'Work Parked · Review Needed', tone: 'warn', summary: 'Unfinished work from a queue run is parked in a local Git stash on this branch.' };
     case 'passed_local':
@@ -422,6 +429,18 @@ function presentFace(run: BoardRun): Face {
       if (run.board?.stale === true) return active('Older unresolved', 'muted', plainIssue(run));
       return { kind: 'needs-attention', label: 'Needs Your Eye', tone: 'warn', summary: plainIssue(run) };
   }
+}
+
+// May the Board offer to merge this card? Only when the server proved every gate and the exact commit is known. The server
+// checks everything again before it merges.
+export function canMergeBoardItem(item: BoardItem): boolean {
+  const board = item.run?.board;
+  const head = board?.pr?.headRefOid;
+  return item.kind === 'ready-to-merge'
+    && board?.status === 'ready'
+    && board.mergeReadiness?.eligible === true
+    && item.prNumber !== null && Number.isSafeInteger(item.prNumber) && item.prNumber > 0
+    && typeof head === 'string' && /^[0-9a-f]{40}$/i.test(head);
 }
 
 const PASSED_STATUSES: ReadonlyMap<string, string> = new Map([
@@ -453,6 +472,16 @@ function pastFace(run: BoardRun): Face {
     return past(number === null ? 'Merged' : `Merged (PR #${number})`, 'ok', 'Merged, with proof from Git or GitHub.');
   }
   if (board?.closedReason === 'pr_closed') return past('Closed without merge', 'muted', 'The pull request was closed without merging.');
+  if (board?.mergedAfterReview === true || board?.status === 'merged_unverified') {
+    const { number } = cardPr(run);
+    // Not past(): its learning card would replace this warning.
+    return {
+      kind: 'past',
+      label: number === null ? 'Merged · Changed after review' : `PR #${number} Merged · Changed after review`,
+      tone: 'warn',
+      summary: 'This pull request merged on GitHub with a different commit than the one Studio reviewed.',
+    };
+  }
   if (board?.closedReason === 'merged') return past('Closed · Merge not verified', 'muted', 'The branch looks merged, but this exact run could not be matched to it.');
   if (board?.mode === 'closed') return past('Branch no longer local', 'muted', 'The branch is no longer on this machine. No merge was confirmed.');
   if (board?.mode === 'superseded') return past('Older attempt', 'muted', 'A newer run exists on this branch.');
@@ -951,6 +980,9 @@ const NOT_REACHED: ReplayNodeFace = { state: 'waiting', detail: 'Not reached yet
 // Station 09 covers both the merge and the local sync. GitHub proves only the merge, and no receipt records a sync.
 function recordedReplayFace(item: PlaybackItem, node: PlaybackNode): ReplayNodeFace {
   const state = REPLAY_STATE[node.status];
+  if (node.id === '09' && item.linked_pr?.merged_after_review === true) {
+    return { state, label: 'Merged · Changed after review', detail: 'Merged on GitHub with a different commit than Studio reviewed.' };
+  }
   return node.id === '09' && item.linked_pr?.pr_state === 'MERGED'
     ? { state, label: 'Merged', detail: 'Merged on GitHub (local Sync not verified from logs).' }
     : { state, detail: node.detail };

@@ -10,15 +10,17 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   BLUEPRINT_SPINE_ANATOMY, GHOST_REPLAY_DISCLAIMER, OS_EXECUTION_GEARS, ROUND_HISTORY_MISSING_NOTE, STANDBY_SAFEGUARDS, THREE_WALL_BOUNDARY,
-  activeExecutionGear, bucketBoardRuns, buildPlaybackReplay, canDismissBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
+  activeExecutionGear, bucketBoardRuns, buildPlaybackReplay, canDismissBoardItem, canMergeBoardItem, chunkDismissKeys, confidenceBadge, describeLaunchScope, describeModelSettings, dismissedBoardItems, endedUnclean,
   evaluatePlanApproval, evaluateWrapAck, fmtDuration, fmtRelative, formatKaizenModelName, gearBadge, ghostBadgeState, hubProjectStatus, laneBadge, liveStandbyIds,
   orphanDismissedLabel, passCounterLabel, plainCusumSummary, plainDriftAlert, plainUpkeepSummary, summarizePlaybackItem, wrapAckForView,
 } from '../studio-ui/src/lib/models.ts';
+import { ApiError, api } from '../studio-ui/src/api/client.ts';
 import { activeCardsOf, classifyBoardRuns, createStudioServer, renderStudioAppHtml, STUDIO_CSP } from '../lib/studio.mjs';
 import { LIVE_STANDBY_TRIGGERS } from '../lib/runner.mjs';
 import { buildPrPlayback } from '../lib/studio-telemetry.mjs';
 import * as readers from '../lib/studio-telemetry-readers.mjs';
 import { ACK_SETTLE_MS, BUILDER_MODEL_PRESETS, DEFAULT_REVIEWER_MODEL } from '../lib/studio-settings.mjs';
+import { evaluateMergeReadiness } from '../lib/studio-gh.mjs';
 import { createStudioFixture } from '../lib/ui-check.mjs';
 import { ZONE1_FILES } from '../lib/zone1.mjs';
 
@@ -114,7 +116,52 @@ test('board: a run without board facts asks for attention and is never called go
 test('board: ready PR → ready to merge, with its number and link', () => {
   const item = present({ status: 'ready', pr: ghPr(7) });
   assert.deepEqual([item.kind, item.label, item.tone, item.prNumber, item.prUrl], ['ready-to-merge', 'PR #7 Ready for Decision', 'ok', 7, ghPr(7).url]);
-  assert.equal(item.summary, 'Local checks and review passed. Confirm GitHub CI, then merge.', 'Studio never reads the GitHub CI result');
+  assert.equal(item.summary, 'Local checks and review passed. Confirm GitHub CI, then merge.', 'without a server verdict, CI is left to the founder');
+});
+
+const SHA = 'a1b2c3d4'.repeat(5);
+const readiness = (reasonCode, reason = `Reason for ${reasonCode}.`) => ({ eligible: reasonCode === 'ready', reasonCode, reason, checks: {} });
+const readyCard = (mergeReadiness, { pr = {}, ...board } = {}) => present({ status: 'ready', pr: ghPr(7, { headRefOid: SHA, ...pr }), mergeReadiness, ...board });
+
+test('board: a ready PR that passed every gate can be merged and says why, with the real server verdict', () => {
+  const pr = ghPr(7, {
+    headRefOid: SHA, headRefName: 'feat/a', baseRefName: 'main', isCrossRepository: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    reviewDecision: '', statusCheckRollup: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  });
+  const real = evaluateMergeReadiness(pr, { git: { stashedBranches: [], baseBranch: 'main' }, run: { verdict: 'PASS', commit_sha: SHA }, reviewMatchesPr: true });
+  const item = readyCard(real);
+  assert.deepEqual([item.kind, item.label, item.tone, item.summary], ['ready-to-merge', 'PR #7 Ready for Decision', 'ok', 'All GitHub CI checks passed and the reviewed commit matches.']);
+  assert.equal(canMergeBoardItem(item), true);
+  assert.equal(readyCard(readiness('ready', '')).summary, 'All GitHub CI checks passed and the reviewed commit matches.', 'without a reason');
+});
+
+for (const [code, tone] of [['ci_failing', 'warn'], ['merge_conflict', 'warn'], ['ci_pending', 'info'], ['ci_none', 'info']]) {
+  test(`board: a ready PR held back by ${code} says so and cannot be merged`, () => {
+    const item = readyCard(readiness(code));
+    assert.deepEqual([item.kind, item.label, item.tone, item.summary], ['ready-to-merge', 'PR #7 Ready for Decision', tone, `Reason for ${code}.`]);
+    assert.equal(canMergeBoardItem(item), false);
+    assert.equal(readyCard(readiness(code, '')).summary, 'Local checks and review passed. Confirm GitHub CI, then merge.', 'without a reason');
+  });
+}
+
+test('board: merging needs a server verdict, a full commit ID, a PR number, and the ready status', () => {
+  for (const missing of [null, undefined]) {
+    const item = readyCard(missing);
+    assert.deepEqual([item.tone, item.summary, canMergeBoardItem(item)], ['ok', 'Local checks and review passed. Confirm GitHub CI, then merge.', false]);
+  }
+  const ok = readiness('ready');
+  for (const headRefOid of [null, undefined, '', SHA.slice(0, 7), `${SHA}0`, `${SHA}\n`, 'g'.repeat(40)]) {
+    assert.equal(canMergeBoardItem(readyCard(ok, { pr: { headRefOid } })), false, String(headRefOid));
+  }
+  for (const status of ['parked', 'pr_draft', 'pr_open', 'pr_unreviewed', 'changes_since_review', 'passed_local', 'needs_eye']) {
+    assert.equal(canMergeBoardItem(readyCard(ok, { status })), false, status);
+  }
+  const good = readyCard(ok);
+  assert.equal(canMergeBoardItem(good), true);
+  for (const over of [{ prNumber: null }, { prNumber: 0 }, { prNumber: 1.5 }, { kind: 'past' }, { kind: 'active' }, { run: null }]) {
+    assert.equal(canMergeBoardItem({ ...good, ...over }), false, JSON.stringify(over));
+  }
+  assert.equal(canMergeBoardItem(readyCard({ ...ok, eligible: 'true' })), false, 'only a real true counts');
 });
 
 test('board: a failed run needs the founder and never quotes raw output', () => {
@@ -162,6 +209,19 @@ test('board: a merge is claimed only with proof, naming the PR that proves it', 
   assert.deepEqual([proven.kind, proven.label, proven.tone, proven.prNumber], ['past', 'Merged (PR #4)', 'ok', 4]);
   const unproven = past({ closedReason: 'merged' });
   assert.deepEqual([unproven.label, unproven.tone], ['Closed · Merge not verified', 'muted']);
+});
+
+test('board: a PR merged with another commit than the reviewed one always shows the warning', () => {
+  const pr = ghPr(4, { state: 'MERGED', mergedAt: '2026-12-11T10:00:00.000Z' });
+  const WARNING = 'This pull request merged on GitHub with a different commit than the one Studio reviewed.';
+  const learning = { what: 'A nice new button.' };
+  for (const board of [{ mergedAfterReview: true }, { status: 'merged_unverified' }]) {
+    const item = past({ closedReason: 'merged', pr, ...board }, { pr_url: pr.url, learning });
+    assert.deepEqual([item.kind, item.label, item.tone, item.summary], ['past', 'PR #4 Merged · Changed after review', 'warn', WARNING]);
+  }
+  assert.equal(past({ closedReason: 'merged', mergedAfterReview: true }).label, 'Merged · Changed after review', 'no PR number');
+  const legacy = past({ closedReason: 'merged', mergedAfterReview: false, pr }, { learning });
+  assert.deepEqual([legacy.label, legacy.tone, legacy.summary], ['Closed · Merge not verified', 'muted', learning.what]);
 });
 
 test('board: a merge proven by Git never borrows a PR that closed without merging', () => {
@@ -861,6 +921,19 @@ test('replay: every round starts stations 04–06 afresh, and later stations kee
   assert.deepEqual(from04('round 3'), ['passed', 'unrecorded', 'waiting', ...rest]);
 });
 
+test('replay: station 09 says when the merged commit is not the reviewed one, and only once it is reached', () => {
+  const item = replayItem({
+    status: { '09': 'unrecorded' }, linked_pr: { pr_url: ghPr(12).url, pr_state: null, pr_number: 12, merged_after_review: true },
+  });
+  const replay = buildPlaybackReplay(item, summarizePlaybackItem(item));
+  const at = (id) => replay.facesAt(replay.steps.findIndex((s) => s.nodeId === id)).get('09');
+  assert.deepEqual(at('08'), { state: 'waiting', detail: 'Not reached yet in this replay.' });
+  assert.deepEqual(at('09'), {
+    state: 'unrecorded', label: 'Merged · Changed after review', detail: 'Merged on GitHub with a different commit than Studio reviewed.',
+  });
+  assert.deepEqual(replay.facesAt(Infinity).get('08'), { state: 'passed', detail: 'd08' }, 'station 08 keeps its own record');
+});
+
 test('replay: step numbers are clamped, and changing a returned face changes nothing else', () => {
   const { replay } = replayOf(replayItem({ verdict: 'NEEDS_HUMAN', status: { '06': 'blocked' }, standby_triggered: ['reviewer_tamper'] }));
   const last = replay.steps.length - 1;
@@ -870,6 +943,105 @@ test('replay: step numbers are clamped, and changing a returned face changes not
   const before = read(last);
   for (const face of replay.facesAt(last).values()) face.state = 'active';
   assert.deepEqual(read(last), before);
+});
+
+// ── Pull request pre-check and merge client ──
+
+// Answers every request with one reply and records what was sent. A string body is sent as it is.
+function stubFetch(t, status, body) {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, init });
+    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+  });
+  return calls;
+}
+const MERGE = { number: 7, expectedHeadSha: SHA, confirm: true };
+const MERGE_FACTS = { number: 7, url: ghPr(7).url, method: 'merge', headSha: SHA };
+const MERGED = { ok: true, merged: true, mergeState: 'merged', synced: true, ...MERGE_FACTS, mergeCommitOid: SHA, syncExitCode: 0, syncReason: null, syncOutput: 'done' };
+const notMerged = (mergeState, merged, reasonCode, extra = MERGE_FACTS) => ({ ok: false, merged, mergeState, synced: false, ...extra, reasonCode, error: `Why: ${reasonCode}` });
+
+for (const [name, status, body] of [
+  ['merged and synced', 200, MERGED],
+  ['merged but not synced', 200, { ...MERGED, ok: false, synced: false, syncExitCode: 1, syncReason: 'Run sync to finish.' }],
+  ['pending in a merge queue', 202, notMerged('pending', false, 'merge_pending')],
+  ['blocked by a gate', 409, notMerged('blocked', false, 'ci_failing', { checks: { status: 'failing', total: 1, failed: 1, items: [] } })],
+  ['refused by GitHub', 502, notMerged('failed', false, 'merge_failed')],
+  ['an interrupted merge', 502, notMerged('uncertain', null, 'merge_outcome_uncertain')],
+  ['a timeout', 504, notMerged('uncertain', null, 'merge_timeout_uncertain')],
+]) {
+  test(`merge client: ${name} (${status}) keeps every field of the reply`, async (t) => {
+    stubFetch(t, status, body);
+    assert.deepEqual(await api.mergePr('p1', MERGE), { httpStatus: status, ...body });
+  });
+}
+
+test('merge client: an unclear "merged" is unknown, never "not merged"', async (t) => {
+  stubFetch(t, 504, { mergeState: 'uncertain' });
+  assert.deepEqual(await api.mergePr('p1', MERGE), { httpStatus: 504, ok: false, merged: null, mergeState: 'uncertain', synced: false });
+});
+
+test('merge client: a busy project is a blocked result', async (t) => {
+  const busy = { httpStatus: 409, ok: false, merged: false, mergeState: 'blocked', synced: false, reasonCode: 'project_busy' };
+  const error = 'cannot merge while a run is in progress for this project';
+  stubFetch(t, 409, { error });
+  assert.deepEqual(await api.mergePr('p1', MERGE), { ...busy, error });
+  t.mock.restoreAll();
+  stubFetch(t, 409, {});
+  assert.deepEqual(await api.mergePr('p1', MERGE), { ...busy, error: 'Project is busy.' });
+});
+
+test('merge client: every other reply throws ApiError with its status and body', async (t) => {
+  const closing = notMerged('blocked', false, 'closing', {});
+  for (const [status, body, kept] of [
+    ...[400, 403, 404, 405, 413, 500, 503].map((code) => [code, { error: `E${code}` }, { error: `E${code}` }]),
+    [503, closing, closing], [502, { error: 'no state' }, { error: 'no state' }], [502, { mergeState: 'odd' }, { mergeState: 'odd' }],
+    [409, '<html>', {}], [502, '<html>', {}], [504, '', {}], [500, '[1]', {}],
+  ]) {
+    t.mock.restoreAll();
+    stubFetch(t, status, body);
+    await assert.rejects(api.mergePr('p1', MERGE), (err) => {
+      assert.ok(err instanceof ApiError);
+      assert.deepEqual([err.status, err.body], [status, kept]);
+      return true;
+    });
+  }
+  t.mock.restoreAll();
+  stubFetch(t, 200, 'cut off');
+  await assert.rejects(api.mergePr('p1', MERGE), (err) => err instanceof ApiError && err.status === 200 && /Check the pull request on GitHub/.test(err.message));
+});
+
+test('merge client: sends one guarded POST with the allowed fields only', async (t) => {
+  const calls = stubFetch(t, 200, MERGED);
+  await api.mergePr('a/b', { ...MERGE, method: 'squash', force: true, admin: true });
+  await api.mergePr('p1', MERGE);
+  assert.deepEqual(calls.map(({ url, init }) => [url, init.method, init.headers['X-Project000-Studio'], JSON.parse(init.body)]), [
+    ['/api/projects/a%2Fb/merge', 'POST', '1', { ...MERGE, method: 'squash' }],
+    ['/api/projects/p1/merge', 'POST', '1', MERGE],
+  ]);
+});
+
+test('merge client: without an explicit confirmation nothing is sent', async (t) => {
+  const calls = stubFetch(t, 200, MERGED);
+  const { confirm: _confirm, ...unconfirmed } = MERGE;
+  for (const body of [unconfirmed, ...[false, 'true', 1, null, undefined].map((confirm) => ({ ...MERGE, confirm }))]) {
+    await assert.rejects(api.mergePr('p1', body), { message: 'Explicit Boss confirmation (confirm: true) is required before merging' });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('pre-check client: reads one PR, passes errors on, and never sends an invalid number', async (t) => {
+  const reply = { ok: true, originSlug: 'example/repo', mergeReadiness: readiness('ready') };
+  const calls = stubFetch(t, 200, reply);
+  assert.deepEqual(await api.getPrStatus('a/b', 7), reply);
+  assert.deepEqual(calls, [{ url: '/api/projects/a%2Fb/pr/7', init: { method: 'GET' } }]);
+  for (const bad of [0, -1, 1.5, NaN, Infinity, 2 ** 53, '7', '7/../x', null, undefined]) {
+    await assert.rejects(api.getPrStatus('p1', bad), { message: 'Invalid pull request number' });
+  }
+  assert.equal(calls.length, 1);
+  t.mock.restoreAll();
+  stubFetch(t, 409, { ok: false, reasonCode: 'gh_disabled', error: 'off' });
+  await assert.rejects(api.getPrStatus('p1', 7), (err) => err instanceof ApiError && err.status === 409 && err.body.reasonCode === 'gh_disabled');
 });
 
 // ── Wraps ──
@@ -1237,7 +1409,7 @@ class FakeNode {
   constructor(localName, data = '') {
     Object.assign(this, {
       localName, data, nodeType: localName ? 1 : 3, namespaceURI: 'http://www.w3.org/1999/xhtml',
-      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null, oninput: null, onsubmit: null, onclose: null,
+      childNodes: [], parentNode: null, attrs: {}, listeners: {}, dataset: {}, style: {}, onclick: null, onchange: null, oninput: null, onsubmit: null, onclose: null, oncancel: null,
     });
   }
   get firstChild() { return this.childNodes[0] ?? null; }
@@ -1350,6 +1522,8 @@ async function openApp(t, tab, over = {}) {
     if (url.endsWith('/job')) return ['job', () => ({ job: app.job ?? done })];
     if (url.endsWith('/settings')) return ['settings', () => settings];
     if (method !== 'GET' && url.endsWith('/cycles')) return ['cycles', (init) => app.onCycles(JSON.parse(init.body))];
+    if (/\/pr\/\d+$/.test(url)) return ['pr', () => app.onPrecheck()];
+    if (method === 'POST' && url.endsWith('/merge')) return ['merge', (init) => app.onMerge(JSON.parse(init.body))];
     if (/\/kaizen\?window=/.test(url)) return ['kaizen', () => app.state && { ok: true, kaizen: app.state.kaizen }];
     throw new Error(`unexpected request: ${url}`);
   };
@@ -1413,6 +1587,7 @@ async function openApp(t, tab, over = {}) {
       if (kind === 'job') app.held = { state: [], projects: [], wraps: [], settings: [] };
       else if (app.held?.[kind]) await new Promise((resolve) => { app.held[kind].push(resolve); });
       const value = await body(init);
+      if (value instanceof Response) return value;
       return value === null ? new Response('{}', { status: 500 }) : new Response(JSON.stringify(value));
     },
   };
@@ -2490,6 +2665,25 @@ test('auto-replay: how the pull request ended is not even put into words before 
   }
 });
 
+test('Live Engine: a PR merged with another commit than the reviewed one is never called unconfirmed', async (t) => {
+  const app = await replayApp(t, replayItem({
+    status: { '09': 'unrecorded' },
+    linked_pr: {
+      pr_url: ghPr(12).url, pr_state: null, pr_number: 12, is_linked_mission: false, queue_brick_index: null, queue_brick_total: null, merged_after_review: true,
+    },
+  }));
+  assert.equal(app.face('09'), 'Merged · Changed after review');
+  const texts = {};
+  for (let i = 0; i < IDS.length; i++) {
+    texts[app.step().find(hasClass('playback-title')).text.slice(0, 2)] = app.step().text;
+    assert.ok(!app.root.text.includes('is linked, but its state is not confirmed'), app.step().text);
+    if (i < IDS.length - 1) await app.press('Next');
+  }
+  assert.ok(texts['08'].includes('Pull request #12 merged on GitHub with a different commit than reviewed.'), texts['08']);
+  assert.ok(texts['09'].includes('Merged · Changed after review'), texts['09']);
+  assert.ok(texts['09'].includes('Merged on GitHub with a different commit than Studio reviewed.'), texts['09']);
+});
+
 test('auto-replay: Pause freezes the step, and Resume repeats no flash', async (t) => {
   const app = await replayApp(t, failedRun());
   await app.press('Play');
@@ -3142,6 +3336,286 @@ test('Control Room: a project switch resets a typed branch and an open confirmat
   assert.deepEqual([branch(), asking()], ['feat/a', false]);
 });
 
+// ── Merge & Sync on the Board (S2.2-E3c) ──
+
+const ciCheck = (name, conclusion = 'SUCCESS') => ({ __typename: 'CheckRun', name, status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion });
+const greenPr = (over = {}) => ghPr(7, {
+  headRefOid: SHA, headRefName: 'feat/go', baseRefName: 'main', isCrossRepository: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+  reviewDecision: '', statusCheckRollup: [ciCheck('unit tests')], updatedAt: daysAgo(0.5), ...over,
+});
+const goRun = { branch: 'feat/go', timestamp: daysAgo(1), verdict: 'PASS', title: 'Task feat/go', commit_sha: SHA, pr_url: ghPr(7).url };
+const MERGE_GIT = { stashedBranches: [], baseBranch: 'main' };
+const openPrs = (pr) => ({ ...GH_OK, openPrs: [pr] });
+// The pre-check reply, with the verdict of the real server code.
+const precheckOf = ({ pr = greenPr(), baseBranch = 'main', ...over } = {}) => ({
+  ok: true, originSlug: 'example/repo', pr,
+  mergeReadiness: evaluateMergeReadiness(pr, { git: { ...MERGE_GIT, baseBranch }, run: goRun, reviewMatchesPr: true }),
+  runsStatus: 'ok', runsMalformed: 0, gitClean: true, baseBranch, dirtyCount: 0, externalRunActive: false, checkedAt: new Date().toISOString(), ...over,
+});
+const replyWith = (status, body) => new Response(JSON.stringify(body), { status });
+const isMergeButton = (n) => n.attrs['data-action'] === 'merge-sync';
+const isOff = (node) => node.attrs.disabled !== undefined;
+
+// The Board with one verified green card. `precheck` and `merge` may be replaced between clicks.
+async function mergeApp(t, { precheck = precheckOf(), merge = MERGED, ...opts } = {}) {
+  const board = await boardApp(t, { runs: [goRun], git: MERGE_GIT, github: openPrs(greenPr()), ...opts });
+  const sent = [];
+  Object.assign(board, { precheck, merge, sent });
+  const answerWith = (value) => (typeof value === 'function' ? value() : value);
+  board.app.onPrecheck = () => answerWith(board.precheck);
+  board.app.onMerge = (body) => {
+    sent.push(body);
+    return answerWith(board.merge);
+  };
+  const modal = () => byIdIn(board.root, 'merge-modal');
+  const button = (label) => buttonIn(modal(), label)[0];
+  const open = () => board.press(board.root.find(isMergeButton));
+  return Object.assign(board, {
+    modal, button, open,
+    confirm: async () => {
+      await open();
+      await board.press(button('Confirm Merge & Sync'));
+    },
+    receipt: () => modal().find((n) => n.attrs['data-merge-receipt'] !== undefined),
+    prechecks: () => board.app.calls.filter((call) => /^GET .*\/pr\/7$/.test(call)).length,
+  });
+}
+
+// What lib/ui-check.mjs forbids in Founder View.
+function founderClean(root, when) {
+  const ids = ['control-room-btn', 'control-room', 'runbtn', 'planbtn', 'syncbtn', 'queue-launch'];
+  const banned = (n) => n.nodeType === 1 && (hasClass('launcher-panel')(n) || hasClass('dev-only')(n) || ids.includes(n.attrs.id) || n.attrs['data-tab'] === 'queue'
+    || (n.localName === 'button' && /^(Preview|Upgrade|Confirm upgrade|Check plan|Sync)$/i.test(n.text.trim())));
+  assert.deepEqual(seen(root, 'founder', banned).map((n) => n.attrs.id ?? n.text), [], when);
+}
+
+test('merge: Founder View offers it on a verified green card only', async (t) => {
+  const board = await mergeApp(t);
+  const { root } = board;
+  const link = () => all(root, (n) => n.localName === 'a' && n.text === 'Open PR #7')[0];
+  assert.equal(byIdIn(root, 'control-room-btn'), null, 'this is Founder View');
+  const offered = seen(root, 'founder', isMergeButton);
+  assert.deepEqual(offered.map((n) => [n.text, n.attrs.class, isOff(n)]), [['Merge & Sync', 'btn primary', false]]);
+  assert.equal(link().attrs.class, 'btn', 'one primary action');
+  founderClean(root, 'card');
+
+  for (const [why, pr, label] of [
+    ['failing CI', { statusCheckRollup: [ciCheck('unit tests', 'FAILURE')] }, 'Ready for Decision'],
+    ['pending CI', { statusCheckRollup: [ciCheck('unit tests', null)] }, 'Ready for Decision'],
+    ['a draft', { isDraft: true }, 'Draft'],
+    ['newer code', { headRefOid: 'f'.repeat(40) }, 'Open'],
+  ]) {
+    board.github = openPrs(greenPr(pr));
+    await board.refresh();
+    assert.ok(cardIn(root, 'Task feat/go').text.includes(`PR #7 ${label}`), why);
+    assert.equal(root.find(isMergeButton), null, why);
+    assert.equal(link().attrs.class, 'btn primary', why);
+  }
+
+  const bare = (board_) => ({ ...goRun, board: { mode: 'active', closedReason: null, verifiedMerge: false, pr: greenPr(), ...board_ } });
+  for (const [why, over] of [
+    ['no server verdict', { activeRuns: [bare({ status: 'ready' })] }],
+    ['changes since the review', { activeRuns: [bare({ status: 'changes_since_review', mergeReadiness: readiness('ready') })] }],
+    ['an unproven merge', { activeRuns: [], historyRuns: [bare({ mode: 'closed', status: 'merged_unverified', closedReason: 'merged', mergeReadiness: readiness('ready') })] }],
+  ]) {
+    board.over = over;
+    await board.refresh();
+    assert.ok(cardIn(root, 'Task feat/go'), why);
+    assert.equal(root.find(isMergeButton), null, why);
+  }
+});
+
+test('merge: the button waits while a run is active', async (t) => {
+  const board = await mergeApp(t);
+  board.app.streams.at(-1).send(livePulse());
+  await until('the button to lock', () => isOff(board.root.find(isMergeButton)));
+});
+
+test('merge: a live check comes first, then one click sends exactly what was shown', async (t) => {
+  let answerCheck;
+  let answerMerge;
+  const pr = greenPr({ title: 'Live title', statusCheckRollup: [...Array.from({ length: 8 }, (_, i) => ciCheck(`job ${i}`)), ciCheck('last one')] });
+  const board = await mergeApp(t, {
+    precheck: () => new Promise((resolve) => { answerCheck = () => resolve(precheckOf({ pr })); }),
+    merge: () => new Promise((resolve) => { answerMerge = () => resolve(MERGED); }),
+  });
+  await board.open();
+  assert.ok(board.modal().text.includes('Checking live GitHub CI and local Git status…'));
+  assert.ok(isOff(board.button('Confirm Merge & Sync')));
+  assert.equal(board.prechecks(), 1);
+  answerCheck();
+  await pause(RENDER_MS);
+  for (const said of ['Pull Request #7', 'Live title', 'example/repo', SHA, '9 passed · 0 failed · 0 pending', 'job 0', 'Showing 8 of 9', 'Clean', 'None active', 'Readable']) {
+    assert.ok(board.modal().text.includes(said), said);
+  }
+  assert.ok(!/Changed since|Differs from/.test(board.modal().text));
+  const select = byIdIn(board.root, 'merge-method');
+  assert.equal(select.attrs.value, 'merge');
+  assert.deepEqual(all(select, (n) => n.localName === 'option').map((n) => n.text), ['Create a merge commit', 'Squash and merge', 'Rebase and merge']);
+  assert.deepEqual(board.sent, [], 'nothing is merged without the click');
+  founderClean(board.root, 'dialog');
+
+  const confirm = board.button('Confirm Merge & Sync');
+  confirm.fire('click');
+  confirm.fire('click');
+  await pause(RENDER_MS);
+  assert.deepEqual(board.sent, [{ number: 7, expectedHeadSha: SHA, method: 'merge', confirm: true }], 'a double click sends one merge');
+  assert.ok(board.modal().text.includes('Merging on GitHub and syncing local base branch…'));
+  assert.ok(all(board.modal(), (n) => n.localName === 'button' || n.localName === 'select').every(isOff), 'everything is locked');
+
+  // No way out while the merge is under way: not Escape, not the backdrop, not even a close the browser forces.
+  let prevented = false;
+  let reopened = 0;
+  const dialog = board.modal();
+  dialog.showModal = () => { reopened++; };
+  dialog.listeners.cancel.call(dialog, { type: 'cancel', target: dialog, preventDefault() { prevented = true; } });
+  dialog.fire('click');
+  dialog.fire('close');
+  await pause(RENDER_MS);
+  assert.deepEqual([board.modal() === dialog, prevented, reopened], [true, true, 1]);
+
+  answerMerge();
+  await pause(RENDER_MS);
+  assert.ok(board.receipt().text.includes('Merged PR #7 on GitHub and synced your local base branch.'));
+  assert.ok(board.receipt().text.includes(SHA));
+});
+
+test('merge: neutral and skipped checks each keep their own name, and neither locks the merge', async (t) => {
+  const board = await mergeApp(t);
+  const lint = ['lint', 'NEUTRAL', 'Neutral'];
+  const deploy = ['deploy', 'SKIPPED', 'Skipped'];
+  for (const extra of [[lint], [deploy], [lint, deploy]]) {
+    const why = extra.map(([, conclusion]) => conclusion).join(' + ');
+    board.precheck = precheckOf({ pr: greenPr({ statusCheckRollup: [ciCheck('unit tests'), ...extra.map(([name, conclusion]) => ciCheck(name, conclusion))] }) });
+    await board.open();
+    const list = board.modal().find(hasClass('merge-checks'));
+    assert.ok(list.text.includes(`1 passed · 0 failed · 0 pending · ${extra.length} neutral or skipped`), why);
+    assert.deepEqual(
+      all(list, (n) => n.localName === 'li').map((li) => all(li, (n) => n.localName === 'span').map((n) => n.text)),
+      [['unit tests', 'Passed'], ...extra.map(([name, , label]) => [name, label])], why,
+    );
+    assert.ok(!isOff(board.button('Confirm Merge & Sync')), why);
+    await board.press(board.button('Cancel'));
+  }
+});
+
+test('merge: another strategy is sent only when chosen', async (t) => {
+  const board = await mergeApp(t);
+  await board.open();
+  byIdIn(board.root, 'merge-method').fire('change', 'squash');
+  await pause(RENDER_MS);
+  await board.press(board.button('Confirm Merge & Sync'));
+  assert.equal(board.sent[0].method, 'squash');
+});
+
+test('merge: the receipt stays when the card moves to Past, until Done', async (t) => {
+  const board = await mergeApp(t);
+  const { root, app } = board;
+  board.merge = () => {
+    board.github = { ...GH_OK, closedPrs: [greenPr({ state: 'MERGED', mergedAt: new Date().toISOString() })] };
+    return MERGED;
+  };
+  const refreshes = () => app.calls.filter((call) => call.endsWith('/state?refresh=1')).length;
+  const before = refreshes();
+  await board.confirm();
+  await until('the card in Past', () => cardIn(sectionOf(root, 'past'), 'Task feat/go'));
+  assert.equal(cardIn(sectionOf(root, 'present'), 'Task feat/go'), null);
+  assert.equal(refreshes(), before + 1, 'the Board was refreshed once');
+  app.streams.at(-1).sendChanged();
+  await settleReload();
+  assert.ok(board.receipt().text.includes('Merged PR #7 on GitHub and synced your local base branch.'));
+  assert.deepEqual([board.button('Confirm Merge & Sync'), board.button('Re-check GitHub')], [undefined, undefined]);
+  founderClean(root, 'receipt');
+  await board.press(board.button('Done'));
+  assert.equal(board.modal(), null);
+});
+
+test('merge: a pre-check that finds a problem says which one and keeps the merge locked', async (t) => {
+  const board = await mergeApp(t);
+  for (const [why, precheck, said, never] of [
+    ['unsaved files', { gitClean: false, dirtyCount: 2 }, ['2 unsaved file(s)', 'Your local working tree has unsaved changes — commit or stash before merging.']],
+    ['unreadable Git', { gitClean: false, dirtyCount: 0 }, ['Status could not be read', 'Local Git status could not be verified — check your repository before merging.'], '0 unsaved'],
+    ['another target', { pr: greenPr({ baseRefName: 'release' }) }, ['Differs from the pull request target', 'This pull request does not target the confirmed base branch of this project.']],
+    ['an outside run', { externalRunActive: true }, ['Active run detected', 'An external project000 run is active — wait for it to finish before merging.']],
+    ['no base branch', { baseBranch: null }, ['Not found', 'No local main or master base branch was found.']],
+    ['damaged history', { runsMalformed: 1 }, ['Unreadable or damaged', 'Local Studio run history could not be read cleanly.']],
+    ['new commits', { pr: greenPr({ headRefOid: 'f'.repeat(40) }) }, ['f'.repeat(40), 'Changed since you opened this card', 'The code changed after it was reviewed.']],
+    ['failing CI', { pr: greenPr({ statusCheckRollup: [ciCheck('good one'), ciCheck('bad one', 'FAILURE')] }) }, ['1 passed · 1 failed · 0 pending', 'At least one GitHub CI check failed.']],
+    ['no full commit', { pr: greenPr({ headRefOid: 'abc1234' }), mergeReadiness: precheckOf().mergeReadiness }, ['GitHub did not report a full 40-character head commit SHA.']],
+  ]) {
+    board.precheck = precheckOf(precheck);
+    await board.open();
+    for (const text of said) assert.ok(board.modal().text.includes(text), `${why}: ${text}`);
+    if (never) assert.ok(!board.modal().text.includes(never), why);
+    if (why === 'failing CI') assert.ok(board.modal().text.indexOf('bad one') < board.modal().text.indexOf('good one'), 'failures first');
+    assert.ok(isOff(board.button('Confirm Merge & Sync')), why);
+    board.button('Confirm Merge & Sync').fire('click');
+    await board.press(board.button('Cancel'));
+    assert.equal(board.modal(), null, why);
+  }
+  assert.deepEqual(board.sent, []);
+});
+
+test('merge: a failed pre-check is an alert, and a re-check starts over', async (t) => {
+  const board = await mergeApp(t, { precheck: () => replyWith(502, { ok: false, error: 'GitHub did not answer.' }) });
+  await board.open();
+  assert.equal(board.modal().find((n) => n.attrs.role === 'alert').text, 'GitHub did not answer.');
+  assert.ok(isOff(board.button('Confirm Merge & Sync')));
+  assert.ok(board.button('Close'));
+  board.precheck = precheckOf();
+  await board.press(board.button('Re-check GitHub'));
+  assert.equal(board.prechecks(), 2);
+  assert.equal(board.modal().find((n) => n.attrs.role === 'alert'), null);
+  assert.ok(!isOff(board.button('Confirm Merge & Sync')));
+});
+
+const partial = (syncReason, syncExitCode) => ({ ...MERGED, ok: false, synced: false, syncReason, syncExitCode });
+const SKIPPED_SYNC = 'Merged on GitHub, but the repository origin changed — local sync was skipped for safety.';
+const UNPROVEN_SYNC = 'Merged on GitHub, but GitHub did not return the merge commit ID needed to verify local sync — run project000 sync to confirm.';
+const NOT_SYNCED = 'Merged PR #7 on GitHub — local sync not confirmed.';
+for (const [name, reply, tone, said] of [
+  ['merged, sync skipped for safety', () => partial(SKIPPED_SYNC, null), 'warn', [NOT_SYNCED, SKIPPED_SYNC]],
+  ['merged, sync unproven', () => ({ ...partial(UNPROVEN_SYNC, 0), mergeCommitOid: null }), 'warn', [NOT_SYNCED, UNPROVEN_SYNC]],
+  ['merged, no sync reason', () => partial(null, null), 'warn', [NOT_SYNCED, 'Check your local repository status before syncing.']],
+  ['pending', () => replyWith(202, notMerged('pending', false, 'merge_pending')), 'info', ['PR #7 is still open (for example, waiting in a merge queue). Local sync did not run.']],
+  ['a timeout', () => replyWith(504, notMerged('uncertain', null, 'merge_timeout_uncertain')), 'warn', ['Why: merge_timeout_uncertain']],
+  ['uncertain without words', () => replyWith(502, { mergeState: 'uncertain', merged: null }), 'warn', ['The merge outcome could not be confirmed automatically.']],
+  ['blocked', () => replyWith(409, notMerged('blocked', false, 'head_sha_changed')), 'warn', ['Why: head_sha_changed']],
+  ['refused', () => replyWith(502, notMerged('failed', false, 'merge_failed')), 'err', ['Why: merge_failed']],
+  ['a bad request', () => replyWith(400, { error: 'bad method' }), 'err', ['bad method']],
+  ['a server crash', () => replyWith(500, { error: 'internal error' }), 'err', ['internal error', 'It is not known whether the pull request was merged.']],
+  ['a lost connection', () => { throw new TypeError('Failed to fetch'); }, 'err', ['Studio could not be reached.', 'It is not known whether the pull request was merged.']],
+]) {
+  test(`merge: ${name} is told as it is`, async (t) => {
+    const board = await mergeApp(t, { merge: reply });
+    await board.confirm();
+    const text = board.receipt().text;
+    assert.equal(board.receipt().attrs['data-merge-receipt'], tone);
+    for (const words of said) assert.ok(text.includes(words), words);
+    assert.ok(!/sync failed/i.test(text));
+    founderClean(board.root, name);
+    assert.ok(isOff(byIdIn(board.root, 'merge-method')));
+    if (name.startsWith('merged')) {
+      if (name.includes('safety')) assert.ok(!text.includes('project000 sync'), 'no advice against the safety stop');
+      assert.ok(!board.button('Re-check GitHub'));
+      await board.press(board.button('Done'));
+      assert.equal(board.modal(), null);
+      return;
+    }
+    assert.ok(!text.includes('Merged PR'));
+    assert.ok(board.button('Close'));
+    await board.press(board.button('Re-check GitHub'));
+    assert.deepEqual([board.receipt(), board.prechecks(), board.sent.length], [null, 2, 1], 'a re-check never merges by itself');
+  });
+}
+
+test('merge: the built styles fade nothing and use only allowed colors', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'lib', 'studio-assets', 'app.css'), 'utf8');
+  const rules = css.match(/[^{}]*\.merge-[^{}]*\{[^{}]*\}/g);
+  assert.ok(rules.length > 10);
+  for (const rule of rules) assert.doesNotMatch(rule, /opacity|oklch|hsl|lab\(/, rule);
+});
+
 const inspPart = (root, id) => root.find((n) => n.attrs['data-insp-section'] === id);
 
 test('inspector: Coffee Brief and Scope Fence come from STATUS.md, fold when long, and admit when missing', async (t) => {
@@ -3394,6 +3868,25 @@ test('hub: a page load always lands on Mission Hub, whatever was saved', async (
   root.click('hubbtn');
   await pause(RENDER_MS);
   assert.deepEqual([app.title(), app.cards()], ['Mission Hub', ['proj-a', 'proj-b']]);
+});
+
+test('hub: the top bar and the rail each draw a frameless Mission Orbit, and no gradient id repeats', async (t) => {
+  const { root, byId } = await hubApp(t, { 'proj-a': {} });
+  const marks = all(root, hasClass('flagship'));
+  assert.equal(marks.length, 2);
+  assert.ok(byId('plogo').find(hasClass('flagship')) === marks[0] && root.find(hasClass('brand')).find(hasClass('flagship')) === marks[1]);
+  assert.deepEqual(marks.map((m) => [m.localName, m.attrs.width, m.attrs.viewBox]), [['svg', '24', '0 0 100 100'], ['svg', '32', '0 0 100 100']]);
+  assert.equal(all(root, hasClass('flagship-tile')).length + all(root, hasClass('flagship-ring')).length, 0);
+
+  const idsOf = (node) => all(node, (n) => n.attrs.id !== undefined).map((n) => n.attrs.id);
+  const pageIds = idsOf(root);
+  for (const mark of marks) {
+    const ids = idsOf(mark);
+    assert.equal(ids.length, 7);
+    for (const id of ids) assert.equal(pageIds.filter((other) => other === id).length, 1, id);
+    const painted = all(mark, (n) => (n.attrs.fill ?? '').startsWith('url(#')).map((n) => n.attrs.fill.slice(5, -1));
+    assert.deepEqual(painted.sort(), ids.sort(), 'each mark paints with exactly its own gradients');
+  }
 });
 
 test('hub: cards and rail dots tell the truth of the server, even without a wrap', async (t) => {

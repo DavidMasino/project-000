@@ -1,15 +1,17 @@
 // Mission Board: Present, Future and Past for the founder. Future also holds the cycle editor.
-// Commands run from the Control Room, never from here. lib/ui-check.mjs reads the data-board-section and .bhead contracts.
+// Commands run from the Control Room, never from here. The one exception is the Boss-confirmed merge of a verified green
+// pull request. lib/ui-check.mjs reads the data-board-section and .bhead contracts.
 import type { ComponentChildren, JSX } from 'preact';
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api/client';
 import type { CyclesDocument, Job, LiveState, ProjectState } from '../api/types';
 import { Icon } from '../components/Icons';
+import { MergeModal, type MergeTarget } from '../components/MergeModal';
 import type { TabId } from '../components/Shell';
 import { isOutsideRun, useAction } from '../lib/actions';
 import {
-  bucketBoardRuns, canDismissBoardItem, chunkDismissKeys, cleanupUnconfirmed, dismissedBoardItems, endedUnclean, fmtDuration, fmtRelative,
-  orphanDismissedLabel,
+  bucketBoardRuns, canDismissBoardItem, canMergeBoardItem, chunkDismissKeys, cleanupUnconfirmed, dismissedBoardItems, endedUnclean, fmtDuration,
+  fmtRelative, orphanDismissedLabel,
   type BoardItem, type FutureItem,
 } from '../lib/models';
 import { CyclesView } from './CyclesView';
@@ -50,8 +52,8 @@ function CopyFixPrompt({ prompt }: { prompt: string }): JSX.Element {
   );
 }
 
-function RunCard({ item, projectName, busy, onDismiss, onRestore }: {
-  item: BoardItem; projectName: string; busy: boolean; onDismiss?: () => void; onRestore?: () => void;
+function RunCard({ item, projectName, busy, onDismiss, onRestore, onMerge }: {
+  item: BoardItem; projectName: string; busy: boolean; onDismiss?: () => void; onRestore?: () => void; onMerge?: () => void;
 }): JSX.Element {
   const { run } = item;
   const took = typeof run?.duration_ms === 'number' ? ` · took ${fmtDuration(run.duration_ms)}` : '';
@@ -81,9 +83,10 @@ function RunCard({ item, projectName, busy, onDismiss, onRestore }: {
         <p class="mono muted">{item.branch ?? 'No branch recorded'}{run?.verdict ? ` · ${run.verdict}` : ''}{run?.rounds ? ` · round ${run.rounds} of ${run.max_rounds ?? '?'}` : ''}</p>
         {run?.issue && <p class="mono muted">{run.issue}</p>}
       </div>
-      {(item.prUrl || fixable || onDismiss || onRestore) && (
+      {(item.prUrl || fixable || onDismiss || onRestore || onMerge) && (
         <div class="foot">
-          {item.prUrl && <a class="btn primary" href={item.prUrl} target="_blank" rel="noopener noreferrer">Open {item.prNumber === null ? 'pull request' : `PR #${item.prNumber}`}</a>}
+          {onMerge && <button type="button" class="btn primary" data-action="merge-sync" disabled={busy} onClick={onMerge}>Merge &amp; Sync</button>}
+          {item.prUrl && <a class={onMerge ? 'btn' : 'btn primary'} href={item.prUrl} target="_blank" rel="noopener noreferrer">Open {item.prNumber === null ? 'pull request' : `PR #${item.prNumber}`}</a>}
           {fixable && <CopyFixPrompt prompt={fixPrompt(item, projectName)} />}
           {onDismiss && <button type="button" class="btn quiet" title="Moves this card to Past, where you can restore it" disabled={busy} onClick={onDismiss}>Dismiss</button>}
           {onRestore && <button type="button" class="btn quiet" disabled={busy} onClick={onRestore}>Restore</button>}
@@ -154,6 +157,9 @@ export function BoardView(props: BoardViewProps): JSX.Element {
   const [showAllPast, setShowAllPast] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [cyclesOpen, setCyclesOpen] = useState(false);
+  // Kept here, not in the card: a merged card leaves Present at once, and the receipt must stay until the founder closes it.
+  const [mergeTarget, setMergeTarget] = useState<MergeTarget | null>(null);
+  useEffect(() => setMergeTarget(null), [projectId]);
 
   const board = bucketBoardRuns({ ...state, job });
   const urgentPresent = board.present.filter((item) => !item.run?.board?.stale);
@@ -197,12 +203,22 @@ export function BoardView(props: BoardViewProps): JSX.Element {
 
   const dismissKey = (item: BoardItem): string | undefined => (canDismissBoardItem(item, checkingGithub) ? item.run?.board.runKey : undefined);
   const dismissableStaleKeys = staleItems.flatMap((item) => dismissKey(item) ?? []);
+  const outsideRun = isOutsideRun(live, job);
+  // Only for cards that pass canMergeBoardItem, which proves the number and the head commit.
+  const openMerge = (item: BoardItem) => setMergeTarget({
+    projectId, projectName: project.name, prNumber: item.prNumber!, prTitle: item.title, prUrl: item.prUrl, initialHeadSha: item.run!.board.pr!.headRefOid!,
+  });
   const presentCard = (item: BoardItem) => {
     const runKey = dismissKey(item);
-    return <RunCard key={item.key} item={item} projectName={project.name} busy={busy !== null} onDismiss={runKey ? () => dismiss([runKey]) : undefined} />;
+    const mergeable = canMergeBoardItem(item);
+    return (
+      <RunCard
+        key={item.key} item={item} projectName={project.name} busy={busy !== null || (mergeable && (outsideRun || job?.status === 'running'))}
+        onDismiss={runKey ? () => dismiss([runKey]) : undefined} onMerge={mergeable ? () => openMerge(item) : undefined}
+      />
+    );
   };
 
-  const outsideRun = isOutsideRun(live, job);
   const historyUnreadable = state.playback?.runsStatus === 'error';
   const dismissalsUnreadable = state.dismissedSettingsStatus === 'error';
   // Said only when every source agrees. Anything unknown, or merely older or dismissed, is never shown as clear. Leftover
@@ -297,6 +313,10 @@ export function BoardView(props: BoardViewProps): JSX.Element {
           </details>
         )}
       </Section>
+
+      {mergeTarget && (
+        <MergeModal key={`${mergeTarget.projectId}#${mergeTarget.prNumber}`} target={mergeTarget} onSettled={props.onRefresh} onClose={() => setMergeTarget(null)} />
+      )}
     </>
   );
 }
