@@ -158,6 +158,38 @@ export interface RunReceipt {
   [key: string]: unknown;
 }
 
+// Result of the GitHub CI checks of one pull request (evaluatePrChecks in lib/studio-gh.mjs).
+export type PrCheckBucket = 'passed' | 'failed' | 'pending' | 'neutral' | 'unknown';
+export type PrCheckStatus = 'passing' | 'failing' | 'pending' | 'none' | 'unknown';
+
+export interface PrCheckItem {
+  name: string;
+  bucket: PrCheckBucket;
+  state: string | null;
+  url: string | null;
+}
+
+// The counts cover every check; `items` is capped by the server.
+export interface PrChecks {
+  status: PrCheckStatus;
+  truncated: boolean;
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+  neutral: number;
+  unknown: number;
+  items: PrCheckItem[];
+}
+
+// `reasonCode` is 'ready' or the first gate that failed.
+export interface MergeReadiness {
+  eligible: boolean;
+  reasonCode: string;
+  reason: string;
+  checks: PrChecks;
+}
+
 export interface BoardPr {
   number: number | null;
   url: string | null;
@@ -167,6 +199,13 @@ export interface BoardPr {
   headRefOid: string | null;
   updatedAt: string | null;
   mergedAt: string | null;
+  baseRefName?: string | null;
+  isCrossRepository?: boolean | null;
+  mergeable?: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN' | null;
+  mergeStateStatus?: string | null;
+  reviewDecision?: string | null;
+  // Null means the checks were not fetched, never that there are none.
+  checks?: PrChecks | null;
 }
 
 export interface BoardFacts {
@@ -180,6 +219,10 @@ export interface BoardFacts {
   reviewMatchesPr?: boolean;
   codeUpdatedSinceRun?: boolean;
   metadataUpdatedSinceRun?: boolean;
+  // Sent for open pull requests only. It never changes `status`: a "ready" card may still be ineligible.
+  mergeReadiness?: MergeReadiness | null;
+  // The run's own pull request was merged with a different commit than the reviewed one.
+  mergedAfterReview?: boolean;
   resolved?: boolean;
   resolvedLabel?: string | null;
   // The server's dismissal key. Sent back exactly as received: it may start or end with Unicode whitespace.
@@ -527,6 +570,8 @@ export interface LinkedPr {
   queue_id: string | null;
   queue_brick_index: number | null;
   queue_brick_total: number | null;
+  // Merged with a different commit than the reviewed one. `pr_state` is null then.
+  merged_after_review?: boolean;
 }
 
 export interface PlaybackItem {
@@ -678,6 +723,55 @@ export interface ProjectState {
   ghosts: Ghosts;
   modelSettings: { settings: ModelSettings; defaults: ModelSettings; presets: ModelPreset[]; status: ReadStatus; error: string | null };
   kaizenAdvisory: { cusumAdvisory: boolean; minSupportedRuns: number };
+}
+
+// ── Pull request pre-check and merge ──
+
+export interface PrPrecheckResponse {
+  ok: true;
+  originSlug: string;
+  pr: BoardPr;
+  mergeReadiness: MergeReadiness;
+  runsStatus: 'ok' | 'missing' | 'error';
+  runsMalformed: number;
+  gitClean: boolean;
+  baseBranch: string | null;
+  dirtyCount: number;
+  externalRunActive: boolean;
+  checkedAt: string;
+}
+
+export type MergeMethod = 'merge' | 'squash' | 'rebase';
+
+export interface MergeRequest {
+  number: number;
+  // The full commit ID the Boss saw when confirming.
+  expectedHeadSha: string;
+  method?: MergeMethod;
+  confirm: true;
+}
+
+export type MergeOutcomeState = 'merged' | 'pending' | 'uncertain' | 'failed' | 'blocked';
+
+export interface MergePrResult {
+  httpStatus: number;
+  // True only when the pull request was merged and the local sync finished.
+  ok: boolean;
+  // Null when the outcome is unknown: check GitHub before trying again.
+  merged: boolean | null;
+  mergeState: MergeOutcomeState;
+  synced: boolean;
+  number?: number;
+  url?: string | null;
+  method?: MergeMethod;
+  headSha?: string;
+  mergeCommitOid?: string | null;
+  syncExitCode?: number | null;
+  syncReason?: string | null;
+  syncOutput?: string;
+  reasonCode?: string;
+  error?: string;
+  checks?: PrChecks;
 }
 
 // ── Sync and upgrade ──

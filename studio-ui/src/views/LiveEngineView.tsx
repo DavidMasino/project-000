@@ -212,6 +212,9 @@ const githubPrUrl = (url: string | null | undefined): string | null => (url && G
 // Station 09 covers both the merge and the local sync. GitHub proves only the merge, and no receipt records a sync.
 function recordedFace(item: PlaybackItem, node: PlaybackSummary['nodes'][number]): NodeFace {
   const state = RECORDED_STATE[node.status];
+  if (node.id === '09' && item.linked_pr?.merged_after_review === true) {
+    return { state, label: 'Merged · Changed after review', detail: 'Merged on GitHub with a different commit than Studio reviewed.' };
+  }
   return node.id === '09' && item.linked_pr.pr_state === 'MERGED'
     ? { state, label: 'Merged', detail: 'Merged on GitHub (local Sync not verified from logs).' }
     : { state, detail: node.detail };
@@ -242,7 +245,8 @@ const missionBrick = (pr: LinkedPr): string => (
 
 function prSentence(pr: LinkedPr): string {
   const name = pr.pr_number === null ? 'The pull request' : `Pull request #${pr.pr_number}`;
-  const state = pr.pr_state === 'MERGED' ? 'is confirmed merged' : pr.pr_state === 'OPEN' ? 'is open' : pr.pr_state === 'CLOSED' ? 'was closed without merging' : 'is linked, but its state is not confirmed';
+  const state = pr.merged_after_review === true ? 'merged on GitHub with a different commit than reviewed'
+    : pr.pr_state === 'MERGED' ? 'is confirmed merged' : pr.pr_state === 'OPEN' ? 'is open' : pr.pr_state === 'CLOSED' ? 'was closed without merging' : 'is linked, but its state is not confirmed';
   return `${name} ${state}.${missionBrick(pr)}`;
 }
 
