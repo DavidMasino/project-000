@@ -14,14 +14,14 @@ import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, resolveBriefClosedReason,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
-  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint, parseScopeFence,
+  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint, parseScopeFence, findMatchingRunForPr,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
 import {
-  GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, resolveGithubOriginSlugAsync,
+  GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, evaluateMergeReadiness, resolveGithubOriginSlugAsync,
 } from '../lib/studio-gh.mjs';
 import { resolveMissionContexts } from '../lib/studio-telemetry.mjs';
 
@@ -6055,4 +6055,320 @@ test('[S2.2-D0] GET /state returns scopeFence beside an unchanged coffeeBrief', 
   const missing = await state();
   assert.equal(missing.coffeeBrief, null);
   assert.equal(missing.scopeFence, null);
+});
+
+// ───────── S2.2-E2a: the live PR pre-check and its mission-aware receipt matcher ─────────
+const PC_NONE = { run: null, reviewMatchesPr: false, codeUpdatedSinceRun: false, reviewedCommitSha: null };
+// A PR that passes every GitHub gate, so only the receipt decides.
+const pcPr = (headRefOid = MP_A, over = {}) => viewPr(1, 'OPEN', {
+  headRefName: MP_BRANCH, headRefOid, isCrossRepository: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED',
+  statusCheckRollup: [E1_CHECK_RUN], ...over,
+});
+// Runs in log order (oldest first) → the match, plus what the merge gate says about it.
+function pcMatch(runs, pr = pcPr(), digest = null) {
+  const m = findMatchingRunForPr(runs.slice().reverse(), digest, pr);
+  return { ...m, code: evaluateMergeReadiness(pr, { git: mpGit(), ...m }).reasonCode };
+}
+
+test('[S2.2-E2a] findMatchingRunForPr: no usable input or no receipt for the branch is no match', () => {
+  for (const [runs, pr] of [
+    [null, pcPr()], [{}, pcPr()], [[], pcPr()], [[mpRun(10)], null], [[mpRun(10)], {}], [[mpRun(10)], { headRefName: '' }],
+    [[null, 'x', { branch: 7 }, mpRun(10, { branch: 'feat/other' })], pcPr()],
+  ]) assert.deepEqual(findMatchingRunForPr(runs, null, pr), PC_NONE);
+});
+
+test('[S2.2-E2a] findMatchingRunForPr: single runs match by exact PR link, or by full commit only when no link is recorded', () => {
+  const run = mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1) });
+  const linked = pcMatch([run]);
+  assert.deepEqual(linked, { run, reviewMatchesPr: true, codeUpdatedSinceRun: false, reviewedCommitSha: MP_A, code: 'ready' });
+  assert.equal(pcMatch([{ ...run, pr_url: mpUrl(1, 'ORG/A') }]).code, 'ready', 'GitHub names are case-insensitive');
+
+  const byCommit = pcMatch([{ ...run, pr_url: null, commit_sha: MP_A.toUpperCase() }]);
+  assert.deepEqual([byCommit.reviewMatchesPr, byCommit.codeUpdatedSinceRun, byCommit.code], [true, false, 'ready']);
+  for (const sha of [MP_A.slice(0, 12), MP_B, null, '']) {
+    assert.equal(pcMatch([{ ...run, pr_url: null, commit_sha: sha }]).code, 'pr_unreviewed', String(sha));
+  }
+
+  // A receipt of PR #10 never vouches for PR #11, even with the same head commit.
+  const spoofed = pcMatch([{ ...run, pr_url: mpUrl(10) }], pcPr(MP_A, { number: 11, url: mpUrl(11) }));
+  assert.deepEqual([spoofed.reviewMatchesPr, spoofed.code], [false, 'pr_unreviewed']);
+
+  const moved = pcMatch([run], pcPr(MP_B));
+  assert.deepEqual([moved.reviewMatchesPr, moved.codeUpdatedSinceRun, moved.code], [true, true, 'changes_since_review']);
+  assert.equal(pcMatch([{ ...run, commit_sha: MP_A.slice(0, 12) }]).codeUpdatedSinceRun, true, 'an abbreviated commit proves nothing');
+  const failed = pcMatch([run, mpRun(11, { verdict: 'NEEDS_HUMAN', commit_sha: MP_B, pr_url: mpUrl(1) })]);
+  assert.deepEqual([failed.run.verdict, failed.codeUpdatedSinceRun, failed.code], ['NEEDS_HUMAN', false, 'run_not_passed'], 'the newest receipt counts');
+});
+
+test('[S2.2-E2a] findMatchingRunForPr: a Gear 3 mission shares its PR link, last reviewed commit and final verdict', () => {
+  const mission = [mpBrick(10, { commit_sha: MP_A }), mpBrick(11, { commit_sha: MP_B }), mpBrick(12, { commit_sha: null })];
+  const ok = pcMatch(mission, pcPr(MP_B), mpDigest());
+  assert.deepEqual([ok.run.pr_url, ok.run.commit_sha, ok.run.verdict, ok.reviewedCommitSha, ok.code], [mpUrl(1), MP_B, 'PASS', MP_B, 'ready']);
+  assert.equal(pcMatch(mission, pcPr(MP_A), mpDigest()).code, 'changes_since_review', 'an earlier brick is not the mission head');
+  assert.equal(pcMatch(mission, pcPr(MP_B), mpDigest(mpUrl(2))).code, 'pr_unreviewed', 'the combined PR is another one');
+  assert.equal(pcMatch(mission, pcPr(MP_B)).code, 'ready', 'without a digest the commit identifies the PR');
+
+  const failedTail = [mission[0], mpBrick(11, { commit_sha: MP_B, verdict: 'NEEDS_HUMAN' })];
+  for (const head of [MP_A, MP_B]) assert.equal(pcMatch(failedTail, pcPr(head), mpDigest()).code, 'run_not_passed');
+
+  const noCommit = pcMatch([mpBrick(10, { commit_sha: null }), mpBrick(11, { commit_sha: null })], pcPr(), mpDigest());
+  assert.deepEqual([noCommit.reviewedCommitSha, noCommit.code], [null, 'missing_reviewed_commit']);
+
+  const rejected = pcMatch([...mission, mpBrick(13, { verdict: 'QUEUE_BRIEF_CHANGED', commit_sha: null })], pcPr(MP_B), mpDigest());
+  assert.equal(rejected.code, 'run_not_passed');
+});
+
+test('[S2.2-E2a] findMatchingRunForPr: equal or reversed mission timestamps never approve an older commit or hide a failure', () => {
+  for (const day of [10, '09']) { // the second brick is logged later, but stamped at the same time or earlier
+    const older = mpBrick(10, { commit_sha: MP_A });
+    for (const [label, rest] of [
+      ['failure', [mpBrick(day, { commit_sha: null, verdict: 'NEEDS_HUMAN' })]],
+      ['failure with a commit', [mpBrick(day, { commit_sha: MP_B, verdict: 'NEEDS_HUMAN' })]],
+    ]) {
+      for (const head of [MP_A, MP_B]) assert.equal(pcMatch([older, ...rest], pcPr(head), mpDigest()).code, 'run_not_passed', `${label}, day ${day}`);
+    }
+    for (const tail of [[], [mpBrick(11, { commit_sha: null })], [mpBrick(day, { commit_sha: null })]]) {
+      const runs = [older, mpBrick(day, { commit_sha: MP_B }), ...tail];
+      const label = `day ${day}, ${tail.length} no-change step(s)`;
+      const contexts = resolveMissionContexts(runs.slice().reverse(), { digestMeta: mpDigest() });
+      assert.equal(contexts.get(runs[0]).reviewedCommitSha, MP_A, `${label}: the timestamps alone would name the older commit`);
+      for (const head of [MP_A, MP_B]) {
+        const m = pcMatch(runs, pcPr(head), mpDigest());
+        assert.deepEqual([m.reviewedCommitSha, m.run.commit_sha, m.code], [null, null, 'missing_reviewed_commit'], label);
+        assert.notEqual(pcMatch(runs, pcPr(head)).code, 'ready', `${label}, no digest`);
+      }
+    }
+  }
+});
+
+test('[S2.2-E2a] findMatchingRunForPr never mutates its inputs', () => {
+  const freeze = (v) => {
+    if (v && typeof v === 'object') Object.values(Object.freeze(v)).forEach(freeze);
+    return v;
+  };
+  const runs = freeze([mpBrick(11, { commit_sha: null }), mpBrick(10, { commit_sha: MP_A })]);
+  assert.equal(findMatchingRunForPr(runs, freeze(mpDigest()), freeze(pcPr())).reviewMatchesPr, true);
+});
+
+// A project on origin org/a with one passed run of PR #42. The fake gh logs its argv and the env names that matter, then
+// runs `script` (default: answers with the record set by `answer`).
+async function preCheckFixture({ script = '', env: extraEnv = {}, ...opts } = {}) {
+  const base = tmp();
+  const env = { ...studioEnv(base), ...extraEnv };
+  const { repo, g } = makeProject(base, env);
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const receipt = s1bRun(2, { commit_sha: MP_A, pr_url: viewUrl(42) });
+  writeJsonl(repo, 'runs.jsonl', [receipt]);
+  const file = (name) => path.join(base, name);
+  const pr = viewPr(42, 'OPEN', { ...pcPr(), number: 42, url: viewUrl(42), headRefName: 'feat/a', title: 'PR 42' });
+  const answer = (v) => fs.writeFileSync(file('answer'), typeof v === 'string' ? v : JSON.stringify(v));
+  answer(pr);
+  fs.writeFileSync(file('calls.log'), '');
+  env.PROJECT000_GH_BIN = extraEnv.PROJECT000_GH_BIN ?? fake(path.join(base, 'bins'), 'gh-precheck', `const fs = require('node:fs');
+const base = ${JSON.stringify(base)};
+const redirects = Object.keys(process.env).filter((k) => /^(GH_REPO|GH_HOST|NODE_OPTIONS)$/i.test(k));
+fs.appendFileSync(base + '/calls.log', JSON.stringify({ args, redirects, cwd: process.cwd() }) + '\\n');
+${script || "process.stdout.write(fs.readFileSync(base + '/answer', 'utf8'));"}`);
+  const server = await startStudio({ projects: [repo], configPath: file('cfg.json'), env, ...opts });
+  const at = `/api/projects/${projectId(repo)}/pr`;
+  return {
+    ...server, base, env, repo, g, pr, receipt, answer, file, at,
+    get: (n = 42) => server.call('GET', `${at}/${n}`),
+    calls: () => fs.readFileSync(file('calls.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+  };
+}
+
+test('[S2.2-E2a] GET /pr/:number returns a fresh, fully proven pre-check from one exactly bound gh call', async () => {
+  const f = await preCheckFixture({ env: { GH_REPO: 'evil/repo', GH_HOST: 'evil.example' } });
+  const before = Date.now();
+  const r = await f.get();
+  assert.equal(r.status, 200, r.buf.toString());
+  const { pr, mergeReadiness, checkedAt, ...rest } = r.json;
+  assert.deepEqual(rest, {
+    ok: true, originSlug: 'org/a', runsStatus: 'ok', runsMalformed: 0, gitClean: true, baseBranch: 'main', dirtyCount: 0, externalRunActive: false,
+  });
+  assert.deepEqual([pr.number, pr.url, pr.state, pr.headRefOid, pr.checks.status], [42, viewUrl(42), 'OPEN', MP_A, 'passing']);
+  assert.deepEqual([mergeReadiness.eligible, mergeReadiness.reasonCode], [true, 'ready']);
+  assert.ok(Date.parse(checkedAt) >= before && Date.parse(checkedAt) <= Date.now());
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(f.calls(), [{ args: ['pr', 'view', '42', '--repo', 'github.com/org/a', '--json', PR_VIEW_FIELDS], redirects: [], cwd: f.repo }]);
+
+  // Nothing is cached: a second request sees the new GitHub, Git and live-run facts.
+  f.answer({ ...f.pr, headRefOid: MP_B });
+  fs.writeFileSync(path.join(f.repo, 'new.txt'), 'x\n');
+  writePulse(f.repo, livePulse());
+  const again = (await f.get()).json;
+  assert.deepEqual([again.mergeReadiness.reasonCode, again.gitClean, again.dirtyCount, again.externalRunActive], ['changes_since_review', false, 1, true]);
+  writePulse(f.repo, livePulse({ updated_at: hoursAgo(2) }));
+  assert.equal((await f.get()).json.externalRunActive, false, 'a stale pulse is not an active run');
+  assert.equal(f.calls().length, 3);
+});
+
+test('[S2.2-E2a] GET /pr/:number judges a Gear 3 mission by its digest PR and last reviewed commit', async () => {
+  const f = await preCheckFixture();
+  const brick = (h, over) => s1bRun(h, { queue_id: 'q-1', gear: 'gear3', ...over });
+  writeJsonl(f.repo, 'runs.jsonl', [brick(4, { commit_sha: MP_B }), brick(3, { commit_sha: MP_A }), brick(2)]);
+  fs.writeFileSync(path.join(f.repo, '.handoff', 'queue-last.md'), missionDigest(42));
+  assert.equal((await f.get()).json.mergeReadiness.reasonCode, 'ready');
+  fs.writeFileSync(path.join(f.repo, '.handoff', 'queue-last.md'), missionDigest(43));
+  assert.equal((await f.get()).json.mergeReadiness.reasonCode, 'pr_unreviewed');
+});
+
+test('[S2.2-E2a] GET /pr/:number without a verified GitHub origin, or with GitHub disabled, is 409 and never starts gh', async () => {
+  const f = await preCheckFixture({ allowNonGithubOriginGh: true });
+  const refused = async (label) => {
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json.ok, r.json.reasonCode], [409, false, 'non_github_origin'], label);
+    assert.ok(r.json.error, label);
+  };
+  f.g(['remote', 'set-url', 'origin', path.join(f.base, 'elsewhere.git')]);
+  await refused('local origin');
+  f.g(['remote', 'set-url', '--add', 'origin', ghUrl('a')]);
+  await refused('mixed origin');
+  f.g(['remote', 'remove', 'origin']);
+  await refused('no origin');
+  assert.deepEqual(f.calls(), []);
+
+  const off = await preCheckFixture({ env: { PROJECT000_STUDIO_NO_GH: '1' } });
+  const r = await off.get();
+  assert.deepEqual([r.status, r.json.ok, r.json.reasonCode], [409, false, 'gh_disabled']);
+  assert.deepEqual(off.calls(), []);
+});
+
+test('[S2.2-E2a] GET /pr/:number: an origin that changes while gh answers is 409 origin_changed', async () => {
+  const answers = [];
+  const github = (slug) => ({ ok: true, kind: 'github', slug, error: null });
+  const f = await preCheckFixture({ resolveOriginSlug: async () => answers.shift() });
+  for (const later of [github('org/b'), { ok: true, kind: 'no-origin', slug: null, error: null }, { ok: false, kind: 'error', slug: null, error: 'x' }]) {
+    answers.push(github('org/a'), later);
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json], [409, { ok: false, reasonCode: 'origin_changed', error: 'Repository origin changed while checking GitHub.' }]);
+  }
+  assert.equal(f.calls().length, 3);
+  answers.push(github('org/a'), github('Org/A'));
+  assert.equal((await f.get()).status, 200, 'the same repository in another spelling');
+});
+
+test('[S2.2-E2a] PR route parsing: only positive safe integers match, and only GET is allowed', async () => {
+  const f = await preCheckFixture();
+  for (const p of ['0', '007', 'abc', '-1', '1.5', '12/extra', '', '99999999999999999999']) assert.equal((await f.get(p)).status, 404, `pr/${p}`);
+  assert.equal((await f.call('GET', '/api/projects/deadbeef0000/pr/42')).status, 404);
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const r = await f.call(method, `${f.at}/42`, { body: {}, headers: MUT });
+    assert.deepEqual([r.status, r.json], [405, { error: 'method not allowed' }], method);
+  }
+  assert.deepEqual(f.calls(), []);
+});
+
+test('[S2.2-E2a] GET /pr/:number: an invalid or mismatched gh record is 502', async () => {
+  const f = await preCheckFixture();
+  const invalid = 'GitHub returned an invalid or mismatched pull request record.';
+  for (const [label, body, error] of [
+    ['other repository', { ...f.pr, url: viewUrl(42, 'org/b') }, invalid],
+    ['other number', { ...f.pr, number: 43, url: viewUrl(43) }, invalid],
+    ['malformed timestamp', { ...f.pr, updatedAt: '2026-02-31T10:00:00Z' }, invalid],
+    ['open but merged', { ...f.pr, mergedAt: '2026-12-01T10:00:00Z' }, invalid],
+    ['short head commit', { ...f.pr, headRefOid: MP_A.slice(0, 12) }, invalid],
+    ['empty object', {}, invalid],
+    ['array', [f.pr], 'unexpected gh output'],
+    ['null', 'null', 'unexpected gh output'],
+    ['not JSON', 'token ghp_secret', 'unreadable gh output'],
+    ['empty output', '', 'unreadable gh output'],
+  ]) {
+    f.answer(body);
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json], [502, { ok: false, error }], label);
+  }
+});
+
+test('[S2.2-E2a] GET /pr/:number: gh failures are 502 with fixed messages, without stderr, env values or the gh path', async () => {
+  const secret = 'ghp_ABCDEFGHIJKLMNOP1234';
+  const failing = (script) => ({ env: { GH_TOKEN: secret }, script: `process.stderr.write('auth failed for ${secret}\\n');\n${script}` });
+  const tools = path.join(tmp(), 'private-tools');
+  fs.mkdirSync(tools);
+  const [missing, notExecutable] = ['gh-missing', 'gh-plain-file'].map((name) => path.join(tools, name));
+  fs.writeFileSync(notExecutable, 'not a program\n', { mode: 0o644 });
+  for (const [opts, error] of [
+    [failing('process.exitCode = 4;'), 'gh exited 4'],
+    [failing("process.kill(process.pid, 'SIGKILL');"), 'gh terminated before exiting'],
+    [failing("process.stdout.write('x'.repeat(5 * 1024 * 1024)); setInterval(() => {}, 1000);"), 'gh output too large'],
+    [failing("process.stderr.write('x'.repeat(5 * 1024 * 1024)); setInterval(() => {}, 1000);"), 'gh output too large'],
+    [{ env: { PROJECT000_GH_BIN: missing } }, 'gh failed to start'],
+    [{ env: { PROJECT000_GH_BIN: notExecutable } }, 'gh failed to start'],
+  ]) {
+    const f = await preCheckFixture(opts);
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json], [502, { ok: false, error }]);
+    const text = r.buf.toString();
+    for (const leak of [secret, 'auth failed', f.env.PROJECT000_GH_BIN, 'private-tools', 'ENOENT', 'EACCES']) assert.ok(!text.includes(leak), `${error}: ${leak}`);
+  }
+});
+
+// gh starts a descendant that keeps its output pipes open, and neither ever finishes.
+const PC_HANG = `const kid = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+fs.writeFileSync(base + '/gh.pid', process.pid + ' ' + kid.pid);
+setTimeout(() => {}, 60000);`;
+
+test('[S2.2-E2a] GET /pr/:number: a gh timeout is 502 and kills gh with its descendants', async (t) => {
+  const f = await preCheckFixture({ script: PC_HANG });
+  // Only the 15 s gh limit is shortened.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => realSetTimeout(fn, ms === 15000 ? 3000 : ms, ...args));
+  const pending = f.get();
+  const pids = await readPickerPids(f.file('gh.pid'));
+  const r = await pending;
+  assert.deepEqual([r.status, r.json], [502, { ok: false, error: 'gh timed out after 15s' }]);
+  for (const pid of pids) await until(() => !pidAlive(pid), `process ${pid} gone after the timeout`, 3000);
+});
+
+test('[S2.2-E2a] close() kills a running pre-check with its descendants', async () => {
+  const f = await preCheckFixture({ script: PC_HANG });
+  const pending = f.get().catch((err) => ({ error: err }));
+  const pids = await readPickerPids(f.file('gh.pid'));
+  const t0 = Date.now();
+  await f.studio.close();
+  assert.ok(Date.now() - t0 < 5000, 'close() does not wait for the gh timeout');
+  for (const pid of pids) await until(() => !pidAlive(pid), `process ${pid} gone after close()`, 3000);
+  const r = await pending;
+  if (!r.error) assert.notEqual(r.status, 200);
+});
+
+test('[S2.2-E2a] no gh starts once the server is closing, even when the origin check finishes later', async () => {
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  let asked = false;
+  const f = await preCheckFixture({
+    resolveOriginSlug: () => {
+      asked = true;
+      return held;
+    },
+  });
+  const pending = f.get().catch(() => null);
+  await until(() => asked, 'the origin check');
+  await f.studio.close();
+  answer({ ok: true, kind: 'github', slug: 'org/a', error: null });
+  await pending;
+  await sleep(500);
+  assert.deepEqual(f.calls(), []);
+});
+
+test('[S2.2-E2a] GET /pr/:number: a damaged or unreadable run history never makes a PR eligible', async () => {
+  const f = await preCheckFixture();
+  const runs = path.join(f.repo, '.handoff', 'runs.jsonl');
+  const check = async () => {
+    const r = await f.get();
+    assert.equal(r.status, 200);
+    const { eligible, reasonCode, reason, checks } = r.json.mergeReadiness;
+    return [r.json.runsStatus, r.json.runsMalformed, eligible, reasonCode, checks.status, typeof reason];
+  };
+  assert.deepEqual(await check(), ['ok', 0, true, 'ready', 'passing', 'string'], 'control');
+  fs.appendFileSync(runs, '{"branch":"feat/a","verdict":"NEEDS_HU\n');
+  assert.deepEqual(await check(), ['ok', 1, false, 'runs_unreadable', 'passing', 'string']);
+
+  writeJsonl(f.repo, 'real-runs.jsonl', [f.receipt]);
+  fs.rmSync(runs);
+  fs.symlinkSync(path.join(f.repo, '.handoff', 'real-runs.jsonl'), runs);
+  assert.deepEqual(await check(), ['error', 0, false, 'runs_unreadable', 'passing', 'string']);
+  fs.rmSync(runs);
+  assert.deepEqual(await check(), ['missing', 0, false, 'no_studio_run', 'passing', 'string']);
 });
