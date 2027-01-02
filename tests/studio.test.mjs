@@ -14,14 +14,14 @@ import {
   createStudioServer, projectId, weeklyReview, buildReviews, validateCycles, isLegacyV1Cycles, buildLaunchArgv, readCyclesWithVersion, noteJobLine, closeJob, sanitizeJob, confirmedPrUrl, stopJobWindows,
   classifyBoardRuns, serializeCycles, MAX_CYCLES_FILE, initialStepStatus, parseDigestMeta, isVerifiedMerge, resolveBriefClosedReason,
   runFolderPickerChild, normalizePickedPath, plainSyncReason, sanitizedGitEnv, readLiveState, MAX_LIVE_STATE_BYTES,
-  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint, parseScopeFence,
+  activeCardsOf, boardRunKey, STALE_RUN_AGE_MS, localChangeFingerprint, parseScopeFence, findMatchingRunForPr,
 } from '../lib/studio.mjs';
 import { analyzeKaizen } from '../lib/kaizen.mjs';
 import { loadMatchingAcceptanceRubric, writeLiveState } from '../lib/runner.mjs';
 import { mutateRegistry } from '../lib/registry.mjs';
 import { isValidRunKey } from '../lib/studio-settings.mjs';
 import {
-  GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, resolveGithubOriginSlugAsync,
+  GH_CLOSED_PR_FIELDS, GH_OPEN_PR_FIELDS, MAX_PR_VIEW_CACHE, MAX_PR_VIEW_LOOKUPS, PR_VIEW_FIELDS, evaluateMergeReadiness, resolveGithubOriginSlugAsync,
 } from '../lib/studio-gh.mjs';
 import { resolveMissionContexts } from '../lib/studio-telemetry.mjs';
 
@@ -6055,4 +6055,670 @@ test('[S2.2-D0] GET /state returns scopeFence beside an unchanged coffeeBrief', 
   const missing = await state();
   assert.equal(missing.coffeeBrief, null);
   assert.equal(missing.scopeFence, null);
+});
+
+// ───────── S2.2-E2a: the live PR pre-check and its mission-aware receipt matcher ─────────
+const PC_NONE = { run: null, reviewMatchesPr: false, codeUpdatedSinceRun: false, reviewedCommitSha: null };
+// A PR that passes every GitHub gate, so only the receipt decides.
+const pcPr = (headRefOid = MP_A, over = {}) => viewPr(1, 'OPEN', {
+  headRefName: MP_BRANCH, headRefOid, isCrossRepository: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED',
+  statusCheckRollup: [E1_CHECK_RUN], ...over,
+});
+// Runs in log order (oldest first) → the match, plus what the merge gate says about it.
+function pcMatch(runs, pr = pcPr(), digest = null) {
+  const m = findMatchingRunForPr(runs.slice().reverse(), digest, pr);
+  return { ...m, code: evaluateMergeReadiness(pr, { git: mpGit(), ...m }).reasonCode };
+}
+
+test('[S2.2-E2a] findMatchingRunForPr: no usable input or no receipt for the branch is no match', () => {
+  for (const [runs, pr] of [
+    [null, pcPr()], [{}, pcPr()], [[], pcPr()], [[mpRun(10)], null], [[mpRun(10)], {}], [[mpRun(10)], { headRefName: '' }],
+    [[null, 'x', { branch: 7 }, mpRun(10, { branch: 'feat/other' })], pcPr()],
+  ]) assert.deepEqual(findMatchingRunForPr(runs, null, pr), PC_NONE);
+});
+
+test('[S2.2-E2a] findMatchingRunForPr: single runs match by exact PR link, or by full commit only when no link is recorded', () => {
+  const run = mpRun(10, { commit_sha: MP_A, pr_url: mpUrl(1) });
+  const linked = pcMatch([run]);
+  assert.deepEqual(linked, { run, reviewMatchesPr: true, codeUpdatedSinceRun: false, reviewedCommitSha: MP_A, code: 'ready' });
+  assert.equal(pcMatch([{ ...run, pr_url: mpUrl(1, 'ORG/A') }]).code, 'ready', 'GitHub names are case-insensitive');
+
+  const byCommit = pcMatch([{ ...run, pr_url: null, commit_sha: MP_A.toUpperCase() }]);
+  assert.deepEqual([byCommit.reviewMatchesPr, byCommit.codeUpdatedSinceRun, byCommit.code], [true, false, 'ready']);
+  for (const sha of [MP_A.slice(0, 12), MP_B, null, '']) {
+    assert.equal(pcMatch([{ ...run, pr_url: null, commit_sha: sha }]).code, 'pr_unreviewed', String(sha));
+  }
+
+  // A receipt of PR #10 never vouches for PR #11, even with the same head commit.
+  const spoofed = pcMatch([{ ...run, pr_url: mpUrl(10) }], pcPr(MP_A, { number: 11, url: mpUrl(11) }));
+  assert.deepEqual([spoofed.reviewMatchesPr, spoofed.code], [false, 'pr_unreviewed']);
+
+  const moved = pcMatch([run], pcPr(MP_B));
+  assert.deepEqual([moved.reviewMatchesPr, moved.codeUpdatedSinceRun, moved.code], [true, true, 'changes_since_review']);
+  assert.equal(pcMatch([{ ...run, commit_sha: MP_A.slice(0, 12) }]).codeUpdatedSinceRun, true, 'an abbreviated commit proves nothing');
+  const failed = pcMatch([run, mpRun(11, { verdict: 'NEEDS_HUMAN', commit_sha: MP_B, pr_url: mpUrl(1) })]);
+  assert.deepEqual([failed.run.verdict, failed.codeUpdatedSinceRun, failed.code], ['NEEDS_HUMAN', false, 'run_not_passed'], 'the newest receipt counts');
+});
+
+test('[S2.2-E2a] findMatchingRunForPr: a Gear 3 mission shares its PR link, last reviewed commit and final verdict', () => {
+  const mission = [mpBrick(10, { commit_sha: MP_A }), mpBrick(11, { commit_sha: MP_B }), mpBrick(12, { commit_sha: null })];
+  const ok = pcMatch(mission, pcPr(MP_B), mpDigest());
+  assert.deepEqual([ok.run.pr_url, ok.run.commit_sha, ok.run.verdict, ok.reviewedCommitSha, ok.code], [mpUrl(1), MP_B, 'PASS', MP_B, 'ready']);
+  assert.equal(pcMatch(mission, pcPr(MP_A), mpDigest()).code, 'changes_since_review', 'an earlier brick is not the mission head');
+  assert.equal(pcMatch(mission, pcPr(MP_B), mpDigest(mpUrl(2))).code, 'pr_unreviewed', 'the combined PR is another one');
+  assert.equal(pcMatch(mission, pcPr(MP_B)).code, 'ready', 'without a digest the commit identifies the PR');
+
+  const failedTail = [mission[0], mpBrick(11, { commit_sha: MP_B, verdict: 'NEEDS_HUMAN' })];
+  for (const head of [MP_A, MP_B]) assert.equal(pcMatch(failedTail, pcPr(head), mpDigest()).code, 'run_not_passed');
+
+  const noCommit = pcMatch([mpBrick(10, { commit_sha: null }), mpBrick(11, { commit_sha: null })], pcPr(), mpDigest());
+  assert.deepEqual([noCommit.reviewedCommitSha, noCommit.code], [null, 'missing_reviewed_commit']);
+
+  const rejected = pcMatch([...mission, mpBrick(13, { verdict: 'QUEUE_BRIEF_CHANGED', commit_sha: null })], pcPr(MP_B), mpDigest());
+  assert.equal(rejected.code, 'run_not_passed');
+});
+
+test('[S2.2-E2a] findMatchingRunForPr: equal or reversed mission timestamps never approve an older commit or hide a failure', () => {
+  for (const day of [10, '09']) { // the second brick is logged later, but stamped at the same time or earlier
+    const older = mpBrick(10, { commit_sha: MP_A });
+    for (const [label, rest] of [
+      ['failure', [mpBrick(day, { commit_sha: null, verdict: 'NEEDS_HUMAN' })]],
+      ['failure with a commit', [mpBrick(day, { commit_sha: MP_B, verdict: 'NEEDS_HUMAN' })]],
+    ]) {
+      for (const head of [MP_A, MP_B]) assert.equal(pcMatch([older, ...rest], pcPr(head), mpDigest()).code, 'run_not_passed', `${label}, day ${day}`);
+    }
+    for (const tail of [[], [mpBrick(11, { commit_sha: null })], [mpBrick(day, { commit_sha: null })]]) {
+      const runs = [older, mpBrick(day, { commit_sha: MP_B }), ...tail];
+      const label = `day ${day}, ${tail.length} no-change step(s)`;
+      const contexts = resolveMissionContexts(runs.slice().reverse(), { digestMeta: mpDigest() });
+      assert.equal(contexts.get(runs[0]).reviewedCommitSha, MP_A, `${label}: the timestamps alone would name the older commit`);
+      for (const head of [MP_A, MP_B]) {
+        const m = pcMatch(runs, pcPr(head), mpDigest());
+        assert.deepEqual([m.reviewedCommitSha, m.run.commit_sha, m.code], [null, null, 'missing_reviewed_commit'], label);
+        assert.notEqual(pcMatch(runs, pcPr(head)).code, 'ready', `${label}, no digest`);
+      }
+    }
+  }
+});
+
+test('[S2.2-E2a] findMatchingRunForPr never mutates its inputs', () => {
+  const freeze = (v) => {
+    if (v && typeof v === 'object') Object.values(Object.freeze(v)).forEach(freeze);
+    return v;
+  };
+  const runs = freeze([mpBrick(11, { commit_sha: null }), mpBrick(10, { commit_sha: MP_A })]);
+  assert.equal(findMatchingRunForPr(runs, freeze(mpDigest()), freeze(pcPr())).reviewMatchesPr, true);
+});
+
+// A project on origin org/a with one passed run of PR #42. The fake gh logs its argv and the env names that matter, then
+// runs `script` (default: answers with the record set by `answer`).
+async function preCheckFixture({ script = '', env: extraEnv = {}, ...opts } = {}) {
+  const base = tmp();
+  const env = { ...studioEnv(base), ...extraEnv };
+  const { repo, g } = makeProject(base, env);
+  g(['remote', 'add', 'origin', ghUrl('a')]);
+  const receipt = s1bRun(2, { commit_sha: MP_A, pr_url: viewUrl(42) });
+  writeJsonl(repo, 'runs.jsonl', [receipt]);
+  const file = (name) => path.join(base, name);
+  const pr = viewPr(42, 'OPEN', { ...pcPr(), number: 42, url: viewUrl(42), headRefName: 'feat/a', title: 'PR 42' });
+  const answer = (v) => fs.writeFileSync(file('answer'), typeof v === 'string' ? v : JSON.stringify(v));
+  answer(pr);
+  fs.writeFileSync(file('calls.log'), '');
+  env.PROJECT000_GH_BIN = extraEnv.PROJECT000_GH_BIN ?? fake(path.join(base, 'bins'), 'gh-precheck', `const fs = require('node:fs');
+const base = ${JSON.stringify(base)};
+const redirects = Object.keys(process.env).filter((k) => /^(GH_REPO|GH_HOST|NODE_OPTIONS)$/i.test(k));
+fs.appendFileSync(base + '/calls.log', JSON.stringify({ args, redirects, cwd: process.cwd() }) + '\\n');
+${script || "process.stdout.write(fs.readFileSync(base + '/answer', 'utf8'));"}`);
+  const server = await startStudio({ projects: [repo], configPath: file('cfg.json'), env, ...opts });
+  const at = `/api/projects/${projectId(repo)}/pr`;
+  return {
+    ...server, base, env, repo, g, pr, receipt, answer, file, at,
+    get: (n = 42) => server.call('GET', `${at}/${n}`),
+    calls: () => fs.readFileSync(file('calls.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+  };
+}
+
+test('[S2.2-E2a] GET /pr/:number returns a fresh, fully proven pre-check from one exactly bound gh call', async () => {
+  const f = await preCheckFixture({ env: { GH_REPO: 'evil/repo', GH_HOST: 'evil.example' } });
+  const before = Date.now();
+  const r = await f.get();
+  assert.equal(r.status, 200, r.buf.toString());
+  const { pr, mergeReadiness, checkedAt, ...rest } = r.json;
+  assert.deepEqual(rest, {
+    ok: true, originSlug: 'org/a', runsStatus: 'ok', runsMalformed: 0, gitClean: true, baseBranch: 'main', dirtyCount: 0, externalRunActive: false,
+  });
+  assert.deepEqual([pr.number, pr.url, pr.state, pr.headRefOid, pr.checks.status], [42, viewUrl(42), 'OPEN', MP_A, 'passing']);
+  assert.deepEqual([mergeReadiness.eligible, mergeReadiness.reasonCode], [true, 'ready']);
+  assert.ok(Date.parse(checkedAt) >= before && Date.parse(checkedAt) <= Date.now());
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(f.calls(), [{ args: ['pr', 'view', '42', '--repo', 'github.com/org/a', '--json', PR_VIEW_FIELDS], redirects: [], cwd: f.repo }]);
+
+  // Nothing is cached: a second request sees the new GitHub, Git and live-run facts.
+  f.answer({ ...f.pr, headRefOid: MP_B });
+  fs.writeFileSync(path.join(f.repo, 'new.txt'), 'x\n');
+  writePulse(f.repo, livePulse());
+  const again = (await f.get()).json;
+  assert.deepEqual([again.mergeReadiness.reasonCode, again.gitClean, again.dirtyCount, again.externalRunActive], ['changes_since_review', false, 1, true]);
+  writePulse(f.repo, livePulse({ updated_at: hoursAgo(2) }));
+  assert.equal((await f.get()).json.externalRunActive, false, 'a stale pulse is not an active run');
+  assert.equal(f.calls().length, 3);
+});
+
+test('[S2.2-E2a] GET /pr/:number judges a Gear 3 mission by its digest PR and last reviewed commit', async () => {
+  const f = await preCheckFixture();
+  const brick = (h, over) => s1bRun(h, { queue_id: 'q-1', gear: 'gear3', ...over });
+  writeJsonl(f.repo, 'runs.jsonl', [brick(4, { commit_sha: MP_B }), brick(3, { commit_sha: MP_A }), brick(2)]);
+  fs.writeFileSync(path.join(f.repo, '.handoff', 'queue-last.md'), missionDigest(42));
+  assert.equal((await f.get()).json.mergeReadiness.reasonCode, 'ready');
+  fs.writeFileSync(path.join(f.repo, '.handoff', 'queue-last.md'), missionDigest(43));
+  assert.equal((await f.get()).json.mergeReadiness.reasonCode, 'pr_unreviewed');
+});
+
+test('[S2.2-E2a] GET /pr/:number without a verified GitHub origin, or with GitHub disabled, is 409 and never starts gh', async () => {
+  const f = await preCheckFixture({ allowNonGithubOriginGh: true });
+  const refused = async (label) => {
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json.ok, r.json.reasonCode], [409, false, 'non_github_origin'], label);
+    assert.ok(r.json.error, label);
+  };
+  f.g(['remote', 'set-url', 'origin', path.join(f.base, 'elsewhere.git')]);
+  await refused('local origin');
+  f.g(['remote', 'set-url', '--add', 'origin', ghUrl('a')]);
+  await refused('mixed origin');
+  f.g(['remote', 'remove', 'origin']);
+  await refused('no origin');
+  assert.deepEqual(f.calls(), []);
+
+  const off = await preCheckFixture({ env: { PROJECT000_STUDIO_NO_GH: '1' } });
+  const r = await off.get();
+  assert.deepEqual([r.status, r.json.ok, r.json.reasonCode], [409, false, 'gh_disabled']);
+  assert.deepEqual(off.calls(), []);
+});
+
+test('[S2.2-E2a] GET /pr/:number: an origin that changes while gh answers is 409 origin_changed', async () => {
+  const answers = [];
+  const github = (slug) => ({ ok: true, kind: 'github', slug, error: null });
+  const f = await preCheckFixture({ resolveOriginSlug: async () => answers.shift() });
+  for (const later of [github('org/b'), { ok: true, kind: 'no-origin', slug: null, error: null }, { ok: false, kind: 'error', slug: null, error: 'x' }]) {
+    answers.push(github('org/a'), later);
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json], [409, { ok: false, reasonCode: 'origin_changed', error: 'Repository origin changed while checking GitHub.' }]);
+  }
+  assert.equal(f.calls().length, 3);
+  answers.push(github('org/a'), github('Org/A'));
+  assert.equal((await f.get()).status, 200, 'the same repository in another spelling');
+});
+
+test('[S2.2-E2a] PR route parsing: only positive safe integers match, and only GET is allowed', async () => {
+  const f = await preCheckFixture();
+  for (const p of ['0', '007', 'abc', '-1', '1.5', '12/extra', '', '99999999999999999999']) assert.equal((await f.get(p)).status, 404, `pr/${p}`);
+  assert.equal((await f.call('GET', '/api/projects/deadbeef0000/pr/42')).status, 404);
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const r = await f.call(method, `${f.at}/42`, { body: {}, headers: MUT });
+    assert.deepEqual([r.status, r.json], [405, { error: 'method not allowed' }], method);
+  }
+  assert.deepEqual(f.calls(), []);
+});
+
+test('[S2.2-E2a] GET /pr/:number: an invalid or mismatched gh record is 502', async () => {
+  const f = await preCheckFixture();
+  const invalid = 'GitHub returned an invalid or mismatched pull request record.';
+  for (const [label, body, error] of [
+    ['other repository', { ...f.pr, url: viewUrl(42, 'org/b') }, invalid],
+    ['other number', { ...f.pr, number: 43, url: viewUrl(43) }, invalid],
+    ['malformed timestamp', { ...f.pr, updatedAt: '2026-02-31T10:00:00Z' }, invalid],
+    ['open but merged', { ...f.pr, mergedAt: '2026-12-01T10:00:00Z' }, invalid],
+    ['short head commit', { ...f.pr, headRefOid: MP_A.slice(0, 12) }, invalid],
+    ['empty object', {}, invalid],
+    ['array', [f.pr], 'unexpected gh output'],
+    ['null', 'null', 'unexpected gh output'],
+    ['not JSON', 'token ghp_secret', 'unreadable gh output'],
+    ['empty output', '', 'unreadable gh output'],
+  ]) {
+    f.answer(body);
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json], [502, { ok: false, error }], label);
+  }
+});
+
+test('[S2.2-E2a] GET /pr/:number: gh failures are 502 with fixed messages, without stderr, env values or the gh path', async () => {
+  const secret = 'ghp_ABCDEFGHIJKLMNOP1234';
+  const failing = (script) => ({ env: { GH_TOKEN: secret }, script: `process.stderr.write('auth failed for ${secret}\\n');\n${script}` });
+  const tools = path.join(tmp(), 'private-tools');
+  fs.mkdirSync(tools);
+  const [missing, notExecutable] = ['gh-missing', 'gh-plain-file'].map((name) => path.join(tools, name));
+  fs.writeFileSync(notExecutable, 'not a program\n', { mode: 0o644 });
+  for (const [opts, error] of [
+    [failing('process.exitCode = 4;'), 'gh exited 4'],
+    [failing("process.kill(process.pid, 'SIGKILL');"), 'gh terminated before exiting'],
+    [failing("process.stdout.write('x'.repeat(5 * 1024 * 1024)); setInterval(() => {}, 1000);"), 'gh output too large'],
+    [failing("process.stderr.write('x'.repeat(5 * 1024 * 1024)); setInterval(() => {}, 1000);"), 'gh output too large'],
+    [{ env: { PROJECT000_GH_BIN: missing } }, 'gh failed to start'],
+    [{ env: { PROJECT000_GH_BIN: notExecutable } }, 'gh failed to start'],
+  ]) {
+    const f = await preCheckFixture(opts);
+    const r = await f.get();
+    assert.deepEqual([r.status, r.json], [502, { ok: false, error }]);
+    const text = r.buf.toString();
+    for (const leak of [secret, 'auth failed', f.env.PROJECT000_GH_BIN, 'private-tools', 'ENOENT', 'EACCES']) assert.ok(!text.includes(leak), `${error}: ${leak}`);
+  }
+});
+
+// gh starts a descendant that keeps its output pipes open, and neither ever finishes.
+const PC_HANG = `const kid = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+fs.writeFileSync(base + '/gh.pid', process.pid + ' ' + kid.pid);
+setTimeout(() => {}, 60000);`;
+
+test('[S2.2-E2a] GET /pr/:number: a gh timeout is 502 and kills gh with its descendants', async (t) => {
+  const f = await preCheckFixture({ script: PC_HANG });
+  // Only the 15 s gh limit is shortened.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => realSetTimeout(fn, ms === 15000 ? 3000 : ms, ...args));
+  const pending = f.get();
+  const pids = await readPickerPids(f.file('gh.pid'));
+  const r = await pending;
+  assert.deepEqual([r.status, r.json], [502, { ok: false, error: 'gh timed out after 15s' }]);
+  for (const pid of pids) await until(() => !pidAlive(pid), `process ${pid} gone after the timeout`, 3000);
+});
+
+test('[S2.2-E2a] close() kills a running pre-check with its descendants', async () => {
+  const f = await preCheckFixture({ script: PC_HANG });
+  const pending = f.get().catch((err) => ({ error: err }));
+  const pids = await readPickerPids(f.file('gh.pid'));
+  const t0 = Date.now();
+  await f.studio.close();
+  assert.ok(Date.now() - t0 < 5000, 'close() does not wait for the gh timeout');
+  for (const pid of pids) await until(() => !pidAlive(pid), `process ${pid} gone after close()`, 3000);
+  const r = await pending;
+  if (!r.error) assert.notEqual(r.status, 200);
+});
+
+test('[S2.2-E2a] no gh starts once the server is closing, even when the origin check finishes later', async () => {
+  let answer;
+  const held = new Promise((resolve) => { answer = resolve; });
+  let asked = false;
+  const f = await preCheckFixture({
+    resolveOriginSlug: () => {
+      asked = true;
+      return held;
+    },
+  });
+  const pending = f.get().catch(() => null);
+  await until(() => asked, 'the origin check');
+  await f.studio.close();
+  answer({ ok: true, kind: 'github', slug: 'org/a', error: null });
+  await pending;
+  await sleep(500);
+  assert.deepEqual(f.calls(), []);
+});
+
+test('[S2.2-E2a] GET /pr/:number: a damaged or unreadable run history never makes a PR eligible', async () => {
+  const f = await preCheckFixture();
+  const runs = path.join(f.repo, '.handoff', 'runs.jsonl');
+  const check = async () => {
+    const r = await f.get();
+    assert.equal(r.status, 200);
+    const { eligible, reasonCode, reason, checks } = r.json.mergeReadiness;
+    return [r.json.runsStatus, r.json.runsMalformed, eligible, reasonCode, checks.status, typeof reason];
+  };
+  assert.deepEqual(await check(), ['ok', 0, true, 'ready', 'passing', 'string'], 'control');
+  fs.appendFileSync(runs, '{"branch":"feat/a","verdict":"NEEDS_HU\n');
+  assert.deepEqual(await check(), ['ok', 1, false, 'runs_unreadable', 'passing', 'string']);
+
+  writeJsonl(f.repo, 'real-runs.jsonl', [f.receipt]);
+  fs.rmSync(runs);
+  fs.symlinkSync(path.join(f.repo, '.handoff', 'real-runs.jsonl'), runs);
+  assert.deepEqual(await check(), ['error', 0, false, 'runs_unreadable', 'passing', 'string']);
+  fs.rmSync(runs);
+  assert.deepEqual(await check(), ['missing', 0, false, 'no_studio_run', 'passing', 'string']);
+});
+
+// ───────── S2.2-E2b: Merge & Sync ─────────
+// PR #42 (feat/a → main) with real commits, a local bare repository as origin and a fake gh. `gh pr merge` advances the
+// bare main to the commit of the chosen strategy, so an unwanted local sync always shows up as a moved local main.
+// `onView` / `onMerge`: code run inside gh before it answers. `at[n]`: run in this process during the n-th origin check
+// (1 = first guards, 2 = right before the merge, 3 = right before the sync); it may return another origin.
+async function mergeFixture({ onView = '', onMerge = '', at = {}, shim = null, env = {}, ...opts } = {}) {
+  let originChecks = 0;
+  let loadingPrs = false;
+  const github = { ok: true, kind: 'github', slug: 'org/a', error: null };
+  const f = await preCheckFixture({
+    script: `const merged = base + '/merged';
+const op = args[1];
+if (op === 'list') process.stdout.write('[]');
+if (op === 'view') {
+  ${onView}
+  process.stdout.write(fs.readFileSync(base + (fs.existsSync(merged) ? '/post' : '/answer'), 'utf8'));
+}
+if (op === 'merge') {
+  const plan = JSON.parse(fs.readFileSync(base + '/plan', 'utf8'));
+  require('node:child_process').execFileSync('git', ['--git-dir', plan.bare, 'update-ref', 'refs/heads/main', plan.oid]);
+  fs.writeFileSync(merged, '');
+  ${onMerge}
+}`,
+    env: { ...(shim ? { PATH: shim } : {}), ...env },
+    // The GitHub cache also checks the origin, and only accepts the truth: a local repository, allowed by the test switch.
+    resolveOriginSlug: async () => {
+      if (loadingPrs || originChecks === 3) return { ok: true, kind: 'non-github', slug: null, error: null };
+      originChecks += 1;
+      return (await at[originChecks]?.(f)) ?? github;
+    },
+    ...opts,
+  });
+  const { repo, g } = f;
+  const bare = f.file('origin.git');
+  g(['init', '-q', '--bare', bare]);
+  g(['remote', 'set-url', 'origin', bare]);
+  g(['push', '-q', 'origin', 'main']);
+  g(['checkout', '-q', '-b', 'feat/a']);
+  fs.writeFileSync(path.join(repo, 'feature.txt'), 'feature\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'feature']);
+  const head = g(['rev-parse', 'HEAD']);
+  g(['checkout', '-q', 'main']);
+  const baseSha = g(['rev-parse', 'main']);
+  const landed = (...parents) => g(['commit-tree', `${head}^{tree}`, ...parents.flatMap((p) => ['-p', p]), '-m', 'landed']);
+  const oids = { merge: landed(baseSha, head), squash: landed(baseSha) };
+  g(['push', '-q', bare, `${oids.merge}:refs/keep/merge`, `${oids.squash}:refs/keep/squash`]);
+  const receipt = { ...f.receipt, commit_sha: head };
+  writeJsonl(repo, 'runs.jsonl', [receipt]);
+  const pr = { ...f.pr, headRefOid: head };
+  f.answer(pr);
+  const post = (over = {}) => fs.writeFileSync(f.file('post'), typeof over === 'string' ? over : JSON.stringify({
+    ...pr, state: 'MERGED', mergedAt: '2026-12-01T10:00:00Z', mergeCommit: { oid: oids.merge }, ...over,
+  }));
+  post();
+  const plan = (oid) => fs.writeFileSync(f.file('plan'), JSON.stringify({ bare, oid }));
+  plan(oids.merge);
+  const url = `/api/projects/${projectId(repo)}`;
+  // No operation: the whole log, so an empty result proves that nothing ran.
+  const calls = (op) => f.calls().filter((c) => op === undefined || c.args[1] === op);
+  return {
+    ...f, pr, receipt, head, baseSha, oids, bare, post, plan, url, calls,
+    main: () => g(['rev-parse', 'main']),
+    merge: (over = {}) => {
+      originChecks = 0;
+      return f.call('POST', `${url}/merge`, { body: { number: 42, expectedHeadSha: head, confirm: true, ...over }, headers: MUT });
+    },
+    // Fills the GitHub cache (or reads it again): a fresh cache never starts `gh pr list`.
+    loadPrs: async () => {
+      const before = calls('list').length;
+      loadingPrs = true;
+      const state = await f.call('GET', `${url}/state?awaitGh=1`);
+      loadingPrs = false;
+      assert.deepEqual([state.status, state.json.github.status], [200, 'ok'], state.json.github?.error);
+      return calls('list').length - before;
+    },
+  };
+}
+const blockedAs = (r, status, reasonCode, label = reasonCode) => {
+  assert.deepEqual([r.status, r.json.ok, r.json.merged, r.json.mergeState, r.json.synced, r.json.reasonCode], [status, false, false, 'blocked', false, reasonCode], label);
+  assert.ok(r.json.error, label);
+};
+// Merged on GitHub, local sync not proven.
+const partial = (r, f, reason, over = {}) => {
+  const { syncReason, syncOutput, ...rest } = r.json;
+  assert.equal(r.status, 200);
+  assert.deepEqual(rest, {
+    ok: false, merged: true, mergeState: 'merged', synced: false, number: 42, url: viewUrl(42), method: 'merge', headSha: f.head,
+    mergeCommitOid: f.oids.merge, syncExitCode: null, ...over,
+  });
+  assert.match(syncReason, reason);
+  assert.equal(typeof syncOutput, 'string');
+  assert.equal(f.calls('merge').length, 1);
+};
+
+test('[S2.2-E2b] POST /merge merges with exactly the allowed flags, confirms the result, and syncs the merge commit', async () => {
+  for (const method of [undefined, 'squash', 'rebase']) {
+    const f = await mergeFixture({ env: { GH_REPO: 'evil/repo', GH_HOST: 'evil.example' } });
+    const strategy = method ?? 'merge';
+    const oid = method ? f.oids.squash : f.oids.merge;
+    f.plan(oid);
+    f.post({ mergeCommit: { oid } });
+    assert.ok(await f.loadPrs() > 0);
+    assert.equal(await f.loadPrs(), 0, 'control: the cache is fresh');
+    const lists = f.calls('list').length;
+
+    const r = await f.merge(method ? { method } : {});
+    assert.equal(r.status, 200, r.buf.toString());
+    const { syncOutput, ...rest } = r.json;
+    assert.deepEqual(rest, {
+      ok: true, merged: true, mergeState: 'merged', synced: true, number: 42, url: viewUrl(42), method: strategy, headSha: f.head,
+      mergeCommitOid: oid, syncExitCode: 0, syncReason: null,
+    });
+    assert.equal(typeof syncOutput, 'string');
+    assert.equal(f.main(), oid, 'the merge commit is on the local base branch');
+    const view = (fields) => ['pr', 'view', '42', '--repo', 'github.com/org/a', '--json', fields];
+    assert.deepEqual(f.calls('view').map((c) => c.args), [view(PR_VIEW_FIELDS), view(`${PR_VIEW_FIELDS},mergeCommit`)]);
+    assert.deepEqual(f.calls('merge'), [{
+      args: ['pr', 'merge', '42', '--repo', 'github.com/org/a', `--${strategy}`, '--match-head-commit', f.head], redirects: [], cwd: f.repo,
+    }]);
+    await until(() => f.calls('list').length > lists, 'the background GitHub refresh');
+  }
+});
+
+test('[S2.2-E2b] POST /merge: wrong method, missing header and invalid bodies are refused before anything runs', async () => {
+  const f = await mergeFixture();
+  const get = await f.call('GET', `${f.url}/merge`);
+  assert.deepEqual([get.status, get.json], [405, { error: 'method not allowed' }]);
+  const body = { number: 42, expectedHeadSha: f.head, confirm: true };
+  assert.equal((await f.call('POST', `${f.url}/merge`, { body })).status, 403);
+  for (const [over, error] of [
+    [{ confirm: undefined }, /explicit Boss confirmation/], [{ confirm: false }, /explicit Boss confirmation/], [{ confirm: 'true' }, /explicit Boss confirmation/],
+    [{ admin: true }, /^unsupported field: admin$/], [{ auto: false }, /^unsupported field: auto$/],
+    ...['MERGE', 'admin', '', null, ['merge']].map((method) => [{ method }, /^method must be/]),
+    ...[f.head.slice(0, 39), `${f.head}a`, 'g'.repeat(40), `${f.head}\n`, null, undefined, [f.head]].map((expectedHeadSha) => [{ expectedHeadSha }, /^expectedHeadSha must be/]),
+    ...[0, -1, 1.5, '42', null, undefined, 2 ** 53].map((number) => [{ number }, /^number must be/]),
+  ]) {
+    const r = await f.merge(over);
+    assert.equal(r.status, 400, JSON.stringify(over));
+    assert.match(r.json.error, error);
+  }
+  assert.deepEqual(f.calls(), []);
+  assert.equal((await f.merge()).json.ok, true, 'control: the same project merges with a valid body');
+  assert.ok(f.calls().some((c) => c.args[1] === 'merge'), 'control: the full log records a merge');
+});
+
+test('[S2.2-E2b] POST /merge: unsafe local state or origin stops before any gh call', async () => {
+  const f = await mergeFixture();
+  const runs = path.join(f.repo, '.handoff', 'runs.jsonl');
+
+  writePulse(f.repo, livePulse());
+  blockedAs(await f.merge(), 409, 'external_run_active');
+  fs.rmSync(path.join(f.repo, '.handoff', 'live-state.json'));
+
+  fs.appendFileSync(runs, '{"branch":"feat/a","verdict":"NEEDS_HU\n');
+  blockedAs(await f.merge(), 409, 'runs_unreadable', 'malformed line after a PASS');
+  writeJsonl(f.repo, 'real-runs.jsonl', [f.receipt]);
+  fs.rmSync(runs);
+  fs.symlinkSync(path.join(f.repo, '.handoff', 'real-runs.jsonl'), runs);
+  blockedAs(await f.merge(), 409, 'runs_unreadable', 'symlinked log');
+  fs.rmSync(runs);
+  writeJsonl(f.repo, 'runs.jsonl', [f.receipt]);
+
+  fs.writeFileSync(path.join(f.repo, 'dirty.txt'), 'x\n');
+  blockedAs(await f.merge(), 409, 'local_git_not_clean');
+  fs.rmSync(path.join(f.repo, 'dirty.txt'));
+
+  f.g(['branch', '-m', 'main', 'trunk']);
+  blockedAs(await f.merge(), 409, 'base_branch_missing');
+  assert.deepEqual(f.calls(), []);
+
+  const off = await mergeFixture({ env: { PROJECT000_STUDIO_NO_GH: '1' } });
+  blockedAs(await off.merge(), 409, 'gh_disabled');
+  assert.deepEqual(off.calls(), []);
+
+  // The real origin resolver: the bare repository is not GitHub, whatever the test-only switch says.
+  const local = await mergeFixture({ resolveOriginSlug: undefined, allowNonGithubOriginGh: true });
+  blockedAs(await local.merge(), 409, 'non_github_origin');
+  assert.deepEqual(local.calls(), []);
+});
+
+test('[S2.2-E2b] POST /merge: a PR that GitHub, CI or the review does not clear is never merged', async () => {
+  const f = await mergeFixture();
+  const refused = async (answer, status, code, label) => {
+    f.answer(answer);
+    const r = await f.merge();
+    blockedAs(r, status, code, label);
+    return r;
+  };
+  await refused('not json', 502, 'gh_view_failed');
+  await refused({ ...f.pr, url: viewUrl(42, 'org/b') }, 502, 'gh_view_invalid');
+  await refused({ ...f.pr, headRefOid: MP_B }, 409, 'head_sha_changed');
+  for (const [over, code] of [
+    [{ statusCheckRollup: [{ ...E1_CHECK_RUN, conclusion: 'FAILURE' }] }, 'ci_failing'],
+    [{ statusCheckRollup: [{ ...E1_CHECK_RUN, status: 'IN_PROGRESS', conclusion: '' }] }, 'ci_pending'],
+    [{ statusCheckRollup: [] }, 'ci_none'],
+    [{ statusCheckRollup: Array(100).fill(E1_CHECK_RUN) }, 'ci_truncated'],
+    [{ isDraft: true }, 'pr_draft'],
+    [{ isCrossRepository: true }, 'pr_fork_or_unknown'],
+    [{ baseRefName: 'develop' }, 'base_branch_mismatch'],
+    [{ state: 'MERGED', mergedAt: '2026-12-01T10:00:00Z' }, 'pr_not_open'],
+  ]) {
+    const r = await refused({ ...f.pr, ...over }, 409, code);
+    assert.equal(typeof r.json.checks.status, 'string', code);
+  }
+
+  writeJsonl(f.repo, 'runs.jsonl', [{ ...f.receipt, commit_sha: MP_B }]);
+  await refused(f.pr, 409, 'changes_since_review');
+  writeJsonl(f.repo, 'runs.jsonl', [f.receipt]);
+
+  fs.writeFileSync(path.join(f.repo, 'STATUS.md'), 'parked\n');
+  f.g(['stash', 'push', '-q', '-m', 'project000-queue:feat/a:run-1']);
+  await refused(f.pr, 409, 'branch_parked');
+  f.g(['stash', 'drop', '-q']);
+
+  assert.deepEqual(f.calls('merge'), []);
+  f.answer(f.pr);
+  assert.equal((await f.merge()).json.ok, true, 'control');
+});
+
+// A `git` on PATH that adds an untracked file during the n-th full Git read, after that read's own status check.
+function lateEditShim(n) {
+  const dir = tmp();
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  fake(dir, 'git', `const fs = require('node:fs');
+if (args.some((a) => a.startsWith('--merged=')) && args.includes('for-each-ref')) {
+  fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'x');
+  if (fs.readFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'utf8').length === ${n}) fs.writeFileSync('late.txt', 'x');
+}
+const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);`);
+  return `${dir}${path.delimiter}${process.env.PATH}`;
+}
+
+test('[S2.2-E2b] POST /merge: local changes during the last checks stop the merge', async () => {
+  const dirty = (f) => fs.writeFileSync(path.join(f.repo, 'late.txt'), 'x\n');
+  for (const [label, opts, status, code] of [
+    ['external run', { at: { 2: (f) => writePulse(f.repo, livePulse()) } }, 409, 'external_run_active'],
+    ['newer failed run', { at: { 2: (f) => writeJsonl(f.repo, 'runs.jsonl', [f.receipt, s1bRun(1, { verdict: 'NEEDS_HUMAN' })]) } }, 409, 'run_not_passed'],
+    ['damaged log', { at: { 2: (f) => fs.appendFileSync(path.join(f.repo, '.handoff', 'runs.jsonl'), '{"x\n') } }, 409, 'runs_unreadable'],
+    ['unregistered', { at: { 2: (f) => mutateRegistry(f.file('cfg.json'), () => []) && undefined } }, 404, 'project_unavailable'],
+    ['damaged registry', { at: { 2: (f) => fs.writeFileSync(f.file('cfg.json'), '{') } }, 404, 'project_unavailable'],
+    ['origin URL', { at: { 2: (f) => void f.g(['remote', 'set-url', 'origin', f.file('elsewhere.git')]) } }, 409, 'origin_changed'],
+    ['origin repository', { at: { 2: () => ({ ok: true, kind: 'github', slug: 'org/b', error: null }) } }, 409, 'origin_changed'],
+    ['edit during the last origin check', { at: { 2: dirty } }, 409, 'local_git_not_clean'],
+    ['edit during gh pr view', { onView: "fs.writeFileSync('late.txt', 'x');" }, 409, 'local_git_not_clean'],
+    ['edit during the last full Git read', { shim: lateEditShim(2) }, 409, 'local_git_not_clean'],
+  ]) {
+    const f = await mergeFixture(opts);
+    blockedAs(await f.merge(), status, code, label);
+    assert.deepEqual([f.calls('view').length, f.calls('merge').length], [1, 0], label);
+  }
+});
+
+test('[S2.2-E2b] POST /merge never starts a merge once the server is closing', async () => {
+  let closing;
+  const f = await mergeFixture({ at: { 2: (x) => { closing = x.studio.close(); } } });
+  const r = await f.merge().catch(() => null);
+  await closing;
+  if (r) assert.deepEqual([r.json.ok, r.json.merged, r.json.mergeState], [false, false, 'blocked']);
+  assert.deepEqual([f.calls('view').length, f.calls('merge').length], [1, 0]);
+});
+
+test('[S2.2-E2b] overlapping POST /merge: exactly one merge, and sync is locked out meanwhile', async () => {
+  let syncDuring;
+  const f = await mergeFixture({ at: { 2: async (x) => { syncDuring = await x.call('POST', `/api/projects/${projectId(x.repo)}/sync`, { headers: MUT }); } } });
+  const [won, lost] = (await Promise.all([f.merge(), f.merge()])).sort((a, b) => a.status - b.status);
+  assert.deepEqual([won.status, won.json.ok, won.json.merged, won.json.synced], [200, true, true, true]);
+  for (const r of [lost, syncDuring]) assert.deepEqual([r.status, r.json], [409, { error: 'a merge is already in progress for this project' }]);
+  assert.equal(f.calls('merge').length, 1);
+});
+
+test('[S2.2-E2b] POST /merge: failed, uncertain and pending merges are reported as such and never synced', async (t) => {
+  // Only the 30 s limit of `gh pr merge` is shortened; no sync runs here.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => realSetTimeout(fn, ms === 30000 ? 3000 : ms, ...args));
+  const uncertain = [502, null, 'uncertain', 'merge_outcome_uncertain'];
+  const post = (over) => ({ prepare: (f) => f.post(over) });
+  for (const [label, { prepare = () => {}, ...opts }, [status, merged, mergeState, reasonCode]] of [
+    ['refused', { onMerge: 'process.exit(1);' }, [502, false, 'failed', 'merge_failed']],
+    ['timeout', { onMerge: 'setInterval(() => {}, 1000);' }, [504, null, 'uncertain', 'merge_timeout_uncertain']],
+    ['too much output', { onMerge: "process.stdout.write('x'.repeat(5 * 1024 * 1024)); setInterval(() => {}, 1000);" }, uncertain],
+    ['killed', { onMerge: "process.kill(process.pid, 'SIGKILL');" }, uncertain],
+    ['still open', post({ state: 'OPEN', mergedAt: null, mergeCommit: null }), [202, false, 'pending', 'merge_pending']],
+    ['unreadable confirmation', post('not json'), uncertain],
+    ['malformed confirmation', post({ mergedAt: null }), uncertain],
+    ['closed without merging', post({ state: 'CLOSED', mergedAt: null }), uncertain],
+    ['other head', post({ headRefOid: MP_B }), uncertain],
+    ['no head', post({ headRefOid: null }), uncertain],
+    ['other base', post({ baseRefName: 'develop' }), uncertain],
+    ['other branch', post({ headRefName: 'feat/b' }), uncertain],
+  ]) {
+    const f = await mergeFixture(opts);
+    prepare(f);
+    assert.ok(await f.loadPrs() > 0, label);
+    assert.equal(await f.loadPrs(), 0, `${label}: the cache is fresh`);
+    const r = await f.merge();
+    const { error, ...rest } = r.json;
+    assert.deepEqual([r.status, rest], [status, {
+      ok: false, merged, mergeState, synced: false, number: 42, url: viewUrl(42), method: 'merge', headSha: f.head, reasonCode,
+    }], label);
+    assert.ok(error, label);
+    assert.equal(f.calls('merge').length, 1, label);
+    assert.equal(f.main(), f.baseSha, `${label}: no local sync`);
+    assert.ok(await f.loadPrs() > 0, `${label}: the cache was invalidated`);
+  }
+});
+
+test('[S2.2-E2b] POST /merge: a gh that cannot start the merge is a definite failure', async () => {
+  // gh disappears during the last origin check.
+  const f = await mergeFixture({ at: { 2: (x) => fs.rmSync(x.env.PROJECT000_GH_BIN) } });
+  const r = await f.merge();
+  assert.deepEqual([r.status, r.json.merged, r.json.mergeState, r.json.reasonCode, r.json.error], [502, false, 'failed', 'merge_failed', 'gh failed to start']);
+  assert.equal(f.main(), f.baseSha);
+});
+
+test('[S2.2-E2b] POST /merge: local changes during the merge skip the sync, and the merge is still reported', async () => {
+  for (const [label, opts, reason] of [
+    ['external run', { at: { 3: (f) => writePulse(f.repo, livePulse()) } }, /external project000 run is active/],
+    ['origin URL', { at: { 3: (f) => void f.g(['remote', 'set-url', 'origin', f.file('elsewhere.git')]) } }, /origin changed/],
+    ['origin repository', { at: { 3: () => ({ ok: false, kind: 'error', slug: null, error: 'x' }) } }, /origin changed/],
+    ['edit during the merge', { onMerge: "fs.writeFileSync('late.txt', 'x');" }, /local Git state changed/],
+    ['edit during the last full Git read', { shim: lateEditShim(3) }, /local working tree changed/],
+    ['damaged registry', { at: { 3: (f) => fs.writeFileSync(f.file('cfg.json'), '{') } }, /no longer registered or valid/],
+  ]) {
+    const f = await mergeFixture(opts);
+    partial(await f.merge(), f, reason);
+    assert.equal(f.main(), f.baseSha, `${label}: no local sync`);
+  }
+});
+
+test('[S2.2-E2b] POST /merge: synced is true only when the confirmed merge commit reached the local base branch', async () => {
+  const diverged = await mergeFixture();
+  diverged.g(['commit', '-q', '--allow-empty', '-m', 'local only']);
+  // Which of the two reasons depends on the first line of Git's own message.
+  partial(await diverged.merge(), diverged, /^(Your local main branch has diverged|Could not fast-forward main) from origin/, { syncExitCode: 1 });
+  assert.notEqual(diverged.main(), diverged.oids.merge);
+
+  const noOid = await mergeFixture();
+  noOid.post({ mergeCommit: null });
+  partial(await noOid.merge(), noOid, /did not return the merge commit ID/, { syncExitCode: 0, mergeCommitOid: null });
+  assert.equal(noOid.main(), noOid.oids.merge, 'sync itself worked: the approved head is reachable, but that proves nothing');
+
+  const narrow = await mergeFixture();
+  narrow.g(['config', 'remote.origin.fetch', '+refs/heads/feat/*:refs/remotes/origin/feat/*']);
+  narrow.g(['update-ref', '-d', 'refs/remotes/origin/main']);
+  partial(await narrow.merge(), narrow, /did not pull the confirmed merge commit/, { syncExitCode: 0 });
+  assert.equal(narrow.main(), narrow.baseSha);
 });
