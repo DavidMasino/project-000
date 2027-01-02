@@ -3396,6 +3396,25 @@ test('hub: a page load always lands on Mission Hub, whatever was saved', async (
   assert.deepEqual([app.title(), app.cards()], ['Mission Hub', ['proj-a', 'proj-b']]);
 });
 
+test('hub: the top bar and the rail each draw a frameless Mission Orbit, and no gradient id repeats', async (t) => {
+  const { root, byId } = await hubApp(t, { 'proj-a': {} });
+  const marks = all(root, hasClass('flagship'));
+  assert.equal(marks.length, 2);
+  assert.ok(byId('plogo').find(hasClass('flagship')) === marks[0] && root.find(hasClass('brand')).find(hasClass('flagship')) === marks[1]);
+  assert.deepEqual(marks.map((m) => [m.localName, m.attrs.width, m.attrs.viewBox]), [['svg', '24', '0 0 100 100'], ['svg', '32', '0 0 100 100']]);
+  assert.equal(all(root, hasClass('flagship-tile')).length + all(root, hasClass('flagship-ring')).length, 0);
+
+  const idsOf = (node) => all(node, (n) => n.attrs.id !== undefined).map((n) => n.attrs.id);
+  const pageIds = idsOf(root);
+  for (const mark of marks) {
+    const ids = idsOf(mark);
+    assert.equal(ids.length, 7);
+    for (const id of ids) assert.equal(pageIds.filter((other) => other === id).length, 1, id);
+    const painted = all(mark, (n) => (n.attrs.fill ?? '').startsWith('url(#')).map((n) => n.attrs.fill.slice(5, -1));
+    assert.deepEqual(painted.sort(), ids.sort(), 'each mark paints with exactly its own gradients');
+  }
+});
+
 test('hub: cards and rail dots tell the truth of the server, even without a wrap', async (t) => {
   const app = await hubApp(t, {
     'proj-runs': { runsStatus: 'error' }, 'proj-dismissals': { dismissedSettingsStatus: 'error' }, 'proj-live': { liveActive: true }, 'proj-quiet': {},

@@ -186,7 +186,7 @@ export function Shell(props: ShellProps): JSX.Element {
         <div class="title">
           {/* #ptitle holds the project name alone, directly after #plogo. */}
           <span id="plogo" class="plogo" aria-hidden="true">
-            {activeProjectId === null ? <FlagshipIcon size={24} /> : <RepoMark key={`${activeProjectId}|${logoIdOf(project)}`} name={title} logoId={logoIdOf(project)} />}
+            {activeProjectId === null ? <FlagshipIcon size={24} idPrefix="top" /> : <RepoMark key={`${activeProjectId}|${logoIdOf(project)}`} name={title} logoId={logoIdOf(project)} />}
           </span>
           <h1 id="ptitle" title={title}>{title}</h1>
         </div>
@@ -212,7 +212,7 @@ export function Shell(props: ShellProps): JSX.Element {
       <div class="body">
         {/* On narrow screens only #menu closes the rail: ui-check expects it to stay open after a tab is chosen. */}
         <nav id="rail" class={menuOpen ? 'rail open' : 'rail'} aria-label="Projects and navigation">
-          <div class="brand"><FlagshipIcon /><span>Mission Studio</span></div>
+          <div class="brand"><FlagshipIcon idPrefix="rail" /><span>Mission Studio</span></div>
           <button type="button" id="hubbtn" class={onHub ? 'tab active' : 'tab'} data-nav="hub" aria-current={onHub ? 'page' : undefined} onClick={props.onOpenHub}>
             <Icon name="wraps" /><span>Mission Hub</span>
           </button>

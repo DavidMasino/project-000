@@ -67,10 +67,16 @@ pre {
 details > summary { cursor: pointer; }
 
 /* ── Icons ── */
-.flagship-tile { fill: #111214; }
-.flagship-ring { stroke: #F5F5F7; }
-html[data-theme="dark"] .flagship-tile { fill: #F5F5F7; }
-html[data-theme="dark"] .flagship-ring { stroke: #111214; }
+.flagship-s1 { stop-color: #94A3B8; }
+.flagship-s2 { stop-color: #64748B; }
+.flagship-s3 { stop-color: #475569; }
+.flagship-sf1 { stop-color: #475569; }
+.flagship-sf2 { stop-color: #1E293B; }
+html[data-theme="dark"] .flagship-s1 { stop-color: #F8FAFC; }
+html[data-theme="dark"] .flagship-s2 { stop-color: #CBD5E1; }
+html[data-theme="dark"] .flagship-s3 { stop-color: #94A3B8; }
+html[data-theme="dark"] .flagship-sf1 { stop-color: #64748B; }
+html[data-theme="dark"] .flagship-sf2 { stop-color: #475569; }
 .icon-tile {
   display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px;
   border-radius: 10px; background: var(--soft); color: var(--muted);

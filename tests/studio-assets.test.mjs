@@ -220,6 +220,18 @@ test('vendor.js opens with the full Preact MIT notice', () => {
   ]) assert.ok(notice.includes(line), line);
 });
 
+test('favicon.svg is the frameless Mission Orbit, and the old boxed mark is gone from the styles', () => {
+  const svg = builtText('favicon.svg');
+  assert.equal(svg, fs.readFileSync(path.join(UI_DIR, 'public', 'favicon.svg'), 'utf8'), 'the build matches its source');
+  assert.match(svg, /^<svg [^>]*viewBox="0 0 100 100"/);
+  assert.match(svg, /<circle cx="50" cy="50" r="16\.2" fill="url\(#ms_core\)"\/>/);
+  assert.deepEqual([...svg.matchAll(/<g transform="rotate\((\d+) 50 50\)">/g)].map((m) => m[1]), ['0', '120', '240']);
+  const ids = [...svg.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual([...svg.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]).sort(), ids, 'every gradient exists and is used once');
+  assert.doesNotMatch(svg, /<rect|#111214|M32 0C54 0/, 'no boxed squircle');
+  assert.doesNotMatch(builtText('app.css'), /flagship-(?:tile|ring)/);
+});
+
 test('theme-init.js is a classic script that applies saved choices and survives blocked storage', () => {
   const code = builtText('theme-init.js');
   assert.doesNotMatch(code, /\b(?:import|export)\b/);

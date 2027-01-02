@@ -1,13 +1,66 @@
 import type { JSX } from 'preact';
 import type { Tone } from '../lib/models';
 
-// The same mark as public/favicon.svg on a 32-unit grid. Tile and ring colors follow the theme through app.css.
-export function FlagshipIcon({ size = 32 }: { size?: 24 | 32 }): JSX.Element {
+// The Mission Orbit: three folded ribbons (Architect, Builder, Reviewer) around the human Final GO core.
+// The same mark as public/favicon.svg. The Reviewer's silver follows the theme through the .flagship-s* rules in app.css.
+const ORBIT_OUTER = 'M 7.8,34.4 C 15.6,12.2 35.8,2.4 55.8,4.0 C 73.6,5.4 84.4,20.8 81.8,38.4 C 81.0,44.2 77.6,47.0 75.0,45.6 C 72.8,44.4 72.4,40.0 70.8,35.4 C 66.2,22.0 52.6,15.8 37.4,18.2 C 24.4,20.3 15.2,27.0 10.0,35.2 C 8.8,37.0 7.1,36.2 7.8,34.4 Z';
+const ORBIT_FOLD = 'M 8.8,34.8 C 16.5,20.5 34.0,15.0 51.5,17.8 C 58.6,19.0 64.0,22.4 66.8,26.8 C 60.5,24.8 53.2,24.6 45.2,25.8 C 32.2,27.6 20.6,30.2 10.8,35.8 C 9.4,36.6 8.2,35.8 8.8,34.8 Z';
+
+// `idPrefix` keeps gradient ids unique: two marks of one size on the same page each need their own.
+export function FlagshipIcon({ size = 32, idPrefix }: { size?: 24 | 32; idPrefix?: string }): JSX.Element {
+  const p = idPrefix ?? `ms-${size}`;
   return (
-    <svg class="flagship" width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true" focusable="false">
-      <path class="flagship-tile" d="M16 0C27 0 32 5 32 16S27 32 16 32 0 27 0 16 5 0 16 0Z" />
-      <circle class="flagship-ring" cx="16" cy="16" r="7.75" stroke-width="3.5" />
-      <path stroke="#1A56DB" stroke-width="3.5" stroke-linecap="round" d="M16 8.25A7.75 7.75 0 0 1 23.75 16" />
+    <svg class="flagship" width={size} height={size} viewBox="0 0 100 100" fill="none" aria-hidden="true" focusable="false">
+      <defs>
+        <radialGradient id={`${p}-core`} cx="40%" cy="34%" r="68%">
+          <stop offset="0%" stop-color="#6EE7B7" />
+          <stop offset="46%" stop-color="#10B981" />
+          <stop offset="100%" stop-color="#059669" />
+        </radialGradient>
+        <linearGradient id={`${p}-blue`} gradientUnits="userSpaceOnUse" x1="10" y1="30" x2="80" y2="26">
+          <stop offset="0%" stop-color="#3B82F6" />
+          <stop offset="44%" stop-color="#60A5FA" />
+          <stop offset="100%" stop-color="#2563EB" />
+        </linearGradient>
+        <linearGradient id={`${p}-blue-f`} gradientUnits="userSpaceOnUse" x1="10" y1="34" x2="64" y2="24">
+          <stop offset="0%" stop-color="#1D4ED8" />
+          <stop offset="55%" stop-color="#2563EB" />
+          <stop offset="100%" stop-color="#1E40AF" />
+        </linearGradient>
+        <linearGradient id={`${p}-coral`} gradientUnits="userSpaceOnUse" x1="10" y1="30" x2="80" y2="26">
+          <stop offset="0%" stop-color="#C2583A" />
+          <stop offset="46%" stop-color="#F2A082" />
+          <stop offset="100%" stop-color="#D97757" />
+        </linearGradient>
+        <linearGradient id={`${p}-coral-f`} gradientUnits="userSpaceOnUse" x1="10" y1="34" x2="64" y2="24">
+          <stop offset="0%" stop-color="#9A3412" />
+          <stop offset="55%" stop-color="#B84F32" />
+          <stop offset="100%" stop-color="#7C2D12" />
+        </linearGradient>
+        <linearGradient id={`${p}-silver`} gradientUnits="userSpaceOnUse" x1="10" y1="30" x2="80" y2="26">
+          <stop offset="0%" class="flagship-s3" />
+          <stop offset="46%" class="flagship-s1" />
+          <stop offset="100%" class="flagship-s2" />
+        </linearGradient>
+        <linearGradient id={`${p}-silver-f`} gradientUnits="userSpaceOnUse" x1="10" y1="34" x2="64" y2="24">
+          <stop offset="0%" class="flagship-sf2" />
+          <stop offset="55%" class="flagship-sf1" />
+          <stop offset="100%" class="flagship-sf2" />
+        </linearGradient>
+      </defs>
+      <g transform="rotate(0 50 50)">
+        <path d={ORBIT_FOLD} fill={`url(#${p}-blue-f)`} />
+        <path d={ORBIT_OUTER} fill={`url(#${p}-blue)`} />
+      </g>
+      <g transform="rotate(120 50 50)">
+        <path d={ORBIT_FOLD} fill={`url(#${p}-coral-f)`} />
+        <path d={ORBIT_OUTER} fill={`url(#${p}-coral)`} />
+      </g>
+      <g transform="rotate(240 50 50)">
+        <path d={ORBIT_FOLD} fill={`url(#${p}-silver-f)`} />
+        <path d={ORBIT_OUTER} fill={`url(#${p}-silver)`} />
+      </g>
+      <circle cx="50" cy="50" r="16.2" fill={`url(#${p}-core)`} />
     </svg>
   );
 }
