@@ -12,8 +12,10 @@ import { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   assertLoopbackUrl, assertLoopbackWsUrl, isAllowedBrowserUrl, findChrome, buildChromeArgs, validatePngBuffer, writeScreenshotSafely,
-  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, pageContrastJs, PAGE_TITLE_JS, PAGE_BOARD_JS, PAGE_FOUNDER_CLEAN_JS, PAGE_INSP_JS, judgeFounderBoard, judgeBoardContrast, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
+  terminateProcessGroup, createCdpClient, PAGE_MEASURE_JS, PAGE_GEARS_JS, PAGE_CONTRAST_JS, pageContrastJs, PAGE_TITLE_JS, PAGE_BOARD_JS, PAGE_FOUNDER_CLEAN_JS, PAGE_INSP_JS, judgeFounderBoard, judgeBoardContrast,
+  PAGE_LOGO_JS, judgeMissionOrbitLogo, PAGE_MERGE_GATING_JS, judgeMergeGating, PAGE_MERGE_MODAL_JS, judgeMergeModal, setupContainment, createStudioFixture, startCustomUiServer, verifyUi,
 } from '../lib/ui-check.mjs';
+import { bucketBoardRuns, canMergeBoardItem } from '../studio-ui/src/lib/models.ts';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
 
@@ -65,7 +67,7 @@ function h(tag, { cls = '', text = '', hidden = false, rect = {}, textRects, sty
   el.childNodes = [...(text ? [{ nodeType: 3, textContent: text, parentElement: el, children: [], textRects: el.textRects }] : []), ...children];
   return el;
 }
-function runProbe(expression, html, vw = 1440) {
+function runProbe(expression, html, vw = 1440, vh = 900) {
   const rendered = (n) => !n || (n.style?.display !== 'none' && rendered(n.parentElement)); // like a browser, nothing under display:none is painted
   const createRange = () => { let node = null; return { selectNodeContents: (n) => { node = n; }, getClientRects: () => [node, ...descendants(node)].filter(rendered).flatMap((n) => n.textRects) }; };
   const document = { documentElement: html, body: html.children[0], querySelector: html.querySelector, querySelectorAll: html.querySelectorAll, createRange };
@@ -74,7 +76,7 @@ function runProbe(expression, html, vw = 1440) {
     while (painted && !painted.style.color) painted = painted.parentElement; // text color is inherited
     return { display: 'block', visibility: 'visible', opacity: '1', backgroundColor: 'rgba(0, 0, 0, 0)', ...el.style, color: painted?.style.color };
   };
-  return new Function('window', 'document', 'getComputedStyle', `return (${expression});`)({ innerWidth: vw }, document, getComputedStyle);
+  return new Function('window', 'document', 'getComputedStyle', `return (${expression});`)({ innerWidth: vw, innerHeight: vh }, document, getComputedStyle);
 }
 const INK = { light: { color: 'rgb(15, 23, 42)', backgroundColor: 'rgb(255, 255, 255)' }, dark: { color: 'rgb(245, 245, 247)', backgroundColor: 'rgb(28, 30, 34)' } };
 const PALE = { light: { color: 'rgb(200, 205, 210)' }, dark: { color: 'rgb(70, 74, 80)' } };
@@ -155,11 +157,11 @@ function inspectorPage({ theme = 'light', closed, missing, headingOnly, hiddenPr
 //   outside: nodes beside the canvas (top bar, rail, dialogs) }
 function boardPage(spec = {}) {
   const sections = (spec.sections ?? [{ id: 'present' }, { id: 'future' }, { id: 'past' }]).map((x) => h('section', { hidden: x.hidden, attrs: { 'data-board-section': x.id } },
-    ...(x.heading === null ? [] : [h('h3', { text: x.heading ?? x.id[0].toUpperCase() + x.id.slice(1), hidden: x.headingHidden })])));
+    ...(x.heading === null ? [] : [h('h3', { text: x.heading ?? x.id[0].toUpperCase() + x.id.slice(1), hidden: x.headingHidden })]), ...(x.id === 'present' ? spec.cards ?? [] : [])));
   const pl = { sibling: true, ariaHidden: true, shown: true, mark: 'mono', monoText: 'FC', imgLoaded: true, ...(spec.plogo ?? {}) };
   const mark = pl.mark === 'img' ? [h('img', { cls: 'repo-logo', naturalWidth: pl.imgLoaded ? 20 : 0 })] : pl.mark === 'mono' ? [h('span', { cls: 'repo-mono', text: pl.monoText })] : [];
   const g = { shown: true, label: 'Open Mission Studio Guide', ...(spec.guide ?? {}) };
-  return page$({ dev: spec.dev },
+  return page$({ dev: spec.dev, theme: spec.theme, scrollWidth: spec.scrollWidth },
     h('header', {},
       h('span', { id: 'plogo', hidden: !pl.shown, attrs: pl.ariaHidden ? { 'aria-hidden': 'true' } : {} }, ...mark),
       ...(pl.sibling ? [] : [h('span')]),
@@ -173,6 +175,53 @@ function boardPage(spec = {}) {
 }
 const runBoardProbe = (spec) => runProbe(PAGE_BOARD_JS, boardPage(spec));
 const runCleanProbe = (spec) => runProbe(PAGE_FOUNDER_CLEAN_JS, boardPage(spec));
+
+// The three Present cards of the fixture: PR #42 (Ready for Decision), PR #43 (open, not mergeable) and a failed run.
+// { ready: button labels on #42, other: on #43, eye: on the failed run, noReady, noOther, noEye: drop that card }
+function mergeCards({ ready = ['Merge & Sync'], other = [], eye = [], noReady, noOther, noEye } = {}) {
+  const card = (badge, buttons, pr, attrs = {}) => h('article', { cls: 'card', attrs }, h('span', { cls: 'badge', text: badge }),
+    ...buttons.map((text) => h('button', { cls: 'btn primary', attrs: { 'data-action': 'merge-sync' }, text })), ...(pr ? [h('a', { text: `Open PR #${pr}` })] : []));
+  return [...(noReady ? [] : [card('PR #42 Ready for Decision', ready, 42)]), ...(noOther ? [] : [card('PR #43 Open', other, 43)]),
+    ...(noEye ? [] : [card('Needs Your Eye', eye, null, { 'data-needs-eye': 'true' })])];
+}
+const runGating = (cards, spec) => runProbe(PAGE_MERGE_GATING_JS, boardPage({ cards: mergeCards(cards), ...spec }));
+
+// The open merge dialog, centered. Faults: { checks: badge labels, disabled, extra: more nodes inside, pale: 'text' | 'button' | 'confirm',
+// wide: 'dialog' | 'button' | 'label' | 'prose', tall, drop: 'confirm' | 'recheck' | 'close' | 'cancel' | 'select', title, summary }
+function mergeModal({ theme = 'light', vw = 1440, checks = ['Passed', 'Neutral', 'Skipped'], disabled = false, extra = [], pale, wide, tall, drop, title = 'Merge PR #42', summary = '1 passed · 0 failed · 0 pending · 2 neutral or skipped' } = {}) {
+  const left = Math.max(12, (vw - 540) / 2);
+  const right = vw - left;
+  const inside = { left: left + 20, width: 120 };
+  const tint = (on) => (on ? PALE[theme] : {});
+  const button = (key, text, props = {}) => (key === drop ? [] : [h('button', { cls: 'btn', text, rect: inside, style: tint(pale === 'button'), ...props })]);
+  return h('dialog', { id: 'merge-modal', rect: { left, right: wide === 'dialog' ? vw + 2 : right, top: 100, height: tall ? 802 : 600 }, style: INK[theme] },
+    h('h2', { id: 'merge-modal-title', text: title }),
+    ...button('close', '', { id: 'merge-modal-close', cls: 'icon-btn', attrs: { 'aria-label': 'Close merge dialog' } }),
+    h('p', { cls: 'merge-title', text: 'Add fixture bridge', style: tint(pale === 'text'), ...(wide === 'prose' ? { scrollWidth: 102 } : {}) }), h('a', { text: 'Open PR #42 on GitHub' }),
+    h('dl', {}, h('dt', { text: 'GitHub CI checks' }), h('dd', {}, h('div', { cls: 'merge-checks' }, h('p', { text: summary }),
+      h('ul', {}, ...checks.map((c) => h('li', {}, h('span', { text: `check ${c}` }), h('span', { cls: 'badge', text: c }))))))),
+    h('label', { text: 'Merge strategy' }), ...(drop === 'select' ? [] : [h('select', { id: 'merge-method', text: 'Create a merge commit' })]),
+    h('div', { cls: 'controls merge-actions' },
+      ...button('confirm', 'Confirm Merge & Sync', { attrs: { 'data-action': 'confirm-merge' }, disabled, style: tint(pale === 'button' || pale === 'confirm'),
+        ...(wide === 'button' ? { rect: { left: right - 100, right: right + 2 } } : {}), ...(wide === 'label' ? { scrollWidth: 102 } : {}) }),
+      ...button('recheck', 'Re-check GitHub', { attrs: { 'data-action': 'recheck-pr' } }), ...button('cancel', 'Cancel')),
+    ...extra);
+}
+
+// The Mission Orbit marks: one in the top bar and one in the rail (Mother Hub), or the rail's alone (an open project).
+// Faults: { topOnly/railOnly via `slots`, prefix: { rail: 'top' } = shared ids, legacy, missingDef: slot, color, hidden: slot, size, shapes }
+function logoPage({ theme = 'light', slots = ['top', 'rail'], prefix = {}, legacy, missingDef, color, hidden, size = 24, shapes = 7 } = {}) {
+  const parts = ['core', 'blue', 'blue-f', 'coral', 'coral-f', 'silver', 'silver-f'];
+  const mark = (slot) => {
+    const id = (part) => `${prefix[slot] ?? slot}-${part}`;
+    const stop = h('stop', { cls: 'flagship-s1', style: { stopColor: color ?? { light: 'rgb(148, 163, 184)', dark: 'rgb(248, 250, 252)' }[theme] } });
+    return h('svg', { cls: 'flagship', rect: { width: size, height: size }, hidden: hidden === slot },
+      h('defs', {}, ...parts.filter((p) => !(missingDef === slot && p === 'coral')).map((p) => h(p === 'core' ? 'radialGradient' : 'linearGradient', { attrs: { id: id(p) } }, ...(p === 'silver' ? [stop] : [])))),
+      ...parts.slice(0, shapes).map((p) => h(p === 'core' ? 'circle' : 'path', { attrs: { fill: `url(#${id(p)})` } })));
+  };
+  const on = (slot) => (slots.includes(slot) ? [mark(slot)] : []);
+  return page$({ theme }, h('span', { id: 'plogo' }, ...on('top')), h('div', { cls: 'brand' }, ...on('rail')), ...(legacy ? [h('span', { cls: legacy })] : []));
+}
 const CLI = path.join(ROOT, 'bin', 'project000.mjs');
 const NODE = process.execPath;
 
@@ -496,7 +545,7 @@ function memGet(server, p) {
 }
 
 test('createStudioFixture: real candidate Studio over in-memory sockets; stubs intercept git/gh; zero host credentials', async () => {
-  const env = { ...process.env, GITHUB_TOKEN: 'sentinel-token', GH_TOKEN: 'sentinel-gh', P000_SENTINEL_SECRET: 'sentinel', ANTHROPIC_API_KEY: 'sentinel-key' };
+  const env = { ...process.env, GITHUB_TOKEN: 'sentinel-token', GH_TOKEN: 'sentinel-gh', P000_SENTINEL_SECRET: 'sentinel', ANTHROPIC_API_KEY: 'sentinel-key', PROJECT000_STUDIO_NO_GH: '1' };
   const fx = await createStudioFixture(ROOT, env, { bind: false });
   cleanups.push(() => fx.close());
   assert.equal(fx.url, null);
@@ -506,6 +555,7 @@ test('createStudioFixture: real candidate Studio over in-memory sockets; stubs i
   assert.ok(fx.fixtureEnv.PATH.startsWith(fx.stubBinDir + path.delimiter), 'stub bin dir is FIRST on PATH');
   for (const k of ['GIT', 'GH', 'CLAUDE', 'CODEX', 'SRT']) assert.ok(fx.fixtureEnv[`PROJECT000_${k}_BIN`].startsWith(fx.stubBinDir));
   for (const k of ['GITHUB_TOKEN', 'GH_TOKEN', 'P000_SENTINEL_SECRET', 'ANTHROPIC_API_KEY']) assert.equal(fx.fixtureEnv[k], undefined, `${k} scrubbed`);
+  assert.equal(fx.fixtureEnv.PROJECT000_STUDIO_NO_GH, undefined, 'the caller cannot switch the offline gh stub off');
   for (const b of ['git', 'gh', 'claude', 'codex', 'srt']) assert.ok(fs.statSync(path.join(fx.stubBinDir, b)).mode & 0o100, `${b} stub is executable`);
 
   const list = await memGet(fx.server, '/api/projects');
@@ -533,11 +583,52 @@ test('createStudioFixture: real candidate Studio over in-memory sockets; stubs i
   assert.equal(wraps.status, 200);
   assert.equal(wraps.json.incomplete, false);
   assert.equal(wraps.json.read_errors_count, 0);
+  const count = spawnSync(path.join(fx.stubBinDir, 'git'), ['rev-list', '--count', 'HEAD'], { env: fx.fixtureEnv, encoding: 'utf8' });
+  assert.deepEqual([count.status, count.stdout], [0, '4\n'], 'a count, never a commit id');
+
+  // Two open PRs, fully offline. awaitGh waits at most 4s, so a busy machine may need to ask again.
+  const PASS_SHA = '2'.repeat(40);
+  const boardPrs = async (query, settledWhen) => {
+    for (let i = 0; i < 10; i++) {
+      const { json } = await memGet(fx.server, `/api/projects/${proj.id}/state?${query}`);
+      const of = (number) => json.activeRuns.find((r) => r.board.pr?.number === number)?.board;
+      // `cards` is what the real Board model makes of that state: the badges and buttons the live gating check looks for.
+      const cards = bucketBoardRuns({ ...json, job: null }).present.map((item) => [item.label, item.kind === 'needs-attention', item.prNumber, canMergeBoardItem(item)]);
+      if (json.github.status === 'ok' && of(42) && settledWhen(of(42))) return [of(42), of(43), cards];
+      query = 'awaitGh=1';
+    }
+    return assert.fail('GitHub never settled');
+  };
+  const [pr42, pr43, cards] = await boardPrs('awaitGh=1', () => true);
+  const presentCards = (mergeable) => [['Needs Your Eye', true, null, false], ['PR #42 Ready for Decision', false, 42, mergeable], ['PR #43 Open', false, 43, false]];
+  assert.deepEqual(cards, presentCards(true));
+  assert.deepEqual([pr42.status, pr42.mergeReadiness.eligible, pr42.mergeReadiness.checks.status], ['ready', true, 'passing']);
+  assert.deepEqual([pr43.status, pr43.mergeReadiness.eligible], ['pr_open', false]);
+  const live = await memGet(fx.server, `/api/projects/${proj.id}/pr/42`);
+  assert.deepEqual([live.status, live.json.originSlug, live.json.mergeReadiness.eligible, live.json.pr.headRefOid, live.json.gitClean, live.json.baseBranch], [200, 'fixture/cockpit', true, PASS_SHA, true, 'main']);
+  assert.deepEqual(live.json.mergeReadiness.checks.items.map((c) => c.state), ['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+  // #42's CI goes back to "still running": the card stays Ready for Decision, but it may not be merged.
+  fx.setPr42Pending(true);
+  try {
+    const [pending, , pendingCards] = await boardPrs('refresh=1&awaitGh=1', (b) => b.mergeReadiness.eligible === false);
+    assert.deepEqual(pendingCards, presentCards(false));
+    // `ci_pending` is the last gate, so this also proves that nothing but the running CI blocks the merge.
+    assert.deepEqual([pending.status, pending.mergeReadiness.eligible, pending.mergeReadiness.reasonCode, pending.mergeReadiness.checks.status], ['ready', false, 'ci_pending', 'pending']);
+    const livePending = await memGet(fx.server, `/api/projects/${proj.id}/pr/42`);
+    assert.deepEqual([livePending.status, livePending.json.mergeReadiness.eligible, livePending.json.mergeReadiness.reasonCode, livePending.json.pr.headRefOid], [200, false, 'ci_pending', PASS_SHA]);
+  } finally {
+    fx.setPr42Pending(false);
+  }
+  assert.equal((await memGet(fx.server, `/api/projects/${proj.id}/pr/42`)).json.mergeReadiness.eligible, true, 'and green again');
 
   const log = fs.readFileSync(fx.stubLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.bin === 'git'), 'literal git calls hit the stub');
   assert.ok(log.some((e) => e.bin === 'gh'), 'gh probe hit the stub');
   assert.deepEqual(log.filter((e) => e.sawSecrets.length), [], 'no credential-shaped env ever reached a stub');
+  assert.deepEqual(log.filter((e) => e.bin === 'gh' && e.args[0] === 'pr' && e.args[1] === 'merge'), [], 'nothing was merged');
+  // If Studio ever did try to merge, the stub refuses.
+  const merge = spawnSync(path.join(fx.stubBinDir, 'gh'), ['pr', 'merge', '42'], { env: fx.fixtureEnv, encoding: 'utf8' });
+  assert.deepEqual([merge.status, merge.stderr], [1, 'stub refused unexpected pr merge\n']);
 });
 
 test('createStudioFixture: candidate identity fails closed; non-checkout falls back to installed Studio', async () => {
@@ -587,7 +678,11 @@ function makeMock(opts = {}) {
   const handlers = new Map();
   // dev: data-dev on <html> — a fresh Chrome profile opens in Founder View ('false').
   // view: Studio always lands on Mother Hub ('hub', no active tab); clicking the project in the rail opens it ('project').
-  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false', cyclesOpen: false, controlRoomOpen: false };
+  const page = { view: 'hub', theme: 'light', rail: 'open', insp: 'open', tab: null, menuOpen: false, dev: 'false', cyclesOpen: false, controlRoomOpen: false, modalOpen: false, ciPending: false };
+  // The fixture server: `pending` is what gh would answer now, `cached` what Studio last heard. Only refresh=1 asks gh again,
+  // and the page shows the cached answer from when the project was opened.
+  const server = { pending: false, cached: false, flips: [], requests: [], redirectModes: [] };
+  const stubLog = path.join(tmp(), 'invocations.log');
   let vp = { width: 1440, height: 900 };
   const closed = { cdp: false, chrome: false, target: false };
   const launched = { chrome: 0 };
@@ -630,6 +725,7 @@ function makeMock(opts = {}) {
   const contrastVal = (e) => {
     if (e.includes('p000:contrast:[data-insp-section')) return runProbe(e, inspPage(), vp.width);
     if (e.includes('p000:contrast:#control-room')) return runProbe(e, roomPage(), vp.width);
+    if (e.includes('p000:contrast:#merge-modal')) return runProbe(e, founderPage(), vp.width);
     if (page.view === 'hub') {
       return { checked: 5, bad: opts.badHubContrast ? ['button "Open" 2.1:1'] : [], kinds: { badge: 2, button: opts.noHubButtons ? 0 : 3, input: 0, disabled: 0, select: 0, textarea: 0, text: 0 }, scheme: page.theme };
     }
@@ -649,10 +745,15 @@ function makeMock(opts = {}) {
   // opts.copyFixMissing = no visible Copy Fix Prompt.
   // opts.setupLeak = the label of a command button without an id that shows on Setup only; opts.stuckControlRoom = the
   // drawer outlives Developer View. The REAL board and read-only probes run against the same simulated page.
+  // opts.cards = mergeCards faults, opts.pendingLeak = Merge & Sync survives pending CI; opts.modal = mergeModal faults, only at
+  // opts.modalWidth when that is set; opts.stuckModal = a width at which the merge dialog cannot be closed.
+  const modalFaults = () => (opts.modalWidth === undefined || opts.modalWidth === vp.width ? opts.modal : {});
   const founderPage = () => {
     const founderBoard = page.tab === 'board' && page.dev === 'false';
     return boardPage({
-      outside: [...(opts.setupLeak && page.tab === 'setup' ? [h('button', { cls: 'btn', text: opts.setupLeak })] : []), ...(page.controlRoomOpen ? [h('dialog', { id: 'control-room', text: 'Control Room' })] : [])],
+      theme: page.theme, cards: page.tab === 'board' ? mergeCards({ ...(page.ciPending && !opts.pendingLeak ? { ready: [] } : {}), ...opts.cards }) : [],
+      outside: [...(opts.setupLeak && page.tab === 'setup' ? [h('button', { cls: 'btn', text: opts.setupLeak })] : []), ...(page.controlRoomOpen ? [h('dialog', { id: 'control-room', text: 'Control Room' })] : []),
+        ...(page.modalOpen ? [mergeModal({ theme: page.theme, vw: vp.width, ...modalFaults() })] : [])],
       dev: page.dev, sections: founderBoard ? ['present', 'future', 'past'].filter((x) => x !== opts.boardMissing).map((id) => ({ id })) : [],
       devLeak: founderBoard && opts.devLeak, copyFixMissing: founderBoard && opts.copyFixMissing, guide: { shown: !opts.noGuideBtn }, plogo: opts.noPlogo ? { sibling: false } : {},
     });
@@ -675,7 +776,14 @@ function makeMock(opts = {}) {
     if (sel === '#toggle-rail' && !opts.deadRail) page.rail = page.rail === 'open' ? 'closed' : 'open';
     else if (sel === '#toggle-insp') page.insp = page.insp === 'open' ? 'closed' : 'open';
     else if (sel === '#themebtn' && !opts.deadTheme) page.theme = page.theme === 'light' ? 'dark' : 'light';
-    else if (sel === '#plist .pitem') { if (!opts.deadOpenProject) { page.view = 'project'; page.tab = 'board'; page.cyclesOpen = false; } }
+    else if (sel === '#plist .pitem') {
+      // Like Studio, clicking the project that is already open loads nothing.
+      if (!opts.deadOpenProject && page.view === 'hub') Object.assign(page, { view: 'project', tab: 'board', cyclesOpen: false, ciPending: server.cached });
+    } else if (sel === '#hubbtn') Object.assign(page, { view: 'hub', tab: null, cyclesOpen: false });
+    else if (sel === 'button[data-action="merge-sync"]') {
+      if (founderPage().querySelector(sel) === null) return false;
+      page.modalOpen = true;
+    } else if (sel === '#merge-modal-close') { if (opts.stuckModal !== vp.width) page.modalOpen = false; }
     else if (sel === '#menu' && !opts.deadMenu) page.menuOpen = !page.menuOpen;
     else if (sel === '#cycles-toggle') {
       if (page.tab !== 'board') return false; // the toggle exists only on the Board
@@ -715,6 +823,9 @@ function makeMock(opts = {}) {
           opts.beforeEval?.(e, { page, vp, opts }); // lets a test change the page between two measurements
           if (e.includes('p000:state')) return { result: { value: stateVal() } };
           if (e.includes('p000:measure')) return { result: { value: measureVal() } };
+          if (e.includes('p000:logo')) return { result: { value: runProbe(e, logoPage({ theme: page.theme, slots: page.view === 'hub' ? ['top', 'rail'] : ['rail'], ...opts.logo }), vp.width) } };
+          if (e.includes('p000:merge-gating') || e.includes('p000:merge-modal')) return { result: { value: runProbe(e, founderPage(), vp.width, vp.height) } };
+          if (e.includes(`p000:shown:${encodeURIComponent('#merge-modal')}*/`)) return { result: { value: page.modalOpen } };
           if (e.includes('p000:shown:')) return { result: { value: e.includes(encodeURIComponent('#control-room-btn')) && controlRoomBtn() } };
           if (e.includes('p000:gears')) return { result: { value: runProbe(e, roomPage(), vp.width) } };
           if (e.includes('p000:insp')) return { result: { value: runProbe(e, inspPage(), vp.width) } };
@@ -741,17 +852,29 @@ function makeMock(opts = {}) {
     startTarget: async ({ onUnexpectedExit }) => {
       mockTargetExit = onUnexpectedExit;
       if (opts.startDelayMs) await new Promise((r) => setTimeout(r, opts.startDelayMs));
+      if (!opts.noStubLog) fs.writeFileSync(stubLog, [['pr', 'list'], ['pr', 'view', '42'], ...(opts.ghCalls ?? [])].map((args) => `${JSON.stringify({ bin: 'gh', args, sawSecrets: [] })}\n`).join(''));
       return {
+        stubLog, setPr42Pending: (flag) => { server.pending = flag; server.flips.push(flag); },
         url: 'http://127.0.0.1:9/', studioSource: '/x/lib/studio.mjs', candidateStudio: true, serverOwned: true,
         isAlive: () => (opts.serverAlive ? opts.serverAlive() : true),
         close: async () => { closed.target = true; return { ok: true }; },
       };
     },
+    fetchImpl: async (raw, init) => {
+      const url = new URL(raw);
+      server.requests.push(`${url.pathname}${url.search}`);
+      server.redirectModes.push(init?.redirect);
+      if (opts.apiDown) throw new Error('fetch failed');
+      if (opts.apiRedirect === url.pathname) return new Response(null, { status: 302, headers: { location: 'https://evil.example/' } });
+      if (url.pathname === '/api/projects') return Response.json({ projects: [{ id: 'fx' }] });
+      if (url.searchParams.get('refresh') === '1') server.cached = server.pending;
+      return Response.json({ activeRuns: [{ board: { pr: { number: 42 }, mergeReadiness: { eligible: !server.cached, reasonCode: server.cached ? opts.pendingReason ?? 'ci_pending' : 'ready' } } }] });
+    },
     sleep: async () => {},
     gitRunner: fakeGit,
   };
   let mockTargetExit;
-  return { cdp, calls, deps, closed, launched, emit, page, exit: (i) => mockTargetExit(i) };
+  return { cdp, calls, deps, closed, launched, emit, page, server, exit: (i) => mockTargetExit(i) };
 }
 async function runMock(opts = {}, vopts = {}) {
   const m = makeMock(opts);
@@ -792,6 +915,25 @@ function assertInspectorAndControlRoomVerified(r) {
       'Developer Control Room: no clipped buttons', 'Developer Control Room: no text/badge collisions', ROOM_FIT, 'Control Room text & buttons contrast >= 4.5:1',
       'Founder View restored after the Control Room', 'Founder View is read-only after the Control Room']) ok(`intermediate/${theme}: ${name}`);
   }
+}
+
+// The Mission Orbit logo, the Merge & Sync gating and the merge dialog must each have PASSED. Shared by the mock run and the live run.
+const HUB_LOGO = 'Mission Orbit logo renders cleanly in the top bar and rail';
+const GATING = 'Merge & Sync is offered on the verified green PR card only';
+const MODAL = 'MergeModal shows the live pre-check and an enabled confirm step';
+const MODAL_CONTRAST = 'MergeModal text, badges & buttons contrast >= 4.5:1';
+const MODAL_CLOSES = 'MergeModal closes without merging';
+const PENDING_CI = 'studio fixture: pending-CI Ready card hides Merge & Sync';
+const NO_MERGES = 'studio fixture: zero gh pr merge calls';
+function assertMergeGuardsVerified(r) {
+  const ok = (name) => assert.ok(r.checks.some((c) => c.name === name && c.ok), name);
+  for (const theme of ['light', 'dark']) {
+    ok(`hub/${theme}: ${HUB_LOGO}`);
+    ok(`desktop/${theme}: Mission Orbit logo renders cleanly in the rail`);
+    for (const vp of ['desktop', 'narrow', 'intermediate', 'split']) ok(`${vp}/${theme}: ${GATING}`);
+    for (const vp of ['desktop', 'split']) for (const name of [MODAL, MODAL_CONTRAST, 'Founder View is read-only with MergeModal open', MODAL_CLOSES]) ok(`${vp}/${theme}: ${name}`);
+  }
+  for (const name of ['studio fixture: Board shows the GitHub answer', PENDING_CI, NO_MERGES]) ok(name);
 }
 
 test('verifyUi (mock CDP): clean Studio pass — containment armed, controls flip, 4 valid 2x PNGs, full cleanup', async () => {
@@ -894,6 +1036,15 @@ test('verifyUi (mock CDP): clean Studio pass — containment armed, controls fli
   const clicks = m.calls.filter((c) => c.method === 'Runtime.evaluate' && /p000:click:/.test(c.params.expression)).map((c) => decodeURIComponent(c.params.expression.match(/p000:click:([^*]*)\*\//)[1]));
   assert.ok(clicks.includes('#guidebtn'), 'the Guide is opened from the top-bar ? button');
   assert.ok(!clicks.includes('.tab[data-tab="guide"]'), 'never through a left-rail Guide tab');
+  // Merging: every guarantee is checked, Step 1 is opened 4 times (1440px and 600px × Day and Dark), Step 2 is never clicked.
+  assertMergeGuardsVerified(result);
+  assert.equal(clicks.filter((c) => c === 'button[data-action="merge-sync"]').length, 4);
+  assert.equal(clicks.filter((c) => c === '#merge-modal-close').length, 4);
+  assert.ok(!m.calls.some((c) => /p000:click:/.test(c.params.expression ?? '') && /confirm-merge/.test(decodeURIComponent(c.params.expression))), 'the confirm button is never clicked');
+  assert.equal(m.page.modalOpen, false);
+  assert.deepEqual(m.server.requests, ['/api/projects', '/api/projects/fx/state?refresh=1&awaitGh=1']);
+  assert.deepEqual(m.server.redirectModes, ['manual', 'manual'], 'redirects are never followed outside the browser interception');
+  assert.deepEqual(m.server.flips, [true, false], 'the fixture goes back to green CI');
   assert.equal(m.page.dev, 'false', 'the run ends in Founder View');
   assert.equal(m.page.cyclesOpen, false, 'the run ends with the Cycles drawer folded away');
 });
@@ -907,8 +1058,9 @@ test('verifyUi (mock CDP): Mother Hub is verified in Day and Dark on cold load, 
   assert.deepEqual(result.failures, []);
   const names = result.checks.map((c) => c.name);
   const hub = (theme) => ['.canvas visible with width >= 320', 'no horizontal overflow', 'no clipped buttons', 'no text/badge collisions',
-    'Mother Hub badges & controls contrast >= 4.5:1'].map((n) => `hub/${theme}: ${n}`);
-  const expected = ['studio loaded Mother Hub', ...hub('light'), 'hub: theme light → dark', ...hub('dark'), 'hub: theme dark → light', 'studio loaded fixture data'];
+    'Mother Hub badges & controls contrast >= 4.5:1', HUB_LOGO].map((n) => `hub/${theme}: ${n}`);
+  const expected = ['studio loaded Mother Hub', ...hub('light'), 'hub: theme light → dark', ...hub('dark'), 'hub: theme dark → light', 'studio loaded fixture data',
+    'studio fixture: Board shows the GitHub answer'];
   const from = names.indexOf('studio loaded Mother Hub');
   assert.deepEqual(names.slice(from, from + expected.length), expected);
   assert.ok(result.checks.slice(from, from + expected.length).every((c) => c.ok));
@@ -965,7 +1117,9 @@ test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clea
   const [onBoard, afterRoom] = [/: Founder View hides Developer-only controls: 1 Developer-only control\(s\) visible$/, /^intermediate\/(light|dark): Founder View is read-only after the Control Room: visible: span "feat\/branch"$/];
   assert.equal(leak.result.failures.filter((f) => onBoard.test(f)).length, 8);
   assert.equal(leak.result.failures.filter((f) => afterRoom.test(f)).length, 2, 'the read-only sweep after the Control Room sees it too');
-  assert.equal(leak.result.failures.length, 10);
+  const sees = (name) => leak.result.failures.filter((f) => f.includes(`${name}: visible: span "feat/branch"`)).length;
+  assert.deepEqual([GATING, MODAL, 'Founder View is read-only with MergeModal open', PENDING_CI].map(sees), [8, 4, 4, 1], 'so do the gating and merge dialog checks');
+  assert.equal(leak.result.failures.length, 27);
 
   const noCopy = await runMock({ copyFixMissing: true });
   assert.equal(noCopy.result.failures.length, 8);
@@ -988,6 +1142,146 @@ test('verifyUi (mock CDP): v2.7 Founder View board defects each fail with a clea
     `${ROOM_FIT}: the Control Room is not open`, 'Control Room text & buttons contrast >= 4.5:1: nothing measured (0 element(s), 0 text), no visible button measured',
   ].map((f) => `intermediate/${t}: ${f}`)));
   assert.ok(!deadDev.result.checks.some((c) => c.name.includes('Developer Control Room')), 'the page behind a drawer that never opened is not measured as the drawer');
+});
+
+test('verifyUi (mock CDP): a legacy logo tile or a shared gradient id fails on Mother Hub and in the rail', async () => {
+  const legacy = await runMock({ logo: { legacy: 'flagship-tile' } });
+  assert.deepEqual(legacy.result.failures, [`hub/light: ${HUB_LOGO}`, `hub/dark: ${HUB_LOGO}`, ...['light', 'dark'].map((t) => `desktop/${t}: Mission Orbit logo renders cleanly in the rail`)]
+    .map((f) => `${f}: legacy logo tile or ring elements: 1`));
+  const shared = await runMock({ logo: { prefix: { rail: 'top' } } });
+  assert.equal(shared.result.failures.length, 2, 'only Mother Hub shows both marks');
+  assert.ok(shared.result.failures.every((f) => /^hub\/(light|dark): .+: gradient ids used twice: top-/.test(f)), shared.result.failures.join('\n'));
+});
+
+test('verifyUi (mock CDP): Merge & Sync on a PR that is not green, on no card at all, or surviving pending CI fails the gating check', async () => {
+  const everywhere = ['desktop', 'narrow', 'intermediate', 'split'].flatMap((vp) => ['light', 'dark'].map((t) => `${vp}/${t}: ${GATING}`)).sort();
+  const names = (r) => r.failures.map((f) => r.checks.find((c) => !c.ok && f.startsWith(c.name)).name).sort();
+  const leak = await runMock({ cards: { other: ['Merge & Sync'] } });
+  assert.deepEqual(names(leak.result), [...everywhere, PENDING_CI].sort());
+  assert.ok(leak.result.failures.every((f) => f.includes('"PR #43 Open"')), leak.result.failures.join('\n'));
+  const none = await runMock({ cards: { ready: [] } });
+  assert.deepEqual(names(none.result), [...everywhere, 'control button[data-action="merge-sync"] exists', 'studio fixture: Board shows the GitHub answer'].sort());
+  const pending = await runMock({ pendingLeak: true });
+  assert.deepEqual(pending.result.failures, [`${PENDING_CI}: 1 Merge & Sync button(s) visible while CI is pending, on "PR #42 Ready for Decision"`]);
+  const down = await runMock({ apiDown: true });
+  assert.deepEqual(down.result.failures, [`${PENDING_CI}: could not refresh the fixture server: fetch failed`]);
+  assert.deepEqual(down.m.server.flips, [true, false], 'green CI is restored after a failure too');
+  // Blocked for another reason: the hidden button would prove nothing about CI.
+  const wrongReason = await runMock({ pendingReason: 'merge_state_blocked' });
+  assert.deepEqual(wrongReason.result.failures, [`${PENDING_CI}: the fixture server never reported pending CI for PR #42 (last reason: merge_state_blocked)`]);
+  for (const [apiRedirect, requests] of [['/api/projects', 1], ['/api/projects/fx/state', 2]]) {
+    const { m, result } = await runMock({ apiRedirect });
+    assert.equal(result.failures.length, 1, result.failures.join('\n'));
+    assert.match(result.failures[0], /pending-CI Ready card hides Merge & Sync: could not refresh the fixture server: HTTP 302 on \/api\/projects/);
+    assert.equal(m.server.requests.length, requests, 'the check stops at the redirect');
+    assert.ok(m.server.redirectModes.every((mode) => mode === 'manual'));
+  }
+});
+
+test('verifyUi (mock CDP): merge dialog defects at 600px fail there only — pale text, a missing Skipped badge, a disabled confirm, a dialog that stays open', async () => {
+  const both = (name) => ['light', 'dark'].map((t) => `split/${t}: ${name}`);
+  const failures = async (modal) => (await runMock({ modal, modalWidth: 600 })).result.failures;
+  const pale = await failures({ pale: 'text' });
+  assert.equal(pale.length, 2);
+  assert.ok(pale.every((f, i) => f.startsWith(`${both(MODAL_CONTRAST)[i]}: text "Add fixture bridge" `)), pale.join('\n'));
+  assert.deepEqual(await failures({ checks: ['Passed', 'Neutral'] }), both(`${MODAL}: no visible Skipped check badge`));
+  assert.deepEqual(await failures({ disabled: true }), both(`${MODAL}: the confirm button is not enabled`));
+  const stuck = await runMock({ stuckModal: 600 });
+  assert.deepEqual(stuck.result.failures, both(`${MODAL_CLOSES}: #merge-modal is still on screen`));
+});
+
+test('verifyUi (mock CDP): a recorded gh pr merge, or a stub log that cannot be read, fails the run', async () => {
+  const merged = await runMock({ ghCalls: [['pr', 'merge', '42', '--merge']] });
+  assert.deepEqual(merged.result.failures, [`${NO_MERGES}: 1 call(s) recorded`]);
+  const unread = await runMock({ noStubLog: true });
+  assert.equal(unread.result.failures.length, 1);
+  assert.ok(unread.result.failures[0].startsWith(`${NO_MERGES}: the gh stub log could not be read: ENOENT`), unread.result.failures[0]);
+});
+
+test('PAGE_LOGO_JS + judgeMissionOrbitLogo (real probe on a fake DOM): two clean marks pass in Day and Dark; every logo defect is named', () => {
+  const verdict = (spec = {}, judge = {}) => judgeMissionOrbitLogo(runProbe(PAGE_LOGO_JS, logoPage(spec)), { theme: spec.theme ?? 'light', expectBoth: true, ...judge });
+  const OK = { ok: true, detail: '' };
+  for (const theme of ['light', 'dark']) {
+    assert.deepEqual(verdict({ theme }), OK);
+    assert.deepEqual(verdict({ theme, slots: ['rail'] }, { expectBoth: false }), OK, 'an open project shows the rail mark only');
+    const other = theme === 'light' ? 'dark' : 'light';
+    assert.match(verdict({ theme }, { theme: other }).detail, new RegExp(`^top mark silver is rgb\\(.+\\), not the ${other} color, rail mark silver`));
+  }
+  assert.deepEqual(verdict({ color: 'color(srgb 0.580392 0.639216 0.721569)' }), OK);
+  for (const color of ['rgb(148, 163, 190)', 'oklch(0.7 0.03 250)', 'color(display-p3 0.58 0.64 0.72)']) assert.match(verdict({ color }).detail, /not the light color/, color);
+  for (const [spec, want] of [
+    [{ legacy: 'flagship-tile' }, /^legacy logo tile or ring elements: 1$/], [{ legacy: 'flagship-ring' }, /^legacy logo tile or ring elements: 1$/],
+    [{ prefix: { rail: 'top' } }, /^gradient ids used twice: top-.+the two marks do not each have gradient ids of their own$/],
+    [{ prefix: { rail: 'ms-32' } }, /^the two marks do not each have gradient ids of their own$/],
+    [{ missingDef: 'rail' }, /^rail mark has 6 of 7 gradients, rail mark has no gradient for: rail-coral,/],
+    [{ hidden: 'top' }, /^top mark is hidden, top mark is only 0x0$/], [{ size: 15 }, /^top mark is only 15x15, rail mark is only 15x15$/],
+    [{ shapes: 6 }, /^top mark paints 6 of 7 shapes, rail mark paints 6 of 7 shapes$/], [{ slots: ['rail'] }, /^top mark is missing/],
+  ]) {
+    const v = verdict(spec);
+    assert.equal(v.ok, false, JSON.stringify(spec));
+    assert.match(v.detail, want);
+  }
+  assert.equal(judgeMissionOrbitLogo(null, { theme: 'light' }).ok, false);
+  assert.equal(judgeMissionOrbitLogo({}, { theme: 'light' }).ok, false);
+});
+
+test('PAGE_MERGE_GATING_JS + judgeMergeGating (real probe on a fake DOM): one button on the Ready card passes; any other placement or a Founder View leak fails', () => {
+  assert.deepEqual(judgeMergeGating(runGating()), { ok: true, detail: '' });
+  const pending = (cards, spec) => judgeMergeGating(runGating(cards, spec), { expectEligible: false });
+  assert.deepEqual(pending({ ready: [] }), { ok: true, detail: '' });
+  for (const [cards, want] of [
+    [{ other: ['Merge & Sync'] }, /no other open PR card without Merge & Sync, 2 Merge & Sync button\(s\) visible/], [{ eye: ['Merge & Sync'] }, /no needs-attention card without Merge & Sync/],
+    [{ ready: [] }, /^0 Merge & Sync button\(s\) visible, expected 1, .+ found on no card$/], [{ ready: ['Merge'] }, /exactly one Ready for Decision card/],
+    [{ ready: ['Merge & Sync', 'Merge & Sync'] }, /^2 Merge & Sync/], [{ noOther: true }, /^no other open PR card/], [{ noEye: true }, /^no needs-attention card/],
+  ]) {
+    const v = judgeMergeGating(runGating(cards));
+    assert.equal(v.ok, false, JSON.stringify(cards));
+    assert.match(v.detail, want);
+  }
+  assert.match(pending({}).detail, /^1 Merge & Sync button\(s\) visible while CI is pending, on "PR #42 Ready for Decision"$/);
+  assert.equal(pending({ noReady: true }).detail, 'no Ready for Decision card on the Board', 'a Board without the card proves nothing');
+  // A button outside the cards counts as well.
+  const stray = h('button', { attrs: { 'data-action': 'merge-sync' }, text: 'Merge & Sync' });
+  assert.match(judgeMergeGating(runGating({}, { outside: [stray] })).detail, /^2 Merge & Sync/);
+  assert.match(judgeMergeGating(runGating({}, { dev: 'true' })).detail, /^view is not Founder View/);
+  for (const text of ['Sync', 'Upgrade', 'Check plan']) assert.equal(judgeMergeGating(runGating({}, { outside: [h('button', { text })] })).detail, `visible: button "${text}"`);
+  assert.equal(judgeMergeGating(null).ok, false);
+  assert.equal(judgeMergeGating({}).ok, false);
+});
+
+test('PAGE_MERGE_MODAL_JS + judgeMergeModal + dialog contrast (real probes on a fake DOM): clean at 1440px and 600px in Day and Dark; every defect is named', () => {
+  const html = (spec, board) => boardPage({ theme: spec.theme, cards: mergeCards(), outside: [mergeModal(spec)], ...board });
+  const verdict = (spec = {}, board) => judgeMergeModal(runProbe(PAGE_MERGE_MODAL_JS, html(spec, board), spec.vw));
+  const contrast = (spec) => runProbe(pageContrastJs('#merge-modal'), html(spec), spec.vw);
+  for (const theme of ['light', 'dark']) {
+    for (const vw of [1440, 600]) {
+      const spec = { theme, vw };
+      assert.deepEqual(verdict(spec), { ok: true, detail: '' }, `${theme} ${vw}`);
+      const c = contrast(spec);
+      assert.deepEqual(judgeBoardContrast(c, theme), { ok: true, detail: '' });
+      assert.deepEqual([c.kinds.button, c.kinds.badge, c.kinds.select], [4, 3, 1], 'check badges are counted as badges, not as text');
+      assert.equal(judgeBoardContrast(contrast({ ...spec, pale: 'text' }), theme).detail.match(/^text "Add fixture bridge" \d\.\d\d:1$/)?.length, 1);
+      assert.match(judgeBoardContrast(contrast({ ...spec, pale: 'confirm' }), theme).detail, /^button "Confirm Merge & Sync" \d\.\d\d:1/);
+      for (const [drop, sel] of [['confirm', 'button[data-action="confirm-merge"]'], ['recheck', 'button[data-action="recheck-pr"]'], ['close', '#merge-modal-close']]) assert.deepEqual(contrast({ ...spec, drop }).bad, [`${sel} was not measured`]);
+    }
+  }
+  for (const [spec, want] of [
+    [{ checks: ['Passed', 'Skipped'] }, 'no visible Neutral check badge'], [{ checks: ['Passed', 'Neutral'] }, 'no visible Skipped check badge'],
+    [{ summary: '1 passed' }, 'the checks summary says "1 passed"'], [{ title: 'Merge PR #43' }, 'the title is "Merge PR #43"'],
+    [{ disabled: true }, 'the confirm button is not enabled'], [{ drop: 'recheck' }, 'Re-check GitHub is missing or hidden'],
+    [{ drop: 'close' }, 'the close button is missing or hidden'], [{ drop: 'cancel' }, 'Cancel is missing or hidden'], [{ drop: 'select' }, 'the merge strategy is missing or hidden'],
+    [{ extra: [h('button', { text: 'Sync', rect: { left: 500, width: 50 } })] }, 'visible: button "Sync"'],
+    [{ extra: [h('p', { text: 'Runs gh pr merge 42 --match-head-commit' })] }, 'command text: gh pr merge, --match-head-commit'],
+    [{ extra: [h('p', { text: 'Then run project000 sync' })] }, 'command text: project000'],
+    [{ wide: 'dialog', vw: 600 }, 'layout: the dialog leaves the viewport'], [{ tall: true }, 'layout: the dialog leaves the viewport'],
+    [{ wide: 'button', vw: 600 }, 'layout: <button> "Confirm Merge & Sync" overflows the dialog'], [{ wide: 'label', vw: 600 }, 'layout: <button> "Confirm Merge & Sync" clips its label'],
+    [{ wide: 'prose', vw: 600 }, 'layout: <p> "Add fixture bridge" overflows sideways'],
+  ]) assert.deepEqual(verdict(spec), { ok: false, detail: want });
+  assert.match(verdict({ drop: 'confirm' }).detail, /^the confirm button is missing or hidden, the confirm button is not enabled/);
+  assert.equal(verdict({}, { dev: 'true' }).ok, false);
+  assert.equal(verdict({ vw: 600 }, { scrollWidth: 601 }).detail, 'layout: the page scrolls sideways');
+  assert.deepEqual(judgeMergeModal(runProbe(PAGE_MERGE_MODAL_JS, boardPage({ cards: mergeCards() }))), { ok: false, detail: 'the merge dialog is not open' });
+  assert.equal(judgeMergeModal(null).ok, false);
 });
 
 test('verifyUi (mock CDP): a command button leaked on Setup, or a Control Room that outlives Developer View, fails the read-only Founder View', async () => {
@@ -2201,6 +2495,7 @@ test('LIVE: real candidate Project 000 Studio is verified against the fixture', 
   // Real browser at 842px: the actual gear probe ran against real geometry (zero overflow), not a mocked answer.
   assert.ok(r.checks.some((c) => c.name === 'intermediate/light: tab board: no horizontal overflow' && c.ok));
   assertInspectorAndControlRoomVerified(r);
+  assertMergeGuardsVerified(r);
   for (const theme of ['light', 'dark']) {
     assert.ok(passed(new RegExp(`^desktop/${theme}: tab health with left rail closed: [.#]canvas visible with width >= 320$`)), `collapsed rail on a non-board tab (${theme})`);
     assert.ok(passed(new RegExp(`^desktop/${theme}: (left rail|inspector) closed: [.#]canvas visible with width >= 320$`)), `collapsed sidebar on the board (${theme})`);
