@@ -6372,3 +6372,353 @@ test('[S2.2-E2a] GET /pr/:number: a damaged or unreadable run history never make
   fs.rmSync(runs);
   assert.deepEqual(await check(), ['missing', 0, false, 'no_studio_run', 'passing', 'string']);
 });
+
+// ───────── S2.2-E2b: Merge & Sync ─────────
+// PR #42 (feat/a → main) with real commits, a local bare repository as origin and a fake gh. `gh pr merge` advances the
+// bare main to the commit of the chosen strategy, so an unwanted local sync always shows up as a moved local main.
+// `onView` / `onMerge`: code run inside gh before it answers. `at[n]`: run in this process during the n-th origin check
+// (1 = first guards, 2 = right before the merge, 3 = right before the sync); it may return another origin.
+async function mergeFixture({ onView = '', onMerge = '', at = {}, shim = null, env = {}, ...opts } = {}) {
+  let originChecks = 0;
+  let loadingPrs = false;
+  const github = { ok: true, kind: 'github', slug: 'org/a', error: null };
+  const f = await preCheckFixture({
+    script: `const merged = base + '/merged';
+const op = args[1];
+if (op === 'list') process.stdout.write('[]');
+if (op === 'view') {
+  ${onView}
+  process.stdout.write(fs.readFileSync(base + (fs.existsSync(merged) ? '/post' : '/answer'), 'utf8'));
+}
+if (op === 'merge') {
+  const plan = JSON.parse(fs.readFileSync(base + '/plan', 'utf8'));
+  require('node:child_process').execFileSync('git', ['--git-dir', plan.bare, 'update-ref', 'refs/heads/main', plan.oid]);
+  fs.writeFileSync(merged, '');
+  ${onMerge}
+}`,
+    env: { ...(shim ? { PATH: shim } : {}), ...env },
+    // The GitHub cache also checks the origin, and only accepts the truth: a local repository, allowed by the test switch.
+    resolveOriginSlug: async () => {
+      if (loadingPrs || originChecks === 3) return { ok: true, kind: 'non-github', slug: null, error: null };
+      originChecks += 1;
+      return (await at[originChecks]?.(f)) ?? github;
+    },
+    ...opts,
+  });
+  const { repo, g } = f;
+  const bare = f.file('origin.git');
+  g(['init', '-q', '--bare', bare]);
+  g(['remote', 'set-url', 'origin', bare]);
+  g(['push', '-q', 'origin', 'main']);
+  g(['checkout', '-q', '-b', 'feat/a']);
+  fs.writeFileSync(path.join(repo, 'feature.txt'), 'feature\n');
+  g(['add', '-A']);
+  g(['commit', '-q', '-m', 'feature']);
+  const head = g(['rev-parse', 'HEAD']);
+  g(['checkout', '-q', 'main']);
+  const baseSha = g(['rev-parse', 'main']);
+  const landed = (...parents) => g(['commit-tree', `${head}^{tree}`, ...parents.flatMap((p) => ['-p', p]), '-m', 'landed']);
+  const oids = { merge: landed(baseSha, head), squash: landed(baseSha) };
+  g(['push', '-q', bare, `${oids.merge}:refs/keep/merge`, `${oids.squash}:refs/keep/squash`]);
+  const receipt = { ...f.receipt, commit_sha: head };
+  writeJsonl(repo, 'runs.jsonl', [receipt]);
+  const pr = { ...f.pr, headRefOid: head };
+  f.answer(pr);
+  const post = (over = {}) => fs.writeFileSync(f.file('post'), typeof over === 'string' ? over : JSON.stringify({
+    ...pr, state: 'MERGED', mergedAt: '2026-12-01T10:00:00Z', mergeCommit: { oid: oids.merge }, ...over,
+  }));
+  post();
+  const plan = (oid) => fs.writeFileSync(f.file('plan'), JSON.stringify({ bare, oid }));
+  plan(oids.merge);
+  const url = `/api/projects/${projectId(repo)}`;
+  // No operation: the whole log, so an empty result proves that nothing ran.
+  const calls = (op) => f.calls().filter((c) => op === undefined || c.args[1] === op);
+  return {
+    ...f, pr, receipt, head, baseSha, oids, bare, post, plan, url, calls,
+    main: () => g(['rev-parse', 'main']),
+    merge: (over = {}) => {
+      originChecks = 0;
+      return f.call('POST', `${url}/merge`, { body: { number: 42, expectedHeadSha: head, confirm: true, ...over }, headers: MUT });
+    },
+    // Fills the GitHub cache (or reads it again): a fresh cache never starts `gh pr list`.
+    loadPrs: async () => {
+      const before = calls('list').length;
+      loadingPrs = true;
+      const state = await f.call('GET', `${url}/state?awaitGh=1`);
+      loadingPrs = false;
+      assert.deepEqual([state.status, state.json.github.status], [200, 'ok'], state.json.github?.error);
+      return calls('list').length - before;
+    },
+  };
+}
+const blockedAs = (r, status, reasonCode, label = reasonCode) => {
+  assert.deepEqual([r.status, r.json.ok, r.json.merged, r.json.mergeState, r.json.synced, r.json.reasonCode], [status, false, false, 'blocked', false, reasonCode], label);
+  assert.ok(r.json.error, label);
+};
+// Merged on GitHub, local sync not proven.
+const partial = (r, f, reason, over = {}) => {
+  const { syncReason, syncOutput, ...rest } = r.json;
+  assert.equal(r.status, 200);
+  assert.deepEqual(rest, {
+    ok: false, merged: true, mergeState: 'merged', synced: false, number: 42, url: viewUrl(42), method: 'merge', headSha: f.head,
+    mergeCommitOid: f.oids.merge, syncExitCode: null, ...over,
+  });
+  assert.match(syncReason, reason);
+  assert.equal(typeof syncOutput, 'string');
+  assert.equal(f.calls('merge').length, 1);
+};
+
+test('[S2.2-E2b] POST /merge merges with exactly the allowed flags, confirms the result, and syncs the merge commit', async () => {
+  for (const method of [undefined, 'squash', 'rebase']) {
+    const f = await mergeFixture({ env: { GH_REPO: 'evil/repo', GH_HOST: 'evil.example' } });
+    const strategy = method ?? 'merge';
+    const oid = method ? f.oids.squash : f.oids.merge;
+    f.plan(oid);
+    f.post({ mergeCommit: { oid } });
+    assert.ok(await f.loadPrs() > 0);
+    assert.equal(await f.loadPrs(), 0, 'control: the cache is fresh');
+    const lists = f.calls('list').length;
+
+    const r = await f.merge(method ? { method } : {});
+    assert.equal(r.status, 200, r.buf.toString());
+    const { syncOutput, ...rest } = r.json;
+    assert.deepEqual(rest, {
+      ok: true, merged: true, mergeState: 'merged', synced: true, number: 42, url: viewUrl(42), method: strategy, headSha: f.head,
+      mergeCommitOid: oid, syncExitCode: 0, syncReason: null,
+    });
+    assert.equal(typeof syncOutput, 'string');
+    assert.equal(f.main(), oid, 'the merge commit is on the local base branch');
+    const view = (fields) => ['pr', 'view', '42', '--repo', 'github.com/org/a', '--json', fields];
+    assert.deepEqual(f.calls('view').map((c) => c.args), [view(PR_VIEW_FIELDS), view(`${PR_VIEW_FIELDS},mergeCommit`)]);
+    assert.deepEqual(f.calls('merge'), [{
+      args: ['pr', 'merge', '42', '--repo', 'github.com/org/a', `--${strategy}`, '--match-head-commit', f.head], redirects: [], cwd: f.repo,
+    }]);
+    await until(() => f.calls('list').length > lists, 'the background GitHub refresh');
+  }
+});
+
+test('[S2.2-E2b] POST /merge: wrong method, missing header and invalid bodies are refused before anything runs', async () => {
+  const f = await mergeFixture();
+  const get = await f.call('GET', `${f.url}/merge`);
+  assert.deepEqual([get.status, get.json], [405, { error: 'method not allowed' }]);
+  const body = { number: 42, expectedHeadSha: f.head, confirm: true };
+  assert.equal((await f.call('POST', `${f.url}/merge`, { body })).status, 403);
+  for (const [over, error] of [
+    [{ confirm: undefined }, /explicit Boss confirmation/], [{ confirm: false }, /explicit Boss confirmation/], [{ confirm: 'true' }, /explicit Boss confirmation/],
+    [{ admin: true }, /^unsupported field: admin$/], [{ auto: false }, /^unsupported field: auto$/],
+    ...['MERGE', 'admin', '', null, ['merge']].map((method) => [{ method }, /^method must be/]),
+    ...[f.head.slice(0, 39), `${f.head}a`, 'g'.repeat(40), `${f.head}\n`, null, undefined, [f.head]].map((expectedHeadSha) => [{ expectedHeadSha }, /^expectedHeadSha must be/]),
+    ...[0, -1, 1.5, '42', null, undefined, 2 ** 53].map((number) => [{ number }, /^number must be/]),
+  ]) {
+    const r = await f.merge(over);
+    assert.equal(r.status, 400, JSON.stringify(over));
+    assert.match(r.json.error, error);
+  }
+  assert.deepEqual(f.calls(), []);
+  assert.equal((await f.merge()).json.ok, true, 'control: the same project merges with a valid body');
+  assert.ok(f.calls().some((c) => c.args[1] === 'merge'), 'control: the full log records a merge');
+});
+
+test('[S2.2-E2b] POST /merge: unsafe local state or origin stops before any gh call', async () => {
+  const f = await mergeFixture();
+  const runs = path.join(f.repo, '.handoff', 'runs.jsonl');
+
+  writePulse(f.repo, livePulse());
+  blockedAs(await f.merge(), 409, 'external_run_active');
+  fs.rmSync(path.join(f.repo, '.handoff', 'live-state.json'));
+
+  fs.appendFileSync(runs, '{"branch":"feat/a","verdict":"NEEDS_HU\n');
+  blockedAs(await f.merge(), 409, 'runs_unreadable', 'malformed line after a PASS');
+  writeJsonl(f.repo, 'real-runs.jsonl', [f.receipt]);
+  fs.rmSync(runs);
+  fs.symlinkSync(path.join(f.repo, '.handoff', 'real-runs.jsonl'), runs);
+  blockedAs(await f.merge(), 409, 'runs_unreadable', 'symlinked log');
+  fs.rmSync(runs);
+  writeJsonl(f.repo, 'runs.jsonl', [f.receipt]);
+
+  fs.writeFileSync(path.join(f.repo, 'dirty.txt'), 'x\n');
+  blockedAs(await f.merge(), 409, 'local_git_not_clean');
+  fs.rmSync(path.join(f.repo, 'dirty.txt'));
+
+  f.g(['branch', '-m', 'main', 'trunk']);
+  blockedAs(await f.merge(), 409, 'base_branch_missing');
+  assert.deepEqual(f.calls(), []);
+
+  const off = await mergeFixture({ env: { PROJECT000_STUDIO_NO_GH: '1' } });
+  blockedAs(await off.merge(), 409, 'gh_disabled');
+  assert.deepEqual(off.calls(), []);
+
+  // The real origin resolver: the bare repository is not GitHub, whatever the test-only switch says.
+  const local = await mergeFixture({ resolveOriginSlug: undefined, allowNonGithubOriginGh: true });
+  blockedAs(await local.merge(), 409, 'non_github_origin');
+  assert.deepEqual(local.calls(), []);
+});
+
+test('[S2.2-E2b] POST /merge: a PR that GitHub, CI or the review does not clear is never merged', async () => {
+  const f = await mergeFixture();
+  const refused = async (answer, status, code, label) => {
+    f.answer(answer);
+    const r = await f.merge();
+    blockedAs(r, status, code, label);
+    return r;
+  };
+  await refused('not json', 502, 'gh_view_failed');
+  await refused({ ...f.pr, url: viewUrl(42, 'org/b') }, 502, 'gh_view_invalid');
+  await refused({ ...f.pr, headRefOid: MP_B }, 409, 'head_sha_changed');
+  for (const [over, code] of [
+    [{ statusCheckRollup: [{ ...E1_CHECK_RUN, conclusion: 'FAILURE' }] }, 'ci_failing'],
+    [{ statusCheckRollup: [{ ...E1_CHECK_RUN, status: 'IN_PROGRESS', conclusion: '' }] }, 'ci_pending'],
+    [{ statusCheckRollup: [] }, 'ci_none'],
+    [{ statusCheckRollup: Array(100).fill(E1_CHECK_RUN) }, 'ci_truncated'],
+    [{ isDraft: true }, 'pr_draft'],
+    [{ isCrossRepository: true }, 'pr_fork_or_unknown'],
+    [{ baseRefName: 'develop' }, 'base_branch_mismatch'],
+    [{ state: 'MERGED', mergedAt: '2026-12-01T10:00:00Z' }, 'pr_not_open'],
+  ]) {
+    const r = await refused({ ...f.pr, ...over }, 409, code);
+    assert.equal(typeof r.json.checks.status, 'string', code);
+  }
+
+  writeJsonl(f.repo, 'runs.jsonl', [{ ...f.receipt, commit_sha: MP_B }]);
+  await refused(f.pr, 409, 'changes_since_review');
+  writeJsonl(f.repo, 'runs.jsonl', [f.receipt]);
+
+  fs.writeFileSync(path.join(f.repo, 'STATUS.md'), 'parked\n');
+  f.g(['stash', 'push', '-q', '-m', 'project000-queue:feat/a:run-1']);
+  await refused(f.pr, 409, 'branch_parked');
+  f.g(['stash', 'drop', '-q']);
+
+  assert.deepEqual(f.calls('merge'), []);
+  f.answer(f.pr);
+  assert.equal((await f.merge()).json.ok, true, 'control');
+});
+
+// A `git` on PATH that adds an untracked file during the n-th full Git read, after that read's own status check.
+function lateEditShim(n) {
+  const dir = tmp();
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  fake(dir, 'git', `const fs = require('node:fs');
+if (args.some((a) => a.startsWith('--merged=')) && args.includes('for-each-ref')) {
+  fs.appendFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'x');
+  if (fs.readFileSync(${JSON.stringify(path.join(dir, 'reads'))}, 'utf8').length === ${n}) fs.writeFileSync('late.txt', 'x');
+}
+const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);`);
+  return `${dir}${path.delimiter}${process.env.PATH}`;
+}
+
+test('[S2.2-E2b] POST /merge: local changes during the last checks stop the merge', async () => {
+  const dirty = (f) => fs.writeFileSync(path.join(f.repo, 'late.txt'), 'x\n');
+  for (const [label, opts, status, code] of [
+    ['external run', { at: { 2: (f) => writePulse(f.repo, livePulse()) } }, 409, 'external_run_active'],
+    ['newer failed run', { at: { 2: (f) => writeJsonl(f.repo, 'runs.jsonl', [f.receipt, s1bRun(1, { verdict: 'NEEDS_HUMAN' })]) } }, 409, 'run_not_passed'],
+    ['damaged log', { at: { 2: (f) => fs.appendFileSync(path.join(f.repo, '.handoff', 'runs.jsonl'), '{"x\n') } }, 409, 'runs_unreadable'],
+    ['unregistered', { at: { 2: (f) => mutateRegistry(f.file('cfg.json'), () => []) && undefined } }, 404, 'project_unavailable'],
+    ['damaged registry', { at: { 2: (f) => fs.writeFileSync(f.file('cfg.json'), '{') } }, 404, 'project_unavailable'],
+    ['origin URL', { at: { 2: (f) => void f.g(['remote', 'set-url', 'origin', f.file('elsewhere.git')]) } }, 409, 'origin_changed'],
+    ['origin repository', { at: { 2: () => ({ ok: true, kind: 'github', slug: 'org/b', error: null }) } }, 409, 'origin_changed'],
+    ['edit during the last origin check', { at: { 2: dirty } }, 409, 'local_git_not_clean'],
+    ['edit during gh pr view', { onView: "fs.writeFileSync('late.txt', 'x');" }, 409, 'local_git_not_clean'],
+    ['edit during the last full Git read', { shim: lateEditShim(2) }, 409, 'local_git_not_clean'],
+  ]) {
+    const f = await mergeFixture(opts);
+    blockedAs(await f.merge(), status, code, label);
+    assert.deepEqual([f.calls('view').length, f.calls('merge').length], [1, 0], label);
+  }
+});
+
+test('[S2.2-E2b] POST /merge never starts a merge once the server is closing', async () => {
+  let closing;
+  const f = await mergeFixture({ at: { 2: (x) => { closing = x.studio.close(); } } });
+  const r = await f.merge().catch(() => null);
+  await closing;
+  if (r) assert.deepEqual([r.json.ok, r.json.merged, r.json.mergeState], [false, false, 'blocked']);
+  assert.deepEqual([f.calls('view').length, f.calls('merge').length], [1, 0]);
+});
+
+test('[S2.2-E2b] overlapping POST /merge: exactly one merge, and sync is locked out meanwhile', async () => {
+  let syncDuring;
+  const f = await mergeFixture({ at: { 2: async (x) => { syncDuring = await x.call('POST', `/api/projects/${projectId(x.repo)}/sync`, { headers: MUT }); } } });
+  const [won, lost] = (await Promise.all([f.merge(), f.merge()])).sort((a, b) => a.status - b.status);
+  assert.deepEqual([won.status, won.json.ok, won.json.merged, won.json.synced], [200, true, true, true]);
+  for (const r of [lost, syncDuring]) assert.deepEqual([r.status, r.json], [409, { error: 'a merge is already in progress for this project' }]);
+  assert.equal(f.calls('merge').length, 1);
+});
+
+test('[S2.2-E2b] POST /merge: failed, uncertain and pending merges are reported as such and never synced', async (t) => {
+  // Only the 30 s limit of `gh pr merge` is shortened; no sync runs here.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => realSetTimeout(fn, ms === 30000 ? 3000 : ms, ...args));
+  const uncertain = [502, null, 'uncertain', 'merge_outcome_uncertain'];
+  const post = (over) => ({ prepare: (f) => f.post(over) });
+  for (const [label, { prepare = () => {}, ...opts }, [status, merged, mergeState, reasonCode]] of [
+    ['refused', { onMerge: 'process.exit(1);' }, [502, false, 'failed', 'merge_failed']],
+    ['timeout', { onMerge: 'setInterval(() => {}, 1000);' }, [504, null, 'uncertain', 'merge_timeout_uncertain']],
+    ['too much output', { onMerge: "process.stdout.write('x'.repeat(5 * 1024 * 1024)); setInterval(() => {}, 1000);" }, uncertain],
+    ['killed', { onMerge: "process.kill(process.pid, 'SIGKILL');" }, uncertain],
+    ['still open', post({ state: 'OPEN', mergedAt: null, mergeCommit: null }), [202, false, 'pending', 'merge_pending']],
+    ['unreadable confirmation', post('not json'), uncertain],
+    ['malformed confirmation', post({ mergedAt: null }), uncertain],
+    ['closed without merging', post({ state: 'CLOSED', mergedAt: null }), uncertain],
+    ['other head', post({ headRefOid: MP_B }), uncertain],
+    ['no head', post({ headRefOid: null }), uncertain],
+    ['other base', post({ baseRefName: 'develop' }), uncertain],
+    ['other branch', post({ headRefName: 'feat/b' }), uncertain],
+  ]) {
+    const f = await mergeFixture(opts);
+    prepare(f);
+    assert.ok(await f.loadPrs() > 0, label);
+    assert.equal(await f.loadPrs(), 0, `${label}: the cache is fresh`);
+    const r = await f.merge();
+    const { error, ...rest } = r.json;
+    assert.deepEqual([r.status, rest], [status, {
+      ok: false, merged, mergeState, synced: false, number: 42, url: viewUrl(42), method: 'merge', headSha: f.head, reasonCode,
+    }], label);
+    assert.ok(error, label);
+    assert.equal(f.calls('merge').length, 1, label);
+    assert.equal(f.main(), f.baseSha, `${label}: no local sync`);
+    assert.ok(await f.loadPrs() > 0, `${label}: the cache was invalidated`);
+  }
+});
+
+test('[S2.2-E2b] POST /merge: a gh that cannot start the merge is a definite failure', async () => {
+  // gh disappears during the last origin check.
+  const f = await mergeFixture({ at: { 2: (x) => fs.rmSync(x.env.PROJECT000_GH_BIN) } });
+  const r = await f.merge();
+  assert.deepEqual([r.status, r.json.merged, r.json.mergeState, r.json.reasonCode, r.json.error], [502, false, 'failed', 'merge_failed', 'gh failed to start']);
+  assert.equal(f.main(), f.baseSha);
+});
+
+test('[S2.2-E2b] POST /merge: local changes during the merge skip the sync, and the merge is still reported', async () => {
+  for (const [label, opts, reason] of [
+    ['external run', { at: { 3: (f) => writePulse(f.repo, livePulse()) } }, /external project000 run is active/],
+    ['origin URL', { at: { 3: (f) => void f.g(['remote', 'set-url', 'origin', f.file('elsewhere.git')]) } }, /origin changed/],
+    ['origin repository', { at: { 3: () => ({ ok: false, kind: 'error', slug: null, error: 'x' }) } }, /origin changed/],
+    ['edit during the merge', { onMerge: "fs.writeFileSync('late.txt', 'x');" }, /local Git state changed/],
+    ['edit during the last full Git read', { shim: lateEditShim(3) }, /local working tree changed/],
+    ['damaged registry', { at: { 3: (f) => fs.writeFileSync(f.file('cfg.json'), '{') } }, /no longer registered or valid/],
+  ]) {
+    const f = await mergeFixture(opts);
+    partial(await f.merge(), f, reason);
+    assert.equal(f.main(), f.baseSha, `${label}: no local sync`);
+  }
+});
+
+test('[S2.2-E2b] POST /merge: synced is true only when the confirmed merge commit reached the local base branch', async () => {
+  const diverged = await mergeFixture();
+  diverged.g(['commit', '-q', '--allow-empty', '-m', 'local only']);
+  // Which of the two reasons depends on the first line of Git's own message.
+  partial(await diverged.merge(), diverged, /^(Your local main branch has diverged|Could not fast-forward main) from origin/, { syncExitCode: 1 });
+  assert.notEqual(diverged.main(), diverged.oids.merge);
+
+  const noOid = await mergeFixture();
+  noOid.post({ mergeCommit: null });
+  partial(await noOid.merge(), noOid, /did not return the merge commit ID/, { syncExitCode: 0, mergeCommitOid: null });
+  assert.equal(noOid.main(), noOid.oids.merge, 'sync itself worked: the approved head is reachable, but that proves nothing');
+
+  const narrow = await mergeFixture();
+  narrow.g(['config', 'remote.origin.fetch', '+refs/heads/feat/*:refs/remotes/origin/feat/*']);
+  narrow.g(['update-ref', '-d', 'refs/remotes/origin/main']);
+  partial(await narrow.merge(), narrow, /did not pull the confirmed merge commit/, { syncExitCode: 0 });
+  assert.equal(narrow.main(), narrow.baseSha);
+});
